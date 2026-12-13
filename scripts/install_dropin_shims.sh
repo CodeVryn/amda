@@ -79,15 +79,18 @@ else
         link_shim "${CUDA_LIB}" "libcudart.so.11"
         link_shim "${CUDA_LIB}" "libcudart.so.11.0"
         link_shim "${CUDA_LIB}" "libcudart.so.12"
+        link_shim "${CUDA_LIB}" "libcudart.so.13"
     fi
     if [[ -f "${CUBLAS_LIB}" ]]; then
         link_shim "${CUBLAS_LIB}" "libamda_cublas.so"
         link_shim "${CUBLAS_LIB}" "libcublas.so"
         link_shim "${CUBLAS_LIB}" "libcublas.so.11"
         link_shim "${CUBLAS_LIB}" "libcublas.so.12"
+        link_shim "${CUBLAS_LIB}" "libcublas.so.13"
         link_shim "${CUBLAS_LIB}" "libcublasLt.so"
         link_shim "${CUBLAS_LIB}" "libcublasLt.so.11"
         link_shim "${CUBLAS_LIB}" "libcublasLt.so.12"
+        link_shim "${CUBLAS_LIB}" "libcublasLt.so.13"
     fi
     if [[ -f "${NCCL_LIB}" ]]; then
         link_shim "${NCCL_LIB}" "libamda_nccl.so"

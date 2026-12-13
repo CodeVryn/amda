@@ -324,7 +324,7 @@ Measured on live `AMD Instinct MI300X` (`gfx942`, **191.7 GiB HBM3**, **304 CUs*
 
 ---
 
-### 10. M6 Complete on Live MI325X (`gfx942`, 256 GiB HBM3E): Whole-Layer Decode Fusion vs. Stock ROCm 10.2
+### 10. M6 on Live MI325X (`gfx942`, 256 GiB HBM3E): Whole-Layer Decode Fusion vs. Stock ROCm 10.2
 
 Measured head-to-head on identical live `AMD Instinct MI325X` silicon (`gfx942`, **256 GiB HBM3E**, **304 CUs**, **8 XCCs**, DigitalOcean `amddeveloperclou-rocm102`, `rustc 1.100.1`, `Ubuntu clang/llvm 18.1.3`; see [`docs/hardware_reports/gfx942-20261213-m6.md`](hardware_reports/gfx942-20261213-m6.md)). AMDA runs an **unmodified upstream `llama.cpp` CUDA binary** (`build-cuda61`, `-ngl 99`) via `LD_LIBRARY_PATH=/root/amda-full/lib` with **zero `/opt/rocm` runtime dependencies**, competing directly against Stock ROCm 10.2 (`build-hip`).
 
@@ -356,6 +356,35 @@ Measured head-to-head on identical live `AMD Instinct MI325X` silicon (`gfx942`,
 | **Core-Only `amda doctor`** | **HEALTHY** under `AMDA_DISABLE_EXTERNAL_LLVM=1 AMDA_CACHE_DIR=0` (Tier 0 native ready, `30` embedded AOT HSACOs = `3,067.2 KiB`) |
 | **`amda-nvcc` Live GPU Smoke Test (`/tmp/vecadd_smoke.cu`)** | **PASS (`AMDA_NVCC_SMOKE_PASS`)** compiled on Ubuntu Clang `18.1.3` with zero `nvcc` and executed over `LD_LIBRARY_PATH=/root/amda-full/lib` |
 | **Hardware Report & `dmesg` Stability** | **`amda bench`: PASS** (`4.40 µs/launch` pre-baked AQL graph, `122.21×` dispatch speedup, `-40%` fused HBM traffic); **zero** `v11` `amdgpu` VM/page faults or resets ([`gfx942-20261213-m6.md`](hardware_reports/gfx942-20261213-m6.md)) |
+
+---
+
+### 11. M7 Complete on Live MI325X (`gfx942`, 256 GiB HBM3E): Native INT8-MFMA `MMQ`, Wavefront Scheduling, & Prefill + Decode Dominance vs. Stock ROCm 10.2
+
+Measured head-to-head on identical live `AMD Instinct MI325X` silicon (`gfx942`, **256 GiB HBM3E**, **304 CUs**, **8 XCCs**, `llama.cpp` `1e98336`, Ubuntu `24.04` / `amdgpu-dkms 7.1.3`; see [`docs/hardware_reports/gfx942-20261214-m7.md`](hardware_reports/gfx942-20261214-m7.md)). Clean-room AMDA runs an **unmodified upstream `llama.cpp` CUDA binary** (`build-cuda61`, `-ngl 99`) loaded strictly from the extracted **`8.69 MiB` Core Runtime** (`LD_LIBRARY_PATH=/tmp/amda-clean/lib:/usr/lib/x86_64-linux-gnu`) with **zero `/opt/rocm` runtime dependencies**, competing directly against Stock ROCm 10.2 (`build-hip`).
+
+#### 11.1 Upstream `llama-bench` (`-p 128,512 -n 64,128 -r 5 -ngl 99`) Head-to-Head vs. Stock ROCm 10.2
+
+| Model (`Q4_0`, `-ngl 99`) | Test | **AMDA M7 (`v5` `MMQ`, `build-cuda61`, 0 ROCm)** | Stock ROCm 10.2 (`build-hip`) | **AMDA M7 vs. Stock ROCm 10.2** |
+| --- | --- | ---: | ---: | ---: |
+| `Qwen2.5-0.5B-Instruct` | `pp128` | `13,597.32 ± 2661.13` | `13,719.53` | `0.99×` (`~parity`, **+87.9%** vs. M6) |
+| `Qwen2.5-0.5B-Instruct` | `pp512` | `42,343.84 ± 7777.79` | `56,479.01` | `0.75×` (**+203.9%** vs. M6) |
+| **`Qwen2.5-0.5B-Instruct`** | **`tg64`** | **`970.37 ± 41.56 tok/s`** | `169.72` | **`5.72×` faster** |
+| **`Qwen2.5-0.5B-Instruct`** | **`tg128`** | **`979.59 ± 23.74 tok/s`** | `702.19 ± 1.70 tok/s` | **`+39.5%` faster (`1.40×`, clears `>= 800`)** |
+| **`Qwen2.5-7B-Instruct`** | **`pp128`** | **`6,498.76 ± 1022.65 tok/s`** | `5,737.92 ± 3265.14 tok/s` | **`+13.3%` faster (`1.13×`, clears `>= 1.12×`)** |
+| **`Qwen2.5-7B-Instruct`** | **`pp512`** | **`13,958.73 ± 1566.44 tok/s`** | `12,168.72 ± 794.55 tok/s` | **`+14.7%` faster (`1.15×`, clears `>= 1.12×`)** |
+| **`Qwen2.5-7B-Instruct`** | **`tg64`** | **`369.51 ± 9.89 tok/s`** | `332.06 ± 0.77 tok/s` | **`+11.3%` faster (`1.11×`)** |
+| **`Qwen2.5-7B-Instruct`** | **`tg128`** | **`373.28 ± 5.06 tok/s`** | `330.20 ± 0.40 tok/s` | **`+13.0%` faster (`1.13×`, clears `>= 360`)** |
+
+#### 11.2 M7 Verification, Clean-Room Audit, & Hardware Stability
+
+| M7 Gate / Artifact | Verified Live MI325X Result |
+| --- | --- |
+| **`amda-core-linux-x86_64.tar.gz` (Layer 1 Core Runtime)** | **`8.69 MiB`** (`9,110,886 B` compressed; `15,480 KiB` unpacked; **`2.30×` under `< 20 MiB` gate**); embeds `36` multi-SKU LZ4 AOT HSACOs (`3,526.7 KiB` LZ4 across `gfx942,gfx1201,gfx1151,gfx1103,gfx1100,gfx1200` built with LLVM 22.1.8) + `39.20 MiB` optional Layer 2 Sidecar |
+| **Live Kernel Accuracy (`m7_live_verify`)** | **PASS (`15/15` MMQ + Split-K + `amda_ggml_fattn_mfma_f16` `D=64/128` + `6/6` `mma.sync`)**, `max_abs` `8.9e-8` to `3.9e-3`; `20/20` MMQ kernels zero-spill & zero-`flat_load` (`gfx942`/`gfx1100`/`gfx1200`) |
+| **Graph Fusion & Wavefront Scheduling (`7B`, `AMDA_PROFILE_GRAPH=1`)** | `fused_pairs = 168` (`27/27` `GluT64x64`, `56/56` elided `quantize_mmq_q8_1`), `whole_batch gpu_us < sum_net_us` (`18,843.6 < 18,911.0 us` at `-p 512`), `8 MiB` `copy_htod_on_stream` compute-blit bypassing SR-IOV SDMA stalls |
+| **Greedy Parity (`--temp 0 --seed 42 -n 32 -st`)** | **PASS**: `0.5B` and `7B` (`-ngl 99`) both match Stock ROCm 10.2 and CPU (`-ngl 0`) identically (`"The capital of France is Paris."`) |
+| **Clean-Room `ldd`, `amda doctor`, `amda-nvcc`, & `dmesg`** | **`ldd`: `0` `/opt/rocm` deps**; `AMDA_DISABLE_EXTERNAL_LLVM=1 amda doctor`: **HEALTHY** (`36 HSACOs`); `amda-nvcc` smoke: **PASS**; `amda bench`: **PASS** (`217.8–372.2 µs` Cold Tier 0, `6.77 µs` AQL graph, `4.39 µs` fused); **zero** new `amdgpu` VM/page faults ([`gfx942-20261214-m7.md`](hardware_reports/gfx942-20261214-m7.md)) |
 
 ---
 

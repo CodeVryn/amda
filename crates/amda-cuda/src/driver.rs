@@ -4,9 +4,10 @@
 
 use crate::types::{
     CUcontext, CUdevice, CUdeviceptr, CUdevprop, CUevent, CUfunction, CUgraph, CUgraphExec,
-    CUgraphNode, CUmemAccessDesc, CUmemAccess_flags, CUmemAllocationGranularity_flags,
-    CUmemAllocationProp, CUmemAllocationType, CUmemGenericAllocationHandle, CUmemLocationType,
-    CUmodule, CUoccupancyB2DSize, CUresult, CUstream, CUuuid, CudaKernelNodeParams,
+    CUgraphNode, CUkernel, CUlibrary, CUmemAccessDesc, CUmemAccess_flags,
+    CUmemAllocationGranularity_flags, CUmemAllocationProp, CUmemAllocationType,
+    CUmemGenericAllocationHandle, CUmemLocationType, CUmodule, CUoccupancyB2DSize, CUresult,
+    CUstream, CUuuid, CudaKernelNodeParams,
     CU_DEVICE_ATTRIBUTE_ASYNC_ENGINE_COUNT, CU_DEVICE_ATTRIBUTE_CAN_FLUSH_REMOTE_WRITES,
     CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY,
     CU_DEVICE_ATTRIBUTE_CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM, CU_DEVICE_ATTRIBUTE_CLOCK_RATE,
@@ -74,7 +75,7 @@ use std::collections::{HashMap, HashSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, OnceLock};
 
-const CUDA_DRIVER_VERSION: c_int = 12040;
+const CUDA_DRIVER_VERSION: c_int = 13050;
 const CUDA_CONTEXT_API_VERSION: c_uint = 12000;
 
 struct StoredFunction {
@@ -1800,7 +1801,14 @@ pub extern "C" fn cuMemsetD8Async(
         if dstDevice == 0 {
             return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
         }
-        ctx.memset_d8(dstDevice, uc, N).map_err(map_runtime_err)
+        let stream = if is_default_stream(hStream) {
+            None
+        } else {
+            let g = global().lock().expect("global lock");
+            g.streams.get(&(hStream as usize)).map(|st| st.stream)
+        };
+        ctx.memset_d8_on_stream(dstDevice, uc, N, stream)
+            .map_err(map_runtime_err)
     })
 }
 
@@ -1839,7 +1847,14 @@ pub extern "C" fn cuMemsetD32Async(
         if dstDevice == 0 {
             return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
         }
-        ctx.memset_d32(dstDevice, ui, N).map_err(map_runtime_err)
+        let stream = if is_default_stream(hStream) {
+            None
+        } else {
+            let g = global().lock().expect("global lock");
+            g.streams.get(&(hStream as usize)).map(|st| st.stream)
+        };
+        ctx.memset_d32_on_stream(dstDevice, ui, N, stream)
+            .map_err(map_runtime_err)
     })
 }
 
@@ -1876,7 +1891,14 @@ pub extern "C" fn cuMemcpyHtoDAsync_v2(
             return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
         }
         let src = unsafe { std::slice::from_raw_parts(srcHost as *const u8, ByteCount) };
-        ctx.copy_htod(dstDevice, src).map_err(map_runtime_err)
+        let stream = if is_default_stream(hStream) {
+            None
+        } else {
+            let g = global().lock().expect("global lock");
+            g.streams.get(&(hStream as usize)).map(|st| st.stream)
+        };
+        ctx.copy_htod_on_stream(dstDevice, src, stream)
+            .map_err(map_runtime_err)
     })
 }
 
@@ -2395,6 +2417,107 @@ pub extern "C" fn cuModuleLoadDataEx(
 }
 
 #[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn cuLibraryLoadData(
+    library: *mut CUlibrary,
+    code: *const c_void,
+    _jitOptions: *mut c_int,
+    _jitOptionsValues: *mut *mut c_void,
+    _numJitOptions: c_uint,
+    _libraryOptions: *mut c_int,
+    _libraryOptionValues: *mut *mut c_void,
+    _numLibraryOptions: c_uint,
+) -> CUresult {
+    cuModuleLoadData(library, code)
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn cuLibraryLoadFromFile(
+    library: *mut CUlibrary,
+    fileName: *const c_char,
+    _jitOptions: *mut c_int,
+    _jitOptionsValues: *mut *mut c_void,
+    _numJitOptions: c_uint,
+    _libraryOptions: *mut c_int,
+    _libraryOptionValues: *mut *mut c_void,
+    _numLibraryOptions: c_uint,
+) -> CUresult {
+    ffi_try(|| {
+        if library.is_null() || fileName.is_null() {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        let path = unsafe {
+            CStr::from_ptr(fileName)
+                .to_str()
+                .map_err(|_| CUresult::CUDA_ERROR_INVALID_VALUE)?
+        };
+        let bytes = std::fs::read(path).map_err(|_| CUresult::CUDA_ERROR_INVALID_VALUE)?;
+        let hlib = load_module_from_slice(&bytes)?;
+        unsafe {
+            *library = hlib;
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cuLibraryUnload(library: CUlibrary) -> CUresult {
+    cuModuleUnload(library)
+}
+
+#[no_mangle]
+pub extern "C" fn cuLibraryGetKernel(
+    pKernel: *mut CUkernel,
+    library: CUlibrary,
+    name: *const c_char,
+) -> CUresult {
+    cuModuleGetFunction(pKernel, library, name)
+}
+
+#[no_mangle]
+pub extern "C" fn cuKernelGetFunction(pFunc: *mut CUfunction, kernel: CUkernel) -> CUresult {
+    ffi_try(|| {
+        if pFunc.is_null() || kernel.is_null() {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        let kid = kernel as usize;
+        let exists = {
+            let g = global().lock().expect("global lock");
+            g.functions.contains_key(&kid)
+        };
+        if !exists {
+            return Err(CUresult::CUDA_ERROR_INVALID_HANDLE);
+        }
+        unsafe {
+            *pFunc = kernel;
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cuLibraryGetModule(pMod: *mut CUmodule, library: CUlibrary) -> CUresult {
+    ffi_try(|| {
+        if pMod.is_null() || library.is_null() {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        let lid = library as usize;
+        let exists = {
+            let g = global().lock().expect("global lock");
+            g.modules.contains_key(&lid)
+        };
+        if !exists {
+            return Err(CUresult::CUDA_ERROR_INVALID_HANDLE);
+        }
+        unsafe {
+            *pMod = library;
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
 pub extern "C" fn cuModuleUnload(hmod: CUmodule) -> CUresult {
     ffi_try(|| {
         if hmod.is_null() {
@@ -2457,7 +2580,16 @@ pub extern "C" fn cuModuleGetFunction(
                 }
             }
         }
-        let func = mod_arc.get_function(kname).map_err(map_runtime_err)?;
+        let func = match mod_arc.get_function(kname) {
+            Ok(f) => f,
+            Err(e) => {
+                amda_runtime::trace_log(
+                    "cuda-driver",
+                    &format!("cuModuleGetFunction FAILED kname={kname}: {e}"),
+                );
+                return Err(map_runtime_err(e));
+            }
+        };
         let mut g = global().lock().expect("global lock");
         if !g.modules.contains_key(&mod_id) {
             return Err(CUresult::CUDA_ERROR_INVALID_HANDLE);
@@ -3595,8 +3727,8 @@ pub extern "C" fn cuFuncGetAttribute(
             CU_FUNC_ATTRIBUTE_CONST_SIZE_BYTES => 0,
             CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES => meta.private_segment_fixed_size as c_int,
             CU_FUNC_ATTRIBUTE_NUM_REGS => 32,
-            CU_FUNC_ATTRIBUTE_PTX_VERSION => 80,
-            CU_FUNC_ATTRIBUTE_BINARY_VERSION => 80,
+            CU_FUNC_ATTRIBUTE_PTX_VERSION => 90,
+            CU_FUNC_ATTRIBUTE_BINARY_VERSION => 90,
             CU_FUNC_ATTRIBUTE_CACHE_MODE_CA => 0,
             CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES => {
                 lds_limit.saturating_sub(meta.group_segment_fixed_size as c_int)
@@ -3876,6 +4008,12 @@ fn resolve_driver_symbol(symbol: &str) -> Option<*mut c_void> {
         "cuModuleLoadDataEx" => cuModuleLoadDataEx as *const c_void,
         "cuModuleUnload" => cuModuleUnload as *const c_void,
         "cuModuleGetFunction" => cuModuleGetFunction as *const c_void,
+        "cuLibraryLoadData" => cuLibraryLoadData as *const c_void,
+        "cuLibraryLoadFromFile" => cuLibraryLoadFromFile as *const c_void,
+        "cuLibraryUnload" => cuLibraryUnload as *const c_void,
+        "cuLibraryGetKernel" => cuLibraryGetKernel as *const c_void,
+        "cuKernelGetFunction" => cuKernelGetFunction as *const c_void,
+        "cuLibraryGetModule" => cuLibraryGetModule as *const c_void,
         "cuFuncGetAttribute" => cuFuncGetAttribute as *const c_void,
         "cuFuncSetAttribute" => cuFuncSetAttribute as *const c_void,
         "cuOccupancyMaxActiveBlocksPerMultiprocessor" => {

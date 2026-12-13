@@ -5,17 +5,22 @@ use crate::graph::{CapturedAllocsGuard, ExecutableGraph, ExecutionGraph, Promote
 use crate::launch::{
     async_launch_enabled, compute_dtod_min_bytes, KernargRing, DTOD_BLOCK_THREADS,
     DTOD_KERNEL_NAME, DTOD_KERNEL_PTX, DTOD_MAX_BLOCKS, KERNARG_RING_BYTES,
+    MEMSET_D32_KERNEL_NAME,
 };
 use crate::memory::{MemoryPool, MemoryStats, VmmAccessProt, VmmRegistry, VMM_GRANULARITY};
-use crate::module::{pack_kernargs, KernelFunction, LoadedModule, MmvqNativeTable};
+use crate::module::{
+    pack_kernargs, FattnNativeTable, KernelFunction, LoadedModule, MmqNativeTable, MmvqNativeTable,
+};
 use crate::stream::{acquire_pooled_signal, release_pooled_signal, Event, Stream};
 use crate::trace::{
     format_hex_preview, profile_enabled, profile_now_us, record_profile_event, trace_enabled,
     trace_log,
 };
 use amda_compiler::{
-    decode_ggml_mmvq_launch, promote_threshold_from_env, CompileTier, Compiler, IrModule,
-    WARP_PACK64_SUFFIX,
+    decode_ggml_fattn_combine_ptrs, decode_ggml_fattn_tile_launch, decode_ggml_mmq_fixup_ptrs,
+    decode_ggml_mmq_launch_for_target, decode_ggml_mmvq_launch, mmq_matrix_supported,
+    patch_ggml_fattn_dst_ptr, promote_threshold_from_env, tile_mfma_supported, CompileTier,
+    Compiler, DecodedGgmlFattnLaunch, IrModule, WARP_PACK64_SUFFIX,
 };
 use amda_elf::KernelMetadata;
 use amda_hal::{
@@ -220,6 +225,11 @@ impl Runtime {
             internal_module: Mutex::new(None),
             mmvq_table: Mutex::new(None),
             force_mmvq_fastpath: AtomicBool::new(false),
+            mmq_table: Mutex::new(None),
+            force_mmq_fastpath: AtomicBool::new(false),
+            elided_mmq_fixups: Mutex::new(HashSet::new()),
+            fattn_table: Mutex::new(None),
+            pending_fattn_combines: Mutex::new(HashMap::new()),
             userptr_mappings: Mutex::new(HashMap::new()),
             dtoh_staging: Mutex::new(None),
             sync_launch: AtomicBool::new(!async_launch_enabled()),
@@ -239,7 +249,7 @@ struct DtohStagingBuf {
 unsafe impl Send for DtohStagingBuf {}
 
 const DTOH_COMPUTE_MIN_BYTES: usize = 64 * 1024;
-const DTOH_STAGING_BYTES: usize = 1 << 20;
+const DTOH_STAGING_BYTES: usize = 8 << 20;
 
 /// Device-bound GPU execution context (analogous to `CUcontext`).
 pub struct Context {
@@ -265,6 +275,16 @@ pub struct Context {
     mmvq_table: Mutex<Option<Option<Arc<MmvqNativeTable>>>>,
     /// Enables native `mmvq` interception on custom test backends without mutating process env vars.
     force_mmvq_fastpath: AtomicBool,
+    /// Lazily loaded native Matrix-Core `ggml` `mmq` table (`Some(None)` if unavailable).
+    mmq_table: Mutex<Option<Option<Arc<MmqNativeTable>>>>,
+    /// Enables native `mmq` interception on custom test backends without mutating process env vars.
+    force_mmq_fastpath: AtomicBool,
+    /// Pending Stream-K fixup kernels `(queue_id, dst_ptr, tmp_fixup_ptr)` already satisfied by native MMQ.
+    elided_mmq_fixups: Mutex<HashSet<(QueueId, u64, u64)>>,
+    /// Lazily loaded native CDNA `ggml` FlashAttention prefill table (`Some(None)` if unavailable).
+    fattn_table: Mutex<Option<Option<Arc<FattnNativeTable>>>>,
+    /// Deferred split-KV `flash_attn_tile` launches `(queue_id, parts_ptr, meta_ptr)` waiting for `flash_attn_combine_results`.
+    pending_fattn_combines: Mutex<HashMap<(QueueId, u64, u64), DecodedGgmlFattnLaunch>>,
     /// Active zero-copy `USERPTR` GPUVM mappings: `gpu_ptr -> (host_addr, size)`.
     userptr_mappings: Mutex<HashMap<u64, (usize, usize)>>,
     /// Persistent `1 MiB` coherent `USERPTR` staging buffer for compute-blit `DtoH`.
@@ -384,6 +404,67 @@ impl Context {
             return cached.clone();
         }
         let loaded = MmvqNativeTable::load(
+            &*self.backend,
+            &self.compiler,
+            self.device_index,
+            self.device_info.isa,
+        )
+        .ok()
+        .map(Arc::new);
+        *guard = Some(loaded.clone());
+        loaded
+    }
+
+    /// Forces native Matrix-Core `mul_mat_q` interception table loading on custom non-KFD test backends.
+    pub fn set_force_mmq_fastpath(&self, force: bool) {
+        self.force_mmq_fastpath.store(force, Ordering::Relaxed);
+    }
+
+    fn mmq_native_table(&self) -> Option<Arc<MmqNativeTable>> {
+        if !mmq_matrix_supported(self.device_info.isa)
+            || std::env::var("AMDA_DISABLE_MMQ_FASTPATH").as_deref() == Ok("1")
+        {
+            return None;
+        }
+        let enabled = self.device_info.backend_name == "kfd"
+            || self.force_mmq_fastpath.load(Ordering::Relaxed)
+            || std::env::var("AMDA_FORCE_MMQ_FASTPATH").as_deref() == Ok("1");
+        if !enabled {
+            return None;
+        }
+        let mut guard = self.mmq_table.lock().expect("mmq table lock");
+        if let Some(cached) = guard.as_ref() {
+            return cached.clone();
+        }
+        let loaded = MmqNativeTable::load(
+            &*self.backend,
+            &self.compiler,
+            self.device_index,
+            self.device_info.isa,
+        )
+        .ok()
+        .map(Arc::new);
+        *guard = Some(loaded.clone());
+        loaded
+    }
+
+    fn fattn_native_table(&self) -> Option<Arc<FattnNativeTable>> {
+        if !tile_mfma_supported(self.device_info.isa)
+            || std::env::var("AMDA_DISABLE_NATIVE_FATTN").as_deref() == Ok("1")
+        {
+            return None;
+        }
+        let enabled = self.device_info.backend_name == "kfd"
+            || self.force_mmq_fastpath.load(Ordering::Relaxed)
+            || std::env::var("AMDA_FORCE_MMQ_FASTPATH").as_deref() == Ok("1");
+        if !enabled {
+            return None;
+        }
+        let mut guard = self.fattn_table.lock().expect("fattn table lock");
+        if let Some(cached) = guard.as_ref() {
+            return cached.clone();
+        }
+        let loaded = FattnNativeTable::load(
             &*self.backend,
             &self.compiler,
             self.device_index,
@@ -686,9 +767,70 @@ impl Context {
 
     /// Copies bytes from host slice to GPU buffer after synchronizing any dirty graph queues.
     pub fn copy_htod(&self, dst: u64, src: &[u8]) -> Result<(), RuntimeError> {
-        self.flush_dirty_queues()?;
+        self.copy_htod_on_stream(dst, src, None)
+    }
+
+    /// Copies bytes from host slice to GPU buffer on `stream`, using compute-blit out of a
+    /// `USERPTR` staging buffer for large KFD transfers to bypass SR-IOV SDMA stalls.
+    pub fn copy_htod_on_stream(
+        &self,
+        dst: u64,
+        src: &[u8],
+        stream: Option<Stream>,
+    ) -> Result<(), RuntimeError> {
+        if src.is_empty() {
+            return Ok(());
+        }
         let prof_ts = profile_enabled().then(|| (profile_now_us(), Instant::now()));
-        self.backend.copy_htod(self.device_index, dst, src)?;
+        let mut used_compute = false;
+        if self.compute_dtoh_eligible(dst, src.len())
+            && std::env::var("AMDA_DISABLE_COMPUTE_HTOD").as_deref() != Ok("1")
+        {
+            let mut staging_guard = self.dtoh_staging.lock().expect("dtoh staging lock");
+            if let Some(staging) = self.ensure_dtoh_staging(&mut staging_guard) {
+                used_compute = true;
+                let target_q = stream.map_or(self.default_queue, |s| s.queue_id);
+                self.flush_dirty_queues_except(target_q)?;
+                let bulk_total = src.len() & !15usize;
+                let mut offset = 0usize;
+                while offset < bulk_total {
+                    let chunk = (bulk_total - offset).min(staging.size) & !15usize;
+                    // SAFETY: `staging.host_ptr` and `src` are disjoint valid buffers; queue was
+                    // synchronized on previous iteration or `flush_dirty_queues_except`.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            src[offset..].as_ptr(),
+                            staging.host_ptr,
+                            chunk,
+                        );
+                    }
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+                    self.copy_dtod_compute(dst + offset as u64, staging.gpu_va, chunk, stream)?;
+                    Stream {
+                        queue_id: target_q,
+                        flags: 0,
+                    }
+                    .synchronize_with_pool(&*self.backend, Some(&self.signal_pool))?;
+                    self.dirty_queues
+                        .lock()
+                        .expect("dirty queues lock")
+                        .remove(&target_q);
+                    offset += chunk;
+                }
+                drop(staging_guard);
+                if bulk_total < src.len() {
+                    self.backend.copy_htod(
+                        self.device_index,
+                        dst + bulk_total as u64,
+                        &src[bulk_total..],
+                    )?;
+                }
+            }
+        }
+        if !used_compute {
+            self.flush_dirty_queues()?;
+            self.backend.copy_htod(self.device_index, dst, src)?;
+        }
         if let Some((start_us, t0)) = prof_ts {
             record_profile_event(
                 "memcpy",
@@ -942,12 +1084,69 @@ impl Context {
         Ok(module)
     }
 
-    /// Fills `count` bytes starting at `dst` with `value` after synchronizing any dirty graph queues.
-    pub fn memset_d8(&self, dst: u64, value: u8, count: usize) -> Result<(), RuntimeError> {
-        self.flush_dirty_queues()?;
+    fn compute_memset_eligible(&self, dst: u64, byte_len: usize) -> bool {
+        let forced = std::env::var("AMDA_FORCE_COMPUTE_MEMSET").as_deref() == Ok("1");
+        let disabled = std::env::var("AMDA_DISABLE_COMPUTE_MEMSET").as_deref() == Ok("1");
+        if disabled || (!forced && self.device_info.backend_name != "kfd") {
+            return false;
+        }
+        if byte_len == 0 || !dst.is_multiple_of(4) || !byte_len.is_multiple_of(4) {
+            return false;
+        }
+        if let Some((base, size)) = self.memory.contains_ptr(dst) {
+            return dst - base + byte_len as u64 <= size as u64;
+        }
+        self.vmm.contains_va(dst) && self.vmm.contains_va(dst + byte_len as u64 - 1)
+    }
+
+    fn memset_d32_compute(
+        &self,
+        dst: u64,
+        value: u32,
+        n_words: usize,
+        stream: Option<Stream>,
+    ) -> Result<(), RuntimeError> {
+        if n_words == 0 {
+            return Ok(());
+        }
+        let module = self.internal_module()?;
+        let func = module.kernels.get(MEMSET_D32_KERNEL_NAME).ok_or_else(|| {
+            RuntimeError::InvalidArgument("internal memset_d32 kernel missing".to_owned())
+        })?;
+        let n_u64 = n_words as u64;
+        let blocks = n_u64
+            .div_ceil(u64::from(DTOD_BLOCK_THREADS))
+            .clamp(1, DTOD_MAX_BLOCKS) as u32;
+        let dst_b = dst.to_le_bytes();
+        let val_b = value.to_le_bytes();
+        let n_b = n_u64.to_le_bytes();
+        self.launch_kernel(
+            func,
+            [blocks, 1, 1],
+            [DTOD_BLOCK_THREADS, 1, 1],
+            0,
+            stream,
+            &[&dst_b, &val_b, &n_b],
+        )
+    }
+
+    /// Fills `count` bytes starting at `dst` with `value` asynchronously on `stream` when
+    /// 4-byte aligned on KFD, or synchronously via HAL `copy_htod` fallback otherwise.
+    pub fn memset_d8_on_stream(
+        &self,
+        dst: u64,
+        value: u8,
+        count: usize,
+        stream: Option<Stream>,
+    ) -> Result<(), RuntimeError> {
         if count == 0 {
             return Ok(());
         }
+        if self.compute_memset_eligible(dst, count) {
+            let word = u32::from_le_bytes([value; 4]);
+            return self.memset_d32_compute(dst, word, count / 4, stream);
+        }
+        self.flush_dirty_queues()?;
         let chunk_len = count.min(CONTEXT_MEMSET_CHUNK_BYTES);
         let buf = vec![value; chunk_len];
         let mut offset = 0usize;
@@ -962,15 +1161,30 @@ impl Context {
         Ok(())
     }
 
-    /// Fills `count` 32-bit words starting at `dst` with `value` after synchronizing any dirty graph queues.
-    pub fn memset_d32(&self, dst: u64, value: u32, count: usize) -> Result<(), RuntimeError> {
+    /// Fills `count` bytes starting at `dst` with `value` on the default stream.
+    pub fn memset_d8(&self, dst: u64, value: u8, count: usize) -> Result<(), RuntimeError> {
+        self.memset_d8_on_stream(dst, value, count, None)
+    }
+
+    /// Fills `count` 32-bit words starting at `dst` with `value` asynchronously on `stream`
+    /// when 4-byte aligned on KFD, or synchronously via HAL `copy_htod` fallback otherwise.
+    pub fn memset_d32_on_stream(
+        &self,
+        dst: u64,
+        value: u32,
+        count: usize,
+        stream: Option<Stream>,
+    ) -> Result<(), RuntimeError> {
         let total_bytes = count.checked_mul(4).ok_or_else(|| {
             RuntimeError::InvalidArgument("memset_d32 byte size overflow".to_owned())
         })?;
-        self.flush_dirty_queues()?;
         if total_bytes == 0 {
             return Ok(());
         }
+        if self.compute_memset_eligible(dst, total_bytes) {
+            return self.memset_d32_compute(dst, value, count, stream);
+        }
+        self.flush_dirty_queues()?;
         let word = value.to_le_bytes();
         let chunk_words = count.clamp(1, CONTEXT_MEMSET_CHUNK_BYTES / 4);
         let mut buf = Vec::with_capacity(chunk_words * 4);
@@ -987,6 +1201,11 @@ impl Context {
             offset += step;
         }
         Ok(())
+    }
+
+    /// Fills `count` 32-bit words starting at `dst` with `value` on the default stream.
+    pub fn memset_d32(&self, dst: u64, value: u32, count: usize) -> Result<(), RuntimeError> {
+        self.memset_d32_on_stream(dst, value, count, None)
     }
 
     /// Compiles and loads a module from HSACO, fatbin, or PTX source bytes.
@@ -1220,21 +1439,122 @@ impl Context {
             ),
         };
         let raw_kernarg_bytes = pack_kernargs(active_meta, arg_slices)?;
-        let mmvq_override = func.mmvq_symbol.and_then(|parsed| {
-            let table = self.mmvq_native_table()?;
-            let dec = decode_ggml_mmvq_launch(
+        if func.is_mmq_fixup {
+            if let Some((dst_ptr, tmp_ptr)) =
+                decode_ggml_mmq_fixup_ptrs(active_meta, &raw_kernarg_bytes)
+            {
+                if self
+                    .elided_mmq_fixups
+                    .lock()
+                    .expect("elided mmq fixups lock")
+                    .remove(&(target_stream.queue_id, dst_ptr, tmp_ptr))
+                {
+                    return Ok(());
+                }
+            }
+        }
+        let mmq_override = func.mmq_symbol.and_then(|parsed| {
+            let table = self.mmq_native_table()?;
+            let dec = decode_ggml_mmq_launch_for_target(
                 parsed,
                 active_meta,
-                grid_dim,
-                block_dim,
                 &raw_kernarg_bytes,
+                self.device_info.features.compute_units,
+                self.device_info.isa.is_cdna(),
             )?;
-            let entry = table.single.get(&(dec.width, dec.qtype))?.clone();
+            let entry = table.kernels.get(&(dec.variant, dec.qtype))?.clone();
             Some((entry, dec))
         });
+        if let Some((_, ref dec)) = mmq_override {
+            if dec.split_k > 1 && dec.dst_clear_words > 0 {
+                self.memset_d32_on_stream(
+                    dec.dst_ptr,
+                    0,
+                    dec.dst_clear_words,
+                    Some(target_stream),
+                )?;
+            }
+            if dec.tmp_fixup_ptr != 0 {
+                self.elided_mmq_fixups
+                    .lock()
+                    .expect("elided mmq fixups lock")
+                    .insert((target_stream.queue_id, dec.dst_ptr, dec.tmp_fixup_ptr));
+            }
+        }
+        let mmvq_override = if mmq_override.is_some() {
+            None
+        } else {
+            func.mmvq_symbol.and_then(|parsed| {
+                let table = self.mmvq_native_table()?;
+                let dec = decode_ggml_mmvq_launch(
+                    parsed,
+                    active_meta,
+                    grid_dim,
+                    block_dim,
+                    &raw_kernarg_bytes,
+                )?;
+                let entry = table.single.get(&(dec.width, dec.qtype))?.clone();
+                Some((entry, dec))
+            })
+        };
+        let mut fattn_override = None;
+        if mmq_override.is_none() && mmvq_override.is_none() {
+            if func.is_fattn_combine {
+                if let Some((parts_ptr, meta_ptr, real_dst_ptr)) =
+                    decode_ggml_fattn_combine_ptrs(active_meta, &raw_kernarg_bytes)
+                {
+                    if let Some(mut dec) = self
+                        .pending_fattn_combines
+                        .lock()
+                        .expect("pending fattn combines lock")
+                        .remove(&(target_stream.queue_id, parts_ptr, meta_ptr))
+                    {
+                        if let Some(table) = self.fattn_native_table() {
+                            patch_ggml_fattn_dst_ptr(&mut dec.kernarg, real_dst_ptr);
+                            fattn_override = Some((table.prefill.clone(), dec));
+                        }
+                    }
+                }
+            } else if let Some(parsed) = func.fattn_tile_symbol {
+                if let Some(table) = self.fattn_native_table() {
+                    if let Some(dec) =
+                        decode_ggml_fattn_tile_launch(parsed, active_meta, &raw_kernarg_bytes)
+                    {
+                        if grid_dim[1] > 1 && dec.dst_meta_ptr != 0 {
+                            self.pending_fattn_combines
+                                .lock()
+                                .expect("pending fattn combines lock")
+                                .insert((target_stream.queue_id, dec.dst_ptr, dec.dst_meta_ptr), dec);
+                            return Ok(());
+                        }
+                        fattn_override = Some((table.prefill.clone(), dec));
+                    }
+                }
+            }
+        }
 
         let (active_handle, active_meta, grid_dim, block_dim, shared_mem, was_warp_packed, kernarg_bytes) =
-            if let Some((ref entry, ref dec)) = mmvq_override {
+            if let Some((ref entry, ref dec)) = mmq_override {
+                (
+                    entry.handle,
+                    &entry.metadata,
+                    dec.grid_dim,
+                    dec.block_dim,
+                    0,
+                    false,
+                    dec.kernarg.to_vec(),
+                )
+            } else if let Some((ref entry, ref dec)) = mmvq_override {
+                (
+                    entry.handle,
+                    &entry.metadata,
+                    dec.grid_dim,
+                    dec.block_dim,
+                    0,
+                    false,
+                    dec.kernarg.to_vec(),
+                )
+            } else if let Some((ref entry, ref dec)) = fattn_override {
                 (
                     entry.handle,
                     &entry.metadata,
@@ -1721,15 +2041,20 @@ impl Context {
         }
         let promoted_snapshot = self.promoted_snapshot();
         let mmvq_table = self.mmvq_native_table();
+        let mmq_table = self.mmq_native_table();
+        let fattn_table = self.fattn_native_table();
         let exec = graph.instantiate_from_context(
             Arc::clone(&self.backend),
             Arc::clone(&self.memory),
             &self.compiler,
             self.device_info.isa,
             self.device_index,
+            self.device_info.features.compute_units,
             enable_fusion,
             &promoted_snapshot,
             mmvq_table,
+            mmq_table,
+            fattn_table,
             Arc::clone(&self.dirty_queues),
             Arc::clone(&self.signal_pool),
         )?;
@@ -1823,6 +2148,24 @@ impl Drop for Context {
         }
         if let Ok(mut mt) = self.mmvq_table.lock() {
             if let Some(Some(table)) = mt.take() {
+                if let Ok(unique) = Arc::try_unwrap(table) {
+                    if unique.code_object.0 != 0 {
+                        let _ = self.backend.unload_code_object(unique.code_object);
+                    }
+                }
+            }
+        }
+        if let Ok(mut mt) = self.mmq_table.lock() {
+            if let Some(Some(table)) = mt.take() {
+                if let Ok(unique) = Arc::try_unwrap(table) {
+                    if unique.code_object.0 != 0 {
+                        let _ = self.backend.unload_code_object(unique.code_object);
+                    }
+                }
+            }
+        }
+        if let Ok(mut ft) = self.fattn_table.lock() {
+            if let Some(Some(table)) = ft.take() {
                 if let Ok(unique) = Arc::try_unwrap(table) {
                     if unique.code_object.0 != 0 {
                         let _ = self.backend.unload_code_object(unique.code_object);

@@ -1082,6 +1082,7 @@ fn kernel_tid_usage(kernel: &IrKernel) -> (bool, bool) {
             }
             IrOp::LoadParam { .. }
             | IrOp::WarpVote { .. }
+            | IrOp::MmaSync { .. }
             | IrOp::Label(_)
             | IrOp::Branch(_)
             | IrOp::Barrier
@@ -3435,6 +3436,11 @@ fn emit_ir_inst_body(
                     (_, PhysReg::Vcc) => {}
                 }
             }
+        }
+        IrOp::MmaSync { .. } => {
+            return Err(CompileError::LoweringError(
+                "mma.sync requires Tier 1 LLVM hardware lowering".to_owned(),
+            ));
         }
         IrOp::Return => {
             e.emit_s_endpgm();

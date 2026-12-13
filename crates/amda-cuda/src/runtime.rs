@@ -42,7 +42,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 const PINNED_HOST_ALIGN: usize = 4096;
-const CUDA_RUNTIME_VERSION: c_int = 12040;
+const CUDA_RUNTIME_VERSION: c_int = 13050;
 
 pub(crate) struct PinnedHostEntry {
     pub req_size: usize,

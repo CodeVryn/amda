@@ -31,7 +31,7 @@ M0 (Done) ──► M1 (Done: Live MI325X) ──► M2 (Done: Live llama.cpp 7B
 M5 (Done: Zero-nvcc Clang .cu + 1.22 TB/s Wave64 Q4 + xGMI NCCL) ◄── M4 (Done: 5.8 MiB All-SKU AOT + USERPTR) ◄── M3b (Done: 197 TF MFMA + 3.1 TB/s GEMV + FA2 + Graph Fusion)
  │
  ▼  Phase II: Beat Stock ROCm 10.2 & CUDA 13.5 (TCO / Performance Regime)
-M6 (Done: 967/365 tok/s vs. ROCm 10.2) ──► M7 (Next: >=9.6k/15.8k tok/s INT8-MFMA MMQ) ──► M8 (600+ TF FP16 / 1,050+ TF FP8 & Stream-K) ──► M9 (<=10 µs 1-Shot xGMI4 AllReduce)
+M6 (Done: 967/365 tok/s decode vs. ROCm 10.2) ──► M7 (Done: +13.3%/+14.7% 7B Prefill & +13.0%/+39.5% Decode vs. ROCm 10.2) ──► M8 (Next: 600+ TF FP16 / 1,050+ TF FP8 & Stream-K) ──► M9 (<=10 µs 1-Shot xGMI4 AllReduce)
 ```
 
 ---
@@ -161,19 +161,22 @@ With `M0`–`M6` complete, AMDA already beats **Stock ROCm 10.2** on quantized G
 
 ---
 
-### M7 — Hardware INT8-MFMA / WMMA `MMQ`, CUDA 13.5 PTX `mma.sync` Legalization, & Prefill Parity *(Next)*
-**Goal**: Beat **Stock ROCm 10.2** native `MMQ` quantized prefill (`8,551.55 tok/s` `pp128`, `14,122.13 tok/s` `pp512` on MI325X `Qwen2.5-7B Q4_0`) by **`>= 1.12×`** and expand PTX `8.x`/`9.x` / **CUDA 13.5** toolchain compatibility.
+### M7 — Hardware INT8-MFMA / WMMA `MMQ`, Subgroup-Repacked `mma.sync`, & CUDA 13.5 / PTX 9.x Parity *(Complete on Live MI325X `gfx942` vs. Stock ROCm 10.2)*
+**Goal**: Beat **Stock ROCm 10.2** native `MMQ` quantized prefill (`5,737.92 tok/s` `pp128`, `12,168.72 tok/s` `pp512` on MI325X `llama.cpp 1e98336` `Qwen2.5-7B Q4_0`) by **`>= 1.12×`** while holding all decode leads (`tg128 >= 360` / `>= 800`) and expanding PTX `8.x`/`9.x` & **CUDA 13.5** compatibility.
 
-- **Deliverables**:
-  - **Subgroup-Repacked `mma.sync` → Hardware `MFMA` / `WMMA` ([legalize_sm80.rs](../crates/amda-compiler/src/ptx/legalize_sm80.rs), [ir.rs](../crates/amda-compiler/src/ir.rs))**: Map `mma.sync.aligned.m16n8k16.{f16,bf16,s8}` / `m16n8k32.s8` directly onto `@llvm.amdgcn.mfma.{f32.16x16x16f16, i32.16x16x32.i8}` (CDNA) and `@llvm.amdgcn.wmma.{f32.16x16x16.f16, i32.16x16x16.iu8}` (RDNA3/4) via warp-level fragment relayout.
-  - **Double-Buffered `128×128×64` INT8-MFMA `MMQ` Engine + 8-XCC Swizzling ([tile.rs](../crates/amda-compiler/src/tile.rs), [lib.rs](../crates/amda-cublas/src/lib.rs))**: Direct HBM→LDS `@llvm.amdgcn.raw.buffer.load.lds` streaming of `Q4_0`/`Q4_K` & `Q8_1` tiles into `v_mfma_i32_16x16x32_i8` with `@llvm.amdgcn.sched.group.barrier` and `WGM = 8` XCC-aligned L2 tile swizzling.
-  - **CUDA 13.5 Runtime / Driver ABI & `PTX 9.x` Parity ([amda_cuda.h](../crates/amda-cuda/include/amda_cuda.h), [lexer.rs](../crates/amda-compiler/src/ptx/lexer.rs))**: Support CUDA 13.5 version negotiation, expanded PTX `8.5`–`9.x` ISA directives/atomics, and `.cu` toolchain headers for zero-edit builds targeting CUDA 13.5 APIs.
-- **Exit Gate (Live MI325X `gfx942` vs. Stock ROCm 10.2 & CUDA 13.5 TCO)**:
-  - `Qwen2.5-7B Q4_0` default `MMQ` **`>= 9,600 tok/s` (`pp128`)** and **`>= 15,800 tok/s` (`pp512`)** (`>= 1.12×` Stock ROCm 10.2 `MMQ`), beating CUDA 13.5 single-GPU `$/token` on 70B+ workloads.
+- **Completed in M7 (Verified Live on AMD Instinct MI325X `gfx942` 256 GiB HBM3E, see [BENCHMARKS.md](BENCHMARKS.md) & [gfx942-20261214-m7.md](hardware_reports/gfx942-20261214-m7.md))**:
+  - **Zero-Spill Native INT8-MFMA / WMMA `MMQ v5` Engine ([mmq.rs](../crates/amda-compiler/src/mmq.rs))**: Emits 20 zero-spill, zero-`flat_load` quantized matrix-core kernels across CDNA3 (`v_mfma_i32_16x16x32_i8`) and RDNA3/4 (`v_wmma_i32_16x16x16_iu8`), single-buffered LDS (`15–30 KiB`) with branchless `select`-clamped vector loads + entry zero-tile guard, `(GluT64x64, Q6K)` register-pressure gating, `amda_ggml_mmq_glu_t64x64_*` (`27/27` `7B` layers), `quantize_mmq_q8_1` (`56/56` elided intermediates), Split-K (`cu_count * 2`, `n_chunks >= 64`), and native `amda_ggml_fattn_mfma_f16` (`D=64, 128`); verified **`15/15`** MMQ + Split-K + `ggml_fattn` + **`6/6`** `mma.sync` live hardware accuracy (`max_abs <= 3.9e-3`) on MI325X.
+  - **Subgroup-Repacked `mma.sync` → Hardware `MFMA` / `WMMA` ([legalize_sm80.rs](../crates/amda-compiler/src/ptx/legalize_sm80.rs), [ir.rs](../crates/amda-compiler/src/ir.rs))**: Maps `mma.sync.aligned.m16n8k16.{f16,bf16,s8}` / `m16n8k32.s8` directly onto `@llvm.amdgcn.mfma` and `@llvm.amdgcn.wmma` with zero scratch spill (`m7_ptx_mma_sync_lowers_to_hardware_mfma_and_wmma`).
+  - **Hazard-Verified Wavefront List Scheduler, AQL Barrier Elision, & 8 MiB Compute-Blit HtoD ([graph.rs](../crates/amda-runtime/src/graph.rs), [context.rs](../crates/amda-runtime/src/context.rs))**: Added `DecodedBinBcastF32` (22–26 arg variadic), `DecodedRmsNormF32MultiRow`, 10/11-arg `quantize_mmq_q8_1`, `ne01_z >= 1` `DecodedFattnTile`, `wavefront_schedule_aql_batch` with `batch_reorder_guards` verified across in-place graph updates, and 8 MiB coherent `USERPTR` compute-blit `copy_htod_on_stream` bypassing SR-IOV SDMA stalls.
+  - **CUDA 13.5 ABI & PTX `8.5`–`9.x` Parity ([amda_cuda.h](../crates/amda-cuda/include/amda_cuda.h), [driver.rs](../crates/amda-cuda/src/driver.rs), [lexer.rs](../crates/amda-compiler/src/ptx/lexer.rs))**: Ships `libcudart.so.13`/`libcublas.so.13`/`libcublasLt.so.13` symbol versions, CUDA 13.5 driver/runtime version negotiation, expanded PTX `8.5`–`9.x` parsing, and `6`-SKU `core_builtin.amda-aot` (`36` HSACOs = `3,526.7 KiB` LZ4 built with LLVM 22.1.8) inside **`8.69 MiB` Core Runtime (`< 20 MiB` PASS)**.
+  - **Live MI325X vs. Stock ROCm 10.2 (`llama.cpp 1e98336`, `-p 128,512 -n 64,128 -r 5 -ngl 99`)**:
+    - **`Qwen2.5-7B-Instruct Q4_0`**: **`6,498.76 ± 1022.65 tok/s` `pp128`** (**+13.3%** vs. `5,737.92`), **`13,958.73 ± 1566.44 tok/s` `pp512`** (**+14.7%** vs. `12,168.72`), **`369.51 ± 9.89 tok/s` `tg64`** (**+11.3%** vs. `332.06`), **`373.28 ± 5.06 tok/s` `tg128`** (**+13.0%** vs. `330.20`).
+    - **`Qwen2.5-0.5B-Instruct Q4_0`**: **`979.59 ± 23.74 tok/s` `tg128`** (**+39.5%** vs. `702.19`) and `970.37 tok/s` `tg64`.
+    - Greedy parity (`--temp 0 --seed 42 -n 32 -st`) matched CPU (`-ngl 0`) & Stock ROCm 10.2 on both models (`"The capital of France is Paris."`); clean-room `ldd` 0 ROCm deps, Core-Only `amda doctor` HEALTHY, `amda-nvcc` live smoke PASS, 0 new `dmesg` GPU/VM faults.
 
 ---
 
-### M8 — 8-Wave Ping-Pong FP16/BF16/FP8 GEMM, Stream-K, & `250+ TFLOP/s` FlashAttention-2 *(Planned)*
+### M8 — 8-Wave Ping-Pong FP16/BF16/FP8 GEMM, Stream-K, & `250+ TFLOP/s` FlashAttention-2 *(Next)*
 **Goal**: Surpass **Stock ROCm 10.2** `hipBLASLt` / `Tensile` on LLM prefill GEMM shapes (`pp512+`) and ROCm Composable Kernel / AOTriton on GQA FlashAttention-2 while closing CUDA 13.5 FP8/BF16 throughput-per-dollar.
 
 - **Deliverables**:

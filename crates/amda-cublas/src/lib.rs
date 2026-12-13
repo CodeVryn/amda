@@ -176,7 +176,7 @@ fn resolve_cuda_api() -> Result<&'static CudaDispatchTable, CublasStatusT> {
     Err(CublasStatusT::CUBLAS_STATUS_NOT_INITIALIZED)
 }
 
-const CUBLAS_VERSION: c_int = 12040;
+const CUBLAS_VERSION: c_int = 13050;
 
 pub type CublasHandleT = *mut c_void;
 

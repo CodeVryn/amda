@@ -85,10 +85,13 @@ done
         ln -sf libamda_cuda.so libcuda.so.1
         ln -sf libcuda.so.1 libcuda.so
         ln -sf libamda_cuda.so libcudart.so.12
+        ln -sf libamda_cuda.so libcudart.so.13
         ln -sf libcudart.so.12 libcudart.so
         ln -sf libamda_cublas.so libcublas.so.12
+        ln -sf libamda_cublas.so libcublas.so.13
         ln -sf libcublas.so.12 libcublas.so
         ln -sf libamda_cublas.so libcublasLt.so.12
+        ln -sf libamda_cublas.so libcublasLt.so.13
         ln -sf libcublasLt.so.12 libcublasLt.so
         ln -sf libamda_nccl.so libnccl.so.2
         ln -sf libnccl.so.2 libnccl.so

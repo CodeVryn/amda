@@ -572,7 +572,8 @@ mod tests {
             assert!(fa_art.cache_hit);
             let parsed_fa = amda_elf::parse_hsaco(&fa_art.hsaco).expect("parse FA HSACO");
             assert_eq!(parsed_fa.isa, target);
-            assert_eq!(parsed_fa.kernels.len(), 2);
+            let expected_fa_kernels = if target == IsaTarget::Gfx942 { 3 } else { 2 };
+            assert_eq!(parsed_fa.kernels.len(), expected_fa_kernels);
 
             let q4_art = compiler
                 .compile_q4_gemv_module(target)
@@ -581,6 +582,14 @@ mod tests {
             let parsed_q4 = amda_elf::parse_hsaco(&q4_art.hsaco).expect("parse Q4 HSACO");
             assert_eq!(parsed_q4.isa, target);
             assert_eq!(parsed_q4.kernels.len(), 25);
+
+            let mmq_art = compiler
+                .compile_mmq_module(target)
+                .unwrap_or_else(|e| panic!("embedded AOT Matrix-Core MMQ failed for {target}: {e}"));
+            assert!(mmq_art.cache_hit);
+            let parsed_mmq = amda_elf::parse_hsaco(&mmq_art.hsaco).expect("parse MMQ HSACO");
+            assert_eq!(parsed_mmq.isa, target);
+            assert_eq!(parsed_mmq.kernels.len(), crate::MMQ_KERNEL_COUNT);
         }
 
         match prev_disable {

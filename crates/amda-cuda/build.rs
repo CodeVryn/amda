@@ -38,14 +38,16 @@ fn main() {
         let mut asm_lines = String::from("core::arch::global_asm!(\n");
         for sym in &syms {
             asm_lines.push_str(&format!(
-                "    \".symver {sym}, {sym}@@libcudart.so.12, remove\",\n"
+                "    \".symver {sym}, {sym}@libcudart.so.13\",\n\
+                 \x20   \".symver {sym}, {sym}@@libcudart.so.12, remove\",\n"
             ));
         }
         asm_lines.push_str(");\n");
         fs::write(&symver_rs, asm_lines).expect("write symver.rs");
 
         let script_path = out_dir.join("amda_cuda.ver");
-        fs::write(&script_path, "libcudart.so.12 {};\n").expect("write amda_cuda.ver");
+        fs::write(&script_path, "libcudart.so.12 {};\nlibcudart.so.13 {};\n")
+            .expect("write amda_cuda.ver");
         println!(
             "cargo:rustc-cdylib-link-arg=-Wl,--version-script={}",
             script_path.display()

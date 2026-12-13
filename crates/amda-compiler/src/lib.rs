@@ -13,6 +13,7 @@ pub mod fatbin;
 pub mod fusion;
 pub mod ir;
 pub mod llvm_toolchain;
+pub mod mmq;
 pub mod ptx;
 pub mod q4_gemv;
 pub mod tier;
@@ -28,11 +29,15 @@ pub use clang::{
     ClangBuildOptions, ClangBuildSummary, ClangDeviceMode, ClangOutputKind,
 };
 pub use attention::{
-    emit_flash_attn_module_llvm_ir, flash_attn_kernel_args, flash_attn_module_kernel_metadata_list,
-    flash_attn_module_kernel_metadata_list_for_target, is_flash_attn_module_request,
-    FLASH_ATTN_DECODE_F16, FLASH_ATTN_DECODE_LDS_BYTES, FLASH_ATTN_DECODE_THREADS,
-    FLASH_ATTN_KERNARG_BYTES, FLASH_ATTN_MFMA_BR, FLASH_ATTN_MFMA_F16, FLASH_ATTN_MFMA_LDS_BYTES,
-    FLASH_ATTN_MFMA_THREADS, FLASH_ATTN_MODULE_SENTINEL, FLASH_ATTN_WMMA_LDS_BYTES,
+    decode_ggml_fattn_combine_ptrs, decode_ggml_fattn_tile_launch, emit_flash_attn_module_llvm_ir,
+    flash_attn_kernel_args, flash_attn_module_kernel_metadata_list,
+    flash_attn_module_kernel_metadata_list_for_target, ggml_fattn_kernel_args,
+    is_flash_attn_module_request, is_ggml_fattn_combine_symbol, parse_ggml_fattn_tile_symbol,
+    patch_ggml_fattn_dst_ptr, DecodedGgmlFattnLaunch, ParsedGgmlFattnTileSymbol,
+    FLASH_ATTN_AOT_TAG, FLASH_ATTN_DECODE_F16, FLASH_ATTN_DECODE_LDS_BYTES,
+    FLASH_ATTN_DECODE_THREADS, FLASH_ATTN_KERNARG_BYTES, FLASH_ATTN_MFMA_BR, FLASH_ATTN_MFMA_F16,
+    FLASH_ATTN_MFMA_LDS_BYTES, FLASH_ATTN_MFMA_THREADS, FLASH_ATTN_MODULE_SENTINEL,
+    FLASH_ATTN_WMMA_LDS_BYTES, GGML_FATTN_KERNARG_BYTES, GGML_FATTN_MFMA_F16,
 };
 pub use backend::{
     allocate_registers, analyze_divergence, compile_tier0_native, verify_encoded_machine_code,
@@ -56,7 +61,7 @@ pub use ir::{
     analyze_kernel_fusion, detect_readonly_global_ptr_params, emit_llvm_ir,
     is_wave64_warp_pack_eligible, lower_ptx_to_ir, validate_llvm_ir, AddressSpace, AtomicOp,
     BinOp, CmpOp, FusionCandidate, IrInst, IrKernel, IrModule, IrOp, IrOperand, IrParam,
-    IrPredGuard, IrType, ShuffleMode, SpecialReg, UnaryMathOp, VoteMode, WaveMode,
+    IrPredGuard, IrType, MmaSyncKind, ShuffleMode, SpecialReg, UnaryMathOp, VoteMode, WaveMode,
     WARP_PACK64_SUFFIX,
 };
 pub use q4_gemv::{
@@ -78,6 +83,14 @@ pub use q4_gemv::{
 };
 pub use llvm_toolchain::{
     compile_llvm_ir_to_hsaco, disassemble_hsaco_with_objdump, LlvmToolchain,
+};
+pub use mmq::{
+    decode_ggml_mmq_fixup_ptrs, decode_ggml_mmq_launch, decode_ggml_mmq_launch_for_target,
+    emit_mmq_module_llvm_ir, ggml_mmq_kernel_metadata, ggml_mmq_kernel_name,
+    is_ggml_mmq_fixup_symbol, mmq_matrix_supported, mmq_module_kernel_metadata_list,
+    pack_ggml_mmq_kernargs, parse_ggml_mmq_symbol, DecodedGgmlMmqLaunch, MmqTileVariant,
+    ParsedGgmlMmqSymbol, GGML_MMQ_KERNARG_BYTES, GGML_MMQ_THREADS, MMQ_AOT_TAG,
+    MMQ_KERNEL_COUNT, MMQ_MODULE_SENTINEL,
 };
 pub use ptx::{parse_ptx, scan_ptx_entries_fast, slice_ptx_for_single_entry, PtxModule};
 pub use tier::{promote_threshold_from_env, select_tier, CompileTier, TierPolicy};
@@ -542,10 +555,39 @@ impl Compiler {
                 metas.push(wp_meta);
             }
         }
-        let llvm = emit_llvm_ir(&ir, target);
+        let mut llvm = emit_llvm_ir(&ir, target);
 
         if crate::cache::tier1_has_external_llvm() {
-            if let Ok(llvm_hsaco) = compile_llvm_ir_to_hsaco(&llvm, target) {
+            let compiled_hsaco = match compile_llvm_ir_to_hsaco(&llvm, target) {
+                Ok(h) => Ok(h),
+                Err(e) => {
+                    let uses_bf16_mma = ir.kernels.iter().any(|k| {
+                        k.insts.iter().any(|i| {
+                            matches!(
+                                i.op,
+                                IrOp::MmaSync {
+                                    kind: MmaSyncKind::F32Bf16M16N8K16,
+                                    ..
+                                }
+                            )
+                        })
+                    });
+                    if uses_bf16_mma {
+                        let alt =
+                            crate::ir::emit_llvm_ir_with_bf16(&ir, target, Bf16OperandAbi::Bfloat);
+                        match compile_llvm_ir_to_hsaco(&alt, target) {
+                            Ok(h) => {
+                                llvm = alt;
+                                Ok(h)
+                            }
+                            Err(e2) => Err(e2),
+                        }
+                    } else {
+                        Err(e)
+                    }
+                }
+            };
+            if let Ok(llvm_hsaco) = compiled_hsaco {
                 if let Ok(parsed) = parse_hsaco(&llvm_hsaco) {
                     if let Some(tsec) = parsed.sections.iter().find(|s| s.name == ".text") {
                         if !tsec.data.is_empty() {
@@ -766,6 +808,9 @@ impl Compiler {
         if is_q4_gemv_module_request(data) {
             return self.compile_q4_gemv_module(target);
         }
+        if is_mmq_module_request(data) {
+            return self.compile_mmq_module(target);
+        }
         let wrap_hsaco = |bytes: Vec<u8>| -> Result<CompiledArtifact, CompileError> {
             let parsed = parse_hsaco(&bytes)
                 .map_err(|e| CompileError::InvalidFatbin(format!("invalid HSACO: {e}")))?;
@@ -960,6 +1005,95 @@ impl Compiler {
             cache_hit: false,
         })
     }
+
+    /// Compiles the native Matrix-Core (`v_mfma_i32_16x16x32_i8` / `v_wmma_i32_16x16x16_iu8`) MMQ
+    /// (`mul_mat_q`) module containing `amda_ggml_mmq_*` across `Q4_0`, `Q4_1`, `Q8_0`, `Q4_K`, `Q6_K`.
+    pub fn compile_mmq_module(&self, target: IsaTarget) -> Result<CompiledArtifact, CompileError> {
+        if !mmq_matrix_supported(target) {
+            return Err(CompileError::LoweringError(format!(
+                "MMQ matrix-core module requires CDNA3/4 or RDNA3/4 matrix cores (target {target})"
+            )));
+        }
+        let src_tag = MMQ_AOT_TAG;
+        let empty_ir = || IrModule {
+            target,
+            kernels: Vec::new(),
+        };
+        let aot_key = ArtifactCache::compute_aot_key(target, CompileTier::Tier1Optimizing, src_tag);
+        if let Some(hsaco) = lookup_aot_hsaco(&aot_key) {
+            if parse_hsaco(&hsaco)
+                .is_ok_and(|img| img.isa == target && img.kernels.len() == MMQ_KERNEL_COUNT)
+            {
+                self.cache.record_hit();
+                return Ok(CompiledArtifact {
+                    tier: CompileTier::Tier1Optimizing,
+                    hsaco,
+                    llvm_ir: None,
+                    native_asm: None,
+                    regalloc: Vec::new(),
+                    ir: empty_ir(),
+                    cache_hit: true,
+                });
+            }
+        }
+        let key = ArtifactCache::compute_key(target, CompileTier::Tier1Optimizing, src_tag);
+        if let Some(hsaco) = self.cache.get(&key) {
+            if parse_hsaco(&hsaco)
+                .is_ok_and(|img| img.isa == target && img.kernels.len() == MMQ_KERNEL_COUNT)
+            {
+                return Ok(CompiledArtifact {
+                    tier: CompileTier::Tier1Optimizing,
+                    hsaco,
+                    llvm_ir: None,
+                    native_asm: None,
+                    regalloc: Vec::new(),
+                    ir: empty_ir(),
+                    cache_hit: true,
+                });
+            }
+        }
+        if !crate::cache::tier1_has_external_llvm() {
+            return Err(CompileError::LoweringError(
+                "MMQ native module requires external LLVM (llc + ld.lld) or AOT bundle".to_owned(),
+            ));
+        }
+        let llvm = emit_mmq_module_llvm_ir(target)?;
+        let llvm_hsaco = compile_llvm_ir_to_hsaco(&llvm, target)?;
+        let mut metas = mmq_module_kernel_metadata_list(target);
+        let descriptors = patch_metadata_from_linked_descriptors(&llvm_hsaco, &mut metas);
+        let hsaco =
+            amda_elf::append_amda_sections_to_hsaco(&llvm_hsaco, &metas, None).unwrap_or(llvm_hsaco);
+        let text_len = parse_hsaco(&hsaco)
+            .ok()
+            .and_then(|img| img.sections.iter().find(|s| s.name == ".text").map(|s| s.data.len()))
+            .unwrap_or(0);
+        let regalloc = synthesize_regalloc_from_descriptors(
+            target,
+            &descriptors,
+            text_len,
+            &empty_ir(),
+            Some(&metas),
+        );
+        self.cache.put(key, &hsaco)?;
+        Ok(CompiledArtifact {
+            tier: CompileTier::Tier1Optimizing,
+            hsaco,
+            llvm_ir: Some(llvm),
+            native_asm: None,
+            regalloc,
+            ir: empty_ir(),
+            cache_hit: false,
+        })
+    }
+}
+
+/// Returns `true` when `data` begins with [`MMQ_MODULE_SENTINEL`].
+pub fn is_mmq_module_request(data: &[u8]) -> bool {
+    let trimmed = data
+        .strip_suffix(&[0])
+        .unwrap_or(data)
+        .trim_ascii_start();
+    trimmed.starts_with(MMQ_MODULE_SENTINEL.as_bytes())
 }
 
 impl Compiler {
@@ -1073,7 +1207,7 @@ impl Compiler {
                 "FlashAttention Matrix-Core module requires CDNA MFMA or RDNA3/4 WMMA (target {target})"
             )));
         }
-        let src_tag = b"; AMDA_FLASH_ATTN_MODULE v3";
+        let src_tag = FLASH_ATTN_AOT_TAG;
         let empty_ir = || IrModule {
             target,
             kernels: Vec::new(),

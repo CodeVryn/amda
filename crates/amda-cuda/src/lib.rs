@@ -98,7 +98,7 @@ mod tests {
 
         let mut ver: c_int = 0;
         assert_eq!(cuDriverGetVersion(&mut ver), CUresult::CUDA_SUCCESS);
-        assert_eq!(ver, 12040);
+        assert_eq!(ver, 13050);
 
         let mut count: c_int = 0;
         assert_eq!(cuDeviceGetCount(&mut count), CUresult::CUDA_SUCCESS);
@@ -464,5 +464,147 @@ mod tests {
         assert_eq!(cudaFreeHost(h_x), CudaErrorT::CudaSuccess);
         assert_eq!(cuModuleUnload(mod_saxpy), CUresult::CUDA_SUCCESS);
         assert_eq!(cuDevicePrimaryCtxRelease_v2(dev), CUresult::CUDA_SUCCESS);
+    }
+
+    #[test]
+    fn m7_cuda135_library_api_and_ptx9_sm120() {
+        assert_eq!(cuInit(0), CUresult::CUDA_SUCCESS);
+
+        let mut rt_ver: c_int = 0;
+        assert_eq!(cudaRuntimeGetVersion(&mut rt_ver), CudaErrorT::CudaSuccess);
+        assert_eq!(rt_ver, 13050);
+
+        let mut drv_ver: c_int = 0;
+        assert_eq!(cuDriverGetVersion(&mut drv_ver), CUresult::CUDA_SUCCESS);
+        assert_eq!(drv_ver, 13050);
+
+        let mut dev: CUdevice = -1;
+        assert_eq!(cuDeviceGet(&mut dev, 0), CUresult::CUDA_SUCCESS);
+        let mut ctx: CUcontext = core::ptr::null_mut();
+        assert_eq!(cuCtxCreate_v2(&mut ctx, 0, dev), CUresult::CUDA_SUCCESS);
+
+        let ptx9 = CString::new(concat!(
+            ".version 9.0\n",
+            ".target sm_120\n",
+            ".address_size 64\n",
+            ".visible .entry blackwell_ops(\n",
+            "    .param .u64 out_ptr,\n",
+            "    .param .f32 val\n",
+            ")\n",
+            ".reqntid 32, 1, 1\n",
+            ".maxnreg 64\n",
+            ".blocksareclusters\n",
+            ".cluster_dim 2, 1, 1\n",
+            "{\n",
+            "    .reg .pred %p<2>;\n",
+            "    .reg .b16 %h<2>;\n",
+            "    .reg .u32 %r<4>;\n",
+            "    .reg .f32 %f<2>;\n",
+            "    .reg .b64 %rd<3>;\n",
+            "    ld.param.u64 %rd0, [out_ptr];\n",
+            "    ld.param.f32 %f0, [val];\n",
+            "    cvta.to.global.u64 %rd1, %rd0;\n",
+            "    prefetch.global.L1 [%rd1];\n",
+            "    fence.proxy.async.shared::cta;\n",
+            "    elect.sync %r0|%p0, 0xffffffff;\n",
+            "    cvt.rn.satfinite.f16.f32 %h0, %f0;\n",
+            "    cvt.u32.u16 %r1, %h0;\n",
+            "    @%p0 st.global.u32 [%rd1], %r1;\n",
+            "    ret;\n",
+            "}\n",
+        ))
+        .unwrap();
+
+        let mut lib: CUlibrary = core::ptr::null_mut();
+        assert_eq!(
+            cuLibraryLoadData(
+                &mut lib,
+                ptx9.as_ptr().cast(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                0,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                0,
+            ),
+            CUresult::CUDA_SUCCESS
+        );
+        assert!(!lib.is_null());
+
+        let kname = CString::new("blackwell_ops").unwrap();
+        let mut kern: CUkernel = core::ptr::null_mut();
+        assert_eq!(
+            cuLibraryGetKernel(&mut kern, lib, kname.as_ptr()),
+            CUresult::CUDA_SUCCESS
+        );
+        assert!(!kern.is_null());
+
+        let mut func: CUfunction = core::ptr::null_mut();
+        assert_eq!(cuKernelGetFunction(&mut func, kern), CUresult::CUDA_SUCCESS);
+        assert_eq!(func, kern);
+
+        let mut ptx_ver: c_int = 0;
+        assert_eq!(
+            cuFuncGetAttribute(&mut ptx_ver, CU_FUNC_ATTRIBUTE_PTX_VERSION, func),
+            CUresult::CUDA_SUCCESS
+        );
+        assert_eq!(ptx_ver, 90);
+
+        let mut lmod: CUmodule = core::ptr::null_mut();
+        assert_eq!(cuLibraryGetModule(&mut lmod, lib), CUresult::CUDA_SUCCESS);
+        assert_eq!(lmod, lib);
+
+        for api in [
+            "cuLibraryLoadData",
+            "cuLibraryGetKernel",
+            "cuKernelGetFunction",
+            "cuLibraryGetModule",
+            "cuLibraryUnload",
+        ] {
+            let cs = CString::new(api).unwrap();
+            let mut pfn: *mut c_void = core::ptr::null_mut();
+            let mut status: c_int = -1;
+            assert_eq!(
+                cuGetProcAddress_v2(cs.as_ptr(), &mut pfn, 13050, 0, &mut status),
+                CUresult::CUDA_SUCCESS
+            );
+            assert!(!pfn.is_null());
+            assert_eq!(status, 0);
+        }
+
+        let mut d_out: CUdeviceptr = 0;
+        assert_eq!(cuMemAlloc_v2(&mut d_out, 16), CUresult::CUDA_SUCCESS);
+        let mut val_f: f32 = 100000.0; // saturates via cvt.rn.satfinite.f16.f32 -> 65504.0 (0x7BFF)
+        let mut params = [
+            (&mut d_out as *mut CUdeviceptr).cast::<c_void>(),
+            (&mut val_f as *mut f32).cast::<c_void>(),
+        ];
+        assert_eq!(
+            cuLaunchKernel(
+                func,
+                1,
+                1,
+                1,
+                32,
+                1,
+                1,
+                0,
+                core::ptr::null_mut(),
+                params.as_mut_ptr(),
+                core::ptr::null_mut(),
+            ),
+            CUresult::CUDA_SUCCESS
+        );
+        assert_eq!(cuCtxSynchronize(), CUresult::CUDA_SUCCESS);
+        let mut host_out = 0u32;
+        assert_eq!(
+            cuMemcpyDtoH_v2((&mut host_out as *mut u32).cast(), d_out, 4),
+            CUresult::CUDA_SUCCESS
+        );
+        assert_eq!(host_out, 0x7BFF, "satfinite.f16.f32(100000.0) must clamp to 65504.0 (0x7BFF)");
+
+        assert_eq!(cuMemFree_v2(d_out), CUresult::CUDA_SUCCESS);
+        assert_eq!(cuLibraryUnload(lib), CUresult::CUDA_SUCCESS);
+        assert_eq!(cuCtxDestroy_v2(ctx), CUresult::CUDA_SUCCESS);
     }
 }

@@ -24,48 +24,116 @@ use crate::ptx::ast::{
 use std::collections::HashMap;
 
 /// Returns `true` if `inst` needs `sm_80` legalization.
+/// Supported unpredicated `mma.sync` shapes that lower directly to hardware `MFMA` / `WMMA`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HwMmaSyncShape {
+    F32F16M16N8K16,
+    F32Bf16M16N8K16,
+    S32S8M16N8K32,
+}
+
+/// Returns the hardware-lowerable shape when `inst` is a supported unpredicated `mma.sync`.
+pub fn classify_hw_mma_sync(inst: &PtxInstruction) -> Option<HwMmaSyncShape> {
+    if inst.opcode != "mma" || inst.pred.is_some() {
+        return None;
+    }
+    let mods: Vec<&str> = inst.modifiers.iter().map(String::as_str).collect();
+    if !mods.contains(&"sync")
+        || !mods.contains(&"aligned")
+        || !mods.contains(&"row")
+        || !mods.contains(&"col")
+    {
+        return None;
+    }
+    if mods.contains(&"m16n8k16") {
+        let ftypes: Vec<&str> = mods
+            .iter()
+            .copied()
+            .filter(|m| matches!(*m, "f32" | "f16" | "bf16"))
+            .collect();
+        match ftypes.as_slice() {
+            ["f32", "f16", "f16", "f32"] => Some(HwMmaSyncShape::F32F16M16N8K16),
+            ["f32", "bf16", "bf16", "f32"] => Some(HwMmaSyncShape::F32Bf16M16N8K16),
+            _ => None,
+        }
+    } else if mods.contains(&"m16n8k32") {
+        let itypes: Vec<&str> = mods
+            .iter()
+            .copied()
+            .filter(|m| matches!(*m, "s32" | "s8" | "u8"))
+            .collect();
+        match itypes.as_slice() {
+            ["s32", "s8", "s8", "s32"] => Some(HwMmaSyncShape::S32S8M16N8K32),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
 fn needs_legalization(inst: &PtxInstruction) -> bool {
     match inst.opcode.as_str() {
         "cp" => inst.modifiers.first().is_some_and(|m| m == "async"),
-        "ldmatrix" | "mma" | "redux" => true,
+        "ldmatrix" | "mma" | "movmatrix" | "redux" => true,
         _ => false,
     }
 }
 
+fn needs_legalization_with_options(inst: &PtxInstruction, keep_hw_mma_sync: bool) -> bool {
+    needs_legalization(inst) && !(keep_hw_mma_sync && classify_hw_mma_sync(inst).is_some())
+}
+
 /// Returns `true` if any kernel or function in `module` uses `cp.async`, `ldmatrix`, or `mma`.
 pub fn module_needs_sm80_legalization(module: &PtxModule) -> bool {
+    module_needs_sm80_legalization_with_options(module, false)
+}
+
+/// Returns `true` if `module` needs SM80 legalization (optionally leaving hardware `mma.sync` unexpanded).
+pub fn module_needs_sm80_legalization_with_options(
+    module: &PtxModule,
+    keep_hw_mma_sync: bool,
+) -> bool {
     let has = |stmts: &[PtxStatement]| {
         stmts
             .iter()
-            .any(|s| matches!(s, PtxStatement::Instruction(i) if needs_legalization(i)))
+            .any(|s| matches!(s, PtxStatement::Instruction(i) if needs_legalization_with_options(i, keep_hw_mma_sync)))
     };
     module.kernels.iter().any(|k| has(&k.statements)) || module.funcs.iter().any(|f| has(&f.statements))
 }
 
 /// Expands all `sm_80` warp-matrix / async-copy instructions in `module`.
 pub fn legalize_sm80(module: &PtxModule) -> Result<PtxModule, CompileError> {
+    legalize_sm80_with_options(module, false)
+}
+
+/// Expands SM80 instructions in `module`, optionally leaving supported `mma.sync` shapes intact
+/// so AMDA IR lowers them to hardware `MFMA`/`WMMA` intrinsics.
+pub fn legalize_sm80_with_options(
+    module: &PtxModule,
+    keep_hw_mma_sync: bool,
+) -> Result<PtxModule, CompileError> {
     let mut out = module.clone();
     for k in &mut out.kernels {
-        legalize_kernel(k)?;
+        legalize_kernel(k, keep_hw_mma_sync)?;
     }
     for f in &mut out.funcs {
-        legalize_func(f)?;
+        legalize_func(f, keep_hw_mma_sync)?;
     }
     Ok(out)
 }
 
-fn legalize_kernel(k: &mut PtxKernel) -> Result<(), CompileError> {
+fn legalize_kernel(k: &mut PtxKernel, keep_hw_mma_sync: bool) -> Result<(), CompileError> {
     let reg_tys = reg_type_map(&k.regs);
-    let mut b = Builder::new(&reg_tys);
+    let mut b = Builder::new(&reg_tys, keep_hw_mma_sync);
     let stmts = std::mem::take(&mut k.statements);
     k.statements = b.expand_all(stmts)?;
     k.regs.extend(b.new_regs);
     Ok(())
 }
 
-fn legalize_func(f: &mut PtxFunc) -> Result<(), CompileError> {
+fn legalize_func(f: &mut PtxFunc, keep_hw_mma_sync: bool) -> Result<(), CompileError> {
     let reg_tys = reg_type_map(&f.regs);
-    let mut b = Builder::new(&reg_tys);
+    let mut b = Builder::new(&reg_tys, keep_hw_mma_sync);
     let stmts = std::mem::take(&mut f.statements);
     f.statements = b.expand_all(stmts)?;
     f.regs.extend(b.new_regs);
@@ -103,6 +171,7 @@ fn err(msg: impl Into<String>) -> CompileError {
 
 struct Builder<'a> {
     reg_tys: &'a HashMap<String, PtxType>,
+    keep_hw_mma_sync: bool,
     new_regs: Vec<PtxRegDecl>,
     counter: usize,
     out: Vec<PtxStatement>,
@@ -110,9 +179,10 @@ struct Builder<'a> {
 }
 
 impl<'a> Builder<'a> {
-    fn new(reg_tys: &'a HashMap<String, PtxType>) -> Self {
+    fn new(reg_tys: &'a HashMap<String, PtxType>, keep_hw_mma_sync: bool) -> Self {
         Self {
             reg_tys,
+            keep_hw_mma_sync,
             new_regs: Vec::new(),
             counter: 0,
             out: Vec::new(),
@@ -154,14 +224,19 @@ impl<'a> Builder<'a> {
     fn expand_all(&mut self, stmts: Vec<PtxStatement>) -> Result<Vec<PtxStatement>, CompileError> {
         for st in stmts {
             match st {
-                PtxStatement::Instruction(inst) if needs_legalization(&inst) => {
+                PtxStatement::Instruction(inst)
+                    if needs_legalization_with_options(&inst, self.keep_hw_mma_sync) =>
+                {
                     self.pred = inst.pred.clone();
                     match inst.opcode.as_str() {
                         "cp" => self.expand_cp_async(&inst)?,
                         "ldmatrix" => self.expand_ldmatrix(&inst)?,
                         "mma" => self.expand_mma(&inst)?,
+                        "movmatrix" => self.expand_movmatrix(&inst)?,
                         "redux" => self.expand_redux(&inst)?,
-                        _ => unreachable!("needs_legalization covers only cp/ldmatrix/mma/redux"),
+                        _ => unreachable!(
+                            "needs_legalization covers only cp/ldmatrix/mma/movmatrix/redux"
+                        ),
                     }
                     self.pred = None;
                 }
@@ -403,6 +478,58 @@ impl<'a> Builder<'a> {
                 self.emit("or", &["b32"], vec![reg(d), reg(&halves[0]), reg(&hi)]);
             }
         }
+        Ok(())
+    }
+
+    /// Expands `movmatrix.sync.aligned.m8n8.trans.b16 dst, src` via 32-lane warp shuffle transpose.
+    fn expand_movmatrix(&mut self, inst: &PtxInstruction) -> Result<(), CompileError> {
+        let Some(PtxOperand::Reg(dst)) = inst.operands.first() else {
+            return Err(err("movmatrix expected destination register"));
+        };
+        let Some(src_op) = inst.operands.get(1) else {
+            return Err(err("movmatrix missing source operand"));
+        };
+        let src = match src_op {
+            PtxOperand::Reg(r) => r.clone(),
+            other => {
+                let s = self.tmp(PtxType::B32);
+                self.emit("mov", &["b32"], vec![reg(&s), other.clone()]);
+                s
+            }
+        };
+        let (_lane, g, t) = self.lane_parts();
+        let t8 = self.tmp(PtxType::U32);
+        let g_half = self.tmp(PtxType::U32);
+        let lane_lo = self.tmp(PtxType::U32);
+        let lane_hi = self.tmp(PtxType::U32);
+        self.emit("shl", &["b32"], vec![reg(&t8), reg(&t), imm(3)]);
+        self.emit("shr", &["b32"], vec![reg(&g_half), reg(&g), imm(1)]);
+        self.emit("add", &["u32"], vec![reg(&lane_lo), reg(&t8), reg(&g_half)]);
+        self.emit("add", &["u32"], vec![reg(&lane_hi), reg(&lane_lo), imm(4)]);
+
+        let v_lo = self.tmp(PtxType::U32);
+        let v_hi = self.tmp(PtxType::U32);
+        self.shfl_idx(&v_lo, &src, &lane_lo);
+        self.shfl_idx(&v_hi, &src, &lane_hi);
+
+        let j_odd = self.tmp(PtxType::U32);
+        let j_even = self.tmp(PtxType::U32);
+        let sh_lo = self.tmp(PtxType::U32);
+        let sh_hi = self.tmp(PtxType::U32);
+        let lo_sh = self.tmp(PtxType::U32);
+        let lo_16 = self.tmp(PtxType::U32);
+        let hi_sh = self.tmp(PtxType::U32);
+        let hi_16 = self.tmp(PtxType::U32);
+
+        self.emit("and", &["b32"], vec![reg(&j_odd), reg(&g), imm(1)]);
+        self.emit("xor", &["b32"], vec![reg(&j_even), reg(&j_odd), imm(1)]);
+        self.emit("shl", &["b32"], vec![reg(&sh_lo), reg(&j_odd), imm(4)]);
+        self.emit("shl", &["b32"], vec![reg(&sh_hi), reg(&j_even), imm(4)]);
+        self.emit("shr", &["b32"], vec![reg(&lo_sh), reg(&v_lo), reg(&sh_lo)]);
+        self.emit("and", &["b32"], vec![reg(&lo_16), reg(&lo_sh), imm(0x0000_FFFF)]);
+        self.emit("shl", &["b32"], vec![reg(&hi_sh), reg(&v_hi), reg(&sh_hi)]);
+        self.emit("and", &["b32"], vec![reg(&hi_16), reg(&hi_sh), imm(0xFFFF_0000)]);
+        self.emit("or", &["b32"], vec![reg(dst), reg(&lo_16), reg(&hi_16)]);
         Ok(())
     }
 
@@ -787,6 +914,7 @@ mod tests {
             cp.async.wait_group 0;
             ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r3, %r4}, [%r1];
             ldmatrix.sync.aligned.m8n8.x1.trans.shared.b16 {%r5}, [%r1];
+            movmatrix.sync.aligned.m8n8.trans.b16 %r6, %r5;
             mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%f0,%f1,%f2,%f3}, {%r3,%r4,%r5,%r6}, {%r7,%r8}, {%f4,%f5,%f6,%f7};
             mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%r1,%r2}, {%r3,%r4,%r5,%r6}, {%r7,%r8}, {%r1,%r2};
             mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%r11,%r12,%r13,%r14}, {%r3,%r4}, {%r5}, {%r11,%r12,%r13,%r14};
@@ -811,6 +939,7 @@ mod tests {
         assert!(ops.contains(&"shfl"));
         assert!(ops.contains(&"fma"));
         assert!(!ops.contains(&"cp"));
+        assert!(!ops.contains(&"movmatrix"));
         assert!(k.regs.iter().any(|r| r.prefix.starts_with("%__sm80_t")));
     }
 }

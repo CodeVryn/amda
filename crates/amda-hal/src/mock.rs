@@ -9,7 +9,7 @@ use crate::device::{DeviceInfo, HardwareFeatures};
 use crate::error::HalError;
 use amda_compiler::{
     AddressSpace, AtomicOp, BinOp, CmpOp, IrInst, IrKernel, IrModule, IrOp, IrOperand, IrType,
-    ShuffleMode, SpecialReg, UnaryMathOp, VoteMode,
+    MmaSyncKind, ShuffleMode, SpecialReg, UnaryMathOp, VoteMode,
 };
 use amda_elf::{parse_hsaco, IsaTarget, KernelMetadata};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -666,6 +666,10 @@ impl MockBackend {
                             thread.waiting = WaitKind::Vote;
                             break;
                         }
+                        IrOp::MmaSync { .. } => {
+                            thread.waiting = WaitKind::MmaSync;
+                            break;
+                        }
                         IrOp::Return => {
                             thread.waiting = WaitKind::Finished;
                             break;
@@ -825,6 +829,126 @@ impl MockBackend {
                                 VoteMode::All => u64::from(amask != 0 && (bmask & amask) == amask),
                             };
                             threads[idx].regs[dst as usize] = res;
+                            threads[idx].pc += 1;
+                            threads[idx].waiting = WaitKind::Running;
+                        }
+                    }
+                    continue;
+                }
+
+                let any_mma = threads.iter().any(|t| t.waiting == WaitKind::MmaSync);
+                if any_mma {
+                    let warp_base_max = threads.len();
+                    let snapshot_regs: Vec<Vec<u64>> =
+                        threads.iter().map(|t| t.regs.clone()).collect();
+                    let snapshot_pcs: Vec<usize> = threads.iter().map(|t| t.pc).collect();
+                    let snapshot_waiting: Vec<WaitKind> =
+                        threads.iter().map(|t| t.waiting).collect();
+                    for idx in 0..warp_base_max {
+                        if snapshot_waiting[idx] != WaitKind::MmaSync {
+                            continue;
+                        }
+                        if let IrOp::MmaSync {
+                            kind,
+                            dsts,
+                            a,
+                            b,
+                            c,
+                        } = &kernel.insts[snapshot_pcs[idx]].op
+                        {
+                            let warp_base = (idx / 32) * 32;
+                            let lane = idx % 32;
+                            let g = lane / 4;
+                            let t = lane % 4;
+                            let c0 = 2 * t;
+                            let c1 = c0 + 1;
+                            let regs = &snapshot_regs[idx];
+                            if *kind == MmaSyncKind::S32S8M16N8K32 {
+                                let mut acc = [
+                                    regs[c[0] as usize] as i32,
+                                    regs[c[1] as usize] as i32,
+                                    regs[c[2] as usize] as i32,
+                                    regs[c[3] as usize] as i32,
+                                ];
+                                for kh in 0..2usize {
+                                    for kt in 0..4usize {
+                                        let a_lane = warp_base + g * 4 + kt;
+                                        let be_lane = warp_base + c0 * 4 + kt;
+                                        let bo_lane = warp_base + c1 * 4 + kt;
+                                        let a0 = snapshot_regs
+                                            .get(a_lane)
+                                            .map_or(0u32, |r| r[a[kh * 2] as usize] as u32);
+                                        let a1 = snapshot_regs
+                                            .get(a_lane)
+                                            .map_or(0u32, |r| r[a[kh * 2 + 1] as usize] as u32);
+                                        let be = snapshot_regs
+                                            .get(be_lane)
+                                            .map_or(0u32, |r| r[b[kh] as usize] as u32);
+                                        let bo = snapshot_regs
+                                            .get(bo_lane)
+                                            .map_or(0u32, |r| r[b[kh] as usize] as u32);
+                                        let dot = |x: u32, y: u32| -> i32 {
+                                            let xb = x.to_le_bytes();
+                                            let yb = y.to_le_bytes();
+                                            (0..4).map(|b_i| i32::from(xb[b_i] as i8) * i32::from(yb[b_i] as i8)).sum()
+                                        };
+                                        acc[0] = acc[0].wrapping_add(dot(a0, be));
+                                        acc[1] = acc[1].wrapping_add(dot(a0, bo));
+                                        acc[2] = acc[2].wrapping_add(dot(a1, be));
+                                        acc[3] = acc[3].wrapping_add(dot(a1, bo));
+                                    }
+                                }
+                                for (k, d) in dsts.iter().enumerate() {
+                                    threads[idx].regs[*d as usize] = acc[k] as u32 as u64;
+                                }
+                            } else {
+                                let bf16 = *kind == MmaSyncKind::F32Bf16M16N8K16;
+                                let decode = |packed: u32| -> (f32, f32) {
+                                    let lo = (packed & 0xFFFF) as u16;
+                                    let hi = (packed >> 16) as u16;
+                                    if bf16 {
+                                        (bf16_to_f32(lo), bf16_to_f32(hi))
+                                    } else {
+                                        (f16_to_f32(lo), f16_to_f32(hi))
+                                    }
+                                };
+                                let mut acc = [
+                                    f32::from_bits(regs[c[0] as usize] as u32),
+                                    f32::from_bits(regs[c[1] as usize] as u32),
+                                    f32::from_bits(regs[c[2] as usize] as u32),
+                                    f32::from_bits(regs[c[3] as usize] as u32),
+                                ];
+                                for kh in 0..2usize {
+                                    for kt in 0..4usize {
+                                        let a_lane = warp_base + g * 4 + kt;
+                                        let be_lane = warp_base + c0 * 4 + kt;
+                                        let bo_lane = warp_base + c1 * 4 + kt;
+                                        let a0 = snapshot_regs
+                                            .get(a_lane)
+                                            .map_or(0u32, |r| r[a[kh * 2] as usize] as u32);
+                                        let a1 = snapshot_regs
+                                            .get(a_lane)
+                                            .map_or(0u32, |r| r[a[kh * 2 + 1] as usize] as u32);
+                                        let be = snapshot_regs
+                                            .get(be_lane)
+                                            .map_or(0u32, |r| r[b[kh] as usize] as u32);
+                                        let bo = snapshot_regs
+                                            .get(bo_lane)
+                                            .map_or(0u32, |r| r[b[kh] as usize] as u32);
+                                        let (a0l, a0h) = decode(a0);
+                                        let (a1l, a1h) = decode(a1);
+                                        let (bel, beh) = decode(be);
+                                        let (bol, boh) = decode(bo);
+                                        acc[0] += a0l * bel + a0h * beh;
+                                        acc[1] += a0l * bol + a0h * boh;
+                                        acc[2] += a1l * bel + a1h * beh;
+                                        acc[3] += a1l * bol + a1h * boh;
+                                    }
+                                }
+                                for (k, d) in dsts.iter().enumerate() {
+                                    threads[idx].regs[*d as usize] = acc[k].to_bits() as u64;
+                                }
+                            }
                             threads[idx].pc += 1;
                             threads[idx].waiting = WaitKind::Running;
                         }
@@ -1146,6 +1270,7 @@ impl MockBackend {
             | IrOp::MemBar
             | IrOp::WarpShuffle { .. }
             | IrOp::WarpVote { .. }
+            | IrOp::MmaSync { .. }
             | IrOp::Return => {}
         }
         Ok(next_pc)
@@ -1158,6 +1283,7 @@ enum WaitKind {
     Barrier,
     Shuffle,
     Vote,
+    MmaSync,
     Finished,
 }
 

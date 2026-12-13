@@ -433,6 +433,19 @@ impl Parser {
                     self.advance();
                     maxntid = Some(self.parse_ntid_triple()?);
                 }
+                TokenKind::Directive(d)
+                    if matches!(d.as_str(), ".maxnreg" | ".minnctapersm" | ".maxnctapersm") =>
+                {
+                    self.advance();
+                    let _ = self.expect_u32()?;
+                }
+                TokenKind::Directive(d) if d == ".blocksareclusters" => {
+                    self.advance();
+                }
+                TokenKind::Directive(d) if d == ".cluster_dim" => {
+                    self.advance();
+                    let _ = self.parse_ntid_triple()?;
+                }
                 TokenKind::Directive(d) if d == ".pragma" => {
                     self.advance();
                     self.skip_until_semicolon();
@@ -636,6 +649,19 @@ impl Parser {
                     ".minnctapersm" | ".maxnreg" | ".maxnctapersm" => {
                         self.advance();
                         let _ = self.expect_u32()?;
+                        if matches!(self.peek().kind, TokenKind::Semicolon) {
+                            self.advance();
+                        }
+                    }
+                    ".blocksareclusters" => {
+                        self.advance();
+                        if matches!(self.peek().kind, TokenKind::Semicolon) {
+                            self.advance();
+                        }
+                    }
+                    ".cluster_dim" => {
+                        self.advance();
+                        let _ = self.parse_ntid_triple()?;
                         if matches!(self.peek().kind, TokenKind::Semicolon) {
                             self.advance();
                         }
@@ -1153,8 +1179,13 @@ impl Parser {
     }
 
     fn parse_reg_or_pipe_tuple(&mut self, first_reg: String) -> Result<PtxOperand, CompileError> {
+        let first_op = if first_reg == "_" {
+            PtxOperand::Ident("_".to_owned())
+        } else {
+            PtxOperand::Reg(first_reg.clone())
+        };
         if matches!(self.peek().kind, TokenKind::Pipe) {
-            let mut items = vec![PtxOperand::Reg(first_reg)];
+            let mut items = vec![first_op];
             while matches!(self.peek().kind, TokenKind::Pipe) {
                 self.advance();
                 let next_tok = self.advance();
@@ -1208,6 +1239,9 @@ impl Parser {
             TokenKind::Ident(s) | TokenKind::Directive(s) => {
                 if let Some(mapped) = self.resolve_scoped_reg(&s) {
                     return self.parse_reg_or_pipe_tuple(mapped);
+                }
+                if s == "_" && matches!(self.peek().kind, TokenKind::Pipe) {
+                    return self.parse_reg_or_pipe_tuple(s);
                 }
                 if matches!(self.peek().kind, TokenKind::Plus | TokenKind::Minus) {
                     let mut sign = 1i64;

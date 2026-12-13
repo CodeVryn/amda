@@ -1,10 +1,10 @@
 //! AMDA CLI tool (`amda info`, `amda doctor`, `amda profile`, `amda cc`, `amda compile`, `amda bundle`, `amda demo`, `amda diff`, `amda bench`).
 
 use amda_compiler::{
-    aot_bundle_summary, build_cu_target, parse_hex_key, parse_ptx, scan_embedded_fatbin_ptx,
-    sha256, tile_matrix_core_supported, AotBundleBuilder, AotIndex, ArtifactCache,
-    ClangBuildOptions, ClangDeviceMode, ClangOutputKind, CompileTier, Compiler, LlvmToolchain,
-    TierPolicy,
+    aot_bundle_summary, build_cu_target, mmq_matrix_supported, parse_hex_key, parse_ptx,
+    scan_embedded_fatbin_ptx, sha256, tile_matrix_core_supported, AotBundleBuilder, AotIndex,
+    ArtifactCache, ClangBuildOptions, ClangDeviceMode, ClangOutputKind, CompileTier, Compiler,
+    LlvmToolchain, TierPolicy, MMQ_AOT_TAG,
 };
 use amda_cublas::{
     cublasCreate_v2, cublasDestroy_v2, cublasSgemm_v2, register_cuda_dispatch, CudaDispatchTable,
@@ -1872,9 +1872,21 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
                     let fa_key = ArtifactCache::compute_aot_key(
                         target,
                         CompileTier::Tier1Optimizing,
-                        b"; AMDA_FLASH_ATTN_MODULE v3",
+                        amda_compiler::FLASH_ATTN_AOT_TAG,
                     );
                     builder.insert(fa_key, target, CompileTier::Tier1Optimizing, fa_art.hsaco);
+                }
+
+                if mmq_matrix_supported(target) {
+                    let mmq_art = compiler
+                        .compile_mmq_module(target)
+                        .map_err(|e| format!("Matrix-Core MMQ AOT ({target}): {e}"))?;
+                    let mmq_key = ArtifactCache::compute_aot_key(
+                        target,
+                        CompileTier::Tier1Optimizing,
+                        MMQ_AOT_TAG,
+                    );
+                    builder.insert(mmq_key, target, CompileTier::Tier1Optimizing, mmq_art.hsaco);
                 }
 
                 let q4_art = compiler

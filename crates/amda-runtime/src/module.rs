@@ -2,12 +2,14 @@
 
 use crate::error::RuntimeError;
 use amda_compiler::{
-    ggml_mmvq_kernel_name, ggml_mmvq_qkv3_kernel_name, inspect_module_bytes_for_target,
-    parse_ggml_mmvq_symbol, scan_ptx_entries_fast, sha256, CompileTier, Compiler, ExtractedInput,
-    GgmlMmQuantType, IrKernel, IrModule, MmvqWaveWidth, ParsedGgmlMmvqSymbol, PtxModule,
-    RegAllocSummary, TierPolicy, GGML_FATTN_COMBINE_Q8_1_KERNEL_NAME,
-    GGML_MMVQ_GLU_Q8_1_KERNEL_NAME, GGML_RMS_NORM_Q8_1_KERNEL_NAME,
-    GGML_ROPE_QK_SET_ROWS_V_KERNEL_NAME, WARP_PACK64_SUFFIX,
+    ggml_mmq_kernel_name, ggml_mmvq_kernel_name, ggml_mmvq_qkv3_kernel_name,
+    inspect_module_bytes_for_target, is_ggml_fattn_combine_symbol, is_ggml_mmq_fixup_symbol,
+    parse_ggml_fattn_tile_symbol, parse_ggml_mmq_symbol, parse_ggml_mmvq_symbol,
+    scan_ptx_entries_fast, sha256, CompileTier, Compiler, ExtractedInput, GgmlMmQuantType,
+    IrKernel, IrModule, MmqTileVariant, MmvqWaveWidth, ParsedGgmlFattnTileSymbol,
+    ParsedGgmlMmqSymbol, ParsedGgmlMmvqSymbol, PtxModule, RegAllocSummary, TierPolicy,
+    GGML_FATTN_COMBINE_Q8_1_KERNEL_NAME, GGML_FATTN_MFMA_F16, GGML_MMVQ_GLU_Q8_1_KERNEL_NAME,
+    GGML_RMS_NORM_Q8_1_KERNEL_NAME, GGML_ROPE_QK_SET_ROWS_V_KERNEL_NAME, WARP_PACK64_SUFFIX,
 };
 use amda_elf::{parse_hsaco, IsaTarget, KernelMetadata};
 use amda_hal::{CodeObjectId, DeviceBackend, KernelHandle};
@@ -96,6 +98,75 @@ impl MmvqNativeTable {
     }
 }
 
+/// Device-loaded native `MMQ_MODULE` lookup table shared across eager launches and CUDA Graphs.
+#[derive(Debug)]
+pub struct MmqNativeTable {
+    pub code_object: CodeObjectId,
+    pub kernels: HashMap<(MmqTileVariant, GgmlMmQuantType), MmvqNativeEntry>,
+}
+
+impl MmqNativeTable {
+    /// Compiles (or hits embedded AOT) and loads all native INT8-MFMA/WMMA `MMQ` kernels.
+    pub fn load(
+        backend: &dyn DeviceBackend,
+        compiler: &Compiler,
+        device: usize,
+        isa: IsaTarget,
+    ) -> Result<Self, RuntimeError> {
+        let art = compiler.compile_mmq_module(isa)?;
+        let code_object = backend.load_code_object(device, &art.hsaco)?;
+        let mut kernels = HashMap::with_capacity(amda_compiler::MMQ_KERNEL_COUNT);
+        for variant in MmqTileVariant::ALL {
+            for qtype in GgmlMmQuantType::ALL {
+                let kname = ggml_mmq_kernel_name(variant, qtype);
+                match backend.get_kernel(code_object, &kname) {
+                    Ok((handle, metadata)) => {
+                        kernels.insert((variant, qtype), MmvqNativeEntry { handle, metadata });
+                    }
+                    Err(e) => {
+                        let _ = backend.unload_code_object(code_object);
+                        return Err(e.into());
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            code_object,
+            kernels,
+        })
+    }
+}
+
+/// Device-loaded native `FLASH_ATTN_MODULE` entry for `llama.cpp` `flash_attn_tile`.
+#[derive(Debug)]
+pub struct FattnNativeTable {
+    pub code_object: CodeObjectId,
+    pub prefill: MmvqNativeEntry,
+}
+
+impl FattnNativeTable {
+    /// Compiles (or hits embedded AOT) and loads `amda_ggml_fattn_mfma_f16` onto `device`.
+    pub fn load(
+        backend: &dyn DeviceBackend,
+        compiler: &Compiler,
+        device: usize,
+        isa: IsaTarget,
+    ) -> Result<Self, RuntimeError> {
+        let art = compiler.compile_flash_attn_module(isa)?;
+        let code_object = backend.load_code_object(device, &art.hsaco)?;
+        match backend.get_kernel(code_object, GGML_FATTN_MFMA_F16) {
+            Ok((handle, metadata)) => Ok(Self {
+                code_object,
+                prefill: MmvqNativeEntry { handle, metadata },
+            }),
+            Err(e) => {
+                let _ = backend.unload_code_object(code_object);
+                Err(e.into())
+            }
+        }
+    }
+}
+
 /// Resolved executable kernel inside a [`LoadedModule`].
 #[derive(Debug, Clone)]
 pub struct KernelFunction {
@@ -104,6 +175,10 @@ pub struct KernelFunction {
     pub warp_packed_handle: Option<KernelHandle>,
     pub warp_packed_lds_bytes: u32,
     pub mmvq_symbol: Option<ParsedGgmlMmvqSymbol>,
+    pub mmq_symbol: Option<ParsedGgmlMmqSymbol>,
+    pub is_mmq_fixup: bool,
+    pub fattn_tile_symbol: Option<ParsedGgmlFattnTileSymbol>,
+    pub is_fattn_combine: bool,
     pub metadata: KernelMetadata,
     pub ir_kernel: Option<Arc<IrKernel>>,
     pub tier: CompileTier,
@@ -260,6 +335,10 @@ impl LoadedModule {
                 .find(|r| r.kernel_name == resolved_meta.name)
                 .cloned();
             let mmvq_symbol = parse_ggml_mmvq_symbol(&resolved_meta.name, &resolved_meta);
+            let mmq_symbol = parse_ggml_mmq_symbol(&resolved_meta.name, &resolved_meta);
+            let is_mmq_fixup = is_ggml_mmq_fixup_symbol(&resolved_meta.name, &resolved_meta);
+            let fattn_tile_symbol = parse_ggml_fattn_tile_symbol(&resolved_meta.name, &resolved_meta);
+            let is_fattn_combine = is_ggml_fattn_combine_symbol(&resolved_meta.name, &resolved_meta);
             kernels.insert(
                 resolved_meta.name.clone(),
                 KernelFunction {
@@ -268,6 +347,10 @@ impl LoadedModule {
                     warp_packed_handle,
                     warp_packed_lds_bytes,
                     mmvq_symbol,
+                    mmq_symbol,
+                    is_mmq_fixup,
+                    fattn_tile_symbol,
+                    is_fattn_combine,
                     metadata: resolved_meta,
                     ir_kernel,
                     tier: artifact.tier,
@@ -356,12 +439,20 @@ impl LoadedModule {
             Err(_) => (None, 0),
         };
         let mmvq_symbol = parse_ggml_mmvq_symbol(&resolved_meta.name, &resolved_meta);
+        let mmq_symbol = parse_ggml_mmq_symbol(&resolved_meta.name, &resolved_meta);
+        let is_mmq_fixup = is_ggml_mmq_fixup_symbol(&resolved_meta.name, &resolved_meta);
+        let fattn_tile_symbol = parse_ggml_fattn_tile_symbol(&resolved_meta.name, &resolved_meta);
+        let is_fattn_combine = is_ggml_fattn_combine_symbol(&resolved_meta.name, &resolved_meta);
         let kf = KernelFunction {
             name: resolved_meta.name.clone(),
             handle,
             warp_packed_handle,
             warp_packed_lds_bytes,
             mmvq_symbol,
+            mmq_symbol,
+            is_mmq_fixup,
+            fattn_tile_symbol,
+            is_fattn_combine,
             metadata: resolved_meta,
             ir_kernel,
             tier: artifact.tier,

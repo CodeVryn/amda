@@ -845,17 +845,26 @@ fn m3b_flash_attention_module_compiles_with_zero_spilling() {
                     .collect::<Vec<_>>()
                     .join("\n")
             );
+            assert!(
+                !asm.contains("flat_load"),
+                "flash attention emitted unexpected flat_load:\n{asm}"
+            );
         }
     }
     if std::env::var("AMDA_DISABLE_EXTERNAL_LLVM").as_deref() != Ok("1") && tc.has_codegen_tools() {
         let art = compiler
-            .compile_module_artifact(b"; AMDA_FLASH_ATTN_MODULE v3\0", IsaTarget::Gfx942)
+            .compile_module_artifact(b"; AMDA_FLASH_ATTN_MODULE v4\0", IsaTarget::Gfx942)
             .expect("flash attn hsaco");
         let image = amda_elf::parse_hsaco(&art.hsaco).expect("parse flash attn hsaco");
-        assert_eq!(image.kernels.len(), 2);
+        assert_eq!(image.kernels.len(), 3);
         for meta in &image.kernels {
             assert_eq!(meta.private_segment_fixed_size, 0);
-            assert_eq!(meta.kernarg_segment_size, 64);
+            let expected_ka = if meta.name == amda_compiler::GGML_FATTN_MFMA_F16 {
+                amda_compiler::GGML_FATTN_KERNARG_BYTES
+            } else {
+                64
+            };
+            assert_eq!(meta.kernarg_segment_size, expected_ka);
         }
     }
 }
@@ -914,7 +923,8 @@ fn m4_rdna3_strix_halo_and_rdna4_wmma_tile_and_flash_attn_compile_zero_spill() {
             .unwrap_or_else(|e| panic!("flash attn module failed on {target}: {e}"));
         let fa_img = amda_elf::parse_hsaco(&fa_art.hsaco).expect("parse flash attn hsaco");
         assert_eq!(fa_img.isa, target);
-        assert_eq!(fa_img.kernels.len(), 2);
+        let expected_fa_kernels = if target == IsaTarget::Gfx950 { 3 } else { 2 };
+        assert_eq!(fa_img.kernels.len(), expected_fa_kernels);
         for meta in &fa_img.kernels {
             assert_eq!(
                 meta.private_segment_fixed_size, 0,
@@ -1128,4 +1138,176 @@ fn m6_native_mmvq_and_qkv3_module_compiles_zero_spill_on_gfx942_and_gfx1100() {
             }
         }
     }
+}
+
+#[test]
+fn m7_native_mmq_module_compiles_zero_spill_on_gfx942_gfx1100_and_gfx1200() {
+    let compiler = amda_compiler::Compiler::with_cache_dir(None);
+    for target in [IsaTarget::Gfx942, IsaTarget::Gfx1100, IsaTarget::Gfx1200] {
+        let art = compiler
+            .compile_mmq_module(target)
+            .unwrap_or_else(|e| panic!("compile_mmq_module failed for {target}: {e}"));
+        let parsed = amda_elf::parse_hsaco(&art.hsaco).expect("parse mmq HSACO");
+        assert_eq!(parsed.isa, target);
+        assert_eq!(parsed.kernels.len(), amda_compiler::MMQ_KERNEL_COUNT);
+        for k in &parsed.kernels {
+            assert_eq!(
+                k.private_segment_fixed_size, 0,
+                "MMQ kernel '{}' on {target} spilled to scratch ({} bytes)",
+                k.name, k.private_segment_fixed_size
+            );
+        }
+        if let Some(dis) = disassemble_hsaco_with_objdump(&art.hsaco, target).expect("objdump") {
+            assert!(
+                !dis.contains("flat_load"),
+                "native mmq module on {target} must never emit flat_load"
+            );
+            if target == IsaTarget::Gfx942 {
+                assert!(
+                    dis.contains("v_mfma_i32_16x16x32_i8"),
+                    "expected hardware v_mfma_i32_16x16x32_i8 on gfx942"
+                );
+            } else {
+                assert!(
+                    dis.contains("v_wmma_i32_16x16x16_iu8"),
+                    "expected hardware v_wmma_i32_16x16x16_iu8 on {target}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn m7_ptx_mma_sync_lowers_to_hardware_mfma_and_wmma() {
+    if !LlvmToolchain::discover().has_codegen_tools()
+        || std::env::var("AMDA_DISABLE_EXTERNAL_LLVM").as_deref() == Ok("1")
+    {
+        return;
+    }
+    let ptx = r#"
+.version 8.0
+.target sm_80
+.address_size 64
+.visible .entry mma_f16(.param .u64 out_ptr) {
+    .reg .u64 %rd<2>;
+    .reg .b32 %r<10>;
+    .reg .f32 %f<8>;
+    ld.param.u64 %rd0, [out_ptr];
+    mov.u32 %r0, 1;
+    mov.u32 %r1, 2;
+    mov.u32 %r2, 3;
+    mov.u32 %r3, 4;
+    mov.u32 %r4, 5;
+    mov.u32 %r5, 6;
+    mov.f32 %f0, 0.0;
+    mov.f32 %f1, 0.0;
+    mov.f32 %f2, 0.0;
+    mov.f32 %f3, 0.0;
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%f4,%f5,%f6,%f7}, {%r0,%r1,%r2,%r3}, {%r4,%r5}, {%f0,%f1,%f2,%f3};
+    st.global.f32 [%rd0], %f4;
+    ret;
+}
+.visible .entry mma_bf16(.param .u64 out_ptr) {
+    .reg .u64 %rd<2>;
+    .reg .b32 %r<10>;
+    .reg .f32 %f<8>;
+    ld.param.u64 %rd0, [out_ptr];
+    mov.u32 %r0, 16256;
+    mov.u32 %r1, 16256;
+    mov.u32 %r2, 16256;
+    mov.u32 %r3, 16256;
+    mov.u32 %r4, 16256;
+    mov.u32 %r5, 16256;
+    mov.f32 %f0, 0.0;
+    mov.f32 %f1, 0.0;
+    mov.f32 %f2, 0.0;
+    mov.f32 %f3, 0.0;
+    mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%f4,%f5,%f6,%f7}, {%r0,%r1,%r2,%r3}, {%r4,%r5}, {%f0,%f1,%f2,%f3};
+    st.global.f32 [%rd0], %f4;
+    ret;
+}
+.visible .entry mma_s8(.param .u64 out_ptr) {
+    .reg .u64 %rd<2>;
+    .reg .b32 %r<16>;
+    ld.param.u64 %rd0, [out_ptr];
+    mov.u32 %r0, 1;
+    mov.u32 %r1, 2;
+    mov.u32 %r2, 3;
+    mov.u32 %r3, 4;
+    mov.u32 %r4, 5;
+    mov.u32 %r5, 6;
+    mov.u32 %r6, 0;
+    mov.u32 %r7, 0;
+    mov.u32 %r8, 0;
+    mov.u32 %r9, 0;
+    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%r10,%r11,%r12,%r13}, {%r0,%r1,%r2,%r3}, {%r4,%r5}, {%r6,%r7,%r8,%r9};
+    st.global.u32 [%rd0], %r10;
+    ret;
+}
+"#;
+    let compiler = amda_compiler::Compiler::with_cache_dir(None);
+    for target in [IsaTarget::Gfx942, IsaTarget::Gfx1100, IsaTarget::Gfx1200] {
+        let art = compiler
+            .compile_ptx_with_policy(ptx, target, amda_compiler::TierPolicy::Auto)
+            .unwrap_or_else(|e| panic!("compile mma.sync failed for {target}: {e}"));
+        assert_eq!(art.tier, amda_compiler::CompileTier::Tier1Optimizing);
+        let parsed = amda_elf::parse_hsaco(&art.hsaco).expect("parse mma HSACO");
+        let base_count = parsed
+            .kernels
+            .iter()
+            .filter(|k| !k.name.ends_with(amda_compiler::WARP_PACK64_SUFFIX))
+            .count();
+        assert_eq!(base_count, 3);
+        for k in &parsed.kernels {
+            assert_eq!(
+                k.private_segment_fixed_size, 0,
+                "mma.sync kernel '{}' on {target} spilled to scratch ({} bytes)",
+                k.name, k.private_segment_fixed_size
+            );
+        }
+        if let Some(dis) = disassemble_hsaco_with_objdump(&art.hsaco, target).expect("objdump") {
+            if target == IsaTarget::Gfx942 {
+                assert!(
+                    dis.contains("v_mfma_f32_16x16x16_f16")
+                        || dis.contains("v_mfma_f32_16x16x16f16"),
+                    "expected v_mfma_f32_16x16x16f16 on gfx942:\n{dis}"
+                );
+                assert!(
+                    dis.contains("v_mfma_f32_16x16x16_bf16")
+                        || dis.contains("v_mfma_f32_16x16x16bf16"),
+                    "expected v_mfma_f32_16x16x16bf16_1k on gfx942:\n{dis}"
+                );
+                assert!(
+                    dis.contains("v_mfma_i32_16x16x32_i8"),
+                    "expected v_mfma_i32_16x16x32_i8 on gfx942:\n{dis}"
+                );
+            } else {
+                assert!(
+                    dis.contains("v_wmma_f32_16x16x16_f16"),
+                    "expected v_wmma_f32_16x16x16_f16 on {target}:\n{dis}"
+                );
+                assert!(
+                    dis.contains("v_wmma_f32_16x16x16_bf16"),
+                    "expected v_wmma_f32_16x16x16_bf16 on {target}:\n{dis}"
+                );
+                assert!(
+                    dis.contains("v_wmma_i32_16x16x16_iu8"),
+                    "expected v_wmma_i32_16x16x16_iu8 on {target}:\n{dis}"
+                );
+            }
+        }
+    }
+
+    // Verify AMDA_DISABLE_HW_MMA_SYNC=1 cleanly bypasses IrOp::MmaSync
+    std::env::set_var("AMDA_DISABLE_HW_MMA_SYNC", "1");
+    let ptx_mod = amda_compiler::parse_ptx(ptx).unwrap();
+    let ir_fb = amda_compiler::lower_ptx_to_ir(&ptx_mod, IsaTarget::Gfx942).unwrap();
+    std::env::remove_var("AMDA_DISABLE_HW_MMA_SYNC");
+    assert!(
+        ir_fb.kernels.iter().all(|k| k
+            .insts
+            .iter()
+            .all(|i| !matches!(i.op, amda_compiler::IrOp::MmaSync { .. }))),
+        "AMDA_DISABLE_HW_MMA_SYNC=1 must lower via legalize_sm80 fallback"
+    );
 }

@@ -2338,6 +2338,7 @@ mod tests {
         });
         let rt = Runtime::with_backend(Arc::clone(&rec) as Arc<dyn DeviceBackend>);
         let ctx = rt.create_context(0).unwrap();
+        ctx.set_force_mmq_fastpath(true);
         ctx.set_force_mmvq_fastpath(true);
 
         // Minimal 19-arg `llama.cpp` master `mul_mat_vec_q<Q4_0, 1, true, false, false>` PTX stub
@@ -2572,6 +2573,7 @@ mod tests {
         });
         let rt = Runtime::with_backend(Arc::clone(&rec) as Arc<dyn DeviceBackend>);
         let ctx = rt.create_context(0).unwrap();
+        ctx.set_force_mmq_fastpath(true);
         ctx.set_force_mmvq_fastpath(true);
 
         let quant_name = "_Z13quantize_q8_1IfEvPKT_Pvlllllj5uint3";
@@ -3109,6 +3111,7 @@ mod tests {
         });
         let rt = Runtime::with_backend(Arc::clone(&rec) as Arc<dyn DeviceBackend>);
         let ctx = rt.create_context(0).unwrap();
+        ctx.set_force_mmq_fastpath(true);
         ctx.set_force_mmvq_fastpath(true);
 
         let quant_name = "_Z13quantize_q8_1IfEvPKT_Pvlllllj5uint3";
@@ -3764,6 +3767,1200 @@ mod tests {
         ctx.free(k_row_idx).unwrap();
         ctx.free(d_pos).unwrap();
         ctx.free(kv_pool).unwrap();
+        ctx.unload_module(module).unwrap();
+    }
+
+    #[test]
+    fn m7_ggml_mmq_interception_and_stream_k_fixup_elision() {
+        use amda_elf::{parse_hsaco, KernelMetadata};
+        use amda_hal::{
+            AqlPacketType, CodeObjectId, DeviceBackend, DeviceInfo, HalError, KernelDispatchPacket,
+            KernelHandle, QueueId, SignalId,
+        };
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        use std::sync::Mutex;
+
+        type DispatchedLaunch = (String, [u32; 3], [u16; 3]);
+
+        struct MmqRecordingBackend {
+            inner: Arc<MockBackend>,
+            next_id: AtomicU64,
+            native_objs: Mutex<HashMap<u64, Vec<(u64, KernelMetadata)>>>,
+            native_kernels: Mutex<HashMap<u64, KernelMetadata>>,
+            dispatched: Mutex<Vec<DispatchedLaunch>>,
+            mock_launches: AtomicUsize,
+        }
+
+        impl DeviceBackend for MmqRecordingBackend {
+            fn devices(&self) -> &[DeviceInfo] {
+                self.inner.devices()
+            }
+            fn alloc_vram(&self, d: usize, sz: usize, al: usize) -> Result<u64, HalError> {
+                self.inner.alloc_vram(d, sz, al)
+            }
+            fn free_vram(&self, d: usize, ptr: u64) -> Result<(), HalError> {
+                self.inner.free_vram(d, ptr)
+            }
+            fn register_userptr(&self, d: usize, p: *mut u8, sz: usize) -> Result<u64, HalError> {
+                self.inner.register_userptr(d, p, sz)
+            }
+            fn unregister_userptr(&self, d: usize, gp: u64) -> Result<(), HalError> {
+                self.inner.unregister_userptr(d, gp)
+            }
+            fn copy_htod(&self, d: usize, dst: u64, src: &[u8]) -> Result<(), HalError> {
+                self.inner.copy_htod(d, dst, src)
+            }
+            fn copy_dtoh(&self, d: usize, dst: &mut [u8], src: u64) -> Result<(), HalError> {
+                self.inner.copy_dtoh(d, dst, src)
+            }
+            fn copy_dtod(&self, d: usize, dst: u64, src: u64, len: usize) -> Result<(), HalError> {
+                self.inner.copy_dtod(d, dst, src, len)
+            }
+            fn create_queue(&self, d: usize, sz: usize) -> Result<QueueId, HalError> {
+                self.inner.create_queue(d, sz)
+            }
+            fn destroy_queue(&self, q: QueueId) -> Result<(), HalError> {
+                self.inner.destroy_queue(q)
+            }
+            fn create_signal(&self, init: i64) -> Result<SignalId, HalError> {
+                self.inner.create_signal(init)
+            }
+            fn destroy_signal(&self, s: SignalId) -> Result<(), HalError> {
+                self.inner.destroy_signal(s)
+            }
+            fn signal_load(&self, s: SignalId) -> Result<i64, HalError> {
+                self.inner.signal_load(s)
+            }
+            fn signal_store(&self, s: SignalId, v: i64) -> Result<(), HalError> {
+                self.inner.signal_store(s, v)
+            }
+            fn signal_wait(&self, s: SignalId, exp: i64) -> Result<(), HalError> {
+                self.inner.signal_wait(s, exp)
+            }
+            fn load_code_object(&self, d: usize, hsaco: &[u8]) -> Result<CodeObjectId, HalError> {
+                let parsed = parse_hsaco(hsaco).map_err(|e| HalError::InvalidCodeObject(e.to_string()))?;
+                if parsed.amda_ir_payload.is_some() {
+                    return self.inner.load_code_object(d, hsaco);
+                }
+                let oid = self.next_id.fetch_add(1, Ordering::Relaxed);
+                let mut list = Vec::with_capacity(parsed.kernels.len());
+                let mut nk = self.native_kernels.lock().unwrap();
+                for km in parsed.kernels {
+                    let kid = self.next_id.fetch_add(1, Ordering::Relaxed);
+                    nk.insert(kid, km.clone());
+                    list.push((kid, km));
+                }
+                self.native_objs.lock().unwrap().insert(oid, list);
+                Ok(CodeObjectId(oid))
+            }
+            fn unload_code_object(&self, obj: CodeObjectId) -> Result<(), HalError> {
+                if let Some(list) = self.native_objs.lock().unwrap().remove(&obj.0) {
+                    let mut nk = self.native_kernels.lock().unwrap();
+                    for (kid, _) in list {
+                        nk.remove(&kid);
+                    }
+                    return Ok(());
+                }
+                self.inner.unload_code_object(obj)
+            }
+            fn get_kernel(
+                &self,
+                obj: CodeObjectId,
+                name: &str,
+            ) -> Result<(KernelHandle, KernelMetadata), HalError> {
+                if let Some(list) = self.native_objs.lock().unwrap().get(&obj.0) {
+                    for (kid, km) in list {
+                        if km.name == name {
+                            return Ok((KernelHandle(*kid), km.clone()));
+                        }
+                    }
+                    return Err(HalError::KernelNotFound(name.to_owned()));
+                }
+                self.inner.get_kernel(obj, name)
+            }
+            fn submit_aql_packet(&self, q: QueueId, pkt_bytes: &[u8; 64]) -> Result<(), HalError> {
+                let (pt, _, _, _) =
+                    amda_hal::decode_aql_header(u16::from_le_bytes([pkt_bytes[0], pkt_bytes[1]]));
+                if pt == AqlPacketType::KernelDispatch as u8 {
+                    let pkt = KernelDispatchPacket::from_bytes(pkt_bytes);
+                    if let Some(km) = self.native_kernels.lock().unwrap().get(&pkt.kernel_object) {
+                        self.dispatched.lock().unwrap().push((
+                            km.name.clone(),
+                            [pkt.grid_size_x, pkt.grid_size_y, pkt.grid_size_z],
+                            [
+                                pkt.workgroup_size_x,
+                                pkt.workgroup_size_y,
+                                pkt.workgroup_size_z,
+                            ],
+                        ));
+                        if pkt.completion_signal != 0 {
+                            self.signal_store(SignalId(pkt.completion_signal), 0)?;
+                        }
+                        return Ok(());
+                    }
+                    self.mock_launches.fetch_add(1, Ordering::Relaxed);
+                }
+                self.inner.submit_aql_packet(q, pkt_bytes)
+            }
+        }
+
+        let mock = Arc::new(MockBackend::with_isa(IsaTarget::Gfx942));
+        let rec = Arc::new(MmqRecordingBackend {
+            inner: mock,
+            next_id: AtomicU64::new(0xA000_0000),
+            native_objs: Mutex::new(HashMap::new()),
+            native_kernels: Mutex::new(HashMap::new()),
+            dispatched: Mutex::new(Vec::new()),
+            mock_launches: AtomicUsize::new(0),
+        });
+        let rt = Runtime::with_backend(Arc::clone(&rec) as Arc<dyn DeviceBackend>);
+        let ctx = rt.create_context(0).unwrap();
+        ctx.set_force_mmq_fastpath(true);
+        ctx.set_force_mmq_fastpath(true);
+
+        let mmq_unfused = "_Z9mul_mat_qIL9ggml_type2ELi64ELb0EL9ggml_prec0ELb0ELb1EL14mmq_iter_order0EEvPKcS3_PKiS6_PK25ggml_cuda_mm_id_tile_specPfSB_PKf11ggml_glu_opfff";
+        let mmq_glu = "_Z9mul_mat_qIL9ggml_type2ELi64ELb0EL9ggml_prec0ELb1ELb1EL14mmq_iter_order0EEvPKcS3_PKiS6_PK25ggml_cuda_mm_id_tile_specPfSB_PKf11ggml_glu_opfff";
+        let fixup_sym = "_Z24mul_mat_q_stream_k_fixupIL9ggml_type2ELi64EEvPKiPK25ggml_cuda_mm_id_tile_specPfS6_j";
+
+        let ptx = format!(
+            ".version 8.0\n.target sm_80\n.address_size 64\n\
+             .visible .entry {mmq_unfused}(\n\
+               .param .u64 p0, .param .u64 p1, .param .u64 p2, .param .u64 p3, .param .u64 p4,\n\
+               .param .u64 p5, .param .u64 p6, .param .u64 p7, .param .u32 p8, .param .f32 p9,\n\
+               .param .u64 p10, .param .u64 p11,\n\
+               .param .align 4 .b8 p12[12], .param .s32 p13, .param .s32 p14, .param .s32 p15, .param .s32 p16, .param .s32 p17,\n\
+               .param .align 4 .b8 p18[12], .param .align 4 .b8 p19[12], .param .s32 p20, .param .s32 p21, .param .s32 p22,\n\
+               .param .align 4 .b8 p23[12], .param .align 4 .b8 p24[12], .param .s32 p25, .param .s32 p26, .param .s32 p27,\n\
+               .param .align 4 .b8 p28[12], .param .align 4 .b8 p29[12]\n\
+             ) {{ ret; }}\n\
+             .visible .entry {mmq_glu}(\n\
+               .param .u64 p0, .param .u64 p1, .param .u64 p2, .param .u64 p3, .param .u64 p4,\n\
+               .param .u64 p5, .param .u64 p6, .param .u64 p7, .param .u32 p8, .param .f32 p9,\n\
+               .param .u64 p10, .param .u64 p11,\n\
+               .param .align 4 .b8 p12[12], .param .s32 p13, .param .s32 p14, .param .s32 p15, .param .s32 p16, .param .s32 p17,\n\
+               .param .align 4 .b8 p18[12], .param .align 4 .b8 p19[12], .param .s32 p20, .param .s32 p21, .param .s32 p22,\n\
+               .param .align 4 .b8 p23[12], .param .align 4 .b8 p24[12], .param .s32 p25, .param .s32 p26, .param .s32 p27,\n\
+               .param .align 4 .b8 p28[12], .param .align 4 .b8 p29[12]\n\
+             ) {{ ret; }}\n\
+             .visible .entry {fixup_sym}(\n\
+               .param .u64 p0, .param .u64 p1, .param .u64 p2, .param .u64 p3,\n\
+               .param .u32 p4, .param .u32 p5, .param .u32 p6, .param .u32 p7,\n\
+               .param .u32 p8, .param .u32 p9, .param .u32 p10, .param .u32 p11,\n\
+               .param .u32 p12, .param .u32 p13\n\
+             ) {{ ret; }}\n"
+        );
+        let module = ctx.load_module(ptx.as_bytes()).unwrap();
+        let f_unfused = module.get_function(mmq_unfused).unwrap();
+        let f_glu = module.get_function(mmq_glu).unwrap();
+        let f_fixup = module.get_function(fixup_sym).unwrap();
+        assert!(f_unfused.mmq_symbol.is_some());
+        assert!(f_glu.mmq_symbol.is_some());
+        assert!(f_fixup.is_mmq_fixup);
+
+        let x_ptr = ctx.alloc(1024 * 64).unwrap();
+        let gate_ptr = ctx.alloc(1024 * 64).unwrap();
+        let y_ptr = ctx.alloc(512 * 144).unwrap();
+        let dst_ptr = ctx.alloc(1024 * 512 * 4).unwrap();
+        let fixup_ptr = ctx.alloc(4096).unwrap();
+
+        let make_mmq_args = |has_gate: bool, ncols_dst: u32, nrows_x: u32, tmp_fixup: u64| {
+            let mut u3_one = [0u8; 12];
+            u3_one[8..12].copy_from_slice(&1u32.to_le_bytes());
+            let mut u3_kblk = [0u8; 12];
+            u3_kblk[8..12].copy_from_slice(&(128u32).to_le_bytes());
+            let stride_x = 128u32;
+            let glu_op = if has_gate { 2u32 } else { 0u32 };
+            let xg = if has_gate { gate_ptr } else { 0u64 };
+            let zero64 = 0u64.to_le_bytes();
+            let zero32 = 0u32.to_le_bytes();
+            pack_kernargs(
+                &f_unfused.metadata,
+                &[
+                    &x_ptr.to_le_bytes(),
+                    &xg.to_le_bytes(),
+                    &y_ptr.to_le_bytes(),
+                    &zero64,
+                    &zero64,
+                    &dst_ptr.to_le_bytes(),
+                    &tmp_fixup.to_le_bytes(),
+                    &zero64,
+                    &glu_op.to_le_bytes(),
+                    &0.0f32.to_le_bytes(),
+                    &zero64,
+                    &zero64,
+                    &u3_kblk,
+                    &nrows_x.to_le_bytes(),
+                    &ncols_dst.to_le_bytes(),
+                    &stride_x.to_le_bytes(),
+                    &ncols_dst.to_le_bytes(),
+                    &nrows_x.to_le_bytes(),
+                    &u3_one,
+                    &u3_one,
+                    &zero32,
+                    &zero32,
+                    &zero32,
+                    &u3_one,
+                    &u3_one,
+                    &zero32,
+                    &zero32,
+                    &zero32,
+                    &u3_one,
+                    &u3_one,
+                ],
+            )
+            .unwrap()
+        };
+
+        // 1. Eager interception across T64x32 + paired fixup elision + T128x64 + GluT64x64
+        let ka_t64 = make_mmq_args(false, 128, 512, fixup_ptr);
+        let ka_t128 = make_mmq_args(false, 512, 1024, 0);
+        let ka_glu = make_mmq_args(true, 128, 512, 0);
+        let ka_fixup = pack_kernargs(
+            &f_fixup.metadata,
+            &[
+                &0u64.to_le_bytes(),
+                &0u64.to_le_bytes(),
+                &dst_ptr.to_le_bytes(),
+                &fixup_ptr.to_le_bytes(),
+                &128u32.to_le_bytes(),
+                &1u32.to_le_bytes(),
+                &1u32.to_le_bytes(),
+                &1u32.to_le_bytes(),
+                &0u32.to_le_bytes(),
+                &0u32.to_le_bytes(),
+                &0u32.to_le_bytes(),
+                &0u32.to_le_bytes(),
+                &0u32.to_le_bytes(),
+                &0u32.to_le_bytes(),
+            ],
+        )
+        .unwrap();
+
+        let to_slices = |buf: &[u8], meta: &KernelMetadata| -> Vec<Vec<u8>> {
+            meta.args
+                .iter()
+                .map(|a| buf[a.offset as usize..a.offset as usize + a.size as usize].to_vec())
+                .collect()
+        };
+        let s_t64 = to_slices(&ka_t64, &f_unfused.metadata);
+        let r_t64: Vec<&[u8]> = s_t64.iter().map(Vec::as_slice).collect();
+        ctx.launch_kernel(&f_unfused, [64, 1, 1], [256, 1, 1], 0, None, &r_t64)
+            .unwrap();
+
+        let s_fix = to_slices(&ka_fixup, &f_fixup.metadata);
+        let r_fix: Vec<&[u8]> = s_fix.iter().map(Vec::as_slice).collect();
+        // Paired fixup must be elided (no mock launch!)
+        ctx.launch_kernel(&f_fixup, [16, 1, 1], [256, 1, 1], 0, None, &r_fix)
+            .unwrap();
+        assert_eq!(rec.mock_launches.load(Ordering::Relaxed), 0);
+
+        let s_t128 = to_slices(&ka_t128, &f_unfused.metadata);
+        let r_t128: Vec<&[u8]> = s_t128.iter().map(Vec::as_slice).collect();
+        ctx.launch_kernel(&f_unfused, [128, 1, 1], [256, 1, 1], 0, None, &r_t128)
+            .unwrap();
+
+        let s_glu = to_slices(&ka_glu, &f_glu.metadata);
+        let r_glu: Vec<&[u8]> = s_glu.iter().map(Vec::as_slice).collect();
+        ctx.launch_kernel(&f_glu, [64, 1, 1], [256, 1, 1], 0, None, &r_glu)
+            .unwrap();
+        ctx.synchronize().unwrap();
+
+        {
+            let mut disp = rec.dispatched.lock().unwrap();
+            assert_eq!(disp.len(), 3);
+            assert_eq!(disp[0].0, "amda_ggml_mmq_t64x32_q4_0");
+            assert_eq!(disp[1].0, "amda_ggml_mmq_t64x64_q4_0");
+            assert_eq!(disp[2].0, "amda_ggml_mmq_glu_t64x64_q4_0");
+            disp.clear();
+        }
+
+        // 2. CUDA Graph lowering + paired stream-K fixup elision + Split-K GPU memset + exec_update
+        let mut g = ExecutionGraph::new();
+        let n0 = g
+            .add_kernel_node(&f_unfused, [64, 1, 1], [256, 1, 1], 0, ka_t64.clone(), &[])
+            .unwrap();
+        let n1 = g
+            .add_kernel_node(&f_fixup, [16, 1, 1], [256, 1, 1], 0, ka_fixup.clone(), &[n0])
+            .unwrap();
+        g.add_kernel_node(&f_glu, [64, 1, 1], [256, 1, 1], 0, ka_glu.clone(), &[n1])
+            .unwrap();
+
+        let exec = ctx.instantiate_graph(&g).unwrap();
+        assert_eq!(exec.fused_pairs(), 1, "paired mul_mat_q_stream_k_fixup must be elided");
+        assert_eq!(
+            exec.step_count(),
+            2,
+            "512x128 shallow K (n_chunks=32 < 64) skips Split-K memset: T64x32 + GluT64x64"
+        );
+
+        ctx.launch_graph(&exec, None).unwrap();
+        ctx.synchronize().unwrap();
+        {
+            let mut disp = rec.dispatched.lock().unwrap();
+            assert_eq!(disp.len(), 2);
+            assert_eq!(disp[0].0, "amda_ggml_mmq_t64x32_q4_0");
+            assert_eq!(disp[0].1, [8 * 256, 4, 1]);
+            assert_eq!(disp[1].0, "amda_ggml_mmq_glu_t64x64_q4_0");
+            assert_eq!(rec.mock_launches.load(Ordering::Relaxed), 0);
+            disp.clear();
+        }
+
+        // In-place exec_update within same tile variant (ncols_dst 128 -> 64)
+        let mut g_upd = ExecutionGraph::new();
+        let u0 = g_upd
+            .add_kernel_node(
+                &f_unfused,
+                [64, 1, 1],
+                [256, 1, 1],
+                0,
+                make_mmq_args(false, 64, 512, fixup_ptr),
+                &[],
+            )
+            .unwrap();
+        let u1 = g_upd
+            .add_kernel_node(&f_fixup, [16, 1, 1], [256, 1, 1], 0, ka_fixup.clone(), &[u0])
+            .unwrap();
+        g_upd
+            .add_kernel_node(&f_glu, [64, 1, 1], [256, 1, 1], 0, ka_glu.clone(), &[u1])
+            .unwrap();
+        assert!(ctx.try_update_graph_in_place(&exec, &g_upd).unwrap());
+        ctx.launch_graph(&exec, None).unwrap();
+        ctx.synchronize().unwrap();
+        {
+            let mut disp = rec.dispatched.lock().unwrap();
+            assert_eq!(disp.len(), 2);
+            assert_eq!(disp[0].0, "amda_ggml_mmq_t64x32_q4_0");
+            // 512/64 = 8 M-tiles, 64/32 = 2 N-tiles => AQL grid_size = [8*256, 2, 1]
+            assert_eq!(disp[0].1, [8 * 256, 2, 1]);
+            disp.clear();
+        }
+
+        // Variant-switch update (T64x32 -> T64x64) cleanly reports false for re-instantiate
+        let mut g_big = ExecutionGraph::new();
+        let b0 = g_big
+            .add_kernel_node(&f_unfused, [128, 1, 1], [256, 1, 1], 0, ka_t128, &[])
+            .unwrap();
+        let b1 = g_big
+            .add_kernel_node(&f_fixup, [16, 1, 1], [256, 1, 1], 0, ka_fixup, &[b0])
+            .unwrap();
+        g_big
+            .add_kernel_node(&f_glu, [64, 1, 1], [256, 1, 1], 0, ka_glu, &[b1])
+            .unwrap();
+        assert!(!ctx.try_update_graph_in_place(&exec, &g_big).unwrap());
+
+        drop(exec);
+        ctx.free(fixup_ptr).unwrap();
+        ctx.free(dst_ptr).unwrap();
+        ctx.free(y_ptr).unwrap();
+        ctx.free(gate_ptr).unwrap();
+        ctx.free(x_ptr).unwrap();
+        ctx.unload_module(module).unwrap();
+    }
+
+    #[test]
+    fn m7_ggml_prefill_graph_fattn_dup_qmmq_and_glu_swiglu_fusion() {
+        use amda_elf::{parse_hsaco, KernelMetadata};
+        use amda_hal::{AqlPacketType, CodeObjectId, DeviceBackend, HalError, KernelDispatchPacket, KernelHandle, QueueId, SignalId};
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        use std::sync::Mutex;
+
+        struct PrefillRecBackend {
+            inner: Arc<MockBackend>,
+            next_id: AtomicU64,
+            native_objs: Mutex<HashMap<u64, Vec<(u64, KernelMetadata)>>>,
+            native_kernels: Mutex<HashMap<u64, KernelMetadata>>,
+            dispatched: Mutex<Vec<(String, [u32; 3], u64)>>,
+            mock_launches: AtomicUsize,
+        }
+        impl DeviceBackend for PrefillRecBackend {
+            fn devices(&self) -> &[amda_hal::DeviceInfo] { self.inner.devices() }
+            fn alloc_vram(&self, d: usize, sz: usize, al: usize) -> Result<u64, HalError> { self.inner.alloc_vram(d, sz, al) }
+            fn free_vram(&self, d: usize, ptr: u64) -> Result<(), HalError> { self.inner.free_vram(d, ptr) }
+            fn register_userptr(&self, d: usize, p: *mut u8, sz: usize) -> Result<u64, HalError> { self.inner.register_userptr(d, p, sz) }
+            fn unregister_userptr(&self, d: usize, gp: u64) -> Result<(), HalError> { self.inner.unregister_userptr(d, gp) }
+            fn copy_htod(&self, d: usize, dst: u64, src: &[u8]) -> Result<(), HalError> { self.inner.copy_htod(d, dst, src) }
+            fn copy_dtoh(&self, d: usize, dst: &mut [u8], src: u64) -> Result<(), HalError> { self.inner.copy_dtoh(d, dst, src) }
+            fn copy_dtod(&self, d: usize, dst: u64, src: u64, len: usize) -> Result<(), HalError> { self.inner.copy_dtod(d, dst, src, len) }
+            fn create_queue(&self, d: usize, sz: usize) -> Result<QueueId, HalError> { self.inner.create_queue(d, sz) }
+            fn destroy_queue(&self, q: QueueId) -> Result<(), HalError> { self.inner.destroy_queue(q) }
+            fn create_signal(&self, init: i64) -> Result<SignalId, HalError> { self.inner.create_signal(init) }
+            fn destroy_signal(&self, s: SignalId) -> Result<(), HalError> { self.inner.destroy_signal(s) }
+            fn signal_load(&self, s: SignalId) -> Result<i64, HalError> { self.inner.signal_load(s) }
+            fn signal_store(&self, s: SignalId, v: i64) -> Result<(), HalError> { self.inner.signal_store(s, v) }
+            fn signal_wait(&self, s: SignalId, exp: i64) -> Result<(), HalError> { self.inner.signal_wait(s, exp) }
+            fn load_code_object(&self, d: usize, hsaco: &[u8]) -> Result<CodeObjectId, HalError> {
+                let parsed = parse_hsaco(hsaco).map_err(|e| HalError::InvalidCodeObject(e.to_string()))?;
+                if parsed.amda_ir_payload.is_some() {
+                    return self.inner.load_code_object(d, hsaco);
+                }
+                let oid = self.next_id.fetch_add(1, Ordering::Relaxed);
+                let mut list = Vec::with_capacity(parsed.kernels.len());
+                let mut nk = self.native_kernels.lock().unwrap();
+                for km in parsed.kernels {
+                    let kid = self.next_id.fetch_add(1, Ordering::Relaxed);
+                    nk.insert(kid, km.clone());
+                    list.push((kid, km));
+                }
+                self.native_objs.lock().unwrap().insert(oid, list);
+                Ok(CodeObjectId(oid))
+            }
+            fn unload_code_object(&self, obj: CodeObjectId) -> Result<(), HalError> {
+                if let Some(list) = self.native_objs.lock().unwrap().remove(&obj.0) {
+                    let mut nk = self.native_kernels.lock().unwrap();
+                    for (kid, _) in list { nk.remove(&kid); }
+                    return Ok(());
+                }
+                self.inner.unload_code_object(obj)
+            }
+            fn get_kernel(&self, obj: CodeObjectId, name: &str) -> Result<(KernelHandle, KernelMetadata), HalError> {
+                if let Some(list) = self.native_objs.lock().unwrap().get(&obj.0) {
+                    for (kid, km) in list {
+                        if km.name == name { return Ok((KernelHandle(*kid), km.clone())); }
+                    }
+                    return Err(HalError::KernelNotFound(name.to_owned()));
+                }
+                self.inner.get_kernel(obj, name)
+            }
+            fn submit_aql_packet(&self, q: QueueId, pkt_bytes: &[u8; 64]) -> Result<(), HalError> {
+                let (pt, _, _, _) = amda_hal::decode_aql_header(u16::from_le_bytes([pkt_bytes[0], pkt_bytes[1]]));
+                if pt == AqlPacketType::KernelDispatch as u8 {
+                    let pkt = KernelDispatchPacket::from_bytes(pkt_bytes);
+                    if let Some(km) = self.native_kernels.lock().unwrap().get(&pkt.kernel_object) {
+                        self.dispatched.lock().unwrap().push((
+                            km.name.clone(),
+                            [pkt.grid_size_x, pkt.grid_size_y, pkt.grid_size_z],
+                            pkt.kernarg_address,
+                        ));
+                        if pkt.completion_signal != 0 {
+                            self.signal_store(SignalId(pkt.completion_signal), 0)?;
+                        }
+                        return Ok(());
+                    }
+                    self.mock_launches.fetch_add(1, Ordering::Relaxed);
+                }
+                self.inner.submit_aql_packet(q, pkt_bytes)
+            }
+        }
+
+        let mock = Arc::new(MockBackend::with_isa(IsaTarget::Gfx942));
+        let rec = Arc::new(PrefillRecBackend {
+            inner: mock,
+            next_id: AtomicU64::new(0xB000_0000),
+            native_objs: Mutex::new(HashMap::new()),
+            native_kernels: Mutex::new(HashMap::new()),
+            dispatched: Mutex::new(Vec::new()),
+            mock_launches: AtomicUsize::new(0),
+        });
+        let rt = Runtime::with_backend(Arc::clone(&rec) as Arc<dyn DeviceBackend>);
+        let ctx = rt.create_context(0).unwrap();
+        ctx.set_force_mmq_fastpath(true);
+
+        let qmmq_sym = "_Z17quantize_mmq_q8_1IfL17mmq_q8_1_ds_layout0ELb0EEvPKT_PKiPvlllllji";
+        let mmq_sym = "_Z9mul_mat_qIL9ggml_type2ELi64ELb0EL9ggml_prec0ELb0ELb0EL14mmq_iter_order0EEvPKcS3_PKiS6_PK25ggml_cuda_mm_id_tile_specPfSB_PKf11ggml_glu_opfff";
+        let swiglu_sym = "_Z21unary_gated_op_kernelIL_ZL7op_silufEfEvPKT_S2_PS0_llll";
+        let ft_sym = "_Z15flash_attn_tileILi64ELi64ELi32ELi1ELb0ELb0EL9ggml_type1ELS0_1ELb0ELb0EEvPKfPKvS3_S3_S3_PKiS5_PfP6float2fffifffi5uint3iiiiiiiiiiiiiliiiliiill";
+        let fc_sym = "_Z26flash_attn_combine_resultsILi64EEvPKfPK6float2Pfi";
+        let reader_sym = "_Z11extra_readerPf";
+
+        let ptx = format!(
+            ".version 8.0\n.target sm_80\n.address_size 64\n\
+             .visible .entry {qmmq_sym}(\n\
+               .param .u64 q0, .param .u64 q1, .param .u64 q2, .param .u64 q3,\n\
+               .param .u64 q4, .param .u64 q5, .param .u64 q6, .param .u64 q7,\n\
+               .param .u32 q8, .param .u32 q9\n\
+             ) {{ ret; }}\n\
+             .visible .entry {mmq_sym}(\n\
+               .param .u64 p0, .param .u64 p1, .param .u64 p2, .param .u64 p3, .param .u64 p4,\n\
+               .param .u64 p5, .param .u64 p6, .param .u64 p7, .param .u32 p8, .param .f32 p9,\n\
+               .param .u64 p10, .param .u64 p11,\n\
+               .param .align 4 .b8 p12[12], .param .s32 p13, .param .s32 p14, .param .s32 p15, .param .s32 p16, .param .s32 p17,\n\
+               .param .align 4 .b8 p18[12], .param .align 4 .b8 p19[12], .param .s32 p20, .param .s32 p21, .param .s32 p22,\n\
+               .param .align 4 .b8 p23[12], .param .align 4 .b8 p24[12], .param .s32 p25, .param .s32 p26, .param .s32 p27,\n\
+               .param .align 4 .b8 p28[12], .param .align 4 .b8 p29[12]\n\
+             ) {{ ret; }}\n\
+             .visible .entry {swiglu_sym}(\n\
+               .param .u64 s0, .param .u64 s1, .param .u64 s2,\n\
+               .param .u64 s3, .param .u64 s4, .param .u64 s5, .param .u64 s6\n\
+             ) {{ ret; }}\n\
+             .visible .entry {ft_sym}(\n\
+               .param .u64 a0, .param .u64 a1, .param .u64 a2, .param .u64 a3, .param .u64 a4,\n\
+               .param .u64 a5, .param .u64 a6, .param .u64 a7, .param .u64 a8,\n\
+               .param .f32 a9, .param .f32 a10, .param .f32 a11, .param .u32 a12,\n\
+               .param .f32 a13, .param .f32 a14, .param .u32 a15, .param .align 4 .b8 a16[12],\n\
+               .param .u32 a17, .param .u32 a18, .param .u32 a19, .param .u32 a20, .param .u32 a21,\n\
+               .param .u32 a22, .param .u32 a23, .param .u32 a24, .param .u32 a25, .param .u32 a26,\n\
+               .param .u32 a27, .param .u64 a28, .param .u32 a29, .param .u32 a30, .param .u64 a31,\n\
+               .param .u32 a32, .param .u32 a33, .param .u32 a34, .param .u32 a35, .param .u64 a36,\n\
+               .param .u64 a37, .param .u32 a38\n\
+             ) {{ ret; }}\n\
+             .visible .entry {fc_sym}(\n\
+               .param .u64 c0, .param .u64 c1, .param .u64 c2, .param .u32 c3\n\
+             ) {{ ret; }}\n\
+             .visible .entry {reader_sym}(.param .u64 r0) {{ ret; }}\n"
+        );
+        let module = ctx.load_module(ptx.as_bytes()).unwrap();
+        let f_qmmq = module.get_function(qmmq_sym).unwrap();
+        let f_mmq = module.get_function(mmq_sym).unwrap();
+        let f_swi = module.get_function(swiglu_sym).unwrap();
+        let f_ft = module.get_function(ft_sym).unwrap();
+        let f_fc = module.get_function(fc_sym).unwrap();
+        let f_rd = module.get_function(reader_sym).unwrap();
+        assert!(f_ft.fattn_tile_symbol.is_some());
+        assert!(f_fc.is_fattn_combine);
+
+        let b_norm = ctx.alloc(3584 * 128 * 4).unwrap();
+        let b_vy = ctx.alloc(112 * 128 * 144).unwrap();
+        let b_w_q = ctx.alloc(4096 * 128 * 18).unwrap();
+        let b_w_k = ctx.alloc(4096 * 128 * 18).unwrap();
+        let b_w_g = ctx.alloc(4096 * 128 * 18).unwrap();
+        let b_w_u = ctx.alloc(4096 * 128 * 18).unwrap();
+        let b_q = ctx.alloc(3584 * 128 * 4).unwrap();
+        let b_k = ctx.alloc(3584 * 128 * 4).unwrap();
+        let b_gate = ctx.alloc(3584 * 128 * 4).unwrap();
+        let b_up = ctx.alloc(3584 * 128 * 4).unwrap();
+        let b_glu = ctx.alloc(3584 * 128 * 4).unwrap();
+        let b_parts = ctx.alloc(64 * 128 * 16 * 4 * 4).unwrap();
+        let b_meta = ctx.alloc(64 * 128 * 16 * 8).unwrap();
+        let b_attn = ctx.alloc(64 * 128 * 16 * 4).unwrap();
+        let b_attn2 = ctx.alloc(64 * 128 * 16 * 4).unwrap();
+
+        let make_qmmq_ka = || {
+            pack_kernargs(
+                &f_qmmq.metadata,
+                &[
+                    &b_norm.to_le_bytes(),
+                    &0u64.to_le_bytes(),
+                    &b_vy.to_le_bytes(),
+                    &3584u64.to_le_bytes(),
+                    &3584u64.to_le_bytes(),
+                    &(3584u64 * 128).to_le_bytes(),
+                    &0u64.to_le_bytes(),
+                    &3584u64.to_le_bytes(),
+                    &128u32.to_le_bytes(),
+                    &1u32.to_le_bytes(),
+                ],
+            )
+            .unwrap()
+        };
+        let make_mmq_ka = |w_ptr: u64, dst_ptr: u64| {
+            let mut u3_one = [0u8; 12];
+            u3_one[8..12].copy_from_slice(&1u32.to_le_bytes());
+            let mut u3_kblk = [0u8; 12];
+            u3_kblk[8..12].copy_from_slice(&112u32.to_le_bytes());
+            let z64 = 0u64.to_le_bytes();
+            let z32 = 0u32.to_le_bytes();
+            pack_kernargs(
+                &f_mmq.metadata,
+                &[
+                    &w_ptr.to_le_bytes(),
+                    &0u64.to_le_bytes(),
+                    &b_vy.to_le_bytes(),
+                    &z64,
+                    &z64,
+                    &dst_ptr.to_le_bytes(),
+                    &z64,
+                    &z64,
+                    &0u32.to_le_bytes(),
+                    &0.0f32.to_le_bytes(),
+                    &z64,
+                    &z64,
+                    &u3_kblk,
+                    &3584u32.to_le_bytes(),
+                    &128u32.to_le_bytes(),
+                    &112u32.to_le_bytes(),
+                    &128u32.to_le_bytes(),
+                    &3584u32.to_le_bytes(),
+                    &u3_one,
+                    &u3_one,
+                    &z32,
+                    &z32,
+                    &z32,
+                    &u3_one,
+                    &u3_one,
+                    &z32,
+                    &z32,
+                    &z32,
+                    &u3_one,
+                    &u3_one,
+                ],
+            )
+            .unwrap()
+        };
+        let swi_ka = pack_kernargs(
+            &f_swi.metadata,
+            &[
+                &b_gate.to_le_bytes(),
+                &b_up.to_le_bytes(),
+                &b_glu.to_le_bytes(),
+                &(3584u64 * 128).to_le_bytes(),
+                &3584u64.to_le_bytes(),
+                &3584u64.to_le_bytes(),
+                &3584u64.to_le_bytes(),
+            ],
+        )
+        .unwrap();
+        let make_ft_ka = |dst_p: u64, meta_p: u64| {
+            let mut u3_seqq = [0u8; 12];
+            u3_seqq[8..12].copy_from_slice(&128u32.to_le_bytes());
+            pack_kernargs(
+                &f_ft.metadata,
+                &[
+                    &b_q.to_le_bytes(),
+                    &b_k.to_le_bytes(),
+                    &b_k.to_le_bytes(),
+                    &0u64.to_le_bytes(),
+                    &0u64.to_le_bytes(),
+                    &0u64.to_le_bytes(),
+                    &0u64.to_le_bytes(),
+                    &dst_p.to_le_bytes(),
+                    &meta_p.to_le_bytes(),
+                    &0.125f32.to_le_bytes(),
+                    &0.0f32.to_le_bytes(),
+                    &0.0f32.to_le_bytes(),
+                    &0u32.to_le_bytes(),
+                    &0.0f32.to_le_bytes(),
+                    &0.0f32.to_le_bytes(),
+                    &64u32.to_le_bytes(),
+                    &u3_seqq,
+                    &16u32.to_le_bytes(),
+                    &1u32.to_le_bytes(),
+                    &64u32.to_le_bytes(),
+                    &1024u32.to_le_bytes(),
+                    &(1024u32 * 128).to_le_bytes(),
+                    &64u32.to_le_bytes(),
+                    &128u32.to_le_bytes(),
+                    &4u32.to_le_bytes(),
+                    &16u32.to_le_bytes(),
+                    &64u32.to_le_bytes(),
+                    &256u32.to_le_bytes(),
+                    &(256u64 * 128).to_le_bytes(),
+                    &64u32.to_le_bytes(),
+                    &256u32.to_le_bytes(),
+                    &(256u64 * 128).to_le_bytes(),
+                    &0u32.to_le_bytes(),
+                    &0u32.to_le_bytes(),
+                    &0u32.to_le_bytes(),
+                    &0u32.to_le_bytes(),
+                    &0u64.to_le_bytes(),
+                    &64u64.to_le_bytes(),
+                    &(16u32 * 64).to_le_bytes(),
+                ],
+            )
+            .unwrap()
+        };
+        let make_fc_ka = |real_dst: u64| {
+            pack_kernargs(
+                &f_fc.metadata,
+                &[
+                    &b_parts.to_le_bytes(),
+                    &b_meta.to_le_bytes(),
+                    &real_dst.to_le_bytes(),
+                    &4u32.to_le_bytes(),
+                ],
+            )
+            .unwrap()
+        };
+
+        // Combined test:
+        // [qmmq0, mmq(Q), dup_qmmq1, mmq(K), fattn_tile(splitKV=4), fattn_combine, q_ffn, mmq(Gate), dup_qmmq2, mmq(Up), swiglu]
+        // 11 input nodes -> collapses to:
+        //   - dup_qmmq1 elided (1 fused_pair)
+        //   - fattn_combine elided (1 fused_pair)
+        //   - Gate + dup_qmmq2 + Up + swiglu -> GluT64x64 (3 fused_pairs)
+        // Total = 5 fused_pairs, 6 steps!
+        let build_prefill_graph = |fc_dst: u64| {
+            let mut g = ExecutionGraph::new();
+            let q0 = g.add_kernel_node(&f_qmmq, [128, 1, 1], [128, 1, 1], 0, make_qmmq_ka(), &[]).unwrap();
+            let mq = g.add_kernel_node(&f_mmq, [64, 1, 1], [256, 1, 1], 0, make_mmq_ka(b_w_q, b_q), &[q0]).unwrap();
+            let q1 = g.add_kernel_node(&f_qmmq, [128, 1, 1], [128, 1, 1], 0, make_qmmq_ka(), &[mq]).unwrap();
+            let mk = g.add_kernel_node(&f_mmq, [64, 1, 1], [256, 1, 1], 0, make_mmq_ka(b_w_k, b_k), &[q1]).unwrap();
+            let ft = g.add_kernel_node(&f_ft, [4, 4, 1], [128, 1, 1], 0, make_ft_ka(b_parts, b_meta), &[mk]).unwrap();
+            let fc = g.add_kernel_node(&f_fc, [1, 16, 1], [64, 1, 1], 0, make_fc_ka(fc_dst), &[ft]).unwrap();
+            let qf = g.add_kernel_node(&f_qmmq, [128, 1, 1], [128, 1, 1], 0, make_qmmq_ka(), &[fc]).unwrap();
+            let mg = g.add_kernel_node(&f_mmq, [64, 1, 1], [256, 1, 1], 0, make_mmq_ka(b_w_g, b_gate), &[qf]).unwrap();
+            let q2 = g.add_kernel_node(&f_qmmq, [128, 1, 1], [128, 1, 1], 0, make_qmmq_ka(), &[mg]).unwrap();
+            let mu = g.add_kernel_node(&f_mmq, [64, 1, 1], [256, 1, 1], 0, make_mmq_ka(b_w_u, b_up), &[q2]).unwrap();
+            g.add_kernel_node(&f_swi, [1024, 1, 1], [256, 1, 1], 0, swi_ka.clone(), &[mu]).unwrap();
+            g
+        };
+
+        let g = build_prefill_graph(b_attn);
+        let exec = ctx.instantiate_graph(&g).unwrap();
+        assert_eq!(exec.fused_pairs(), 5, "dup_qmmq + fattn_combine + mmq_glu must elide 5 launches");
+        assert_eq!(exec.step_count(), 6);
+
+        ctx.launch_graph(&exec, None).unwrap();
+        ctx.synchronize().unwrap();
+        {
+            let mut disp = rec.dispatched.lock().unwrap();
+            assert_eq!(disp.len(), 4, "2 mock qmmq + 4 native dispatches");
+            assert_eq!(disp[0].0, "amda_ggml_mmq_t64x32_q4_0");
+            assert_eq!(disp[1].0, "amda_ggml_mmq_t64x32_q4_0");
+            assert_eq!(disp[2].0, amda_compiler::GGML_FATTN_MFMA_F16);
+            assert_eq!(disp[3].0, "amda_ggml_mmq_glu_t64x64_q4_0");
+            assert_eq!(rec.mock_launches.load(Ordering::Relaxed), 2);
+            disp.clear();
+        }
+
+        // Verify in-place exec_update works when fattn_combine dst updates cleanly
+        let g2 = build_prefill_graph(b_attn2);
+        assert!(ctx.try_update_graph_in_place(&exec, &g2).unwrap());
+
+        // Verify Gate+Up+SwiGLU backs off cleanly when b_gate is read afterwards
+        let mut g_live = build_prefill_graph(b_attn);
+        let tail_ka = pack_kernargs(&f_rd.metadata, &[&b_gate.to_le_bytes()]).unwrap();
+        g_live.add_kernel_node(&f_rd, [1, 1, 1], [64, 1, 1], 0, tail_ka, &[10]).unwrap();
+        let exec_live = ctx.instantiate_graph(&g_live).unwrap();
+        assert_eq!(exec_live.fused_pairs(), 3, "dup_qmmq(x2) + fattn_combine still elided when Gate stays live");
+        assert_eq!(exec_live.step_count(), 9);
+
+        drop(exec_live);
+        drop(exec);
+        for p in [
+            b_norm, b_vy, b_w_q, b_w_k, b_w_g, b_w_u, b_q, b_k, b_gate, b_up, b_glu, b_parts,
+            b_meta, b_attn, b_attn2,
+        ] {
+            ctx.free(p).unwrap();
+        }
+        ctx.unload_module(module).unwrap();
+    }
+
+    #[test]
+    fn m7_phase_b_prefill_binbcast_rmsnorm_fattn_and_aql_barrier_elision() {
+        use amda_elf::{parse_hsaco, KernelMetadata};
+        use amda_hal::{
+            AqlPacketType, CodeObjectId, DeviceBackend, HalError, KernelDispatchPacket,
+            KernelHandle, QueueId, SignalId,
+        };
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Mutex;
+
+        struct PhaseBBackend {
+            inner: Arc<MockBackend>,
+            next_id: AtomicU64,
+            native_objs: Mutex<HashMap<u64, Vec<(u64, KernelMetadata)>>>,
+            native_kernels: Mutex<HashMap<u64, KernelMetadata>>,
+            mock_names: Mutex<HashMap<u64, String>>,
+            submitted: Mutex<Vec<(String, bool)>>,
+        }
+        impl DeviceBackend for PhaseBBackend {
+            fn devices(&self) -> &[amda_hal::DeviceInfo] { self.inner.devices() }
+            fn alloc_vram(&self, d: usize, sz: usize, al: usize) -> Result<u64, HalError> { self.inner.alloc_vram(d, sz, al) }
+            fn free_vram(&self, d: usize, ptr: u64) -> Result<(), HalError> { self.inner.free_vram(d, ptr) }
+            fn register_userptr(&self, d: usize, p: *mut u8, sz: usize) -> Result<u64, HalError> { self.inner.register_userptr(d, p, sz) }
+            fn unregister_userptr(&self, d: usize, gp: u64) -> Result<(), HalError> { self.inner.unregister_userptr(d, gp) }
+            fn copy_htod(&self, d: usize, dst: u64, src: &[u8]) -> Result<(), HalError> { self.inner.copy_htod(d, dst, src) }
+            fn copy_dtoh(&self, d: usize, dst: &mut [u8], src: u64) -> Result<(), HalError> { self.inner.copy_dtoh(d, dst, src) }
+            fn copy_dtod(&self, d: usize, dst: u64, src: u64, len: usize) -> Result<(), HalError> { self.inner.copy_dtod(d, dst, src, len) }
+            fn create_queue(&self, d: usize, sz: usize) -> Result<QueueId, HalError> { self.inner.create_queue(d, sz) }
+            fn destroy_queue(&self, q: QueueId) -> Result<(), HalError> { self.inner.destroy_queue(q) }
+            fn create_signal(&self, init: i64) -> Result<SignalId, HalError> { self.inner.create_signal(init) }
+            fn destroy_signal(&self, s: SignalId) -> Result<(), HalError> { self.inner.destroy_signal(s) }
+            fn signal_load(&self, s: SignalId) -> Result<i64, HalError> { self.inner.signal_load(s) }
+            fn signal_store(&self, s: SignalId, v: i64) -> Result<(), HalError> { self.inner.signal_store(s, v) }
+            fn signal_wait(&self, s: SignalId, exp: i64) -> Result<(), HalError> { self.inner.signal_wait(s, exp) }
+            fn load_code_object(&self, d: usize, hsaco: &[u8]) -> Result<CodeObjectId, HalError> {
+                let parsed = parse_hsaco(hsaco).map_err(|e| HalError::InvalidCodeObject(e.to_string()))?;
+                if parsed.amda_ir_payload.is_some() {
+                    return self.inner.load_code_object(d, hsaco);
+                }
+                let oid = self.next_id.fetch_add(1, Ordering::Relaxed);
+                let mut list = Vec::with_capacity(parsed.kernels.len());
+                let mut nk = self.native_kernels.lock().unwrap();
+                for km in parsed.kernels {
+                    let kid = self.next_id.fetch_add(1, Ordering::Relaxed);
+                    nk.insert(kid, km.clone());
+                    list.push((kid, km));
+                }
+                self.native_objs.lock().unwrap().insert(oid, list);
+                Ok(CodeObjectId(oid))
+            }
+            fn unload_code_object(&self, obj: CodeObjectId) -> Result<(), HalError> {
+                if let Some(list) = self.native_objs.lock().unwrap().remove(&obj.0) {
+                    let mut nk = self.native_kernels.lock().unwrap();
+                    for (kid, _) in list { nk.remove(&kid); }
+                    return Ok(());
+                }
+                self.inner.unload_code_object(obj)
+            }
+            fn get_kernel(&self, obj: CodeObjectId, name: &str) -> Result<(KernelHandle, KernelMetadata), HalError> {
+                if let Some(list) = self.native_objs.lock().unwrap().get(&obj.0) {
+                    for (kid, km) in list {
+                        if km.name == name { return Ok((KernelHandle(*kid), km.clone())); }
+                    }
+                    return Err(HalError::KernelNotFound(name.to_owned()));
+                }
+                let (h, km) = self.inner.get_kernel(obj, name)?;
+                self.mock_names.lock().unwrap().insert(h.0, km.name.clone());
+                Ok((h, km))
+            }
+            fn submit_aql_packet(&self, q: QueueId, pkt_bytes: &[u8; 64]) -> Result<(), HalError> {
+                let (pt, barrier, _, _) =
+                    amda_hal::decode_aql_header(u16::from_le_bytes([pkt_bytes[0], pkt_bytes[1]]));
+                if pt == AqlPacketType::KernelDispatch as u8 {
+                    let pkt = KernelDispatchPacket::from_bytes(pkt_bytes);
+                    let name = self
+                        .native_kernels
+                        .lock()
+                        .unwrap()
+                        .get(&pkt.kernel_object)
+                        .map(|m| m.name.clone())
+                        .or_else(|| self.mock_names.lock().unwrap().get(&pkt.kernel_object).cloned())
+                        .unwrap_or_else(|| "mock".to_string());
+                    self.submitted.lock().unwrap().push((name, barrier));
+                    if pkt.completion_signal != 0 {
+                        self.signal_store(SignalId(pkt.completion_signal), 0)?;
+                        return Ok(());
+                    }
+                    if self.native_kernels.lock().unwrap().contains_key(&pkt.kernel_object) {
+                        return Ok(());
+                    }
+                }
+                self.inner.submit_aql_packet(q, pkt_bytes)
+            }
+        }
+
+        let mock = Arc::new(MockBackend::with_isa(IsaTarget::Gfx942));
+        let rec = Arc::new(PhaseBBackend {
+            inner: mock,
+            next_id: AtomicU64::new(0xC000_0000),
+            native_objs: Mutex::new(HashMap::new()),
+            native_kernels: Mutex::new(HashMap::new()),
+            mock_names: Mutex::new(HashMap::new()),
+            submitted: Mutex::new(Vec::new()),
+        });
+        let rt = Runtime::with_backend(Arc::clone(&rec) as Arc<dyn DeviceBackend>);
+        let ctx = rt.create_context(0).unwrap();
+        ctx.set_force_mmq_fastpath(true);
+
+        let qmmq_sym = "_Z17quantize_mmq_q8_1IfL18mmq_q8_1_ds_layout1ELb0EEvPKT_PKiPvlllllji";
+        let mmq_sym = "_Z9mul_mat_qIL9ggml_type2ELi64ELb0EL9ggml_prec0ELb0ELb0EL14mmq_iter_order0EEvPKcS3_PKiS6_PK25ggml_cuda_mm_id_tile_specPfSB_PKf11ggml_glu_opfff";
+        let bcast_sym = "_Z11k_bin_bcastIXadL_ZN42_INTERNAL_ecdb276d_11_binbcast_cu_6840010b6op_addEffEEfffJPKfEEvPKT0_PKT1_PT2_jjj5uint3SB_SB_SB_SB_jjjjjjjjjjjDpT3_";
+        let rms_sym = "_Z12rms_norm_f32IfLi1024ELi4ELb1ELb1ELb0ELb0EfEvPKT_PS1_iiilllfPKflll5uint3S7_S7_S7_PKT0_lllS7_S7_S7_S7_f";
+        let swiglu_sym = "_Z21unary_gated_op_kernelIL_ZL7op_silufEfEvPKT_S2_PS0_llll";
+        let ft_sym = "_Z15flash_attn_tileILi64ELi64ELi32ELi1ELb0ELb0EL9ggml_type1ELS0_1ELb0ELb0EEvPKfPKvS3_S3_S3_PKiS5_PfP6float2fffifffi5uint3iiiiiiiiiiiiiliiiliiill";
+
+        let ptx = format!(
+            ".version 8.0\n.target sm_80\n.address_size 64\n\
+             .visible .entry {qmmq_sym}(\n\
+               .param .u64 q0, .param .u64 q1, .param .u64 q2, .param .u64 q3,\n\
+               .param .u64 q4, .param .u64 q5, .param .u64 q6, .param .u64 q7,\n\
+               .param .u32 q8, .param .u32 q9\n\
+             ) {{ ret; }}\n\
+             .visible .entry {mmq_sym}(\n\
+               .param .u64 p0, .param .u64 p1, .param .u64 p2, .param .u64 p3, .param .u64 p4,\n\
+               .param .u64 p5, .param .u64 p6, .param .u64 p7, .param .u32 p8, .param .f32 p9,\n\
+               .param .u64 p10, .param .u64 p11,\n\
+               .param .align 4 .b8 p12[12], .param .s32 p13, .param .s32 p14, .param .s32 p15, .param .s32 p16, .param .s32 p17,\n\
+               .param .align 4 .b8 p18[12], .param .align 4 .b8 p19[12], .param .s32 p20, .param .s32 p21, .param .s32 p22,\n\
+               .param .align 4 .b8 p23[12], .param .align 4 .b8 p24[12], .param .s32 p25, .param .s32 p26, .param .s32 p27,\n\
+               .param .align 4 .b8 p28[12], .param .align 4 .b8 p29[12]\n\
+             ) {{ ret; }}\n\
+             .visible .entry {bcast_sym}(\n\
+               .param .u64 b0, .param .u64 b1, .param .u64 b2,\n\
+               .param .u32 b3, .param .u32 b4, .param .u32 b5,\n\
+               .param .align 4 .b8 b6[12], .param .align 4 .b8 b7[12], .param .align 4 .b8 b8[12],\n\
+               .param .align 4 .b8 b9[12], .param .align 4 .b8 b10[12],\n\
+               .param .u32 b11, .param .u32 b12, .param .u32 b13, .param .u32 b14, .param .u32 b15,\n\
+               .param .u32 b16, .param .u32 b17, .param .u32 b18, .param .u32 b19, .param .u32 b20, .param .u32 b21,\n\
+               .param .u64 b22\n\
+             ) {{ ret; }}\n\
+             .visible .entry {rms_sym}(\n\
+               .param .u64 r0, .param .u64 r1, .param .u32 r2, .param .u32 r3, .param .u32 r4,\n\
+               .param .u64 r5, .param .u64 r6, .param .u64 r7, .param .f32 r8, .param .u64 r9,\n\
+               .param .u64 r10, .param .u64 r11, .param .u64 r12,\n\
+               .param .align 4 .b8 r13[12], .param .align 4 .b8 r14[12], .param .align 4 .b8 r15[12], .param .align 4 .b8 r16[12],\n\
+               .param .u64 r17, .param .u64 r18, .param .u64 r19, .param .u64 r20,\n\
+               .param .align 4 .b8 r21[12], .param .align 4 .b8 r22[12], .param .align 4 .b8 r23[12], .param .align 4 .b8 r24[12],\n\
+               .param .f32 r25\n\
+             ) {{ ret; }}\n\
+             .visible .entry {swiglu_sym}(\n\
+               .param .u64 s0, .param .u64 s1, .param .u64 s2,\n\
+               .param .u64 s3, .param .u64 s4, .param .u64 s5, .param .u64 s6\n\
+             ) {{ ret; }}\n\
+             .visible .entry {ft_sym}(\n\
+               .param .u64 a0, .param .u64 a1, .param .u64 a2, .param .u64 a3, .param .u64 a4,\n\
+               .param .u64 a5, .param .u64 a6, .param .u64 a7, .param .u64 a8,\n\
+               .param .f32 a9, .param .f32 a10, .param .f32 a11, .param .u32 a12,\n\
+               .param .f32 a13, .param .f32 a14, .param .u32 a15, .param .align 4 .b8 a16[12],\n\
+               .param .u32 a17, .param .u32 a18, .param .u32 a19, .param .u32 a20, .param .u32 a21,\n\
+               .param .u32 a22, .param .u32 a23, .param .u32 a24, .param .u32 a25, .param .u32 a26,\n\
+               .param .u32 a27, .param .u64 a28, .param .u32 a29, .param .u32 a30, .param .u64 a31,\n\
+               .param .u32 a32, .param .u32 a33, .param .u32 a34, .param .u32 a35, .param .u64 a36,\n\
+               .param .u64 a37, .param .u32 a38\n\
+             ) {{ ret; }}\n"
+        );
+        let module = ctx.load_module(ptx.as_bytes()).unwrap();
+        let f_qmmq = module.get_function(qmmq_sym).unwrap();
+        let f_mmq = module.get_function(mmq_sym).unwrap();
+        let f_bcast = module.get_function(bcast_sym).unwrap();
+        let f_rms = module.get_function(rms_sym).unwrap();
+        let f_swi = module.get_function(swiglu_sym).unwrap();
+        let f_ft = module.get_function(ft_sym).unwrap();
+
+        let b_norm = ctx.alloc(3584 * 128 * 4).unwrap();
+        let b_vy = ctx.alloc(112 * 128 * 144).unwrap();
+        let b_w_q = ctx.alloc(4096 * 128 * 18).unwrap();
+        let b_w_k = ctx.alloc(4096 * 128 * 18).unwrap();
+        let b_w_g = ctx.alloc(4096 * 128 * 18).unwrap();
+        let b_w_u = ctx.alloc(4096 * 128 * 18).unwrap();
+        let b_bias = ctx.alloc(3584 * 4).unwrap();
+        let b_rms_w = ctx.alloc(3584 * 4).unwrap();
+        // Gate/Up temps share scratch pool overwritten by Layer L+1 rms_norm + bcast + fattn_tile
+        let b_gate = ctx.alloc(3584 * 128 * 4).unwrap();
+        let b_up = ctx.alloc(3584 * 128 * 4).unwrap();
+        let b_q = ctx.alloc(3584 * 128 * 4).unwrap();
+        let b_k = ctx.alloc(3584 * 128 * 4).unwrap();
+        let b_glu = ctx.alloc(3584 * 128 * 4).unwrap();
+        let b_x_next = ctx.alloc(3584 * 128 * 4).unwrap();
+        let b_meta = ctx.alloc(128 * 16 * 8).unwrap();
+
+        let u3 = |v: u32| {
+            let mut b = [0u8; 12];
+            b[8..12].copy_from_slice(&v.to_le_bytes());
+            b
+        };
+        let u3_one = u3(1);
+        let u3_kblk = u3(112);
+        let z64 = 0u64.to_le_bytes();
+        let z32 = 0u32.to_le_bytes();
+
+        let make_qmmq_ka = || {
+            pack_kernargs(
+                &f_qmmq.metadata,
+                &[
+                    &b_norm.to_le_bytes(),
+                    &0u64.to_le_bytes(),
+                    &b_vy.to_le_bytes(),
+                    &3584u64.to_le_bytes(),
+                    &3584u64.to_le_bytes(),
+                    &(3584u64 * 128).to_le_bytes(),
+                    &0u64.to_le_bytes(),
+                    &3584u64.to_le_bytes(),
+                    &128u32.to_le_bytes(),
+                    &1u32.to_le_bytes(),
+                ],
+            )
+            .unwrap()
+        };
+        let make_mmq_ka = |w_ptr: u64, dst_ptr: u64| {
+            pack_kernargs(
+                &f_mmq.metadata,
+                &[
+                    &w_ptr.to_le_bytes(),
+                    &0u64.to_le_bytes(),
+                    &b_vy.to_le_bytes(),
+                    &z64,
+                    &z64,
+                    &dst_ptr.to_le_bytes(),
+                    &z64,
+                    &z64,
+                    &0u32.to_le_bytes(),
+                    &0.0f32.to_le_bytes(),
+                    &z64,
+                    &z64,
+                    &u3_kblk,
+                    &3584u32.to_le_bytes(),
+                    &128u32.to_le_bytes(),
+                    &112u32.to_le_bytes(),
+                    &128u32.to_le_bytes(),
+                    &3584u32.to_le_bytes(),
+                    &u3_one,
+                    &u3_one,
+                    &z32,
+                    &z32,
+                    &z32,
+                    &u3_one,
+                    &u3_one,
+                    &z32,
+                    &z32,
+                    &z32,
+                    &u3_one,
+                    &u3_one,
+                ],
+            )
+            .unwrap()
+        };
+        let make_bcast_ka = |src0: u64, dst: u64, ne0: u32, ne1: u32| {
+            pack_kernargs(
+                &f_bcast.metadata,
+                &[
+                    &src0.to_le_bytes(),
+                    &b_bias.to_le_bytes(),
+                    &dst.to_le_bytes(),
+                    &ne0.to_le_bytes(),
+                    &ne1.to_le_bytes(),
+                    &1u32.to_le_bytes(),
+                    &u3_one,
+                    &u3(ne0),
+                    &u3_one,
+                    &u3_one,
+                    &u3_one,
+                    &ne0.to_le_bytes(),
+                    &(ne0 * ne1).to_le_bytes(),
+                    &(ne0 * ne1).to_le_bytes(),
+                    &1u32.to_le_bytes(),
+                    &ne0.to_le_bytes(),
+                    &(ne0 * ne1).to_le_bytes(),
+                    &(ne0 * ne1).to_le_bytes(),
+                    &1u32.to_le_bytes(),
+                    &z32,
+                    &z32,
+                    &z32,
+                    &z64,
+                ],
+            )
+            .unwrap()
+        };
+        let rms_ka = pack_kernargs(
+            &f_rms.metadata,
+            &[
+                &b_x_next.to_le_bytes(),
+                &b_gate.to_le_bytes(),
+                &3584u32.to_le_bytes(),
+                &1u32.to_le_bytes(),
+                &1u32.to_le_bytes(),
+                &3584u64.to_le_bytes(),
+                &z64,
+                &z64,
+                &1e-6f32.to_le_bytes(),
+                &b_rms_w.to_le_bytes(),
+                &z64,
+                &z64,
+                &z64,
+                &u3(3584),
+                &u3_one,
+                &u3_one,
+                &u3_one,
+                &z64,
+                &z64,
+                &z64,
+                &z64,
+                &u3_one,
+                &u3_one,
+                &u3_one,
+                &u3_one,
+                &1.0f32.to_le_bytes(),
+            ],
+        )
+        .unwrap();
+        let ft_ka = pack_kernargs(
+            &f_ft.metadata,
+            &[
+                &b_q.to_le_bytes(),
+                &b_k.to_le_bytes(),
+                &b_k.to_le_bytes(),
+                &z64,
+                &z64,
+                &z64,
+                &z64,
+                &b_up.to_le_bytes(),
+                &b_meta.to_le_bytes(),
+                &0.125f32.to_le_bytes(),
+                &0.0f32.to_le_bytes(),
+                &0.0f32.to_le_bytes(),
+                &1u32.to_le_bytes(),
+                &0.0f32.to_le_bytes(),
+                &0.0f32.to_le_bytes(),
+                &128u32.to_le_bytes(),
+                &u3(128),
+                &28u32.to_le_bytes(),
+                &1u32.to_le_bytes(),
+                &z32,
+                &z32,
+                &z32,
+                &z32,
+                &z32,
+                &z32,
+                &z32,
+                &z32,
+                &128u32.to_le_bytes(),
+                &z64,
+                &z32,
+                &z32,
+                &z64,
+                &z32,
+                &z32,
+                &z32,
+                &z32,
+                &z64,
+                &z64,
+                &1u32.to_le_bytes(),
+            ],
+        )
+        .unwrap();
+        let swi_ka = pack_kernargs(
+            &f_swi.metadata,
+            &[
+                &b_gate.to_le_bytes(),
+                &b_up.to_le_bytes(),
+                &b_glu.to_le_bytes(),
+                &(3584u64 * 128).to_le_bytes(),
+                &3584u64.to_le_bytes(),
+                &3584u64.to_le_bytes(),
+                &3584u64.to_le_bytes(),
+            ],
+        )
+        .unwrap();
+
+        let mut g = ExecutionGraph::new();
+        let q0 = g.add_kernel_node(&f_qmmq, [128, 1, 1], [128, 1, 1], 0, make_qmmq_ka(), &[]).unwrap();
+        let mq = g.add_kernel_node(&f_mmq, [64, 1, 1], [256, 1, 1], 0, make_mmq_ka(b_w_q, b_q), &[q0]).unwrap();
+        let bq = g.add_kernel_node(&f_bcast, [14, 128, 1], [256, 1, 1], 0, make_bcast_ka(b_q, b_q, 3584, 128), &[mq]).unwrap();
+        // K quantization after bcast(Q) must elide cleanly and run without inter-barrier against K vs Q
+        let q1 = g.add_kernel_node(&f_qmmq, [128, 1, 1], [128, 1, 1], 0, make_qmmq_ka(), &[bq]).unwrap();
+        let mk = g.add_kernel_node(&f_mmq, [64, 1, 1], [256, 1, 1], 0, make_mmq_ka(b_w_k, b_k), &[q1]).unwrap();
+        let bk = g.add_kernel_node(&f_bcast, [14, 128, 1], [256, 1, 1], 0, make_bcast_ka(b_k, b_k, 3584, 128), &[mk]).unwrap();
+        // Glu(Gate+Up+SwiGLU) followed by next-layer multi-row rms_norm -> Gate & fattn_tile(ne01_z=128) -> Up
+        let qf = g.add_kernel_node(&f_qmmq, [128, 1, 1], [128, 1, 1], 0, make_qmmq_ka(), &[bk]).unwrap();
+        let mg = g.add_kernel_node(&f_mmq, [64, 1, 1], [256, 1, 1], 0, make_mmq_ka(b_w_g, b_gate), &[qf]).unwrap();
+        let q2 = g.add_kernel_node(&f_qmmq, [128, 1, 1], [128, 1, 1], 0, make_qmmq_ka(), &[mg]).unwrap();
+        let mu = g.add_kernel_node(&f_mmq, [64, 1, 1], [256, 1, 1], 0, make_mmq_ka(b_w_u, b_up), &[q2]).unwrap();
+        let swi = g.add_kernel_node(&f_swi, [1024, 1, 1], [256, 1, 1], 0, swi_ka, &[mu]).unwrap();
+        let rms = g.add_kernel_node(&f_rms, [128, 1, 1], [1024, 1, 1], 0, rms_ka, &[swi]).unwrap();
+        g.add_kernel_node(&f_ft, [4, 28, 1], [128, 1, 1], 0, ft_ka, &[rms]).unwrap();
+
+        let exec = ctx.instantiate_graph(&g).unwrap();
+        // Elisions expected: q1 (across bq), qf (across bk!), + q2 + Up + swi inside GluT64x64 => 5 fused_pairs
+        assert_eq!(exec.fused_pairs(), 5, "bcast must allow dup_qmmq elision across Q/K/FFN and multi-row rms_norm + fattn_tile must unlock GluT64x64");
+        ctx.launch_graph(&exec, None).unwrap();
+        ctx.synchronize().unwrap();
+
+        {
+            let sub = rec.submitted.lock().unwrap();
+            let mmq_pos: Vec<(usize, bool)> = sub
+                .iter()
+                .enumerate()
+                .filter(|(_, (n, _))| n == "amda_ggml_mmq_t64x32_q4_0")
+                .map(|(idx, (_, b))| (idx, *b))
+                .collect();
+            assert_eq!(mmq_pos.len(), 2, "two MMQ dispatches (Q and K)");
+            // Wavefront scheduler groups Q and K at level 1 before bcast(Q)/bcast(K) at level 2.
+            assert_eq!(mmq_pos[0].0 + 1, mmq_pos[1].0, "Q and K MMQ dispatches must be grouped adjacently");
+            assert!(!mmq_pos[1].1, "independent K MMQ after Q must have barrier = false");
+
+            let bcast_pos: Vec<(usize, bool)> = sub
+                .iter()
+                .enumerate()
+                .filter(|(_, (n, _))| n == bcast_sym)
+                .map(|(idx, (_, b))| (idx, *b))
+                .collect();
+            assert_eq!(bcast_pos.len(), 2, "two bcast dispatches (Q and K)");
+            assert_eq!(bcast_pos[0].0 + 1, bcast_pos[1].0, "bcast(Q) and bcast(K) must be grouped in level 2");
+            assert!(bcast_pos[0].0 > mmq_pos[1].0, "level-2 bcasts must follow level-1 MMQs");
+            assert!(!bcast_pos[1].1, "independent bcast(K) must have barrier = false");
+        }
+
+        drop(exec);
+        for p in [
+            b_norm, b_vy, b_w_q, b_w_k, b_w_g, b_w_u, b_bias, b_rms_w, b_gate, b_up, b_q, b_k,
+            b_glu, b_x_next, b_meta,
+        ] {
+            ctx.free(p).unwrap();
+        }
         ctx.unload_module(module).unwrap();
     }
 }

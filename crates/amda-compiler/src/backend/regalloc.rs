@@ -153,6 +153,17 @@ pub fn analyze_divergence(kernel: &IrKernel) -> Vec<Divergence> {
                 IrOp::WarpShuffle { dst, .. } | IrOp::WarpVote { dst, .. } => {
                     (Some(*dst), Divergence::Divergent)
                 }
+                IrOp::MmaSync { dsts, .. } => {
+                    for &d in dsts {
+                        if let Some(slot) = div.get_mut(d as usize) {
+                            if *slot != Divergence::Divergent {
+                                *slot = Divergence::Divergent;
+                                changed = true;
+                            }
+                        }
+                    }
+                    (None, Divergence::Divergent)
+                }
                 IrOp::Store { .. }
                 | IrOp::Label(_)
                 | IrOp::Branch(_)
@@ -324,6 +335,11 @@ pub fn allocate_registers(
             IrOp::WarpVote { dst, pred, .. } => {
                 record(*dst, pc);
                 record(*pred, pc);
+            }
+            IrOp::MmaSync { dsts, a, b, c, .. } => {
+                for &r in dsts.iter().chain(a.iter()).chain(b.iter()).chain(c.iter()) {
+                    record(r, pc);
+                }
             }
             IrOp::Branch(lbl) => {
                 if let Some(&target_pc) = label_pcs.get(lbl.as_str()) {

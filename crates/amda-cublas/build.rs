@@ -37,12 +37,15 @@ fn main() {
 
         let mut asm_lines = String::from("core::arch::global_asm!(\n");
         for sym in &syms {
-            let ver = if sym.starts_with("cublasLt") {
-                "libcublasLt.so.12"
+            let (v12, v13) = if sym.starts_with("cublasLt") {
+                ("libcublasLt.so.12", "libcublasLt.so.13")
             } else {
-                "libcublas.so.12"
+                ("libcublas.so.12", "libcublas.so.13")
             };
-            asm_lines.push_str(&format!("    \".symver {sym}, {sym}@@{ver}, remove\",\n"));
+            asm_lines.push_str(&format!(
+                "    \".symver {sym}, {sym}@{v13}\",\n\
+                 \x20   \".symver {sym}, {sym}@@{v12}, remove\",\n"
+            ));
         }
         asm_lines.push_str(");\n");
         fs::write(&symver_rs, asm_lines).expect("write symver.rs");
@@ -50,7 +53,7 @@ fn main() {
         let script_path = out_dir.join("amda_cublas.ver");
         fs::write(
             &script_path,
-            "libcudart.so.12 {};\nlibcublas.so.12 {};\nlibcublasLt.so.12 {};\n",
+            "libcudart.so.12 {};\nlibcudart.so.13 {};\nlibcublas.so.12 {};\nlibcublas.so.13 {};\nlibcublasLt.so.12 {};\nlibcublasLt.so.13 {};\n",
         )
         .expect("write amda_cublas.ver");
         println!(

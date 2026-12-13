@@ -152,6 +152,7 @@ fn inst_has_tier1_special(op: &IrOp) -> bool {
         | IrOp::Barrier
         | IrOp::MemBar
         | IrOp::Return => false,
+        IrOp::MmaSync { .. } => true,
     }
 }
 
@@ -245,7 +246,10 @@ fn kernel_requires_tier1(kernel: &IrKernel, target: IsaTarget) -> bool {
                     || (matches!(ty, IrType::U64 | IrType::I64)
                         && !matches!(op, BinOp::Add | BinOp::MulWide))
             }
-            IrOp::Bfi { .. } | IrOp::Prmt { .. } | IrOp::WarpShuffle { .. } => true,
+            IrOp::Bfi { .. }
+            | IrOp::Prmt { .. }
+            | IrOp::WarpShuffle { .. }
+            | IrOp::MmaSync { .. } => true,
             IrOp::Dp4a {
                 a_signed, b_signed, ..
             } => !is_gfx11 && (*a_signed != *b_signed),
