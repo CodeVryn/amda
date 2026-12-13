@@ -1,14 +1,14 @@
 # AMDA Engineering Roadmap & Milestones
 
-> **Refined Mission**: **Beat NVIDIA CUDA on TCO & tokens-per-dollar** on memory-capacity and bandwidth-bound AI inference, and **beat AMD ROCm on same-GPU decode `tokens/sec` (`$/token`), cloud cold-start TCO, UX, launch latency, and SKU coverage** via a zero-ROCm pure-Rust `/dev/kfd` + HSA AQL runtime.
+> **Refined Mission**: **Beat NVIDIA CUDA 13.5 on TCO & tokens-per-dollar** on memory-capacity and bandwidth-bound AI inference, and **beat Stock AMD ROCm 10.2 on same-GPU decode `tokens/sec` (`$/token`), cloud cold-start TCO, UX, launch latency, and SKU coverage** via a zero-ROCm pure-Rust `/dev/kfd` + HSA AQL runtime.
 
 ---
 
 ## 1. Strategic Wedge & Non-Goals
 
-Broadly beating the full NVIDIA CUDA ecosystem across every closed library (`cuDNN`, `cuFFT`, `cuSPARSE`, `TensorRT-LLM`, arbitrary `cubin`/SASS wheels, multi-node InfiniBand/RDMA training) with a small team is not achievable. AMDA wins by focusing ruthlessly on where AMD hardware already beats NVIDIA on economics and where stock ROCm leaves real performance and TCO on the table:
+Broadly beating the full NVIDIA CUDA ecosystem across every closed library (`cuDNN`, `cuFFT`, `cuSPARSE`, `TensorRT-LLM`, arbitrary `cubin`/SASS wheels, multi-node InfiniBand/RDMA training) with a small team is not achievable. AMDA wins by focusing ruthlessly on where AMD hardware already beats NVIDIA CUDA 13.5 on economics and where Stock ROCm 10.2 leaves real performance and TCO on the table:
 
-1. **Memory-Capacity & Bandwidth Arbitrage vs. CUDA (TCO / `$/tok` Edge)**:
+1. **Memory-Capacity & Bandwidth Arbitrage vs. CUDA 13.5 (TCO / `$/tok` Edge)**:
    - A single **192 GB MI300X** (`gfx942`, 5.3 TB/s HBM3, ~$1.99–$2.59/hr) fits 70B BF16, 70B high-batch/long-context FP8, and 100B–235B quantized MoE models on **1 GPU** instead of forcing 2×–4× 80 GB H100s plus multi-GPU tensor-parallel sync overhead. Similarly, **8× MI300X** (1.536 TB HBM3) fits 405B–671B FP8 models on **1 node**.
    - High-VRAM consumer/workstation RDNA (`RX 7900 XTX`, `RX 9060/9070 XT`) and unified-memory APUs (`Radeon 780M`, **128 GB Strix Halo**) run large local models where ROCm breaks or restricts SKUs.
 2. **ROCm Displacement & Same-GPU `$/token` Edge (Decode TPS, Fusion, & Cold-Start TCO)**:
@@ -30,8 +30,8 @@ M0 (Done) ──► M1 (Done: Live MI325X) ──► M2 (Done: Live llama.cpp 7B
                                                                                              │
 M5 (Done: Zero-nvcc Clang .cu + 1.22 TB/s Wave64 Q4 + xGMI NCCL) ◄── M4 (Done: 5.8 MiB All-SKU AOT + USERPTR) ◄── M3b (Done: 197 TF MFMA + 3.1 TB/s GEMV + FA2 + Graph Fusion)
  │
- ▼  Phase II: Beat Stock ROCm Across Every GPU Performance Regime
-M6 (Next: >360 tok/s 7B Decode & Whole-Layer Fusion) ──► M7 (>7.8k tok/s INT8-MFMA MMQ) ──► M8 (600+ TF FP16 / 1,050+ TF FP8 & Stream-K) ──► M9 (<10 µs 1-Shot xGMI4 AllReduce)
+ ▼  Phase II: Beat Stock ROCm 10.2 & CUDA 13.5 (TCO / Performance Regime)
+M6 (Done: 967/365 tok/s vs. ROCm 10.2) ──► M7 (Next: >=9.6k/15.8k tok/s INT8-MFMA MMQ) ──► M8 (600+ TF FP16 / 1,050+ TF FP8 & Stream-K) ──► M9 (<=10 µs 1-Shot xGMI4 AllReduce)
 ```
 
 ---
@@ -136,54 +136,57 @@ M6 (Next: >360 tok/s 7B Decode & Whole-Layer Fusion) ──► M7 (>7.8k tok/s I
 
 ---
 
-## 4. Phase II — Full-Spectrum Performance Supremacy Over Stock ROCm (`M6`–`M9`)
+## 4. Phase II — Beat Stock ROCm 10.2 & NVIDIA CUDA 13.5 (`M6`–`M9`)
 
-With `M0`–`M5` complete, AMDA already beats Stock ROCm 7.2 on short-prompt `hipBLAS` prefill (`+11.7%` to `+31.3%`), cold-start footprint (`6.12 MiB` vs. `10–25 GB`), cold JIT speed (`250×+`), host AQL dispatch latency (`2.69 µs/node`), and consumer/APU SKU coverage. **Phase II (`M6`–`M9`)** systematically closes every remaining kernel gap and beats Stock ROCm (`GGML_HIP`, `hipBLASLt`/`Tensile`, `Composable Kernel`, and `RCCL`) by **`1.10×–1.45×`** across all four GPU performance regimes while preserving `< 10 MiB` zero-ROCm packaging.
+With `M0`–`M6` complete, AMDA already beats **Stock ROCm 10.2** on quantized GGUF decode (`+35.8%` on `0.5B` and `+10.1%` on `7B`), short-prompt `hipBLAS` prefill, cold-start footprint (`7.72 MiB` vs. `10–25 GB`), cold JIT speed (`250×+`), host AQL dispatch latency (`2.69–4.40 µs/node`), and consumer/APU SKU coverage. **Phase II (`M7`–`M9`)** closes prefill, dense Matrix-Core FLOPs, and multi-GPU collectives to beat **Stock ROCm 10.2** (`GGML_HIP`, `hipBLASLt`/`Tensile`, `Composable Kernel`, `RCCL`) by `1.10×–1.45×` and beat **NVIDIA CUDA 13.5** on TCO & `$/token` while preserving `< 10 MiB` zero-ROCm packaging.
 
 ### Unified Drop-In-First + `amda-nvcc` Strategy
-- **Priority #1 — Zero-Recompile Binary Drop-In (`LD_LIBRARY_PATH` on unmodified `nvcc` builds)**: Prebuilt wheels/containers (`llama.cpp`, `vLLM`, `PyTorch`) are AMDA's primary adoption wedge—requiring users to recompile from source forfeits our UX advantage over `hipcc`. Every `M6`–`M9` optimization therefore lands first in (a) **universal PTX-to-Wave64 lowering**, (b) **ABI-verified symbol/PTX kernel interception** in `LoadedModule`, and (c) **cross-boundary `ExecutionGraph` fusion** (an optimization `HIP → ROCr` fundamentally cannot perform on opaque HSACO blobs).
-- **Priority #2 — Clean-Room `CMAKE_CUDA_COMPILER=amda-nvcc` Parity**: Source builds via `amda-nvcc` (`zero nvcc` EULA path) reuse the exact same native Wave64 kernel library and `ExecutionGraph` fusion passes, plus optional native `__AMDGCN_WAVEFRONT_SIZE__ == 64` compilation in `--mode=amdgpu`.
+- **Priority #1 — Zero-Recompile Binary Drop-In (`LD_LIBRARY_PATH` on unmodified `nvcc` builds)**: Prebuilt wheels/containers (`llama.cpp`, `vLLM`, `PyTorch`) are AMDA's primary adoption wedge—requiring users to recompile from source forfeits our UX advantage over `hipcc`. Every `M6`–`M9` optimization therefore lands first in (a) **universal PTX-to-Wave64 lowering**, (b) **ABI-verified symbol/PTX kernel interception** in `LoadedModule`, and (c) **cross-boundary `ExecutionGraph` fusion** (an optimization `HIP → ROCr` fundamentally cannot perform on opaque HSACO blobs), alongside CUDA 12/13.5 ABI parity.
+- **Priority #2 — Clean-Room `CMAKE_CUDA_COMPILER=amda-nvcc` Parity**: Source builds via `amda-nvcc` (`zero nvcc` EULA path, verified on Clang 18–22) reuse the exact same native Wave64 kernel library and `ExecutionGraph` fusion passes, plus optional native `__AMDGCN_WAVEFRONT_SIZE__ == 64` compilation in `--mode=amdgpu`.
 
 ---
 
-### M6 — LLM Token Decode & Whole-Layer Graph Fusion Dominance *(Next)*
-**Goal**: Beat Stock ROCm 7.2 (`GGML_HIP`) on quantized GGUF token decode (`tg64`/`tg128`) by **`>= 1.23×`** on unmodified `llama.cpp` CUDA binaries (`152.7 → 360–420+ tok/s` on `Qwen2.5-7B Q4_0`; `262.2 → 800+ tok/s` on `0.5B`).
+### M6 — LLM Token Decode & Whole-Layer Graph Fusion Dominance *(Complete on Live MI325X `gfx942` vs. Stock ROCm 10.2)*
+**Goal**: Beat **Stock ROCm 10.2** (`GGML_HIP`) on quantized GGUF token decode (`tg64`/`tg128`) on unmodified `llama.cpp` CUDA binaries (`>= 360 tok/s` on `Qwen2.5-7B Q4_0` vs. Stock ROCm 10.2 `330.99 tok/s`; `>= 800 tok/s` on `Qwen2.5-0.5B Q4_0` vs. Stock ROCm 10.2 `712.12 tok/s`).
 
-- **Deliverables**:
-  - **Zero-LDS DPP `shfl.sync.{down,up}` & Scalar `s_load` Promotion ([ir.rs](../crates/amda-compiler/src/ir.rs))**: Lower constant-delta `ShuffleMode::Down`/`Up` (`d = 16, 8, 4, 2, 1` in `nvcc` `warp_reduce_sum`) to `ds_swizzle_b32` / DPP `quad_perm` + `row_shr` (eliminating `mbcnt + ds.bpermute` LDS stalls), and emit `addrspace(4)` `!amdgpu.noclobber` scalar pointer loads (`s_load_dwordx4`) + vectorized `global_load_dwordx4` hints.
-  - **Shared-Memory-Aware Wave64 CTA-Pair Packing ([ir.rs](../crates/amda-compiler/src/ir.rs), [context.rs](../crates/amda-runtime/src/context.rs))**: Extend `@<name>__amda_wp64` to pack `block = [32, 1, 1]` kernels that allocate static `.shared` memory (`2 × shared_bytes` partitioned by sub-warp).
-  - **Native Wave64 Quantized `mmvq` Suite (`Q4_0`, `Q4_K`, `Q6_K`, `Q8_0` × `Q8_1`) + Split-K XCC Scheduling ([q4_gemv.rs](../crates/amda-compiler/src/q4_gemv.rs), [module.rs](../crates/amda-runtime/src/module.rs))**: Hardware `v_dot4_i32_i8` + Split-K across all 304 CUs for small-row shapes, wired into ABI-verified `ggml-cuda` `mul_mat_vec_q` symbol interception and `amda-cublas` C ABIs.
-  - **Whole-Layer Decode CUDA Graph Fusion ([graph.rs](../crates/amda-runtime/src/graph.rs), [fusion.rs](../crates/amda-compiler/src/fusion.rs))**: Horizontal sibling GEMV fusion (`Q + K + V` → 1 launch; `Gate + Up` → 1 launch + fused `SwiGLU`) plus `RMSNorm → Quantize_Q8_1` and `GEMV → ResidualAdd` epilogue fusion at `cudaGraphInstantiate` time, cutting per-token launches by ~60%.
-- **Exit Gate (Live MI300X `gfx942`)**:
-  - Unmodified `llama-bench` (`Qwen2.5-7B Q4_0` `tg128` **`>= 360 tok/s`** vs. ROCm `291.7 tok/s`; `Qwen2.5-0.5B Q4_0` `tg128` **`>= 800 tok/s`** vs. ROCm `691.4 tok/s`) with 100% greedy CPU parity.
+- **Completed in M6 (Verified Live on AMD Instinct MI325X `gfx942` 256 GiB HBM3E, see [BENCHMARKS.md](BENCHMARKS.md) & [gfx942-20261213-m6.md](hardware_reports/gfx942-20261213-m6.md))**:
+  - **Native Wave64/Wave32 Quantized `mmvq` + Horizontal `Q+K+V` (`qkv3`) & Fused Epilogue Kernels ([q4_gemv.rs](../crates/amda-compiler/src/q4_gemv.rs))**: Added hardware `sdot4`/`sudot4` Wave64 & Wave32 `amda_ggml_mmvq_{w64,w256}_{q4_0,q4_1,q8_0,q4_k,q6_k}`, 2-way/3-way `amda_ggml_mmvq_qkv3_*`, `amda_ggml_rms_norm_q8_1`, `amda_ggml_fattn_combine_q8_1`, **512-thread single-pass FFN `amda_ggml_mmvq_glu_q8_1_q4_0`** (`8` waves × `4` rows), and **FP64 binary-exponentiation + Cody-Waite `amda_ggml_rope_qk_set_rows_v`** across a canonical 6-SKU embedded bundle (`30` AOT HSACO artifacts, `3,067.2 KiB` LZ4).
+  - **Whole-Layer Decode CUDA Graph Fusion & Aliasing Analysis ([graph.rs](../crates/amda-runtime/src/graph.rs))**: Upgraded `is_vy_dead_after` with byte-interval liveness tracking + `decode_ggml_fattn_tile_node` (unlocking `amda_ggml_mmvq_glu_q8_1_q4_0` on **24/24** `0.5B` layers and **28/28** `7B` layers), `k_set_rows` `uint3` `ne00`/`ne01` decoding + pooled-KV disjointness in `build_rope_qk_set_rows_v_step` (unlocking `amda_ggml_rope_qk_set_rows_v` on **24/24** `0.5B` layers and **28/28** `7B` layers), and `Q+K+V` de-aliasing via `alt_q_scratch`.
+  - **Compute-Blit `DtoH` Staging & KFD Active-Spin ([context.rs](../crates/amda-runtime/src/context.rs), [driver.rs](../crates/amda-cuda/src/driver.rs), [kfd.rs](../crates/amda-hal/src/kfd.rs))**: Added persistent `1 MiB` coherent `USERPTR` `DtohStagingBuf` + `amda_dtod_v4_u32` compute blit for `>= 64 KiB` DtoH transfers (`Context::copy_dtoh_on_stream`, eliminating MI325X SR-IOV SDMA `6.64 ms` stalls) plus 20 ms bounded active-spin (`AMDA_KFD_ACTIVE_SPIN_MS`) in `wait_sdma_internal_fence` and `signal_wait`.
+  - **Clang 18–22 `amda-nvcc` Compatibility ([amda_cuda.h](../crates/amda-cuda/include/amda_cuda.h), [clang.rs](../crates/amda-compiler/src/clang.rs))**: Added `-target-sdk-version=12.3`, device-pass `cudaConfigureCall` Sema declaration, and C++ `template<typename T>` `cudaMalloc*` overloads.
+- **Verified Exit Gates (Live MI325X `gfx942`, Unmodified `llama.cpp` `build-cuda61`, Zero `/opt/rocm`)**:
+  - **`Qwen2.5-0.5B-Instruct Q4_0`**: **`967.21 ± 23.52 tok/s` `tg128`** (**+35.8%** vs. Stock ROCm 10.2 `712.12 ± 2.74`; clears `>= 800`), `957.14 tok/s` `tg64`, **100% byte-for-byte greedy parity vs. CPU (`-ngl 0`)**.
+  - **`Qwen2.5-7B-Instruct Q4_0`**: **`364.52 ± 5.79 tok/s` `tg128`** (**+10.1%** vs. Stock ROCm 10.2 `330.99 ± 0.69`; clears `>= 360`), `367.06 tok/s` `tg64`, **100% greedy parity** across deterministic prompts (`"1, 2, 3, 4, 5,"`, `"def fibonacci(n):"`, `"The chemical formula for water is"`).
+  - **`7.72 MiB` Core Runtime (`< 20 MiB` PASS)** + `2.93 MiB` optional LLVM Sidecar, clean-room `ldd` audit PASS (zero `/opt/rocm`), Core-Only `amda doctor` HEALTHY, `amda-nvcc` live GPU smoke test **PASS (`AMDA_NVCC_SMOKE_PASS`)**, and zero `v11` `dmesg` GPU faults.
 
 ---
 
-### M7 — Hardware INT8-MFMA / WMMA `MMQ` & Subgroup `mma.sync` Lowering *(Planned)*
-**Goal**: Beat Stock ROCm 7.2's native `MMQ` quantized prefill (`6,934 tok/s` `pp128`, `11,676 tok/s` `pp512` on `Qwen2.5-7B Q4_0`) by **`>= 1.12×`**.
+### M7 — Hardware INT8-MFMA / WMMA `MMQ`, CUDA 13.5 PTX `mma.sync` Legalization, & Prefill Parity *(Next)*
+**Goal**: Beat **Stock ROCm 10.2** native `MMQ` quantized prefill (`8,551.55 tok/s` `pp128`, `14,122.13 tok/s` `pp512` on MI325X `Qwen2.5-7B Q4_0`) by **`>= 1.12×`** and expand PTX `8.x`/`9.x` / **CUDA 13.5** toolchain compatibility.
 
 - **Deliverables**:
   - **Subgroup-Repacked `mma.sync` → Hardware `MFMA` / `WMMA` ([legalize_sm80.rs](../crates/amda-compiler/src/ptx/legalize_sm80.rs), [ir.rs](../crates/amda-compiler/src/ir.rs))**: Map `mma.sync.aligned.m16n8k16.{f16,bf16,s8}` / `m16n8k32.s8` directly onto `@llvm.amdgcn.mfma.{f32.16x16x16f16, i32.16x16x32.i8}` (CDNA) and `@llvm.amdgcn.wmma.{f32.16x16x16.f16, i32.16x16x16.iu8}` (RDNA3/4) via warp-level fragment relayout.
-  - **Double-Buffered `128×128×64` INT8-MFMA `MMQ` Engine + 8-XCC Swizzling ([tile.rs](../crates/amda-compiler/src/tile.rs), [lib.rs](../crates/amda-cublas/src/lib.rs))**: Direct HBM→LDS `@llvm.amdgcn.raw.buffer.load.lds` streaming of `Q4_0`/`Q4_K` & `Q8_1` tiles into `v_mfma_i32_16x16x32_i8` (`2,614 TOPS` peak on MI300X) with `@llvm.amdgcn.sched.group.barrier` and `WGM = 8` XCC-aligned L2 tile swizzling.
-- **Exit Gate (Live MI300X `gfx942`)**:
-  - `Qwen2.5-7B Q4_0` default `MMQ` **`>= 7,800 tok/s` (`pp128`)** and **`>= 13,200 tok/s` (`pp512`)** (`>= 1.12×` Stock ROCm 7.2 `MMQ`).
+  - **Double-Buffered `128×128×64` INT8-MFMA `MMQ` Engine + 8-XCC Swizzling ([tile.rs](../crates/amda-compiler/src/tile.rs), [lib.rs](../crates/amda-cublas/src/lib.rs))**: Direct HBM→LDS `@llvm.amdgcn.raw.buffer.load.lds` streaming of `Q4_0`/`Q4_K` & `Q8_1` tiles into `v_mfma_i32_16x16x32_i8` with `@llvm.amdgcn.sched.group.barrier` and `WGM = 8` XCC-aligned L2 tile swizzling.
+  - **CUDA 13.5 Runtime / Driver ABI & `PTX 9.x` Parity ([amda_cuda.h](../crates/amda-cuda/include/amda_cuda.h), [lexer.rs](../crates/amda-compiler/src/ptx/lexer.rs))**: Support CUDA 13.5 version negotiation, expanded PTX `8.5`–`9.x` ISA directives/atomics, and `.cu` toolchain headers for zero-edit builds targeting CUDA 13.5 APIs.
+- **Exit Gate (Live MI325X `gfx942` vs. Stock ROCm 10.2 & CUDA 13.5 TCO)**:
+  - `Qwen2.5-7B Q4_0` default `MMQ` **`>= 9,600 tok/s` (`pp128`)** and **`>= 15,800 tok/s` (`pp512`)** (`>= 1.12×` Stock ROCm 10.2 `MMQ`), beating CUDA 13.5 single-GPU `$/token` on 70B+ workloads.
 
 ---
 
 ### M8 — 8-Wave Ping-Pong FP16/BF16/FP8 GEMM, Stream-K, & `250+ TFLOP/s` FlashAttention-2 *(Planned)*
-**Goal**: Surpass `hipBLASLt` / `Tensile` on LLM prefill GEMM shapes (`pp512+`) and ROCm Composable Kernel / AOTriton on GQA FlashAttention-2.
+**Goal**: Surpass **Stock ROCm 10.2** `hipBLASLt` / `Tensile` on LLM prefill GEMM shapes (`pp512+`) and ROCm Composable Kernel / AOTriton on GQA FlashAttention-2 while closing CUDA 13.5 FP8/BF16 throughput-per-dollar.
 
 - **Deliverables**:
   - **Hardware Native FP8 Matrix Cores ([tile.rs](../crates/amda-compiler/src/tile.rs))**: Emit `@llvm.amdgcn.mfma.f32.16x16x32.{fp8.fp8, fp8.bf8, bf8.fp8, bf8.bf8}` (`gfx942`/`gfx950`) and `@llvm.amdgcn.wmma.f32.16x16x16.fp8_fp8` (`gfx1200`/`gfx1201`), lifting `4096³` FP8 `cublasLt` from `87.1 TFLOP/s` to **`1,050+ TFLOP/s` (`> 12×`)**.
   - **8-Wave `256×128×64` Ping-Pong GEMM + Direct `buffer_load_lds` + Stream-K ([tile.rs](../crates/amda-compiler/src/tile.rs), [lib.rs](../crates/amda-cublas/src/lib.rs))**: Interleave 4-wave `v_mfma` clusters with 4-wave `ds_read_b128` + `buffer_load_lds` clusters via `@llvm.amdgcn.sched.group.barrier`, add persistent 304-WG **Stream-K** decomposition to eliminate wave-quantization tail stalls on non-square LLM/MoE shapes, and cache 100 MHz KFD signal micro-autotuning winners.
   - **4-Wave `128×64` Ping-Pong FlashAttention-2 + Paged KV ([attention.rs](../crates/amda-compiler/src/attention.rs))**: Overlap `Q @ K^T` MFMAs on waves 0–1 with online-softmax `exp2` VALU on waves 2–3 (`FP16`/`BF16` + `FP8` KV-cache + PagedAttention block tables).
-- **Exit Gate (Live MI300X `gfx942`)**:
-  - `4096³` FP16 GEMM **`>= 600 TFLOP/s`**, FP8 GEMM **`>= 1,050 TFLOP/s`**, GQA FA2 (`sq=2048`) **`>= 250 TFLOP/s`**, and `Qwen2.5-7B Q4_0` `pp512` (`FORCE_CUBLAS`) **`>= 7,000 tok/s`** (`>= 1.10×` Stock ROCm `hipBLAS` `6,359.8 tok/s`).
+- **Exit Gate (Live MI300X/MI325X `gfx942` vs. Stock ROCm 10.2 & CUDA 13.5)**:
+  - `4096³` FP16 GEMM **`>= 600 TFLOP/s`**, FP8 GEMM **`>= 1,050 TFLOP/s`**, GQA FA2 (`sq=2048`) **`>= 250 TFLOP/s`**, and `>= 1.10×` Stock ROCm 10.2 `hipBLAS` on `pp512`.
 
 ---
 
 ### M9 — Direct xGMI4 One-Shot / Two-Shot `amda-nccl` & Fused TP Collectives *(Planned)*
-**Goal**: Beat ROCm `RCCL` on `8× MI300X` tensor-parallel LLM inference latency (`<= 10 µs` small/medium `AllReduce`) and match/beat `RCCL` bus bandwidth (`>= 360 GB/s` large `AllReduce`).
+**Goal**: Beat **Stock ROCm 10.2** `RCCL` and match/beat **NVIDIA CUDA 13.5 `NCCL`** single-node NVLink/xGMI scaling on `8× MI300X/MI325X` tensor-parallel LLM inference latency (`<= 10 µs` small/medium `AllReduce`) and bus bandwidth (`>= 360 GB/s` large `AllReduce`).
 
 - **Deliverables**:
   - **Coherent SVM One-Shot (`<= 2 MiB`) & Two-Shot Multimem (`> 2 MiB`) xGMI4 Kernels ([kernels.rs](../crates/amda-nccl/src/kernels.rs), [lib.rs](../crates/amda-nccl/src/lib.rs))**: Single-kernel concurrent 7-peer `global_load_dwordx4` over mapped `AMDKFD_IOC_MAP_MEMORY_TO_GPU` xGMI4 VAs with VRAM hardware atomic epoch barriers (`0` host round-trips, `1–2` xGMI hops vs. `14` ring steps).

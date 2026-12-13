@@ -1,6 +1,6 @@
 # AMDA Reproducible Benchmark Report
 
-This report records reproducible micro-benchmark measurements produced by `amda-cli bench` (`crates/amda-cli/src/main.rs`) across RDNA3 (`gfx1100`, wave 32) and CDNA3 (`gfx942`, wave 64).
+This report records reproducible micro-benchmark measurements produced by `amda-cli bench` (`crates/amda-cli/src/main.rs`) across RDNA3 (`gfx1100`, wave 32) and CDNA3 (`gfx942`, wave 64), as well as live MI300X/MI325X inference and kernel comparisons against **Stock ROCm 10.2** (plus TCO & ABI tracking against **NVIDIA CUDA 13.5**).
 
 ## Test Environments
 
@@ -321,6 +321,41 @@ Measured on live `AMD Instinct MI300X` (`gfx942`, **191.7 GiB HBM3**, **304 CUs*
 | **`libnccl.so.2` (`amda-nccl` 2.21.5 ABI, `1..=8` GPUs)** | **`0.049 ms`** `1 MiB` FP32 `ncclAllReduce` on live MI300X (`max_err = 0.00e+00`); **PASS** across `8× MI300X` (`1,536 GiB`, `56` xGMI4 links) `AllReduce` (`Sum`/`Avg`), `AllGather`, `ReduceScatter` (`Max`), ring `Send`/`Recv`, & multi-thread `ncclCommInitRank` |
 | **`amda profile --json` (100 MHz KFD Signal Timestamps)** | **`122 / 122` (`100%`)** GPU kernel dispatches hardware-timestamped (`101/101 amda_q4_gemv_f32` @ `6.90 µs`, `21/21 amda_dtod_v4_u32` @ `8.40 µs`) via `AMD_QUEUE_PROPERTIES_IS_PTR64 \| ENABLE_PROFILING` (`0xA`) + Chrome Trace JSON export |
 | **`amda doctor` Readiness Diagnostics** | **HEALTHY** across both Core-Only (`AMDA_DISABLE_EXTERNAL_LLVM=1`) and Sidecar (`AMDA_DISABLE_SYSTEM_LLVM=1`) Linux `/dev/kfd` & `8× MI300X` topologies; **zero** `dmesg` GPU faults |
+
+---
+
+### 10. M6 Complete on Live MI325X (`gfx942`, 256 GiB HBM3E): Whole-Layer Decode Fusion vs. Stock ROCm 10.2
+
+Measured head-to-head on identical live `AMD Instinct MI325X` silicon (`gfx942`, **256 GiB HBM3E**, **304 CUs**, **8 XCCs**, DigitalOcean `amddeveloperclou-rocm102`, `rustc 1.100.1`, `Ubuntu clang/llvm 18.1.3`; see [`docs/hardware_reports/gfx942-20261213-m6.md`](hardware_reports/gfx942-20261213-m6.md)). AMDA runs an **unmodified upstream `llama.cpp` CUDA binary** (`build-cuda61`, `-ngl 99`) via `LD_LIBRARY_PATH=/root/amda-full/lib` with **zero `/opt/rocm` runtime dependencies**, competing directly against Stock ROCm 10.2 (`build-hip`).
+
+#### 10.1 Upstream `llama-bench` (`-p 128,512 -n 64,128 -r 5 -ngl 99`) Head-to-Head vs. Stock ROCm 10.2
+
+| Model (`Q4_0`, `-ngl 99`) | Test | **AMDA M6 (`v11`, `build-cuda61`, 0 ROCm)** | Stock ROCm 10.2 (`build-hip`) | **AMDA M6 vs. Stock ROCm 10.2** |
+| --- | --- | ---: | ---: | ---: |
+| `Qwen2.5-0.5B-Instruct` | `pp128` | `7,237.86 ± 2718.79` | `16,088.94 ± 6209.25` | `0.45×` *(M7 INT8 `MMQ` target)* |
+| `Qwen2.5-0.5B-Instruct` | `pp512` | `13,932.04 ± 4162.37` | `60,249.83 ± 3784.19` | `0.23×` *(M7 INT8 `MMQ` target)* |
+| **`Qwen2.5-0.5B-Instruct`** | **`tg64`** | **`957.14 ± 43.51 tok/s`** | `683.27 ± 30.58 tok/s` | **`+40.1%` faster (`1.40×`)** |
+| **`Qwen2.5-0.5B-Instruct`** | **`tg128`** | **`967.21 ± 23.52 tok/s`** | `712.12 ± 2.74 tok/s` | **`+35.8%` faster (`1.36×`, clears `>= 800`)** |
+| `Qwen2.5-7B-Instruct` | `pp128` | `2,162.10 ± 693.84` | `8,551.55 ± 2670.06` | `0.25×` *(M7 INT8 `MMQ` target)* |
+| `Qwen2.5-7B-Instruct` | `pp512` | `4,570.62 ± 920.39` | `14,122.13 ± 429.40` | `0.32×` *(M7 INT8 `MMQ` target)* |
+| **`Qwen2.5-7B-Instruct`** | **`tg64`** | **`367.06 ± 11.23 tok/s`** | `331.50 ± 1.39 tok/s` | **`+10.7%` faster (`1.11×`)** |
+| **`Qwen2.5-7B-Instruct`** | **`tg128`** | **`364.52 ± 5.79 tok/s`** | `330.99 ± 0.69 tok/s` | **`+10.1%` faster (`1.10×`, clears `>= 360`)** |
+
+#### 10.2 Greedy Token Parity (`--no-conversation --temp 0 -s 42 -n 32`)
+
+- **`Qwen2.5-0.5B-Instruct Q4_0`** (`"The capital of France is"`): **AMDA M6 (`v11`, `-ngl 99`) matches CPU (`-ngl 0`) 100% byte-for-byte** across all 32 generated tokens using the FP64 binary-exponentiation + Cody-Waite `amda_ggml_rope_qk_set_rows_v` kernel (whereas Stock ROCm 10.2 diverges from CPU at token 15).
+- **`Qwen2.5-7B-Instruct Q4_0`**: **AMDA M6 (`v11`, `-ngl 99`) matches both CPU (`-ngl 0`) and Stock ROCm 10.2 (`-ngl 99`) 100% byte-for-byte** across `"1, 2, 3, 4, 5,"`, `"def fibonacci(n):"`, and `"The chemical formula for water is"` (`-n 32`), and matches the first 19 tokens on `"The capital of France is"` where near-tied logits branch due to FP16 KV-cache accumulation order.
+
+#### 10.3 M6 Packaging, Clean-Room Audit, `amda-nvcc`, & Hardware Stability
+
+| M6 Gate / Artifact | Verified Live MI325X Result |
+| --- | --- |
+| **`amda-core-linux-x86_64.tar.gz` (Layer 1 Core Runtime)** | **`7.72 MiB`** (`8,091,592 B` compressed; `13,772 KiB` unpacked; **`2.59×` under `< 20 MiB` gate**); embeds `30` multi-SKU LZ4 AOT HSACOs (`3,067.2 KiB` LZ4 from `9,679.9 KiB` raw across `gfx942,gfx1100,gfx1103,gfx1151,gfx1200,gfx1201`) |
+| **`amda-llvm-sidecar-linux-x86_64.tar.gz` (Layer 2 Optional)** | **`2.93 MiB`** (`opt`/`llc`/`ld.lld`/`clang++` wrappers + libs); used by unmodified `llama.cpp` external PTX fatbins (while bundled AOT + Tier 0 pure-Rust native JIT run Core-Only) |
+| **Clean-Room `ldd` Audit (`lib*.so`)** | **PASS**: links strictly `linux-vdso`, `libc`, `libm`, `libgcc_s`, `ld-linux`; **zero** `/opt/rocm`, `libamdhip64`, `librocblas`, or `libhsa-runtime64` |
+| **Core-Only `amda doctor`** | **HEALTHY** under `AMDA_DISABLE_EXTERNAL_LLVM=1 AMDA_CACHE_DIR=0` (Tier 0 native ready, `30` embedded AOT HSACOs = `3,067.2 KiB`) |
+| **`amda-nvcc` Live GPU Smoke Test (`/tmp/vecadd_smoke.cu`)** | **PASS (`AMDA_NVCC_SMOKE_PASS`)** compiled on Ubuntu Clang `18.1.3` with zero `nvcc` and executed over `LD_LIBRARY_PATH=/root/amda-full/lib` |
+| **Hardware Report & `dmesg` Stability** | **`amda bench`: PASS** (`4.40 µs/launch` pre-baked AQL graph, `122.21×` dispatch speedup, `-40%` fused HBM traffic); **zero** `v11` `amdgpu` VM/page faults or resets ([`gfx942-20261213-m6.md`](hardware_reports/gfx942-20261213-m6.md)) |
 
 ---
 

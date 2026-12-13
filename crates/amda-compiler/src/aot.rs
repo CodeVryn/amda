@@ -580,7 +580,7 @@ mod tests {
             assert!(q4_art.cache_hit);
             let parsed_q4 = amda_elf::parse_hsaco(&q4_art.hsaco).expect("parse Q4 HSACO");
             assert_eq!(parsed_q4.isa, target);
-            assert_eq!(parsed_q4.kernels.len(), 19);
+            assert_eq!(parsed_q4.kernels.len(), 25);
         }
 
         match prev_disable {

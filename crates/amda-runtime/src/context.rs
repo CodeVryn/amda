@@ -221,10 +221,25 @@ impl Runtime {
             mmvq_table: Mutex::new(None),
             force_mmvq_fastpath: AtomicBool::new(false),
             userptr_mappings: Mutex::new(HashMap::new()),
+            dtoh_staging: Mutex::new(None),
             sync_launch: AtomicBool::new(!async_launch_enabled()),
         }))
     }
 }
+
+/// Coherent host-mapped `USERPTR` staging buffer for compute-blit `DtoH` transfers.
+struct DtohStagingBuf {
+    host_ptr: *mut u8,
+    layout: std::alloc::Layout,
+    gpu_va: u64,
+    size: usize,
+}
+
+// SAFETY: Ownership of `host_ptr`/`layout` is guarded exclusively by `Context::dtoh_staging`.
+unsafe impl Send for DtohStagingBuf {}
+
+const DTOH_COMPUTE_MIN_BYTES: usize = 64 * 1024;
+const DTOH_STAGING_BYTES: usize = 1 << 20;
 
 /// Device-bound GPU execution context (analogous to `CUcontext`).
 pub struct Context {
@@ -252,6 +267,8 @@ pub struct Context {
     force_mmvq_fastpath: AtomicBool,
     /// Active zero-copy `USERPTR` GPUVM mappings: `gpu_ptr -> (host_addr, size)`.
     userptr_mappings: Mutex<HashMap<u64, (usize, usize)>>,
+    /// Persistent `1 MiB` coherent `USERPTR` staging buffer for compute-blit `DtoH`.
+    dtoh_staging: Mutex<Option<DtohStagingBuf>>,
     /// Forces the legacy blocking launch path (`AMDA_SYNC_LAUNCH=1` or [`Context::set_sync_launch`]).
     sync_launch: AtomicBool,
 }
@@ -688,9 +705,113 @@ impl Context {
 
     /// Copies bytes from GPU buffer into host slice after synchronizing any dirty graph queues.
     pub fn copy_dtoh(&self, dst: &mut [u8], src: u64) -> Result<(), RuntimeError> {
-        self.flush_dirty_queues()?;
+        self.copy_dtoh_on_stream(dst, src, None)
+    }
+
+    fn compute_dtoh_eligible(&self, src: u64, len: usize) -> bool {
+        if self.device_info.backend_name != "kfd"
+            || len < DTOH_COMPUTE_MIN_BYTES
+            || !src.is_multiple_of(16)
+            || std::env::var("AMDA_DISABLE_COMPUTE_DTOH").as_deref() == Ok("1")
+        {
+            return false;
+        }
+        if let Some((base, size)) = self.memory.contains_ptr(src) {
+            return src - base + len as u64 <= size as u64;
+        }
+        self.vmm.contains_va(src) && self.vmm.contains_va(src + len as u64 - 1)
+    }
+
+    fn ensure_dtoh_staging<'a>(
+        &self,
+        guard: &'a mut Option<DtohStagingBuf>,
+    ) -> Option<&'a DtohStagingBuf> {
+        if guard.is_none() {
+            let layout = std::alloc::Layout::from_size_align(DTOH_STAGING_BYTES, 4096).ok()?;
+            // SAFETY: `layout` has non-zero size and page alignment.
+            let host_ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+            if host_ptr.is_null() {
+                return None;
+            }
+            match self
+                .backend
+                .register_userptr(self.device_index, host_ptr, DTOH_STAGING_BYTES)
+            {
+                Ok(gpu_va) => {
+                    *guard = Some(DtohStagingBuf {
+                        host_ptr,
+                        layout,
+                        gpu_va,
+                        size: DTOH_STAGING_BYTES,
+                    });
+                }
+                Err(_) => {
+                    // SAFETY: `host_ptr` was allocated with `layout` and failed registration.
+                    unsafe { std::alloc::dealloc(host_ptr, layout) };
+                    return None;
+                }
+            }
+        }
+        guard.as_ref()
+    }
+
+    /// Copies bytes from GPU buffer into host slice, using compute-blit into a coherent
+    /// `USERPTR` staging buffer for large KFD transfers to bypass SR-IOV SDMA stalls.
+    pub fn copy_dtoh_on_stream(
+        &self,
+        dst: &mut [u8],
+        src: u64,
+        stream: Option<Stream>,
+    ) -> Result<(), RuntimeError> {
+        if dst.is_empty() {
+            return Ok(());
+        }
         let prof_ts = profile_enabled().then(|| (profile_now_us(), Instant::now()));
-        self.backend.copy_dtoh(self.device_index, dst, src)?;
+        let mut used_compute = false;
+        if self.compute_dtoh_eligible(src, dst.len()) {
+            let mut staging_guard = self.dtoh_staging.lock().expect("dtoh staging lock");
+            if let Some(staging) = self.ensure_dtoh_staging(&mut staging_guard) {
+                used_compute = true;
+                let target_q = stream.map_or(self.default_queue, |s| s.queue_id);
+                self.flush_dirty_queues_except(target_q)?;
+                let bulk_total = dst.len() & !15usize;
+                let mut offset = 0usize;
+                while offset < bulk_total {
+                    let chunk = (bulk_total - offset).min(staging.size) & !15usize;
+                    self.copy_dtod_compute(staging.gpu_va, src + offset as u64, chunk, stream)?;
+                    Stream {
+                        queue_id: target_q,
+                        flags: 0,
+                    }
+                    .synchronize_with_pool(&*self.backend, Some(&self.signal_pool))?;
+                    self.dirty_queues
+                        .lock()
+                        .expect("dirty queues lock")
+                        .remove(&target_q);
+                    // SAFETY: Queue wait completed; `staging.host_ptr` and `dst` are disjoint valid buffers.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            staging.host_ptr,
+                            dst[offset..].as_mut_ptr(),
+                            chunk,
+                        );
+                    }
+                    offset += chunk;
+                }
+                drop(staging_guard);
+                if bulk_total < dst.len() {
+                    self.backend.copy_dtoh(
+                        self.device_index,
+                        &mut dst[bulk_total..],
+                        src + bulk_total as u64,
+                    )?;
+                }
+            }
+        }
+        if !used_compute {
+            self.flush_dirty_queues()?;
+            self.backend.copy_dtoh(self.device_index, dst, src)?;
+        }
         if let Some((start_us, t0)) = prof_ts {
             record_profile_event(
                 "memcpy",
@@ -1716,6 +1837,15 @@ impl Drop for Context {
         }
         for va in self.vmm.drain_pool_backed_vas() {
             let _ = self.memory.free(&*self.backend, self.device_index, va);
+        }
+        if let Ok(mut ds) = self.dtoh_staging.lock() {
+            if let Some(staging) = ds.take() {
+                let _ = self
+                    .backend
+                    .unregister_userptr(self.device_index, staging.gpu_va);
+                // SAFETY: `staging.host_ptr` was allocated with `staging.layout` and just unregistered.
+                unsafe { std::alloc::dealloc(staging.host_ptr, staging.layout) };
+            }
         }
         if let Ok(mut umap) = self.userptr_mappings.lock() {
             for (gpu_ptr, _) in umap.drain() {

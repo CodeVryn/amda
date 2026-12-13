@@ -3326,4 +3326,444 @@ mod tests {
         ctx.free(d_pos).unwrap();
         ctx.unload_module(module).unwrap();
     }
+
+    struct RecordingNativeBackend {
+        inner: Arc<MockBackend>,
+        next_id: std::sync::atomic::AtomicU64,
+        native_objs:
+            std::sync::Mutex<std::collections::HashMap<u64, Vec<(u64, amda_elf::KernelMetadata)>>>,
+        native_kernels: std::sync::Mutex<std::collections::HashMap<u64, amda_elf::KernelMetadata>>,
+        dispatched: std::sync::Mutex<Vec<(String, u64)>>,
+    }
+
+    impl RecordingNativeBackend {
+        fn new(inner: Arc<MockBackend>, start_id: u64) -> Arc<Self> {
+            Arc::new(Self {
+                inner,
+                next_id: std::sync::atomic::AtomicU64::new(start_id),
+                native_objs: std::sync::Mutex::new(std::collections::HashMap::new()),
+                native_kernels: std::sync::Mutex::new(std::collections::HashMap::new()),
+                dispatched: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    impl amda_hal::DeviceBackend for RecordingNativeBackend {
+        fn devices(&self) -> &[amda_hal::DeviceInfo] { self.inner.devices() }
+        fn alloc_vram(&self, d: usize, sz: usize, al: usize) -> Result<u64, amda_hal::HalError> { self.inner.alloc_vram(d, sz, al) }
+        fn free_vram(&self, d: usize, ptr: u64) -> Result<(), amda_hal::HalError> { self.inner.free_vram(d, ptr) }
+        fn register_userptr(&self, d: usize, p: *mut u8, sz: usize) -> Result<u64, amda_hal::HalError> { self.inner.register_userptr(d, p, sz) }
+        fn unregister_userptr(&self, d: usize, gp: u64) -> Result<(), amda_hal::HalError> { self.inner.unregister_userptr(d, gp) }
+        fn copy_htod(&self, d: usize, dst: u64, src: &[u8]) -> Result<(), amda_hal::HalError> { self.inner.copy_htod(d, dst, src) }
+        fn copy_dtoh(&self, d: usize, dst: &mut [u8], src: u64) -> Result<(), amda_hal::HalError> { self.inner.copy_dtoh(d, dst, src) }
+        fn copy_dtod(&self, d: usize, dst: u64, src: u64, len: usize) -> Result<(), amda_hal::HalError> { self.inner.copy_dtod(d, dst, src, len) }
+        fn create_queue(&self, d: usize, sz: usize) -> Result<amda_hal::QueueId, amda_hal::HalError> { self.inner.create_queue(d, sz) }
+        fn destroy_queue(&self, q: amda_hal::QueueId) -> Result<(), amda_hal::HalError> { self.inner.destroy_queue(q) }
+        fn create_signal(&self, init: i64) -> Result<amda_hal::SignalId, amda_hal::HalError> { self.inner.create_signal(init) }
+        fn destroy_signal(&self, s: amda_hal::SignalId) -> Result<(), amda_hal::HalError> { self.inner.destroy_signal(s) }
+        fn signal_load(&self, s: amda_hal::SignalId) -> Result<i64, amda_hal::HalError> { self.inner.signal_load(s) }
+        fn signal_store(&self, s: amda_hal::SignalId, v: i64) -> Result<(), amda_hal::HalError> { self.inner.signal_store(s, v) }
+        fn signal_wait(&self, s: amda_hal::SignalId, exp: i64) -> Result<(), amda_hal::HalError> { self.inner.signal_wait(s, exp) }
+        fn load_code_object(&self, d: usize, hsaco: &[u8]) -> Result<amda_hal::CodeObjectId, amda_hal::HalError> {
+            let parsed = amda_elf::parse_hsaco(hsaco).map_err(|e| amda_hal::HalError::InvalidCodeObject(e.to_string()))?;
+            if parsed.amda_ir_payload.is_some() {
+                return self.inner.load_code_object(d, hsaco);
+            }
+            let oid = self.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut list = Vec::with_capacity(parsed.kernels.len());
+            let mut nk = self.native_kernels.lock().unwrap();
+            for km in parsed.kernels {
+                let kid = self.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                nk.insert(kid, km.clone());
+                list.push((kid, km));
+            }
+            self.native_objs.lock().unwrap().insert(oid, list);
+            Ok(amda_hal::CodeObjectId(oid))
+        }
+        fn unload_code_object(&self, obj: amda_hal::CodeObjectId) -> Result<(), amda_hal::HalError> {
+            if let Some(list) = self.native_objs.lock().unwrap().remove(&obj.0) {
+                let mut nk = self.native_kernels.lock().unwrap();
+                for (kid, _) in list { nk.remove(&kid); }
+                return Ok(());
+            }
+            self.inner.unload_code_object(obj)
+        }
+        fn get_kernel(&self, obj: amda_hal::CodeObjectId, name: &str) -> Result<(amda_hal::KernelHandle, amda_elf::KernelMetadata), amda_hal::HalError> {
+            if let Some(list) = self.native_objs.lock().unwrap().get(&obj.0) {
+                for (kid, km) in list {
+                    if km.name == name { return Ok((amda_hal::KernelHandle(*kid), km.clone())); }
+                }
+                return Err(amda_hal::HalError::KernelNotFound(name.to_owned()));
+            }
+            self.inner.get_kernel(obj, name)
+        }
+        fn submit_aql_packet(&self, q: amda_hal::QueueId, pkt_bytes: &[u8; 64]) -> Result<(), amda_hal::HalError> {
+            let (pt, _, _, _) = amda_hal::decode_aql_header(u16::from_le_bytes([pkt_bytes[0], pkt_bytes[1]]));
+            if pt == amda_hal::AqlPacketType::KernelDispatch as u8 {
+                let pkt = amda_hal::KernelDispatchPacket::from_bytes(pkt_bytes);
+                if let Some(km) = self.native_kernels.lock().unwrap().get(&pkt.kernel_object) {
+                    self.dispatched.lock().unwrap().push((km.name.clone(), pkt.kernarg_address));
+                    if pkt.completion_signal != 0 {
+                        self.signal_store(amda_hal::SignalId(pkt.completion_signal), 0)?;
+                    }
+                    return Ok(());
+                }
+            }
+            self.inner.submit_aql_packet(q, pkt_bytes)
+        }
+    }
+
+    #[test]
+    fn m6_ggml_mmvq_glu_q8_1_fuses_with_aliased_vy_across_fattn_tile() {
+        use amda_hal::DeviceBackend;
+        let mock = Arc::new(MockBackend::with_isa(IsaTarget::Gfx942));
+        let rec = RecordingNativeBackend::new(Arc::clone(&mock), 0x9400_0000);
+        let rt = Runtime::with_backend(Arc::clone(&rec) as Arc<dyn amda_hal::DeviceBackend>);
+        let ctx = rt.create_context(0).unwrap();
+        ctx.set_force_mmvq_fastpath(true);
+
+        let mmvq_name = "_Z13mul_mat_vec_qIL9ggml_type2ELi1ELb1ELb0ELb0EEvPKvS1_PKi31ggml_cuda_mm_fusion_args_devicePfjjjj";
+        let quant_name = "_Z13quantize_q8_1IfEvPKT_Pvlllllj5uint3";
+        let ft_name = "_Z15flash_attn_tileILi64ELi64EEvPKfS0_S0_S0_S0_S0_S0_PfS1_ffffffj5uint3jj";
+        let ptx = format!(
+            ".version 8.0\n.target sm_80\n.address_size 64\n\
+             .visible .entry {mmvq_name}(\n\
+               .param .u64 p0, .param .u64 p1, .param .u64 p2,\n\
+               .param .align 8 .b8 p3[80], .param .u64 p4, .param .u32 p5,\n\
+               .param .align 4 .b8 p6[12], .param .u32 p7, .param .u32 p8, .param .u32 p9,\n\
+               .param .align 4 .b8 p10[12], .param .u32 p11, .param .u32 p12, .param .u32 p13,\n\
+               .param .align 4 .b8 p14[12], .param .u32 p15, .param .u32 p16, .param .u32 p17,\n\
+               .param .u32 p18\n\
+             ) {{ ret; }}\n\
+             .visible .entry {quant_name}(\n\
+               .param .u64 q0, .param .u64 q1, .param .u64 q2, .param .u64 q3,\n\
+               .param .u64 q4, .param .u64 q5, .param .u64 q6, .param .u32 q7,\n\
+               .param .align 4 .b8 q8[12]\n\
+             ) {{ ret; }}\n\
+             .visible .entry {ft_name}(\n\
+               .param .u64 f0, .param .u64 f1, .param .u64 f2, .param .u64 f3,\n\
+               .param .u64 f4, .param .u64 f5, .param .u64 f6, .param .u64 f7,\n\
+               .param .u64 f8, .param .f32 f9, .param .f32 f10, .param .f32 f11,\n\
+               .param .f32 f12, .param .f32 f13, .param .f32 f14, .param .u32 f15,\n\
+               .param .align 4 .b8 f16[12], .param .u32 f17, .param .u32 f18\n\
+             ) {{ ret; }}\n"
+        );
+        let module = ctx.load_module(ptx.as_bytes()).unwrap();
+        let f_mmvq = module.get_function(mmvq_name).unwrap();
+        let f_quant = module.get_function(quant_name).unwrap();
+        let f_ft = module.get_function(ft_name).unwrap();
+
+        let vy_alias = 0x700_0000u64;
+        let glu_dst = 0x600_0000u64;
+        let down_dst = 0x620_0000u64;
+        let mut u3_one = [0u8; 12];
+        u3_one[8..12].copy_from_slice(&1u32.to_le_bytes());
+
+        let mut glu_fus = [0u8; 80];
+        glu_fus[8..16].copy_from_slice(&0x200_0000u64.to_le_bytes()); // gate_ptr
+        glu_fus[40..44].copy_from_slice(&2u32.to_le_bytes()); // SwiGLU
+        let srow_up = 896u32 / 32;
+        let z32 = 0u32.to_le_bytes();
+        let up_ka = pack_kernargs(
+            &f_mmvq.metadata,
+            &[
+                &0x100_0000u64.to_le_bytes(),
+                &vy_alias.to_le_bytes(),
+                &0u64.to_le_bytes(),
+                &glu_fus,
+                &glu_dst.to_le_bytes(),
+                &896u32.to_le_bytes(),
+                &u3_one,
+                &srow_up.to_le_bytes(),
+                &srow_up.to_le_bytes(),
+                &256u32.to_le_bytes(),
+                &u3_one,
+                &z32,
+                &z32,
+                &z32,
+                &u3_one,
+                &z32,
+                &z32,
+                &z32,
+                &z32,
+            ],
+        )
+        .unwrap();
+
+        let q_ka = pack_kernargs(
+            &f_quant.metadata,
+            &[
+                &glu_dst.to_le_bytes(),
+                &vy_alias.to_le_bytes(),
+                &256u64.to_le_bytes(),
+                &256u64.to_le_bytes(),
+                &256u64.to_le_bytes(),
+                &256u64.to_le_bytes(),
+                &256u64.to_le_bytes(),
+                &1u32.to_le_bytes(),
+                &u3_one,
+            ],
+        )
+        .unwrap();
+
+        let srow_dn = 256u32 / 32;
+        let dn_ka = pack_kernargs(
+            &f_mmvq.metadata,
+            &[
+                &0x300_0000u64.to_le_bytes(),
+                &vy_alias.to_le_bytes(),
+                &0u64.to_le_bytes(),
+                &[0u8; 80],
+                &down_dst.to_le_bytes(),
+                &256u32.to_le_bytes(),
+                &u3_one,
+                &srow_dn.to_le_bytes(),
+                &srow_dn.to_le_bytes(),
+                &896u32.to_le_bytes(),
+                &u3_one,
+                &z32,
+                &z32,
+                &z32,
+                &u3_one,
+                &z32,
+                &z32,
+                &z32,
+                &z32,
+            ],
+        )
+        .unwrap();
+
+        let z64 = 0u64.to_le_bytes();
+        let ft_ka = pack_kernargs(
+            &f_ft.metadata,
+            &[
+                &0x540_0000u64.to_le_bytes(),
+                &0x550_0000u64.to_le_bytes(),
+                &0x560_0000u64.to_le_bytes(),
+                &z64,
+                &z64,
+                &z64,
+                &z64,
+                &vy_alias.to_le_bytes(), // overwrites vy_alias cleanly (64 * 2 * 4 = 512B >= 288B)
+                &z64,
+                &0.125f32.to_le_bytes(),
+                &0.0f32.to_le_bytes(),
+                &0.0f32.to_le_bytes(),
+                &0.0f32.to_le_bytes(),
+                &0.0f32.to_le_bytes(),
+                &0.0f32.to_le_bytes(),
+                &64u32.to_le_bytes(),
+                &u3_one,
+                &2u32.to_le_bytes(),
+                &1u32.to_le_bytes(),
+            ],
+        )
+        .unwrap();
+
+        let mut g = ExecutionGraph::new();
+        let n0 = g.add_kernel_node(&f_mmvq, [256, 1, 1], [32, 4, 1], 0, up_ka, &[]).unwrap();
+        let n1 = g.add_kernel_node(&f_quant, [1, 1, 1], [256, 1, 1], 0, q_ka, &[n0]).unwrap();
+        let n2 = g.add_kernel_node(&f_mmvq, [896, 1, 1], [32, 4, 1], 0, dn_ka, &[n1]).unwrap();
+        g.add_kernel_node(&f_ft, [2, 1, 1], [64, 1, 1], 0, ft_ka, &[n2]).unwrap();
+
+        let exec = ctx.instantiate_graph(&g).unwrap();
+        assert_eq!(exec.fused_pairs(), 1, "mmvq_glu + quantize_q8_1 must fuse via alt_vy_scratch when fattn_tile overwrites vy_alias");
+        assert_eq!(exec.step_count(), 3, "4 nodes collapse to [amda_ggml_mmvq_glu_q8_1_q4_0, down, fattn_tile]");
+
+        ctx.launch_graph(&exec, None).unwrap();
+        ctx.synchronize().unwrap();
+        let dispatched = rec.dispatched.lock().unwrap().clone();
+        assert_eq!(dispatched.len(), 2);
+        assert_eq!(dispatched[0].0, "amda_ggml_mmvq_glu_q8_1_q4_0");
+        assert_eq!(dispatched[1].0, "amda_ggml_mmvq_w64_q4_0");
+
+        let mut glu_ka_live = [0u8; 64];
+        let mut dn_ka_live = [0u8; 112];
+        mock.copy_dtoh(0, &mut glu_ka_live, dispatched[0].1).unwrap();
+        mock.copy_dtoh(0, &mut dn_ka_live, dispatched[1].1).unwrap();
+        let alt_vy_glu = u64::from_le_bytes(glu_ka_live[32..40].try_into().unwrap());
+        let alt_vy_dn = u64::from_le_bytes(dn_ka_live[8..16].try_into().unwrap());
+        assert_eq!(alt_vy_glu, alt_vy_dn);
+        assert_ne!(alt_vy_glu, vy_alias);
+        assert_ne!(alt_vy_glu, 0);
+
+        drop(exec);
+        ctx.unload_module(module).unwrap();
+    }
+
+    #[test]
+    fn m6_ggml_rope_qk_set_rows_v_fuses_with_pooled_kv_and_distinct_row_indices() {
+        use amda_hal::DeviceBackend;
+        let mock = Arc::new(MockBackend::with_isa(IsaTarget::Gfx942));
+        let rec = RecordingNativeBackend::new(Arc::clone(&mock), 0x9500_0000);
+        let rt = Runtime::with_backend(Arc::clone(&rec) as Arc<dyn amda_hal::DeviceBackend>);
+        let ctx = rt.create_context(0).unwrap();
+        ctx.set_force_mmvq_fastpath(true);
+
+        let rope_q_name = "_Z9rope_neoxILb1ELb0EffEvPKT1_PT2_iiiiiiiiiiiPKifff14rope_corr_dimsfPKfPKlib";
+        let rope_k_name = "_Z9rope_neoxILb1ELb0Ef6__halfEvPKT1_PT2_iiiiiiiiiiiPKifff14rope_corr_dimsfPKfPKlib";
+        let set_rows_name = "_Z10k_set_rowsIfl6__halfEvPKfPKlPcmmmmmmmmmmm";
+        let ptx = format!(
+            ".version 8.0\n.target sm_80\n.address_size 64\n\
+             .visible .entry {rope_q_name}(\n\
+               .param .u64 r0, .param .u64 r1, .param .u32 r2, .param .u32 r3,\n\
+               .param .u32 r4, .param .u32 r5, .param .u32 r6, .param .u32 r7,\n\
+               .param .u32 r8, .param .u32 r9, .param .u32 r10, .param .u32 r11,\n\
+               .param .u32 r12, .param .u64 r13, .param .f32 r14, .param .f32 r15,\n\
+               .param .f32 r16, .param .align 4 .b8 r17[8], .param .f32 r18,\n\
+               .param .u64 r19, .param .u64 r20, .param .u32 r21, .param .u8 r22\n\
+             ) {{ ret; }}\n\
+             .visible .entry {rope_k_name}(\n\
+               .param .u64 r0, .param .u64 r1, .param .u32 r2, .param .u32 r3,\n\
+               .param .u32 r4, .param .u32 r5, .param .u32 r6, .param .u32 r7,\n\
+               .param .u32 r8, .param .u32 r9, .param .u32 r10, .param .u32 r11,\n\
+               .param .u32 r12, .param .u64 r13, .param .f32 r14, .param .f32 r15,\n\
+               .param .f32 r16, .param .align 4 .b8 r17[8], .param .f32 r18,\n\
+               .param .u64 r19, .param .u64 r20, .param .u32 r21, .param .u8 r22\n\
+             ) {{ ret; }}\n\
+             .visible .entry {set_rows_name}(\n\
+               .param .u64 s0, .param .u64 s1, .param .u64 s2, .param .u64 s3,\n\
+               .param .u64 s4, .param .u64 s5, .param .u64 s6, .param .u64 s7,\n\
+               .param .u64 s8, .param .u64 s9, .param .u64 s10, .param .u64 s11,\n\
+               .param .u64 s12, .param .u64 s13, .param .u64 s14, .param .u64 s15,\n\
+               .param .u64 s16, .param .align 4 .b8 s17[12], .param .align 4 .b8 s18[12], .param .u64 s19,\n\
+               .param .u64 s20, .param .u64 s21\n\
+             ) {{ ret; }}\n"
+        );
+        let module = ctx.load_module(ptx.as_bytes()).unwrap();
+        let f_rq = module.get_function(rope_q_name).unwrap();
+        let f_rk = module.get_function(rope_k_name).unwrap();
+        let f_sr = module.get_function(set_rows_name).unwrap();
+
+        let kv_pool = ctx.alloc(16_384).unwrap();
+        let d_pos = ctx.alloc(16).unwrap();
+        let k_row_idx = ctx.alloc(16).unwrap();
+        let v_row_idx = ctx.alloc(16).unwrap();
+        let q_src = 0x500_0000u64;
+        let q_dst = 0x540_0000u64;
+        let k_src = 0x510_0000u64;
+        let k_dst = kv_pool;
+        let v_src = 0x520_0000u64;
+        let v_dst = kv_pool + 8192; // same pooled allocation, >= 4096B apart
+
+        let rq_ka = pack_kernargs(
+            &f_rq.metadata,
+            &[
+                &q_src.to_le_bytes(),
+                &q_dst.to_le_bytes(),
+                &64u32.to_le_bytes(),
+                &14u32.to_le_bytes(),
+                &1u32.to_le_bytes(),
+                &64u32.to_le_bytes(),
+                &(14u32 * 64).to_le_bytes(),
+                &(14u32 * 64).to_le_bytes(),
+                &64u32.to_le_bytes(),
+                &(14u32 * 64).to_le_bytes(),
+                &(14u32 * 64).to_le_bytes(),
+                &64u32.to_le_bytes(),
+                &0u32.to_le_bytes(),
+                &d_pos.to_le_bytes(),
+                &1.0f32.to_le_bytes(),
+                &0.0f32.to_le_bytes(),
+                &1.0f32.to_le_bytes(),
+                &[0u8; 8],
+                &0.5f32.to_le_bytes(),
+                &0u64.to_le_bytes(),
+                &0u64.to_le_bytes(),
+                &0u32.to_le_bytes(),
+                &[1u8],
+            ],
+        )
+        .unwrap();
+        let rk_ka = pack_kernargs(
+            &f_rk.metadata,
+            &[
+                &k_src.to_le_bytes(),
+                &k_dst.to_le_bytes(),
+                &64u32.to_le_bytes(),
+                &2u32.to_le_bytes(),
+                &1u32.to_le_bytes(),
+                &64u32.to_le_bytes(),
+                &(2u32 * 64).to_le_bytes(),
+                &(2u32 * 64).to_le_bytes(),
+                &64u32.to_le_bytes(),
+                &(2u32 * 64).to_le_bytes(),
+                &(2u32 * 64).to_le_bytes(),
+                &64u32.to_le_bytes(),
+                &0u32.to_le_bytes(),
+                &d_pos.to_le_bytes(),
+                &1.0f32.to_le_bytes(),
+                &0.0f32.to_le_bytes(),
+                &1.0f32.to_le_bytes(),
+                &[0u8; 8],
+                &0.5f32.to_le_bytes(),
+                &0u64.to_le_bytes(),
+                &k_row_idx.to_le_bytes(),
+                &256u32.to_le_bytes(),
+                &[1u8],
+            ],
+        )
+        .unwrap();
+        let mut u3_64 = [0u8; 12];
+        u3_64[8..12].copy_from_slice(&64u32.to_le_bytes());
+        let mut u3_2 = [0u8; 12];
+        u3_2[8..12].copy_from_slice(&2u32.to_le_bytes());
+        let sr_ka = pack_kernargs(
+            &f_sr.metadata,
+            &[
+                &v_src.to_le_bytes(),
+                &v_row_idx.to_le_bytes(),
+                &v_dst.to_le_bytes(),
+                &128u64.to_le_bytes(),
+                &1u64.to_le_bytes(),
+                &1u64.to_le_bytes(),
+                &1u64.to_le_bytes(),
+                &1u64.to_le_bytes(),
+                &64u64.to_le_bytes(),
+                &128u64.to_le_bytes(),
+                &128u64.to_le_bytes(),
+                &1u64.to_le_bytes(),
+                &1u64.to_le_bytes(),
+                &1u64.to_le_bytes(),
+                &256u64.to_le_bytes(), // s1 == rk.set_rows_stride
+                &1u64.to_le_bytes(),
+                &1u64.to_le_bytes(),
+                &u3_64,
+                &u3_2,
+                &256u64.to_le_bytes(),
+                &256u64.to_le_bytes(),
+                &256u64.to_le_bytes(),
+            ],
+        )
+        .unwrap();
+
+        let mut g = ExecutionGraph::new();
+        let n0 = g.add_kernel_node(&f_rq, [14, 1, 1], [1, 32, 1], 0, rq_ka, &[]).unwrap();
+        let n1 = g.add_kernel_node(&f_rk, [2, 1, 1], [1, 32, 1], 0, rk_ka, &[n0]).unwrap();
+        g.add_kernel_node(&f_sr, [1, 1, 1], [256, 1, 1], 0, sr_ka, &[n1]).unwrap();
+
+        let exec = ctx.instantiate_graph(&g).unwrap();
+        assert_eq!(exec.fused_pairs(), 2, "RoPE(Q) + RoPE_SetRows(K) + k_set_rows(V) must fuse into 1 step even with pooled KV + distinct row_indices");
+        assert_eq!(exec.step_count(), 1);
+
+        ctx.launch_graph(&exec, None).unwrap();
+        ctx.synchronize().unwrap();
+        let dispatched = rec.dispatched.lock().unwrap().clone();
+        assert_eq!(dispatched.len(), 1);
+        assert_eq!(dispatched[0].0, "amda_ggml_rope_qk_set_rows_v");
+
+        let mut live_ka = [0u8; 116];
+        mock.copy_dtoh(0, &mut live_ka, dispatched[0].1).unwrap();
+        assert_eq!(u64::from_le_bytes(live_ka[24..32].try_into().unwrap()), k_dst);
+        assert_eq!(u64::from_le_bytes(live_ka[40..48].try_into().unwrap()), v_dst);
+        assert_eq!(u64::from_le_bytes(live_ka[56..64].try_into().unwrap()), k_row_idx);
+        assert_eq!(u64::from_le_bytes(live_ka[64..72].try_into().unwrap()), v_row_idx);
+
+        drop(exec);
+        ctx.free(v_row_idx).unwrap();
+        ctx.free(k_row_idx).unwrap();
+        ctx.free(d_pos).unwrap();
+        ctx.free(kv_pool).unwrap();
+        ctx.unload_module(module).unwrap();
+    }
 }

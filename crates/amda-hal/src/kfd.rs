@@ -3033,22 +3033,36 @@ pub mod linux {
             Ok(())
         }
 
+        fn kfd_active_spin_duration() -> Duration {
+            let ms = std::env::var("AMDA_KFD_ACTIVE_SPIN_MS")
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(20);
+            Duration::from_millis(ms)
+        }
+
         fn wait_sdma_internal_fence(
             &self,
             sdma_q: &KfdSdmaQueue,
             target_seq: u64,
         ) -> Result<(), HalError> {
             let fence_atom = unsafe { &*(sdma_q.fence_host as *const AtomicU64) };
-            for _ in 0..512 {
+            let start = Instant::now();
+            let timeout = Duration::from_millis(self.watchdog_ms);
+            let spin_limit = Self::kfd_active_spin_duration().min(timeout);
+            let mut active_spins = 0u32;
+            loop {
                 if fence_atom.load(Ordering::Acquire) >= target_seq {
                     return Ok(());
+                }
+                active_spins = active_spins.wrapping_add(1);
+                if (active_spins & 63) == 0 && start.elapsed() >= spin_limit {
+                    break;
                 }
                 core::hint::spin_loop();
             }
 
             let mut kfd_event_id = sdma_q.fence_event.map(|ev| ev.event_id);
-            let start = Instant::now();
-            let timeout = Duration::from_millis(self.watchdog_ms);
             let mut fallback_spins = 0u32;
             loop {
                 let cur = fence_atom.load(Ordering::Acquire);
@@ -3952,15 +3966,21 @@ pub mod linux {
                 (*ptr).value.load(Ordering::Acquire)
             };
 
-            for _ in 0..65_536 {
+            let start = Instant::now();
+            let timeout = Duration::from_millis(self.watchdog_ms);
+            let spin_limit = Self::kfd_active_spin_duration().min(timeout);
+            let mut active_spins = 0u32;
+            loop {
                 if load_val() == expected {
                     return Ok(());
+                }
+                active_spins = active_spins.wrapping_add(1);
+                if (active_spins & 63) == 0 && start.elapsed() >= spin_limit {
+                    break;
                 }
                 core::hint::spin_loop();
             }
 
-            let start = Instant::now();
-            let timeout = Duration::from_millis(self.watchdog_ms);
             let mut fallback_spins = 0u32;
             loop {
                 let cur = load_val();

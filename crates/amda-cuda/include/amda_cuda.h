@@ -569,6 +569,9 @@ void __cudaRegisterVar(
 #ifdef __cplusplus
 unsigned int __cudaPushCallConfiguration(dim3 gridDim, dim3 blockDim, size_t sharedMem = 0, cudaStream_t stream = 0);
 cudaError_t __cudaPopCallConfiguration(dim3 *gridDim, dim3 *blockDim, size_t *sharedMem, void *stream);
+#if defined(__CUDA_ARCH__) || defined(__NVPTX__)
+cudaError_t cudaConfigureCall(dim3 gridDim, dim3 blockDim, size_t sharedMem = 0, cudaStream_t stream = 0);
+#endif
 #else
 unsigned int __cudaPushCallConfiguration(dim3 gridDim, dim3 blockDim, size_t sharedMem, cudaStream_t stream);
 cudaError_t __cudaPopCallConfiguration(dim3 *gridDim, dim3 *blockDim, size_t *sharedMem, cudaStream_t *stream);
@@ -916,6 +919,36 @@ cudaError_t cudaMemcpyPeer(void *dst, int dstDevice, const void *src, int srcDev
 cudaError_t cudaMemcpyPeerAsync(void *dst, int dstDevice, const void *src, int srcDevice, size_t count, cudaStream_t stream);
 
 #ifdef __cplusplus
+}
+
+template <typename T>
+static inline cudaError_t cudaMalloc(T **devPtr, size_t size) {
+    return cudaMalloc(reinterpret_cast<void **>(devPtr), size);
+}
+
+template <typename T>
+static inline cudaError_t cudaMallocHost(T **ptr, size_t size) {
+    return cudaMallocHost(reinterpret_cast<void **>(ptr), size);
+}
+
+template <typename T>
+static inline cudaError_t cudaHostAlloc(T **pHost, size_t size, unsigned int flags) {
+    return cudaHostAlloc(reinterpret_cast<void **>(pHost), size, flags);
+}
+
+template <typename T>
+static inline cudaError_t cudaMallocManaged(T **devPtr, size_t size, unsigned int flags = 1u) {
+    return cudaMallocManaged(reinterpret_cast<void **>(devPtr), size, flags);
+}
+
+template <typename T>
+static inline cudaError_t cudaHostGetDevicePointer(T **pDevice, void *pHost, unsigned int flags) {
+    return cudaHostGetDevicePointer(reinterpret_cast<void **>(pDevice), pHost, flags);
+}
+
+template <typename T>
+static inline cudaError_t cudaMallocAsync(T **devPtr, size_t size, cudaStream_t hStream) {
+    return cudaMallocAsync(reinterpret_cast<void **>(devPtr), size, hStream);
 }
 #endif
 

@@ -1913,7 +1913,14 @@ pub extern "C" fn cuMemcpyDtoHAsync_v2(
             return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
         }
         let dst = unsafe { std::slice::from_raw_parts_mut(dstHost as *mut u8, ByteCount) };
-        ctx.copy_dtoh(dst, srcDevice).map_err(map_runtime_err)
+        let stream = if is_default_stream(hStream) {
+            None
+        } else {
+            let g = global().lock().expect("global lock");
+            g.streams.get(&(hStream as usize)).map(|st| st.stream)
+        };
+        ctx.copy_dtoh_on_stream(dst, srcDevice, stream)
+            .map_err(map_runtime_err)
     })
 }
 

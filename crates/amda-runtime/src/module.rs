@@ -6,7 +6,8 @@ use amda_compiler::{
     parse_ggml_mmvq_symbol, scan_ptx_entries_fast, sha256, CompileTier, Compiler, ExtractedInput,
     GgmlMmQuantType, IrKernel, IrModule, MmvqWaveWidth, ParsedGgmlMmvqSymbol, PtxModule,
     RegAllocSummary, TierPolicy, GGML_FATTN_COMBINE_Q8_1_KERNEL_NAME,
-    GGML_RMS_NORM_Q8_1_KERNEL_NAME, WARP_PACK64_SUFFIX,
+    GGML_MMVQ_GLU_Q8_1_KERNEL_NAME, GGML_RMS_NORM_Q8_1_KERNEL_NAME,
+    GGML_ROPE_QK_SET_ROWS_V_KERNEL_NAME, WARP_PACK64_SUFFIX,
 };
 use amda_elf::{parse_hsaco, IsaTarget, KernelMetadata};
 use amda_hal::{CodeObjectId, DeviceBackend, KernelHandle};
@@ -30,6 +31,8 @@ pub struct MmvqNativeTable {
     pub qkv3: HashMap<(MmvqWaveWidth, GgmlMmQuantType), MmvqNativeEntry>,
     pub rms_norm_q8_1: MmvqNativeEntry,
     pub fattn_combine_q8_1: MmvqNativeEntry,
+    pub mmvq_glu_q8_1: MmvqNativeEntry,
+    pub rope_qk_set_rows_v: MmvqNativeEntry,
 }
 
 impl MmvqNativeTable {
@@ -42,8 +45,8 @@ impl MmvqNativeTable {
     ) -> Result<Self, RuntimeError> {
         let art = compiler.compile_q4_gemv_module(isa)?;
         let code_object = backend.load_code_object(device, &art.hsaco)?;
-        let mut single = HashMap::with_capacity(8);
-        let mut qkv3 = HashMap::with_capacity(8);
+        let mut single = HashMap::with_capacity(10);
+        let mut qkv3 = HashMap::with_capacity(10);
         for width in MmvqWaveWidth::ALL {
             for qtype in GgmlMmQuantType::ALL {
                 let s_name = ggml_mmvq_kernel_name(width, qtype);
@@ -68,27 +71,27 @@ impl MmvqNativeTable {
                 }
             }
         }
-        let rms_norm_q8_1 = match backend.get_kernel(code_object, GGML_RMS_NORM_Q8_1_KERNEL_NAME) {
-            Ok((handle, metadata)) => MmvqNativeEntry { handle, metadata },
-            Err(e) => {
-                let _ = backend.unload_code_object(code_object);
-                return Err(e.into());
-            }
-        };
-        let fattn_combine_q8_1 =
-            match backend.get_kernel(code_object, GGML_FATTN_COMBINE_Q8_1_KERNEL_NAME) {
-                Ok((handle, metadata)) => MmvqNativeEntry { handle, metadata },
+        let load_extra = |name: &str| -> Result<MmvqNativeEntry, RuntimeError> {
+            match backend.get_kernel(code_object, name) {
+                Ok((handle, metadata)) => Ok(MmvqNativeEntry { handle, metadata }),
                 Err(e) => {
                     let _ = backend.unload_code_object(code_object);
-                    return Err(e.into());
+                    Err(e.into())
                 }
-            };
+            }
+        };
+        let rms_norm_q8_1 = load_extra(GGML_RMS_NORM_Q8_1_KERNEL_NAME)?;
+        let fattn_combine_q8_1 = load_extra(GGML_FATTN_COMBINE_Q8_1_KERNEL_NAME)?;
+        let mmvq_glu_q8_1 = load_extra(GGML_MMVQ_GLU_Q8_1_KERNEL_NAME)?;
+        let rope_qk_set_rows_v = load_extra(GGML_ROPE_QK_SET_ROWS_V_KERNEL_NAME)?;
         Ok(Self {
             code_object,
             single,
             qkv3,
             rms_norm_q8_1,
             fattn_combine_q8_1,
+            mmvq_glu_q8_1,
+            rope_qk_set_rows_v,
         })
     }
 }

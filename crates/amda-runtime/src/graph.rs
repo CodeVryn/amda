@@ -11,9 +11,10 @@ use amda_compiler::{
     analyze_kernel_fusion, decode_ggml_mmvq_launch, detect_readonly_global_ptr_params,
     emit_portable_gemm_lt_ptx, find_fusible_buffer_params, fuse_elementwise_kernels,
     match_gemm_epilogue_consumer, pack_fused_kernargs, pack_ggml_fattn_combine_q8_1_kernargs,
-    pack_ggml_mmvq_qkv3_kernargs, pack_ggml_rms_norm_q8_1_kernargs, CompileTier, Compiler,
-    DecodedGgmlMmvqLaunch, FusionCandidate, IrKernel, IrModule, IrType, MmvqWaveWidth,
-    ParsedGgmlMmvqSymbol,
+    pack_ggml_mmvq_glu_q8_1_kernargs, pack_ggml_mmvq_qkv3_kernargs,
+    pack_ggml_rms_norm_q8_1_kernargs, pack_ggml_rope_qk_set_rows_v_kernargs, CompileTier,
+    Compiler, DecodedGgmlMmvqLaunch, FusionCandidate, GgmlMmQuantType, IrKernel, IrModule, IrType,
+    MmvqWaveWidth, ParsedGgmlMmvqSymbol,
 };
 use amda_elf::{IsaTarget, KernelMetadata};
 use amda_hal::{
@@ -1579,19 +1580,332 @@ impl ExecutionGraph {
                 q_dst_override,
             }),
         });
-        if let Some((rope_idx, _)) = rope_opt {
-            emitted.push(self.stage_regular_kernel_node_ext(
+        if let Some((rope_idx, ref rdec_q)) = rope_opt {
+            if let Some(fused_rk) = self.try_fuse_rope_tail_after_qkv(
+                topo,
+                cur,
+                end_idx,
                 rope_idx,
-                memory,
-                promoted_kernels,
-                warp_pack_allowed,
+                rdec_q,
                 rope_arg0_override,
-            )?);
+                mmvq_table,
+                memory,
+            ) {
+                emitted.push(fused_rk);
+                cur += 2;
+            } else {
+                emitted.push(self.stage_regular_kernel_node_ext(
+                    rope_idx,
+                    memory,
+                    promoted_kernels,
+                    warp_pack_allowed,
+                    rope_arg0_override,
+                )?);
+            }
         }
 
         let consumed = cur - pos;
         let fused_eliminated = consumed.saturating_sub(emitted.len());
         Ok(Some((emitted, consumed, fused_eliminated)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_fuse_rope_tail_after_qkv(
+        &self,
+        topo: &[usize],
+        cur: usize,
+        qkv_end_idx: usize,
+        q_rope_idx: usize,
+        rdec_q: &DecodedGgmlRope,
+        q_src_override: Option<(u64, u64)>,
+        mmvq_table: &MmvqNativeTable,
+        memory: &MemoryPool,
+    ) -> Option<StagedStep> {
+        if std::env::var("AMDA_DISABLE_ROPE_QK_SET_ROWS_FUSION").as_deref() == Ok("1")
+            || cur + 1 >= topo.len()
+        {
+            return None;
+        }
+        let n_a = topo[cur];
+        let n_b = topo[cur + 1];
+        if n_a != qkv_end_idx + 1 || n_b != n_a + 1 || !self.is_linear_span(qkv_end_idx, n_b) {
+            return None;
+        }
+        let (k_rope_idx, v_set_idx, rdec_k, vdec) =
+            if let (Some(rk), Some(vs)) = (
+                decode_ggml_rope_node(&self.nodes[n_a]),
+                decode_ggml_set_rows_node(&self.nodes[n_b]),
+            ) {
+                (n_a, n_b, rk, vs)
+            } else if let (Some(vs), Some(rk)) = (
+                decode_ggml_set_rows_node(&self.nodes[n_a]),
+                decode_ggml_rope_node(&self.nodes[n_b]),
+            ) {
+                (n_b, n_a, rk, vs)
+            } else {
+                return None;
+            };
+        let (grid, block, ka, access) = build_rope_qk_set_rows_v_step(
+            rdec_q,
+            &rdec_k,
+            &vdec,
+            q_src_override.map(|(_, alt)| alt),
+            memory,
+        )?;
+        let entry = &mmvq_table.rope_qk_set_rows_v;
+        Some(StagedStep::Kernel {
+            kernel_handle: entry.handle,
+            metadata: entry.metadata.clone(),
+            grid_dim: grid,
+            block_dim: block,
+            shared_mem: 0,
+            kernarg_bytes: ka.to_vec(),
+            access,
+            recipe: Box::new(PacketRecipeKind::NativeRopeQkSetRowsV {
+                q_rope_idx,
+                q_rope_orig_handle: rdec_q.orig_handle,
+                k_rope_idx,
+                k_rope_orig_handle: rdec_k.orig_handle,
+                v_set_idx,
+                v_set_orig_handle: vdec.orig_handle,
+                q_src_override,
+                native_meta: entry.metadata.clone(),
+            }),
+        })
+    }
+
+    fn try_fuse_rope_qk_set_rows_v_staged(
+        &self,
+        topo: &[usize],
+        pos: usize,
+        mmvq_table: &MmvqNativeTable,
+        memory: &MemoryPool,
+    ) -> Option<(StagedStep, usize)> {
+        if std::env::var("AMDA_DISABLE_ROPE_QK_SET_ROWS_FUSION").as_deref() == Ok("1")
+            || pos + 2 >= topo.len()
+        {
+            return None;
+        }
+        let q_idx = topo[pos];
+        let n_a = topo[pos + 1];
+        let n_b = topo[pos + 2];
+        if n_a != q_idx + 1 || n_b != n_a + 1 || !self.is_linear_span(q_idx, n_b) {
+            return None;
+        }
+        let rdec_q = decode_ggml_rope_node(&self.nodes[q_idx])?;
+        let (k_rope_idx, v_set_idx, rdec_k, vdec) =
+            if let (Some(rk), Some(vs)) = (
+                decode_ggml_rope_node(&self.nodes[n_a]),
+                decode_ggml_set_rows_node(&self.nodes[n_b]),
+            ) {
+                (n_a, n_b, rk, vs)
+            } else if let (Some(vs), Some(rk)) = (
+                decode_ggml_set_rows_node(&self.nodes[n_a]),
+                decode_ggml_rope_node(&self.nodes[n_b]),
+            ) {
+                (n_b, n_a, rk, vs)
+            } else {
+                return None;
+            };
+        let (grid, block, ka, access) =
+            build_rope_qk_set_rows_v_step(&rdec_q, &rdec_k, &vdec, None, memory)?;
+        let entry = &mmvq_table.rope_qk_set_rows_v;
+        Some((
+            StagedStep::Kernel {
+                kernel_handle: entry.handle,
+                metadata: entry.metadata.clone(),
+                grid_dim: grid,
+                block_dim: block,
+                shared_mem: 0,
+                kernarg_bytes: ka.to_vec(),
+                access,
+                recipe: Box::new(PacketRecipeKind::NativeRopeQkSetRowsV {
+                    q_rope_idx: q_idx,
+                    q_rope_orig_handle: rdec_q.orig_handle,
+                    k_rope_idx,
+                    k_rope_orig_handle: rdec_k.orig_handle,
+                    v_set_idx,
+                    v_set_orig_handle: vdec.orig_handle,
+                    q_src_override: None,
+                    native_meta: entry.metadata.clone(),
+                }),
+            },
+            3,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_fuse_mmvq_glu_quantize_q8_1_staged(
+        &self,
+        topo: &[usize],
+        pos: usize,
+        mmvq_table: &MmvqNativeTable,
+        backend: &dyn DeviceBackend,
+        memory: &MemoryPool,
+        device: usize,
+        alt_vy_scratch_ptr: &mut Option<u64>,
+    ) -> Result<StagedFattnCombineMatch, RuntimeError> {
+        if std::env::var("AMDA_DISABLE_QUANTIZE_MMVQ_FUSION").as_deref() == Ok("1") {
+            return Ok(None);
+        }
+        let m_idx = topo[pos];
+        if pos + 1 >= topo.len() || topo[pos + 1] != m_idx + 1 {
+            return Ok(None);
+        }
+        let q_idx = topo[pos + 1];
+        if !self.is_linear_span(m_idx, q_idx) {
+            return Ok(None);
+        }
+        let Some((orig_h, parsed_mmvq, dec)) = decode_graph_node_mmvq(&self.nodes[m_idx]) else {
+            return Ok(None);
+        };
+        let Some(q0) = decode_ggml_quantize_q8_1_node(&self.nodes[q_idx]) else {
+            return Ok(None);
+        };
+        if !validate_mmvq_glu_quantize_pair(&dec, &q0) {
+            return Ok(None);
+        }
+        let dst_iv = ByteInterval::from_base_len(dec.dst_ptr, u64::from(dec.nrows_dst).saturating_mul(4));
+        let skip_dst_f32 = self.is_f32_temp_dead_after(topo, pos + 2, dst_iv, &[]);
+        let entry = &mmvq_table.mmvq_glu_q8_1;
+        if !mmvq_glu_vy_aliases_inputs(&dec, &q0) {
+            let ka = pack_ggml_mmvq_glu_q8_1_kernargs(
+                dec.vx_ptr,
+                dec.vy_ptr,
+                dec.gate_ptr,
+                if skip_dst_f32 { 0 } else { dec.dst_ptr },
+                q0.vy_ptr,
+                dec.ncols_x,
+                dec.stride_row_x,
+                dec.nrows_dst,
+                dec.glu_op,
+                dec.glu_limit,
+                q0.ne0 as u32,
+            );
+            let access = mmvq_glu_q8_1_access_profile(&dec, &q0, None, skip_dst_f32);
+            return Ok(Some((
+                vec![StagedStep::Kernel {
+                    kernel_handle: entry.handle,
+                    metadata: entry.metadata.clone(),
+                    grid_dim: [dec.nrows_dst / 32, 1, 1],
+                    block_dim: [amda_compiler::GGML_MMVQ_GLU_Q8_1_THREADS, 1, 1],
+                    shared_mem: 0,
+                    kernarg_bytes: ka.to_vec(),
+                    access,
+                    recipe: Box::new(PacketRecipeKind::NativeMmvqGluQ8_1 {
+                        mmvq_idx: m_idx,
+                        mmvq_orig_handle: orig_h,
+                        parsed: parsed_mmvq,
+                        quant_idx: q_idx,
+                        quant_orig_handle: q0.orig_handle,
+                        native_meta: entry.metadata.clone(),
+                        vy_override: None,
+                        dst_dead_after_pos: pos + 2,
+                    }),
+                }],
+                2,
+                1,
+                Some((q_idx, pos + 2, q0)),
+            )));
+        }
+
+        if pos + 2 >= topo.len()
+            || topo[pos + 2] != q_idx + 1
+            || !self.is_linear_span(m_idx, q_idx + 1)
+            || q0.vy_written_bytes() > ALT_VY_SCRATCH_BYTES as u64
+        {
+            return Ok(None);
+        }
+        let d_idx = topo[pos + 2];
+        let Some((down_orig_h, down_parsed, down_dec)) = decode_graph_node_mmvq(&self.nodes[d_idx]) else {
+            return Ok(None);
+        };
+        if down_dec.grid_dim[1] != 1
+            || down_dec.grid_dim[2] != 1
+            || down_dec.vy_ptr != q0.vy_ptr
+            || down_dec.ncols_x != q0.ne00
+            || !self.is_vy_dead_after(topo, pos + 3, q0.vy_ptr, q0.vy_written_bytes())
+        {
+            return Ok(None);
+        }
+        let Some(down_entry) = mmvq_table.single.get(&(down_dec.width, down_dec.qtype)) else {
+            return Ok(None);
+        };
+        let alt_ptr = match *alt_vy_scratch_ptr {
+            Some(p) => p,
+            None => {
+                let p = memory.alloc(backend, device, ALT_VY_SCRATCH_BYTES, 256)?;
+                if let Err(e) = backend.copy_htod(device, p, &[0u8; ALT_VY_SCRATCH_BYTES]) {
+                    let _ = memory.free(backend, device, p);
+                    return Err(e.into());
+                }
+                *alt_vy_scratch_ptr = Some(p);
+                p
+            }
+        };
+        let glu_ka = pack_ggml_mmvq_glu_q8_1_kernargs(
+            dec.vx_ptr,
+            dec.vy_ptr,
+            dec.gate_ptr,
+            if skip_dst_f32 { 0 } else { dec.dst_ptr },
+            alt_ptr,
+            dec.ncols_x,
+            dec.stride_row_x,
+            dec.nrows_dst,
+            dec.glu_op,
+            dec.glu_limit,
+            q0.ne0 as u32,
+        );
+        let glu_access = mmvq_glu_q8_1_access_profile(&dec, &q0, Some(alt_ptr), skip_dst_f32);
+        let mut down_dec_alt = down_dec;
+        down_dec_alt.vy_ptr = alt_ptr;
+        let mut down_ka = down_dec_alt.kernarg;
+        down_ka[8..16].copy_from_slice(&alt_ptr.to_le_bytes());
+        let down_access = mmvq_1d_access_profile_with_src(&down_dec_alt, None);
+        Ok(Some((
+            vec![
+                StagedStep::Kernel {
+                    kernel_handle: entry.handle,
+                    metadata: entry.metadata.clone(),
+                    grid_dim: [dec.nrows_dst / 32, 1, 1],
+                    block_dim: [amda_compiler::GGML_MMVQ_GLU_Q8_1_THREADS, 1, 1],
+                    shared_mem: 0,
+                    kernarg_bytes: glu_ka.to_vec(),
+                    access: glu_access,
+                    recipe: Box::new(PacketRecipeKind::NativeMmvqGluQ8_1 {
+                        mmvq_idx: m_idx,
+                        mmvq_orig_handle: orig_h,
+                        parsed: parsed_mmvq,
+                        quant_idx: q_idx,
+                        quant_orig_handle: q0.orig_handle,
+                        native_meta: entry.metadata.clone(),
+                        vy_override: Some(alt_ptr),
+                        dst_dead_after_pos: pos + 2,
+                    }),
+                },
+                StagedStep::Kernel {
+                    kernel_handle: down_entry.handle,
+                    metadata: down_entry.metadata.clone(),
+                    grid_dim: down_dec_alt.grid_dim,
+                    block_dim: down_dec_alt.block_dim,
+                    shared_mem: 0,
+                    kernarg_bytes: down_ka.to_vec(),
+                    access: down_access,
+                    recipe: Box::new(PacketRecipeKind::NativeMmvqSingle {
+                        node_idx: d_idx,
+                        orig_handle: down_orig_h,
+                        parsed: down_parsed,
+                        width: down_dec_alt.width,
+                        native_meta: down_entry.metadata.clone(),
+                        fused_quantize: None,
+                        vy_override: Some((alt_ptr, q_idx, q0.orig_handle, pos + 3)),
+                    }),
+                },
+            ],
+            3,
+            1,
+            None,
+        )))
     }
 
     /// Fuses a 1D `rms_norm_f32` launch immediately followed by `quantize_q8_1` into a single
@@ -2029,37 +2343,133 @@ impl ExecutionGraph {
         vy_written_bytes: u64,
     ) -> bool {
         let vy_iv = ByteInterval::from_base_len(vy_ptr, vy_written_bytes);
-        let mut killed_bytes = 0u64;
+        let mut live = vec![vy_iv];
+        let overlaps_live =
+            |r: ByteInterval, live: &[ByteInterval]| live.iter().any(|iv| iv.overlaps(r));
         for &nidx in &topo[after_pos..] {
             let node = &self.nodes[nidx];
             if let Some(qn) = decode_ggml_quantize_q8_1_node(node) {
-                if qn.x_interval().overlaps(vy_iv) {
+                if overlaps_live(qn.x_interval(), &live) {
                     return false;
                 }
-                if qn.vy_ptr == vy_ptr {
-                    killed_bytes = killed_bytes.max(qn.vy_written_bytes());
-                    if killed_bytes >= vy_written_bytes {
-                        return true;
-                    }
-                    continue;
-                }
-                if qn.vy_interval().overlaps(vy_iv) {
-                    return false;
+                live = Self::subtract_byte_interval(live, qn.vy_interval());
+                if live.is_empty() {
+                    return true;
                 }
                 continue;
             }
             if let Some((_, _, dec)) = decode_graph_node_mmvq(node) {
                 let prof = mmvq_1d_access_profile(&dec);
-                if prof.unknown || prof.writes.iter().any(|w| w.overlaps(vy_iv)) {
+                if prof.unknown || prof.reads.into_iter().any(|r| overlaps_live(r, &live)) {
                     return false;
                 }
-                for r in &prof.reads {
-                    if dec.vy_ptr == vy_ptr && r.start == vy_ptr {
-                        if r.end.saturating_sub(r.start) > killed_bytes {
-                            return false;
-                        }
-                    } else if r.overlaps(vy_iv) {
-                        return false;
+                for w in prof.writes {
+                    live = Self::subtract_byte_interval(live, w);
+                }
+                if live.is_empty() {
+                    return true;
+                }
+                continue;
+            }
+            if let Some(rms) = decode_ggml_rms_norm_f32_node(node) {
+                let f_bytes = u64::from(rms.ncols).saturating_mul(4);
+                if overlaps_live(ByteInterval::from_base_len(rms.x_ptr, f_bytes), &live)
+                    || (rms.mul_ptr != 0
+                        && overlaps_live(ByteInterval::from_base_len(rms.mul_ptr, f_bytes), &live))
+                    || (rms.add_ptr != 0
+                        && overlaps_live(ByteInterval::from_base_len(rms.add_ptr, f_bytes), &live))
+                {
+                    return false;
+                }
+                live = Self::subtract_byte_interval(
+                    live,
+                    ByteInterval::from_base_len(rms.dst_ptr, f_bytes),
+                );
+                if live.is_empty() {
+                    return true;
+                }
+                continue;
+            }
+            if let Some(ft) = decode_ggml_fattn_tile_node(node) {
+                if overlaps_live(ft.q_interval(), &live)
+                    || ft.non_q_read_ptrs().into_iter().any(|p| {
+                        p != 0 && live.iter().any(|iv| p >= iv.start && p < iv.end)
+                    })
+                {
+                    return false;
+                }
+                if let Some(dst_iv) = ft.dst_write_interval() {
+                    live = Self::subtract_byte_interval(live, dst_iv);
+                }
+                if let Some(meta_iv) = ft.dst_meta_write_interval() {
+                    live = Self::subtract_byte_interval(live, meta_iv);
+                }
+                if live.is_empty() {
+                    return true;
+                }
+                continue;
+            }
+            if let Some(fc) = decode_ggml_fattn_combine_node(node) {
+                let parts_iv = ByteInterval::from_base_len(
+                    fc.vkq_parts_ptr,
+                    u64::from(fc.ncols)
+                        .saturating_mul(u64::from(fc.parallel_blocks))
+                        .saturating_mul(4),
+                );
+                let meta_iv = ByteInterval::from_base_len(
+                    fc.vkq_meta_ptr,
+                    u64::from(fc.n_heads)
+                        .saturating_mul(u64::from(fc.parallel_blocks))
+                        .saturating_mul(8),
+                );
+                if overlaps_live(parts_iv, &live) || overlaps_live(meta_iv, &live) {
+                    return false;
+                }
+                live = Self::subtract_byte_interval(
+                    live,
+                    ByteInterval::from_base_len(fc.dst_ptr, u64::from(fc.ncols).saturating_mul(4)),
+                );
+                if live.is_empty() {
+                    return true;
+                }
+                continue;
+            }
+            if let Some(rdec) = decode_ggml_rope_node(node) {
+                if overlaps_live(ByteInterval::from_base_len(rdec.x_ptr, rdec.src_bytes), &live)
+                    || (rdec.pos_ptr != 0
+                        && overlaps_live(
+                            ByteInterval::from_base_len(
+                                rdec.pos_ptr,
+                                u64::from(rdec.ne02).saturating_mul(4),
+                            ),
+                            &live,
+                        ))
+                    || (rdec.freq_factors_ptr != 0
+                        && overlaps_live(
+                            ByteInterval::from_base_len(
+                                rdec.freq_factors_ptr,
+                                u64::from(rdec.ne00).div_ceil(2).saturating_mul(4),
+                            ),
+                            &live,
+                        ))
+                    || (rdec.row_indices_ptr != 0
+                        && overlaps_live(
+                            ByteInterval::from_base_len(
+                                rdec.row_indices_ptr,
+                                u64::from(rdec.ne02).saturating_mul(8),
+                            ),
+                            &live,
+                        ))
+                {
+                    return false;
+                }
+                if !rdec.has_set_rows {
+                    live = Self::subtract_byte_interval(
+                        live,
+                        ByteInterval::from_base_len(rdec.dst_ptr, rdec.dst_bytes_1d),
+                    );
+                    if live.is_empty() {
+                        return true;
                     }
                 }
                 continue;
@@ -2067,41 +2477,53 @@ impl ExecutionGraph {
             match node {
                 GraphNode::MemcpyDtoD { dst, src, len } => {
                     if *len > 0
-                        && (ByteInterval::from_base_len(*dst, *len as u64).overlaps(vy_iv)
-                            || ByteInterval::from_base_len(*src, *len as u64).overlaps(vy_iv))
+                        && (overlaps_live(ByteInterval::from_base_len(*dst, *len as u64), &live)
+                            || overlaps_live(
+                                ByteInterval::from_base_len(*src, *len as u64),
+                                &live,
+                            ))
                     {
                         return false;
                     }
                 }
                 GraphNode::MemsetD8 { dst, count, .. } => {
                     if *count > 0
-                        && ByteInterval::from_base_len(*dst, *count as u64).overlaps(vy_iv)
+                        && overlaps_live(ByteInterval::from_base_len(*dst, *count as u64), &live)
                     {
                         return false;
                     }
                 }
                 GraphNode::MemsetD32 { dst, count, .. } => {
                     if *count > 0
-                        && ByteInterval::from_base_len(*dst, (*count as u64).saturating_mul(4))
-                            .overlaps(vy_iv)
+                        && overlaps_live(
+                            ByteInterval::from_base_len(*dst, (*count as u64).saturating_mul(4)),
+                            &live,
+                        )
                     {
                         return false;
                     }
                 }
                 GraphNode::MemcpyHtoD { dst, data } => {
                     if !data.is_empty()
-                        && ByteInterval::from_base_len(*dst, data.len() as u64).overlaps(vy_iv)
+                        && overlaps_live(
+                            ByteInterval::from_base_len(*dst, data.len() as u64),
+                            &live,
+                        )
                     {
                         return false;
                     }
                 }
                 GraphNode::MemcpyHtoDLive { dst, len, .. } => {
-                    if *len > 0 && ByteInterval::from_base_len(*dst, *len as u64).overlaps(vy_iv) {
+                    if *len > 0
+                        && overlaps_live(ByteInterval::from_base_len(*dst, *len as u64), &live)
+                    {
                         return false;
                     }
                 }
                 GraphNode::MemcpyDtoH { src, len, .. } => {
-                    if *len > 0 && ByteInterval::from_base_len(*src, *len as u64).overlaps(vy_iv) {
+                    if *len > 0
+                        && overlaps_live(ByteInterval::from_base_len(*src, *len as u64), &live)
+                    {
                         return false;
                     }
                 }
@@ -2111,11 +2533,19 @@ impl ExecutionGraph {
                     raw_args,
                     ..
                 } => {
+                    if let Some((_dst_ptr, r_src0, r_src1)) =
+                        decode_ggml_set_rows_raw(metadata, kernarg_bytes)
+                    {
+                        if overlaps_live(r_src0, &live) || overlaps_live(r_src1, &live) {
+                            return false;
+                        }
+                        continue;
+                    }
                     for off in kernarg_pointer_slot_offsets(metadata, kernarg_bytes.len()) {
                         let s = &kernarg_bytes[off..off + 8];
                         let val =
                             u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
-                        if val >= vy_iv.start && val < vy_iv.end {
+                        if live.iter().any(|iv| val >= iv.start && val < iv.end) {
                             return false;
                         }
                     }
@@ -2126,7 +2556,7 @@ impl ExecutionGraph {
                                     bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5],
                                     bytes[6], bytes[7],
                                 ]);
-                                if val >= vy_iv.start && val < vy_iv.end {
+                                if live.iter().any(|iv| val >= iv.start && val < iv.end) {
                                     return false;
                                 }
                             }
@@ -2485,6 +2915,31 @@ impl ExecutionGraph {
                         {
                             staged_steps.extend(emitted);
                             fused_pairs += fused_elim;
+                            pos += consumed;
+                            continue;
+                        }
+                        if let Some((fused_glu_steps, consumed, fused_elim, next_live_q)) = self
+                            .try_fuse_mmvq_glu_quantize_q8_1_staged(
+                                &topo,
+                                pos,
+                                table,
+                                &*backend,
+                                &memory,
+                                device,
+                                &mut alt_vy_scratch_ptr,
+                            )?
+                        {
+                            staged_steps.extend(fused_glu_steps);
+                            fused_pairs += fused_elim;
+                            pos += consumed;
+                            live_quant = next_live_q;
+                            continue;
+                        }
+                        if let Some((fused_rope, consumed)) =
+                            self.try_fuse_rope_qk_set_rows_v_staged(&topo, pos, table, &memory)
+                        {
+                            staged_steps.push(fused_rope);
+                            fused_pairs += consumed - 1;
                             pos += consumed;
                             continue;
                         }
@@ -3320,6 +3775,26 @@ enum PacketRecipeKind {
         native_meta: KernelMetadata,
         vy_override: Option<u64>,
     },
+    NativeMmvqGluQ8_1 {
+        mmvq_idx: usize,
+        mmvq_orig_handle: KernelHandle,
+        parsed: ParsedGgmlMmvqSymbol,
+        quant_idx: usize,
+        quant_orig_handle: KernelHandle,
+        native_meta: KernelMetadata,
+        vy_override: Option<u64>,
+        dst_dead_after_pos: usize,
+    },
+    NativeRopeQkSetRowsV {
+        q_rope_idx: usize,
+        q_rope_orig_handle: KernelHandle,
+        k_rope_idx: usize,
+        k_rope_orig_handle: KernelHandle,
+        v_set_idx: usize,
+        v_set_orig_handle: KernelHandle,
+        q_src_override: Option<(u64, u64)>,
+        native_meta: KernelMetadata,
+    },
     NativeMmvqSingle {
         node_idx: usize,
         orig_handle: KernelHandle,
@@ -3650,7 +4125,7 @@ fn repack_kernargs_if_needed(
 
 const MAX_FUSED_QUANTIZE_ROWS: u32 = 1_216;
 const MAX_FUSED_QUANTIZE_NCOLS: u32 = 5_120;
-const ALT_VY_SCRATCH_BYTES: usize = 16_384;
+const ALT_VY_SCRATCH_BYTES: usize = 32_768;
 const ALT_Q_SCRATCH_BYTES: usize = 32_768;
 
 const fn dyn_lds_vy_bytes(width: MmvqWaveWidth, ncols_x: u32) -> u32 {
@@ -3901,7 +4376,18 @@ fn packet_recipe_unchanged(
             fc_idx: rms_idx,
             quant_idx,
             ..
+        }
+        | PacketRecipeKind::NativeMmvqGluQ8_1 {
+            mmvq_idx: rms_idx,
+            quant_idx,
+            ..
         } => !changed_nodes[*rms_idx] && !changed_nodes[*quant_idx],
+        PacketRecipeKind::NativeRopeQkSetRowsV {
+            q_rope_idx,
+            k_rope_idx,
+            v_set_idx,
+            ..
+        } => !changed_nodes[*q_rope_idx] && !changed_nodes[*k_rope_idx] && !changed_nodes[*v_set_idx],
         PacketRecipeKind::NativeMmvqSingle {
             node_idx,
             fused_quantize,
@@ -4146,6 +4632,138 @@ struct DecodedFattnCombine {
     n_heads: u32,
     ncols: u32,
     parallel_blocks: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DecodedFattnTile {
+    q_ptr: u64,
+    k_ptr: u64,
+    v_ptr: u64,
+    mask_ptr: u64,
+    sinks_ptr: u64,
+    kv_max_ptr: u64,
+    kv_rows_ptr: u64,
+    dst_ptr: u64,
+    dst_meta_ptr: u64,
+    d_v: u32,
+    ne00: u32,
+    ne01_z: u32,
+    ne02: u32,
+    ne03: u32,
+    parallel_blocks: u32,
+}
+
+impl DecodedFattnTile {
+    fn q_interval(self) -> ByteInterval {
+        let len = u64::from(self.ne00)
+            .saturating_mul(u64::from(self.ne01_z))
+            .saturating_mul(u64::from(self.ne02))
+            .saturating_mul(u64::from(self.ne03))
+            .saturating_mul(4);
+        ByteInterval::from_base_len(self.q_ptr, len)
+    }
+
+    fn non_q_read_ptrs(self) -> [u64; 6] {
+        [
+            self.k_ptr,
+            self.v_ptr,
+            self.mask_ptr,
+            self.sinks_ptr,
+            self.kv_max_ptr,
+            self.kv_rows_ptr,
+        ]
+    }
+
+    fn dst_write_interval(self) -> Option<ByteInterval> {
+        if self.dst_ptr == 0 || self.ne01_z != 1 || self.ne03 != 1 || self.parallel_blocks == 0 {
+            return None;
+        }
+        let len = u64::from(self.d_v)
+            .saturating_mul(u64::from(self.ne02))
+            .saturating_mul(u64::from(self.parallel_blocks))
+            .saturating_mul(4);
+        Some(ByteInterval::from_base_len(self.dst_ptr, len))
+    }
+
+    fn dst_meta_write_interval(self) -> Option<ByteInterval> {
+        if self.dst_meta_ptr == 0
+            || self.parallel_blocks <= 1
+            || self.ne01_z != 1
+            || self.ne03 != 1
+        {
+            return None;
+        }
+        let len = u64::from(self.ne02)
+            .saturating_mul(u64::from(self.parallel_blocks))
+            .saturating_mul(8);
+        Some(ByteInterval::from_base_len(self.dst_meta_ptr, len))
+    }
+}
+
+fn decode_ggml_fattn_tile_node(node: &GraphNode) -> Option<DecodedFattnTile> {
+    let GraphNode::KernelLaunch {
+        metadata,
+        grid_dim,
+        kernarg_bytes,
+        ..
+    } = node
+    else {
+        return None;
+    };
+    let rest = metadata.name.strip_prefix("_Z15flash_attn_tileILi")?;
+    let dkq_digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if dkq_digits == 0 {
+        return None;
+    }
+    let after_dkq = rest.get(dkq_digits..)?.strip_prefix("ELi")?;
+    let dv_digits = after_dkq.bytes().take_while(u8::is_ascii_digit).count();
+    if dv_digits == 0 || !after_dkq.get(dv_digits..).is_some_and(|s| s.starts_with('E')) {
+        return None;
+    }
+    let d_v: u32 = after_dkq[..dv_digits].parse().ok()?;
+    let a = &metadata.args;
+    if a.len() < 19
+        || a[0..9].iter().any(|arg| arg.size != 8)
+        || a[15].size != 4
+        || a[16].size != 12
+        || a[17].size != 4
+        || a[18].size != 4
+    {
+        return None;
+    }
+    let q_ptr = read_ka_u64(kernarg_bytes, a[0].offset as usize)?;
+    let k_ptr = read_ka_u64(kernarg_bytes, a[1].offset as usize)?;
+    let v_ptr = read_ka_u64(kernarg_bytes, a[2].offset as usize)?;
+    let mask_ptr = read_ka_u64(kernarg_bytes, a[3].offset as usize)?;
+    let sinks_ptr = read_ka_u64(kernarg_bytes, a[4].offset as usize)?;
+    let kv_max_ptr = read_ka_u64(kernarg_bytes, a[5].offset as usize)?;
+    let kv_rows_ptr = read_ka_u64(kernarg_bytes, a[6].offset as usize)?;
+    let dst_ptr = read_ka_u64(kernarg_bytes, a[7].offset as usize)?;
+    let dst_meta_ptr = read_ka_u64(kernarg_bytes, a[8].offset as usize)?;
+    let ne00 = read_ka_u32(kernarg_bytes, a[15].offset as usize)?;
+    let ne01_z = read_ka_u32(kernarg_bytes, a[16].offset as usize + 8)?;
+    let ne02 = read_ka_u32(kernarg_bytes, a[17].offset as usize)?;
+    let ne03 = read_ka_u32(kernarg_bytes, a[18].offset as usize)?;
+    if q_ptr == 0 || dst_ptr == 0 || ne00 == 0 || ne01_z == 0 || ne02 == 0 || ne03 == 0 {
+        return None;
+    }
+    Some(DecodedFattnTile {
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        mask_ptr,
+        sinks_ptr,
+        kv_max_ptr,
+        kv_rows_ptr,
+        dst_ptr,
+        dst_meta_ptr,
+        d_v,
+        ne00,
+        ne01_z,
+        ne02,
+        ne03,
+        parallel_blocks: grid_dim[1],
+    })
 }
 
 fn decode_ggml_fattn_combine_node(node: &GraphNode) -> Option<DecodedFattnCombine> {
@@ -4434,6 +5052,7 @@ fn decode_ggml_quantize_q8_1_node(node: &GraphNode) -> Option<DecodedQuantizeQ8_
 
 #[derive(Debug, Clone, Copy)]
 struct DecodedGgmlRope {
+    orig_handle: KernelHandle,
     x_ptr: u64,
     dst_ptr: u64,
     pos_ptr: u64,
@@ -4442,7 +5061,21 @@ struct DecodedGgmlRope {
     src_bytes: u64,
     dst_bytes_1d: u64,
     ne00: u32,
+    ne01: u32,
     ne02: u32,
+    s01: u32,
+    s1: u32,
+    n_dims: u32,
+    n_offs: u32,
+    freq_scale: f32,
+    ext_factor: f32,
+    attn_factor: f32,
+    theta_scale: f32,
+    set_rows_stride: u32,
+    src_elem_bytes: u64,
+    dst_elem_bytes: u64,
+    is_neox: bool,
+    is_forward: bool,
     has_set_rows: bool,
 }
 
@@ -4485,9 +5118,8 @@ fn decode_ggml_rope_params(
     block_dim: [u32; 3],
     kernarg_bytes: &[u8],
 ) -> Option<DecodedGgmlRope> {
-    if !(metadata.name.starts_with("_Z9rope_neox") || metadata.name.starts_with("_Z9rope_norm"))
-        || metadata.args.len() != 23
-    {
+    let is_neox = metadata.name.starts_with("_Z9rope_neox");
+    if !(is_neox || metadata.name.starts_with("_Z9rope_norm")) || metadata.args.len() != 23 {
         return None;
     }
     let a = &metadata.args;
@@ -4498,7 +5130,13 @@ fn decode_ggml_rope_params(
         || a[4].size != 4
         || a[5].size != 4
         || a[8].size != 4
+        || a[11].size != 4
+        || a[12].size != 4
         || a[13].size != 8
+        || a[14].size != 4
+        || a[15].size != 4
+        || a[16].size != 4
+        || a[18].size != 4
         || a[19].size != 8
         || a[20].size != 8
         || a[21].size != 4
@@ -4512,7 +5150,13 @@ fn decode_ggml_rope_params(
     let ne02 = read_ka_u32(kernarg_bytes, a[4].offset as usize)?;
     let s01 = read_ka_u32(kernarg_bytes, a[5].offset as usize)?;
     let s1 = read_ka_u32(kernarg_bytes, a[8].offset as usize)?;
+    let n_dims = read_ka_u32(kernarg_bytes, a[11].offset as usize)?;
+    let n_offs = read_ka_u32(kernarg_bytes, a[12].offset as usize)?;
     let pos_ptr = read_ka_u64(kernarg_bytes, a[13].offset as usize)?;
+    let freq_scale = f32::from_bits(read_ka_u32(kernarg_bytes, a[14].offset as usize)?);
+    let ext_factor = f32::from_bits(read_ka_u32(kernarg_bytes, a[15].offset as usize)?);
+    let attn_factor = f32::from_bits(read_ka_u32(kernarg_bytes, a[16].offset as usize)?);
+    let theta_scale = f32::from_bits(read_ka_u32(kernarg_bytes, a[18].offset as usize)?);
     let freq_factors_ptr = read_ka_u64(kernarg_bytes, a[19].offset as usize)?;
     let row_indices_ptr = read_ka_u64(kernarg_bytes, a[20].offset as usize)?;
     let set_rows_stride = read_ka_u32(kernarg_bytes, a[21].offset as usize)?;
@@ -4540,7 +5184,9 @@ fn decode_ggml_rope_params(
     let dst_bytes_1d = nrows
         .saturating_mul(u64::from(s1.max(ne00)))
         .saturating_mul(dst_elem_bytes);
+    let is_forward = metadata.name.contains("rope_neoxILb1E") || metadata.name.contains("rope_normILb1E");
     Some(DecodedGgmlRope {
+        orig_handle: KernelHandle(0),
         x_ptr,
         dst_ptr,
         pos_ptr,
@@ -4549,13 +5195,28 @@ fn decode_ggml_rope_params(
         src_bytes,
         dst_bytes_1d,
         ne00,
+        ne01,
         ne02,
+        s01,
+        s1,
+        n_dims,
+        n_offs,
+        freq_scale,
+        ext_factor,
+        attn_factor,
+        theta_scale,
+        set_rows_stride,
+        src_elem_bytes,
+        dst_elem_bytes,
+        is_neox,
+        is_forward,
         has_set_rows: set_rows_stride != 0 || row_indices_ptr != 0,
     })
 }
 
 fn decode_ggml_rope_node(node: &GraphNode) -> Option<DecodedGgmlRope> {
     let GraphNode::KernelLaunch {
+        kernel_handle,
         metadata,
         grid_dim,
         block_dim,
@@ -4565,7 +5226,9 @@ fn decode_ggml_rope_node(node: &GraphNode) -> Option<DecodedGgmlRope> {
     else {
         return None;
     };
-    decode_ggml_rope_params(metadata, *grid_dim, *block_dim, kernarg_bytes)
+    let mut dec = decode_ggml_rope_params(metadata, *grid_dim, *block_dim, kernarg_bytes)?;
+    dec.orig_handle = *kernel_handle;
+    Some(dec)
 }
 
 fn validate_single_quantize_mmvq_pair(
@@ -4587,6 +5250,330 @@ fn validate_single_quantize_mmvq_pair(
     }
     let dst_iv = ByteInterval::from_base_len(dec.dst_ptr, u64::from(dec.nrows_dst).saturating_mul(4));
     !x_iv.overlaps(dst_iv)
+}
+
+fn validate_mmvq_glu_quantize_pair(
+    dec: &DecodedGgmlMmvqLaunch,
+    q0: &DecodedQuantizeQ8_1,
+) -> bool {
+    if dec.qtype != GgmlMmQuantType::Q4_0
+        || dec.gate_ptr == 0
+        || dec.x_bias_ptr != 0
+        || dec.gate_bias_ptr != 0
+        || dec.grid_dim[1] != 1
+        || dec.grid_dim[2] != 1
+        || !dec.nrows_dst.is_multiple_of(32)
+        || !dec.ncols_x.is_multiple_of(32)
+        || q0.x_ptr != dec.dst_ptr
+        || q0.ne00 != dec.nrows_dst
+        || q0.ne0 < u64::from(dec.nrows_dst)
+        || !q0.ne0.is_multiple_of(32)
+        || q0.ne0 > u64::from(u32::MAX)
+    {
+        return false;
+    }
+    let vy_out_iv = q0.vy_interval();
+    let dst_iv = ByteInterval::from_base_len(dec.dst_ptr, u64::from(dec.nrows_dst).saturating_mul(4));
+    let vy_in_iv =
+        ByteInterval::from_base_len(dec.vy_ptr, u64::from(dec.ncols_x / 32).saturating_mul(36));
+    !dst_iv.overlaps(vy_out_iv) && !dst_iv.overlaps(vy_in_iv)
+}
+
+fn mmvq_glu_vy_aliases_inputs(
+    dec: &DecodedGgmlMmvqLaunch,
+    q0: &DecodedQuantizeQ8_1,
+) -> bool {
+    let vy_in_iv =
+        ByteInterval::from_base_len(dec.vy_ptr, u64::from(dec.ncols_x / 32).saturating_mul(36));
+    let vy_out_iv = q0.vy_interval();
+    if vy_out_iv.overlaps(vy_in_iv) {
+        return true;
+    }
+    let w_bytes = u64::from(dec.nrows_dst)
+        .saturating_mul(u64::from(dec.stride_row_x))
+        .saturating_mul(u64::from(dec.qtype.block_bytes()));
+    vy_out_iv.overlaps(ByteInterval::from_base_len(dec.vx_ptr, w_bytes))
+        || vy_out_iv.overlaps(ByteInterval::from_base_len(dec.gate_ptr, w_bytes))
+}
+
+fn mmvq_glu_q8_1_access_profile(
+    dec: &DecodedGgmlMmvqLaunch,
+    q0: &DecodedQuantizeQ8_1,
+    vy_out_override: Option<u64>,
+    skip_dst_f32: bool,
+) -> StepAccessProfile {
+    let w_bytes = u64::from(dec.nrows_dst)
+        .saturating_mul(u64::from(dec.stride_row_x))
+        .saturating_mul(u64::from(dec.qtype.block_bytes()));
+    let vy_in_bytes = u64::from(dec.ncols_x / 32).saturating_mul(36);
+    let reads = vec![
+        ByteInterval::from_base_len(dec.vx_ptr, w_bytes),
+        ByteInterval::from_base_len(dec.gate_ptr, w_bytes),
+        ByteInterval::from_base_len(dec.vy_ptr, vy_in_bytes),
+    ];
+    let mut writes = Vec::with_capacity(2);
+    if !skip_dst_f32 {
+        writes.push(ByteInterval::from_base_len(
+            dec.dst_ptr,
+            u64::from(dec.nrows_dst).saturating_mul(4),
+        ));
+    }
+    writes.push(ByteInterval::from_base_len(
+        vy_out_override.unwrap_or(q0.vy_ptr),
+        q0.vy_written_bytes(),
+    ));
+    StepAccessProfile::exact(reads, writes)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DecodedGgmlSetRows {
+    orig_handle: KernelHandle,
+    src0_ptr: u64,
+    src1_ptr: u64,
+    dst_ptr: u64,
+    ne_total: u64,
+    ne00: Option<u32>,
+    ne01: Option<u32>,
+    ne10: u64,
+    ne11: u64,
+    ne12: u64,
+    ne13: u64,
+    s01: u64,
+    s1: u64,
+    is_f32_i64_f16: bool,
+}
+
+fn decode_ggml_set_rows_struct(
+    meta: &KernelMetadata,
+    kernarg_bytes: &[u8],
+    orig_handle: KernelHandle,
+) -> Option<DecodedGgmlSetRows> {
+    if !meta.name.starts_with("_Z10k_set_rowsI") || meta.args.len() != 22 {
+        return None;
+    }
+    let a = &meta.args;
+    if a[0].size != 8
+        || a[1].size != 8
+        || a[2].size != 8
+        || a[3].size != 8
+        || a[4].size != 8
+        || a[5].size != 8
+        || a[6].size != 8
+        || a[7].size != 8
+        || a[8].size != 8
+        || a[14].size != 8
+    {
+        return None;
+    }
+    let src0_ptr = read_ka_u64(kernarg_bytes, a[0].offset as usize)?;
+    let src1_ptr = read_ka_u64(kernarg_bytes, a[1].offset as usize)?;
+    let dst_ptr = read_ka_u64(kernarg_bytes, a[2].offset as usize)?;
+    let ne_total = read_ka_u64(kernarg_bytes, a[3].offset as usize)?;
+    let ne10 = read_ka_u64(kernarg_bytes, a[4].offset as usize)?;
+    let ne11 = read_ka_u64(kernarg_bytes, a[5].offset as usize)?.max(1);
+    let ne12 = read_ka_u64(kernarg_bytes, a[6].offset as usize)?.max(1);
+    let ne13 = read_ka_u64(kernarg_bytes, a[7].offset as usize)?;
+    let s01 = read_ka_u64(kernarg_bytes, a[8].offset as usize)?;
+    let s1 = read_ka_u64(kernarg_bytes, a[14].offset as usize)?;
+    let ne00 = if a[17].size == 12 {
+        read_ka_u32(kernarg_bytes, a[17].offset as usize + 8)
+    } else {
+        None
+    };
+    let ne01 = if a[18].size == 12 {
+        read_ka_u32(kernarg_bytes, a[18].offset as usize + 8)
+    } else {
+        None
+    };
+    if src0_ptr == 0 || src1_ptr == 0 || dst_ptr == 0 || ne_total == 0 {
+        return None;
+    }
+    Some(DecodedGgmlSetRows {
+        orig_handle,
+        src0_ptr,
+        src1_ptr,
+        dst_ptr,
+        ne_total,
+        ne00,
+        ne01,
+        ne10,
+        ne11,
+        ne12,
+        ne13,
+        s01,
+        s1,
+        is_f32_i64_f16: meta.name.starts_with("_Z10k_set_rowsIfl6__halfE"),
+    })
+}
+
+fn decode_ggml_set_rows_node(node: &GraphNode) -> Option<DecodedGgmlSetRows> {
+    let GraphNode::KernelLaunch {
+        kernel_handle,
+        metadata,
+        kernarg_bytes,
+        ..
+    } = node
+    else {
+        return None;
+    };
+    decode_ggml_set_rows_struct(metadata, kernarg_bytes, *kernel_handle)
+}
+
+type RopeQkSetRowsVStep = (
+    [u32; 3],
+    [u32; 3],
+    [u8; amda_compiler::GGML_ROPE_QK_SET_ROWS_V_KERNARG_BYTES as usize],
+    StepAccessProfile,
+);
+
+#[allow(clippy::too_many_arguments)]
+fn build_rope_qk_set_rows_v_step(
+    rq: &DecodedGgmlRope,
+    rk: &DecodedGgmlRope,
+    vs: &DecodedGgmlSetRows,
+    q_src_override: Option<u64>,
+    memory: &MemoryPool,
+) -> Option<RopeQkSetRowsVStep> {
+    if !rq.is_neox
+        || !rq.is_forward
+        || rq.has_set_rows
+        || rq.src_elem_bytes != 4
+        || rq.dst_elem_bytes != 4
+        || rq.freq_factors_ptr != 0
+        || rq.ne02 != 1
+        || rq.n_offs != 0
+        || rq.n_dims != rq.ne00
+        || !rq.ne00.is_multiple_of(2)
+        || (rq.freq_scale - 1.0).abs() > 1e-6
+        || rq.ext_factor.abs() > 1e-6
+        || (rq.attn_factor - 1.0).abs() > 1e-6
+        || rq.pos_ptr == 0
+    {
+        return None;
+    }
+    if !rk.is_neox
+        || !rk.is_forward
+        || !rk.has_set_rows
+        || rk.src_elem_bytes != 4
+        || rk.dst_elem_bytes != 2
+        || rk.freq_factors_ptr != 0
+        || rk.ne02 != 1
+        || rk.n_offs != 0
+        || rk.n_dims != rk.ne00
+        || rk.ne00 != rq.ne00
+        || (rk.freq_scale - 1.0).abs() > 1e-6
+        || rk.ext_factor.abs() > 1e-6
+        || (rk.attn_factor - 1.0).abs() > 1e-6
+        || rk.pos_ptr != rq.pos_ptr
+        || (rk.theta_scale - rq.theta_scale).abs() > 1e-6
+        || rk.row_indices_ptr == 0
+        || rk.set_rows_stride == 0
+    {
+        return None;
+    }
+    let v_src0_contiguous = match (vs.ne00, vs.ne01) {
+        (Some(n00), _) if u64::from(n00) == vs.ne_total => true,
+        (Some(n00), Some(n01))
+            if vs.s01 == u64::from(n00)
+                && u64::from(n00).saturating_mul(u64::from(n01)) == vs.ne_total =>
+        {
+            true
+        }
+        _ => vs.s01 == vs.ne_total,
+    };
+    if !vs.is_f32_i64_f16
+        || vs.ne10 > 1
+        || vs.ne11 > 1
+        || vs.ne12 > 1
+        || vs.ne13 > 1
+        || !v_src0_contiguous
+        || vs.ne_total != u64::from(rk.ne01).saturating_mul(u64::from(rk.ne00))
+        || vs.ne_total > u64::from(u32::MAX)
+        || vs.s1 > u64::from(u32::MAX)
+    {
+        return None;
+    }
+    let q_src_ptr = q_src_override.unwrap_or(rq.x_ptr);
+    let mut rq_eff = *rq;
+    rq_eff.x_ptr = q_src_ptr;
+    let qp = rq_eff.access_profile(memory);
+    let kp = rk.access_profile(memory);
+    let (v_base, v_sz) = memory.allocation_bounds(vs.dst_ptr)?;
+    let vp = StepAccessProfile::exact(
+        vec![
+            ByteInterval::from_base_len(vs.src0_ptr, vs.ne_total.saturating_mul(4)),
+            ByteInterval::from_base_len(vs.src1_ptr, 8),
+        ],
+        vec![ByteInterval::from_base_len(v_base, v_sz as u64)],
+    );
+    if qp.unknown || kp.unknown {
+        return None;
+    }
+    let k_row_bytes = u64::from(rk.ne01.saturating_sub(1))
+        .saturating_mul(u64::from(rk.s1))
+        .saturating_add(u64::from(rk.ne00))
+        .saturating_mul(2);
+    let v_row_bytes = vs.ne_total.saturating_mul(2);
+    let kv_rows_disjoint_in_shared_pool = u64::from(rk.set_rows_stride) == vs.s1
+        && (rk.row_indices_ptr == vs.src1_ptr || rk.dst_ptr.abs_diff(vs.dst_ptr) >= 4096)
+        && !ByteInterval::from_base_len(rk.dst_ptr, k_row_bytes)
+            .overlaps(ByteInterval::from_base_len(vs.dst_ptr, v_row_bytes));
+    // Q, K, and V outputs must not clobber any other stream's inputs or outputs inside the single kernel.
+    let pairs = [(&qp, &kp, true), (&qp, &vp, true), (&kp, &vp, false)];
+    for (pa, pb, check_ww) in pairs {
+        for wa in &pa.writes {
+            if (check_ww || !kv_rows_disjoint_in_shared_pool)
+                && pb.writes.iter().any(|wb| wa.overlaps(*wb))
+            {
+                return None;
+            }
+            if pb.reads.iter().any(|rb| wa.overlaps(*rb)) {
+                return None;
+            }
+        }
+        for wb in &pb.writes {
+            if pa.reads.iter().any(|ra| wb.overlaps(*ra)) {
+                return None;
+            }
+        }
+    }
+    let ka = pack_ggml_rope_qk_set_rows_v_kernargs(
+        q_src_ptr,
+        rq.dst_ptr,
+        rk.x_ptr,
+        rk.dst_ptr,
+        vs.src0_ptr,
+        vs.dst_ptr,
+        rq.pos_ptr,
+        rk.row_indices_ptr,
+        vs.src1_ptr,
+        rq.ne00,
+        rq.ne01,
+        rk.ne01,
+        rq.s01,
+        rq.s1,
+        rk.s01,
+        rk.s1,
+        rk.set_rows_stride,
+        vs.ne_total as u32,
+        vs.s1 as u32,
+        rq.theta_scale,
+    );
+    let mut reads = Vec::with_capacity(6);
+    reads.extend(qp.reads);
+    reads.extend(kp.reads);
+    reads.extend(vp.reads);
+    let mut writes = Vec::with_capacity(3);
+    writes.extend(qp.writes);
+    writes.extend(kp.writes);
+    writes.extend(vp.writes);
+    let total_wg = rq.ne01.checked_add(rk.ne01)?.checked_add(1)?;
+    Some((
+        [total_wg, 1, 1],
+        [amda_compiler::GGML_ROPE_QK_SET_ROWS_V_THREADS, 1, 1],
+        ka,
+        StepAccessProfile::exact(reads, writes),
+    ))
 }
 
 fn validate_qkv_quantize_no_alias(
@@ -4771,26 +5758,14 @@ fn decode_ggml_set_rows_raw(
     meta: &KernelMetadata,
     kernarg_bytes: &[u8],
 ) -> Option<(u64, ByteInterval, ByteInterval)> {
-    if !meta.name.starts_with("_Z10k_set_rowsI") || meta.args.len() != 22 {
-        return None;
-    }
-    let a = &meta.args;
-    if a[0].size != 8 || a[1].size != 8 || a[2].size != 8 || a[3].size != 8 || a[5].size != 8 || a[6].size != 8 {
-        return None;
-    }
-    let src0_ptr = read_ka_u64(kernarg_bytes, a[0].offset as usize)?;
-    let src1_ptr = read_ka_u64(kernarg_bytes, a[1].offset as usize)?;
-    let dst_ptr = read_ka_u64(kernarg_bytes, a[2].offset as usize)?;
-    let ne_total = read_ka_u64(kernarg_bytes, a[3].offset as usize)?;
-    let ne11 = read_ka_u64(kernarg_bytes, a[5].offset as usize)?.max(1);
-    let ne12 = read_ka_u64(kernarg_bytes, a[6].offset as usize)?.max(1);
-    if src0_ptr == 0 || src1_ptr == 0 || dst_ptr == 0 || ne_total == 0 {
-        return None;
-    }
+    let dec = decode_ggml_set_rows_struct(meta, kernarg_bytes, KernelHandle(0))?;
     Some((
-        dst_ptr,
-        ByteInterval::from_base_len(src0_ptr, ne_total.saturating_mul(4)),
-        ByteInterval::from_base_len(src1_ptr, ne11.saturating_mul(ne12).saturating_mul(8)),
+        dec.dst_ptr,
+        ByteInterval::from_base_len(dec.src0_ptr, dec.ne_total.saturating_mul(4)),
+        ByteInterval::from_base_len(
+            dec.src1_ptr,
+            dec.ne11.saturating_mul(dec.ne12).saturating_mul(8),
+        ),
     ))
 }
 
@@ -5032,6 +6007,8 @@ fn assign_aql_batch_fences_and_barriers(
         }
         let acquire = if force_system_fence || i == 0 {
             FenceScope::System
+        } else if !barriers[i] {
+            FenceScope::None
         } else {
             FenceScope::Agent
         };
@@ -5759,6 +6736,151 @@ impl ExecutableGraph {
                                     &q0,
                                     *vy_override,
                                 ));
+                            }
+                            PacketRecipeKind::NativeMmvqGluQ8_1 {
+                                mmvq_idx,
+                                mmvq_orig_handle,
+                                parsed,
+                                quant_idx,
+                                quant_orig_handle,
+                                native_meta,
+                                vy_override,
+                                dst_dead_after_pos,
+                            } => {
+                                let Some((nh, np, dec)) =
+                                    nodes.get(*mmvq_idx).and_then(decode_graph_node_mmvq)
+                                else {
+                                    return Ok(Some(false));
+                                };
+                                let Some(q0) = nodes
+                                    .get(*quant_idx)
+                                    .and_then(decode_ggml_quantize_q8_1_node)
+                                else {
+                                    return Ok(Some(false));
+                                };
+                                if nh != *mmvq_orig_handle
+                                    || np != *parsed
+                                    || q0.orig_handle != *quant_orig_handle
+                                    || !validate_mmvq_glu_quantize_pair(&dec, &q0)
+                                {
+                                    return Ok(Some(false));
+                                }
+                                if vy_override.is_none() && mmvq_glu_vy_aliases_inputs(&dec, &q0) {
+                                    return Ok(Some(false));
+                                }
+                                if vy_override.is_some()
+                                    && q0.vy_written_bytes() > ALT_VY_SCRATCH_BYTES as u64
+                                {
+                                    return Ok(Some(false));
+                                }
+                                let dst_iv = ByteInterval::from_base_len(
+                                    dec.dst_ptr,
+                                    u64::from(dec.nrows_dst).saturating_mul(4),
+                                );
+                                let skip_dst_now = new_graph.is_f32_temp_dead_after(
+                                    &self.expected_topo,
+                                    *dst_dead_after_pos,
+                                    dst_iv,
+                                    &[],
+                                );
+                                let ka = pack_ggml_mmvq_glu_q8_1_kernargs(
+                                    dec.vx_ptr,
+                                    dec.vy_ptr,
+                                    dec.gate_ptr,
+                                    if skip_dst_now { 0 } else { dec.dst_ptr },
+                                    vy_override.unwrap_or(q0.vy_ptr),
+                                    dec.ncols_x,
+                                    dec.stride_row_x,
+                                    dec.nrows_dst,
+                                    dec.glu_op,
+                                    dec.glu_limit,
+                                    q0.ne0 as u32,
+                                );
+                                if !write_ka(&ka) {
+                                    return Ok(Some(false));
+                                }
+                                let cur_handle = KernelHandle(u64::from_le_bytes([
+                                    pkt[32], pkt[33], pkt[34], pkt[35], pkt[36], pkt[37], pkt[38],
+                                    pkt[39],
+                                ]));
+                                patch_packet_geometry_and_ka(
+                                    pkt,
+                                    cur_handle,
+                                    native_meta,
+                                    [dec.nrows_dst / 32, 1, 1],
+                                    [amda_compiler::GGML_MMVQ_GLU_Q8_1_THREADS, 1, 1],
+                                    0,
+                                    ka_va,
+                                )?;
+                                set_access(mmvq_glu_q8_1_access_profile(
+                                    &dec,
+                                    &q0,
+                                    *vy_override,
+                                    skip_dst_now,
+                                ));
+                            }
+                            PacketRecipeKind::NativeRopeQkSetRowsV {
+                                q_rope_idx,
+                                q_rope_orig_handle,
+                                k_rope_idx,
+                                k_rope_orig_handle,
+                                v_set_idx,
+                                v_set_orig_handle,
+                                q_src_override,
+                                native_meta,
+                            } => {
+                                let Some(rq) =
+                                    nodes.get(*q_rope_idx).and_then(decode_ggml_rope_node)
+                                else {
+                                    return Ok(Some(false));
+                                };
+                                let Some(rk) =
+                                    nodes.get(*k_rope_idx).and_then(decode_ggml_rope_node)
+                                else {
+                                    return Ok(Some(false));
+                                };
+                                let Some(vs) =
+                                    nodes.get(*v_set_idx).and_then(decode_ggml_set_rows_node)
+                                else {
+                                    return Ok(Some(false));
+                                };
+                                if rq.orig_handle != *q_rope_orig_handle
+                                    || rk.orig_handle != *k_rope_orig_handle
+                                    || vs.orig_handle != *v_set_orig_handle
+                                {
+                                    return Ok(Some(false));
+                                }
+                                let eff_override = match *q_src_override {
+                                    Some((orig, alt)) if rq.x_ptr == orig => Some(alt),
+                                    Some(_) => return Ok(Some(false)),
+                                    None => None,
+                                };
+                                let Some((grid, block, ka, access)) = build_rope_qk_set_rows_v_step(
+                                    &rq,
+                                    &rk,
+                                    &vs,
+                                    eff_override,
+                                    &self.memory,
+                                ) else {
+                                    return Ok(Some(false));
+                                };
+                                if !write_ka(&ka) {
+                                    return Ok(Some(false));
+                                }
+                                let cur_handle = KernelHandle(u64::from_le_bytes([
+                                    pkt[32], pkt[33], pkt[34], pkt[35], pkt[36], pkt[37], pkt[38],
+                                    pkt[39],
+                                ]));
+                                patch_packet_geometry_and_ka(
+                                    pkt,
+                                    cur_handle,
+                                    native_meta,
+                                    grid,
+                                    block,
+                                    0,
+                                    ka_va,
+                                )?;
+                                set_access(access);
                             }
                             PacketRecipeKind::NativeMmvqSingle {
                                 node_idx,
@@ -6622,6 +7744,8 @@ impl ExecutableGraph {
                 Some(
                     PacketRecipeKind::NativeRmsNormQ8_1 { native_meta, .. }
                     | PacketRecipeKind::NativeFattnCombineQ8_1 { native_meta, .. }
+                    | PacketRecipeKind::NativeMmvqGluQ8_1 { native_meta, .. }
+                    | PacketRecipeKind::NativeRopeQkSetRowsV { native_meta, .. }
                     | PacketRecipeKind::NativeMmvqSingle { native_meta, .. }
                     | PacketRecipeKind::NativeMmvqQkv { native_meta, .. },
                 ) => native_meta.name.as_str(),
