@@ -197,6 +197,7 @@ struct GraphFusionFlags {
     mmvq_qkv_fusion: bool,
     quantize_mmvq_fusion: bool,
     rope_qk_set_rows_fusion: bool,
+    tp_collective_fusion: bool,
 }
 
 impl GraphFusionFlags {
@@ -211,6 +212,7 @@ impl GraphFusionFlags {
             rope_qk_set_rows_fusion: std::env::var("AMDA_DISABLE_ROPE_QK_SET_ROWS_FUSION")
                 .as_deref()
                 != Ok("1"),
+            tp_collective_fusion: std::env::var("AMDA_DISABLE_TP_FUSION").as_deref() != Ok("1"),
         }
     }
 }
@@ -1018,6 +1020,404 @@ impl ExecutionGraph {
             },
             len,
         )))
+    }
+
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    fn try_fuse_tp_collective_staged(
+        &self,
+        topo: &[usize],
+        pos: usize,
+        backend: &dyn DeviceBackend,
+        compiler: &Compiler,
+        isa: IsaTarget,
+        device: usize,
+        flags: &GraphFusionFlags,
+        xgmi_cache: &mut Option<HashMap<String, (KernelHandle, KernelMetadata)>>,
+        fused_code_objects: &mut Vec<CodeObjectId>,
+    ) -> Result<Option<(StagedStep, usize)>, RuntimeError> {
+        if !flags.tp_collective_fusion || pos + 2 >= topo.len() {
+            return Ok(None);
+        }
+
+        let ensure_kernel = |kname: &str,
+                             xgmi_cache: &mut Option<HashMap<String, (KernelHandle, KernelMetadata)>>,
+                             fused_code_objects: &mut Vec<CodeObjectId>|
+         -> Result<Option<(KernelHandle, KernelMetadata)>, RuntimeError> {
+            if xgmi_cache.is_none() {
+                let Ok(art) = compiler.compile_nccl_xgmi_module(isa) else {
+                    return Ok(None);
+                };
+                let parsed = amda_elf::parse_hsaco(&art.hsaco).map_err(|e| {
+                    RuntimeError::InvalidArgument(format!("parse nccl_xgmi hsaco: {e}"))
+                })?;
+                let Ok(code_obj) = backend.load_code_object(device, &art.hsaco) else {
+                    return Ok(None);
+                };
+                fused_code_objects.push(code_obj);
+                let mut map = HashMap::new();
+                for k in &parsed.kernels {
+                    if let Ok(entry) = backend.get_kernel(code_obj, &k.name) {
+                        map.insert(k.name.clone(), entry);
+                    }
+                }
+                *xgmi_cache = Some(map);
+            }
+            Ok(xgmi_cache.as_ref().and_then(|m| m.get(kname).cloned()))
+        };
+
+        let is_interval_read_after = |after_pos: usize, ptr: u64, bytes: u64| -> bool {
+            if bytes == 0 || ptr == 0 {
+                return true;
+            }
+            let iv = ByteInterval::from_base_len(ptr, bytes);
+            for &nidx in &topo[after_pos..] {
+                match &self.nodes[nidx] {
+                    GraphNode::KernelLaunch {
+                        metadata,
+                        kernarg_bytes,
+                        ..
+                    } => {
+                        for off in kernarg_pointer_slot_offsets(metadata, kernarg_bytes.len()) {
+                            if let Some(val) = read_ka_u64(kernarg_bytes, off) {
+                                if val >= iv.start && val < iv.end {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                    GraphNode::MemcpyDtoD { src, len, .. }
+                    | GraphNode::MemcpyDtoH { src, len, .. } => {
+                        if ByteInterval::from_base_len(*src, *len as u64).overlaps(iv) {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            false
+        };
+
+        #[derive(Clone, Copy)]
+        struct OneShotArgs {
+            send_ptr: u64,
+            recv_ptr: u64,
+            syms: [u64; 8],
+            ctrls: [u64; 8],
+            rank: u32,
+            nranks: u32,
+            nvec16: u64,
+            op_flags: u32,
+            slot_stride: u64,
+        }
+
+        let decode_oneshot = |idx: usize| -> Option<(&'static str, u32, OneShotArgs)> {
+            let GraphNode::KernelLaunch {
+                metadata,
+                kernarg_bytes,
+                ..
+            } = self.nodes.get(idx)?
+            else {
+                return None;
+            };
+            let (suf, elem_bytes) = match metadata.name.as_str() {
+                "amda_nccl_xgmi_oneshot_f16" => ("f16", 2u32),
+                "amda_nccl_xgmi_oneshot_bf16" => ("bf16", 2u32),
+                "amda_nccl_xgmi_oneshot_f32" => ("f32", 4u32),
+                _ => return None,
+            };
+            if kernarg_bytes.len() < 176 {
+                return None;
+            }
+            let send_ptr = read_ka_u64(kernarg_bytes, 0)?;
+            let recv_ptr = read_ka_u64(kernarg_bytes, 8)?;
+            let mut syms = [0u64; 8];
+            let mut ctrls = [0u64; 8];
+            for i in 0..8 {
+                syms[i] = read_ka_u64(kernarg_bytes, 16 + i * 8)?;
+                ctrls[i] = read_ka_u64(kernarg_bytes, 80 + i * 8)?;
+            }
+            let rank = read_ka_u32(kernarg_bytes, 144)?;
+            let nranks = read_ka_u32(kernarg_bytes, 148)?;
+            let nvec16 = read_ka_u64(kernarg_bytes, 152)?;
+            let op_flags = read_ka_u32(kernarg_bytes, 160)?;
+            let slot_stride = read_ka_u64(kernarg_bytes, 168)?;
+            Some((
+                suf,
+                elem_bytes,
+                OneShotArgs {
+                    send_ptr,
+                    recv_ptr,
+                    syms,
+                    ctrls,
+                    rank,
+                    nranks,
+                    nvec16,
+                    op_flags,
+                    slot_stride,
+                },
+            ))
+        };
+
+        let decode_res_add = |idx: usize, expected_suf: &str| -> Option<(u64, u64, u64, u64)> {
+            let GraphNode::KernelLaunch {
+                metadata,
+                kernarg_bytes,
+                ..
+            } = self.nodes.get(idx)?
+            else {
+                return None;
+            };
+            let suffix = metadata.name.strip_prefix("amda_tp_residual_add_")?;
+            if suffix != expected_suf || kernarg_bytes.len() < 32 {
+                return None;
+            }
+            Some((
+                read_ka_u64(kernarg_bytes, 0)?,
+                read_ka_u64(kernarg_bytes, 8)?,
+                read_ka_u64(kernarg_bytes, 16)?,
+                read_ka_u64(kernarg_bytes, 24)?,
+            ))
+        };
+
+        let decode_rmsnorm = |idx: usize, expected_suf: &str| -> Option<(u64, u64, u64, u64, u32)> {
+            let GraphNode::KernelLaunch {
+                metadata,
+                kernarg_bytes,
+                ..
+            } = self.nodes.get(idx)?
+            else {
+                return None;
+            };
+            let suffix = metadata.name.strip_prefix("amda_tp_rmsnorm_")?;
+            if suffix != expected_suf || kernarg_bytes.len() < 36 {
+                return None;
+            }
+            Some((
+                read_ka_u64(kernarg_bytes, 0)?,
+                read_ka_u64(kernarg_bytes, 8)?,
+                read_ka_u64(kernarg_bytes, 16)?,
+                read_ka_u64(kernarg_bytes, 24)?,
+                read_ka_u32(kernarg_bytes, 32)?,
+            ))
+        };
+
+        // Pattern A (4 -> 1): GEMV + OneShot AllReduce + ResidualAdd + RMSNorm -> 1 dispatch
+        if pos + 3 < topo.len()
+            && topo[pos + 1] == topo[pos] + 1
+            && topo[pos + 2] == topo[pos] + 2
+            && topo[pos + 3] == topo[pos] + 3
+            && self.is_linear_span(topo[pos], topo[pos + 3])
+        {
+            if let Some(GraphNode::KernelLaunch {
+                metadata: g_meta,
+                grid_dim: g_grid,
+                kernarg_bytes: g_ka,
+                ..
+            }) = self.nodes.get(topo[pos])
+            {
+                let gemv_suf = match g_meta.name.as_str() {
+                    "amda_tile_gemv_tn_f16" | "amda_gemv_tn_f16" => Some("f16"),
+                    "amda_tile_gemv_tn_bf16" | "amda_gemv_tn_bf16" => Some("bf16"),
+                    _ => None,
+                };
+                if let (Some(gsuf), true) = (gemv_suf, g_grid[2] == 1 && g_ka.len() >= 92) {
+                    let w_ptr = read_ka_u64(g_ka, 0).unwrap_or(0);
+                    let x_ptr = read_ka_u64(g_ka, 8).unwrap_or(0);
+                    let c_ptr = read_ka_u64(g_ka, 16).unwrap_or(0);
+                    let m_val = read_ka_u32(g_ka, 24).unwrap_or(0);
+                    let n_val = read_ka_u32(g_ka, 28).unwrap_or(0);
+                    let k_val = read_ka_u32(g_ka, 32).unwrap_or(0);
+                    let lda = read_ka_u32(g_ka, 36).unwrap_or(0);
+                    let ta = read_ka_u32(g_ka, 72).unwrap_or(0);
+                    let tb = read_ka_u32(g_ka, 76).unwrap_or(0);
+                    let alpha_b = read_ka_u32(g_ka, 80).unwrap_or(0);
+                    let beta_b = read_ka_u32(g_ka, 84).unwrap_or(0);
+                    let out_f32 = read_ka_u32(g_ka, 88).unwrap_or(1);
+
+                    let gemv_ok = w_ptr != 0
+                        && x_ptr != 0
+                        && c_ptr != 0
+                        && n_val == 1
+                        && ta == 1
+                        && tb == 0
+                        && lda == k_val
+                        && alpha_b == 1.0_f32.to_bits()
+                        && beta_b == 0.0_f32.to_bits()
+                        && out_f32 == 0
+                        && (64..=16384).contains(&m_val)
+                        && k_val >= 64
+                        && k_val.is_multiple_of(8);
+
+                    if gemv_ok {
+                        if let (
+                            Some((osuf, eb, os)),
+                            Some((hidden_out, ar_in, res_in, ra_cnt)),
+                            Some((norm_out, hidden_in, weight_ptr, rn_cnt, eps_bits)),
+                        ) = (
+                            decode_oneshot(topo[pos + 1]),
+                            decode_res_add(topo[pos + 2], gsuf),
+                            decode_rmsnorm(topo[pos + 3], gsuf),
+                        ) {
+                            let elems_per_v16 = u64::from(16 / eb);
+                            let partial_bytes = u64::from(m_val) * u64::from(eb);
+                            let chain_ok = osuf == gsuf
+                                && os.send_ptr == c_ptr
+                                && os.nvec16.saturating_mul(elems_per_v16) == u64::from(m_val)
+                                && ar_in == os.recv_ptr
+                                && ra_cnt == u64::from(m_val)
+                                && hidden_in == hidden_out
+                                && rn_cnt == u64::from(m_val)
+                                && !is_interval_read_after(pos + 4, c_ptr, partial_bytes);
+                            if chain_ok {
+                                let kname = format!("amda_nccl_xgmi_gemv_ar_res_rmsnorm_{gsuf}");
+                                if let Some((handle, meta)) =
+                                    ensure_kernel(&kname, xgmi_cache, fused_code_objects)?
+                                {
+                                    let ar_out_ptr = if is_interval_read_after(
+                                        pos + 4,
+                                        os.recv_ptr,
+                                        partial_bytes,
+                                    ) {
+                                        os.recv_ptr
+                                    } else {
+                                        0
+                                    };
+                                    let ka_size =
+                                        (meta.kernarg_segment_size as usize).max(220);
+                                    let mut ka = vec![0u8; ka_size];
+                                    ka[0..8].copy_from_slice(&w_ptr.to_le_bytes());
+                                    ka[8..16].copy_from_slice(&x_ptr.to_le_bytes());
+                                    ka[16..24].copy_from_slice(&ar_out_ptr.to_le_bytes());
+                                    ka[24..32].copy_from_slice(&res_in.to_le_bytes());
+                                    ka[32..40].copy_from_slice(&hidden_out.to_le_bytes());
+                                    ka[40..48].copy_from_slice(&weight_ptr.to_le_bytes());
+                                    ka[48..56].copy_from_slice(&norm_out.to_le_bytes());
+                                    for i in 0..8 {
+                                        let so = 56 + i * 8;
+                                        let co = 120 + i * 8;
+                                        ka[so..so + 8].copy_from_slice(&os.syms[i].to_le_bytes());
+                                        ka[co..co + 8].copy_from_slice(&os.ctrls[i].to_le_bytes());
+                                    }
+                                    ka[184..188].copy_from_slice(&os.rank.to_le_bytes());
+                                    ka[188..192].copy_from_slice(&os.nranks.to_le_bytes());
+                                    ka[192..196].copy_from_slice(&m_val.to_le_bytes());
+                                    ka[196..200].copy_from_slice(&k_val.to_le_bytes());
+                                    ka[200..204].copy_from_slice(&os.op_flags.to_le_bytes());
+                                    ka[208..216].copy_from_slice(&os.slot_stride.to_le_bytes());
+                                    ka[216..220].copy_from_slice(&eps_bits.to_le_bytes());
+
+                                    let mut snapshots = Vec::with_capacity(4);
+                                    for &nidx in &topo[pos..pos + 4] {
+                                        let Some(snap) = self.snapshot_kernel_node(nidx) else {
+                                            return Ok(None);
+                                        };
+                                        snapshots.push(snap);
+                                    }
+                                    return Ok(Some((
+                                        StagedStep::Kernel {
+                                            kernel_handle: handle,
+                                            metadata: meta,
+                                            grid_dim: [64, 1, 1],
+                                            block_dim: [256, 1, 1],
+                                            shared_mem: 0,
+                                            kernarg_bytes: ka.clone(),
+                                            access: StepAccessProfile::system_collective(),
+                                            recipe: Box::new(PacketRecipeKind::FrozenFusedNodes {
+                                                snapshots,
+                                                fused_kernargs: ka,
+                                            }),
+                                        },
+                                        4,
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pattern B (3 -> 1): OneShot AllReduce + ResidualAdd + RMSNorm -> 1 dispatch
+        if topo[pos + 1] == topo[pos] + 1
+            && topo[pos + 2] == topo[pos] + 2
+            && self.is_linear_span(topo[pos], topo[pos + 2])
+        {
+            if let Some((suf, eb, os)) = decode_oneshot(topo[pos]) {
+                if let (
+                    Some((hidden_out, ar_in, res_in, ra_cnt)),
+                    Some((norm_out, hidden_in, weight_ptr, rn_cnt, eps_bits)),
+                ) = (
+                    decode_res_add(topo[pos + 1], suf),
+                    decode_rmsnorm(topo[pos + 2], suf),
+                ) {
+                    let elems_per_v16 = u64::from(16 / eb);
+                    let chain_ok = ra_cnt > 0
+                        && ar_in == os.recv_ptr
+                        && os.nvec16.saturating_mul(elems_per_v16) == ra_cnt
+                        && hidden_in == hidden_out
+                        && rn_cnt == ra_cnt;
+                    if chain_ok {
+                        let kname = format!("amda_nccl_xgmi_oneshot_res_rmsnorm_{suf}");
+                        if let Some((handle, meta)) =
+                            ensure_kernel(&kname, xgmi_cache, fused_code_objects)?
+                        {
+                            let total_bytes = ra_cnt.saturating_mul(u64::from(eb));
+                            let ar_out_ptr = if is_interval_read_after(pos + 3, os.recv_ptr, total_bytes) {
+                                os.recv_ptr
+                            } else {
+                                0
+                            };
+                            let ka_size = (meta.kernarg_segment_size as usize).max(212);
+                            let mut ka = vec![0u8; ka_size];
+                            ka[0..8].copy_from_slice(&os.send_ptr.to_le_bytes());
+                            ka[8..16].copy_from_slice(&ar_out_ptr.to_le_bytes());
+                            ka[16..24].copy_from_slice(&res_in.to_le_bytes());
+                            ka[24..32].copy_from_slice(&hidden_out.to_le_bytes());
+                            ka[32..40].copy_from_slice(&weight_ptr.to_le_bytes());
+                            ka[40..48].copy_from_slice(&norm_out.to_le_bytes());
+                            for i in 0..8 {
+                                let so = 48 + i * 8;
+                                let co = 112 + i * 8;
+                                ka[so..so + 8].copy_from_slice(&os.syms[i].to_le_bytes());
+                                ka[co..co + 8].copy_from_slice(&os.ctrls[i].to_le_bytes());
+                            }
+                            ka[176..180].copy_from_slice(&os.rank.to_le_bytes());
+                            ka[180..184].copy_from_slice(&os.nranks.to_le_bytes());
+                            ka[184..192].copy_from_slice(&ra_cnt.to_le_bytes());
+                            ka[192..196].copy_from_slice(&os.op_flags.to_le_bytes());
+                            ka[200..208].copy_from_slice(&os.slot_stride.to_le_bytes());
+                            ka[208..212].copy_from_slice(&eps_bits.to_le_bytes());
+
+                            let mut snapshots = Vec::with_capacity(3);
+                            for &nidx in &topo[pos..pos + 3] {
+                                let Some(snap) = self.snapshot_kernel_node(nidx) else {
+                                    return Ok(None);
+                                };
+                                snapshots.push(snap);
+                            }
+                            return Ok(Some((
+                                StagedStep::Kernel {
+                                    kernel_handle: handle,
+                                    metadata: meta,
+                                    grid_dim: [64, 1, 1],
+                                    block_dim: [256, 1, 1],
+                                    shared_mem: 0,
+                                    kernarg_bytes: ka.clone(),
+                                    access: StepAccessProfile::system_collective(),
+                                    recipe: Box::new(PacketRecipeKind::FrozenFusedNodes {
+                                        snapshots,
+                                        fused_kernargs: ka,
+                                    }),
+                                },
+                                3,
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(None)
     }
 
     /// Fuses a cuBLAS GEMM producer node (`amda_gemm_*` / `amda_tile*_gemm_*`) with an immediately
@@ -3308,6 +3708,7 @@ impl ExecutionGraph {
         let mut pending_mmq_fixups: HashMap<(u64, u64), usize> = HashMap::new();
         let mut elided_fattn_combines: Vec<ElidedFattnCombineRule> = Vec::new();
         let mut elided_fattn_combine_nodes: HashSet<usize> = HashSet::new();
+        let mut xgmi_tp_cache: Option<HashMap<String, (KernelHandle, KernelMetadata)>> = None;
 
         let build_res = (|| -> Result<(), RuntimeError> {
             let mut pos = 0usize;
@@ -3494,6 +3895,22 @@ impl ExecutionGraph {
                         }
                     }
                     if let Some(comp) = compiler {
+                        if let Some((fused_tp, consumed)) = self.try_fuse_tp_collective_staged(
+                            &topo,
+                            pos,
+                            &*backend,
+                            comp,
+                            isa,
+                            device,
+                            &fusion_flags,
+                            &mut xgmi_tp_cache,
+                            &mut fused_code_objects,
+                        )? {
+                            staged_steps.push(fused_tp);
+                            fused_pairs += consumed - 1;
+                            pos += consumed;
+                            continue;
+                        }
                         if let Some((fused_staged, consumed)) = self.try_fuse_gemm_epilogue_staged(
                             &topo,
                             pos,
@@ -4504,6 +4921,7 @@ struct KvWriteHint {
 struct StepAccessProfile {
     unknown: bool,
     is_explicit_barrier: bool,
+    is_system_collective: bool,
     reads: Vec<ByteInterval>,
     writes: Vec<ByteInterval>,
     kv_write_hint: Option<Box<KvWriteHint>>,
@@ -4514,6 +4932,18 @@ impl StepAccessProfile {
         Self {
             unknown: true,
             is_explicit_barrier: false,
+            is_system_collective: false,
+            reads: Vec::new(),
+            writes: Vec::new(),
+            kv_write_hint: None,
+        }
+    }
+
+    fn system_collective() -> Self {
+        Self {
+            unknown: true,
+            is_explicit_barrier: false,
+            is_system_collective: true,
             reads: Vec::new(),
             writes: Vec::new(),
             kv_write_hint: None,
@@ -4524,6 +4954,7 @@ impl StepAccessProfile {
         Self {
             unknown: true,
             is_explicit_barrier: true,
+            is_system_collective: false,
             reads: Vec::new(),
             writes: Vec::new(),
             kv_write_hint: None,
@@ -4534,6 +4965,7 @@ impl StepAccessProfile {
         Self {
             unknown: false,
             is_explicit_barrier: false,
+            is_system_collective: false,
             reads,
             writes,
             kv_write_hint: None,
@@ -4548,6 +4980,7 @@ impl StepAccessProfile {
         Self {
             unknown: false,
             is_explicit_barrier: false,
+            is_system_collective: false,
             reads,
             writes,
             kv_write_hint: Some(Box::new(kv_write_hint)),
@@ -7576,6 +8009,9 @@ fn compute_node_kernel_access(
     kernarg_bytes: &[u8],
     ro_cache: Option<&mut HashMap<usize, Vec<bool>>>,
 ) -> StepAccessProfile {
+    if meta.name.starts_with("amda_nccl_xgmi_") {
+        return StepAccessProfile::system_collective();
+    }
     if let Some(q4_prof) = decode_amda_q4_0_access(meta, kernarg_bytes) {
         return q4_prof;
     }
@@ -7890,6 +8326,7 @@ fn assign_aql_batch_fences_and_barriers(
     }
     let mut barriers = vec![true; n];
     let mut is_dispatch = vec![false; n];
+    let mut sys_coll = vec![false; n];
     let mut wave_start = 0usize;
 
     for i in 0..n {
@@ -7897,6 +8334,7 @@ fn assign_aql_batch_fences_and_barriers(
         let (pkt_type, _, _, _) = decode_aql_header(hdr);
         let kd = pkt_type == AqlPacketType::KernelDispatch as u8;
         is_dispatch[i] = kd;
+        sys_coll[i] = kd && accesses[i].is_system_collective;
         if i == 0 || !allow_concurrent || !kd || accesses[i].is_explicit_barrier || accesses[i].unknown {
             barriers[i] = true;
             wave_start = i;
@@ -7912,19 +8350,51 @@ fn assign_aql_batch_fences_and_barriers(
         }
     }
 
+    for i in 0..n {
+        if sys_coll[i] {
+            barriers[i] = true;
+            if i + 1 < n && is_dispatch[i + 1] {
+                barriers[i + 1] = true;
+            }
+        }
+    }
+
+    // Mark every dispatch in the wave immediately preceding a system collective as needing System release.
+    let mut next_wave_sys = vec![false; n];
+    for (i, &is_sys) in sys_coll.iter().enumerate().take(n) {
+        if is_sys && i > 0 {
+            let mut j = i - 1;
+            loop {
+                next_wave_sys[j] = true;
+                if barriers[j] || j == 0 {
+                    break;
+                }
+                j -= 1;
+            }
+        }
+    }
+
     let final_wave_start = barriers.iter().rposition(|&b| b).unwrap_or(0);
     for i in 0..n {
         if !is_dispatch[i] {
             continue;
         }
-        let acquire = if force_system_fence || i == 0 {
+        let acquire = if force_system_fence
+            || i == 0
+            || sys_coll[i]
+            || (i > 0 && sys_coll[i - 1])
+        {
             FenceScope::System
         } else if !barriers[i] {
             FenceScope::None
         } else {
             FenceScope::Agent
         };
-        let release = if force_system_fence || i >= final_wave_start {
+        let release = if force_system_fence
+            || i >= final_wave_start
+            || sys_coll[i]
+            || next_wave_sys[i]
+        {
             FenceScope::System
         } else {
             FenceScope::Agent
@@ -8563,6 +9033,7 @@ impl ExecutableGraph {
                             }
                             continue;
                         }
+                        let prev_is_sys = batch_accesses[p_idx].is_system_collective;
                         let write_ka = |bytes: &[u8]| -> bool {
                             if bytes.is_empty() && p_rec.ka_capacity == 0 {
                                 return true;
@@ -9725,7 +10196,11 @@ impl ExecutableGraph {
                                     return Ok(Some(false));
                                 }
                                 pkt[40..48].copy_from_slice(&ka_va.to_le_bytes());
-                                set_access(StepAccessProfile::unknown());
+                                set_access(if prev_is_sys {
+                                    StepAccessProfile::system_collective()
+                                } else {
+                                    StepAccessProfile::unknown()
+                                });
                             }
                             PacketRecipeKind::Barrier { node_idx } => {
                                 if !matches!(nodes.get(*node_idx), Some(GraphNode::Barrier)) {

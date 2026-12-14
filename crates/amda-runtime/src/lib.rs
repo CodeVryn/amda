@@ -5082,4 +5082,231 @@ mod tests {
         }
         ctx.unload_module(mod_128).unwrap();
     }
+
+    #[test]
+    fn tp_collective_fusion_4node_3node_and_system_fence() {
+        use amda_elf::KernelMetadata;
+        use amda_hal::{
+            AqlPacketType, CodeObjectId, DeviceBackend, DeviceInfo, FenceScope, HalError,
+            KernelDispatchPacket, KernelHandle, QueueId, SignalId,
+        };
+        use std::sync::{Arc, Mutex};
+
+        struct FenceCaptureBackend {
+            inner: MockBackend,
+            headers: Mutex<Vec<(bool, FenceScope, FenceScope)>>,
+            native_objs: Mutex<std::collections::HashMap<u64, Vec<KernelMetadata>>>,
+        }
+
+        impl DeviceBackend for FenceCaptureBackend {
+            fn devices(&self) -> &[DeviceInfo] { self.inner.devices() }
+            fn alloc_vram(&self, d: usize, s: usize, a: usize) -> Result<u64, HalError> { self.inner.alloc_vram(d, s, a) }
+            fn free_vram(&self, d: usize, p: u64) -> Result<(), HalError> { self.inner.free_vram(d, p) }
+            fn copy_htod(&self, d: usize, dst: u64, src: &[u8]) -> Result<(), HalError> { self.inner.copy_htod(d, dst, src) }
+            fn copy_dtoh(&self, d: usize, dst: &mut [u8], src: u64) -> Result<(), HalError> { self.inner.copy_dtoh(d, dst, src) }
+            fn copy_dtod(&self, d: usize, dst: u64, src: u64, len: usize) -> Result<(), HalError> { self.inner.copy_dtod(d, dst, src, len) }
+            fn load_code_object(&self, d: usize, hsaco: &[u8]) -> Result<CodeObjectId, HalError> {
+                match self.inner.load_code_object(d, hsaco) {
+                    Ok(id) => Ok(id),
+                    Err(_) => {
+                        let img = amda_elf::parse_hsaco(hsaco).map_err(|e| {
+                            HalError::InvalidCodeObject(format!("HSACO parse error: {e}"))
+                        })?;
+                        let mut objs = self.native_objs.lock().unwrap();
+                        let id = 0x8000_0000u64 + objs.len() as u64;
+                        objs.insert(id, img.kernels);
+                        Ok(CodeObjectId(id))
+                    }
+                }
+            }
+            fn unload_code_object(&self, o: CodeObjectId) -> Result<(), HalError> {
+                if o.0 >= 0x8000_0000u64 {
+                    self.native_objs.lock().unwrap().remove(&o.0);
+                    return Ok(());
+                }
+                self.inner.unload_code_object(o)
+            }
+            fn get_kernel(&self, o: CodeObjectId, n: &str) -> Result<(KernelHandle, KernelMetadata), HalError> {
+                if o.0 >= 0x8000_0000u64 {
+                    let objs = self.native_objs.lock().unwrap();
+                    if let Some(ks) = objs.get(&o.0) {
+                        if let Some((idx, km)) = ks.iter().enumerate().find(|(_, k)| k.name == n) {
+                            return Ok((KernelHandle(0x9000_0000u64 + idx as u64), km.clone()));
+                        }
+                    }
+                    return Err(HalError::InvalidHandle("native kernel"));
+                }
+                self.inner.get_kernel(o, n)
+            }
+            fn create_queue(&self, d: usize, s: usize) -> Result<QueueId, HalError> { self.inner.create_queue(d, s) }
+            fn destroy_queue(&self, q: QueueId) -> Result<(), HalError> { self.inner.destroy_queue(q) }
+            fn create_signal(&self, iv: i64) -> Result<SignalId, HalError> { self.inner.create_signal(iv) }
+            fn destroy_signal(&self, s: SignalId) -> Result<(), HalError> { self.inner.destroy_signal(s) }
+            fn signal_load(&self, s: SignalId) -> Result<i64, HalError> { self.inner.signal_load(s) }
+            fn signal_store(&self, s: SignalId, v: i64) -> Result<(), HalError> { self.inner.signal_store(s, v) }
+            fn signal_wait(&self, s: SignalId, exp: i64) -> Result<(), HalError> { self.inner.signal_wait(s, exp) }
+            fn submit_aql_packet(&self, q: QueueId, pkt: &[u8; 64]) -> Result<(), HalError> {
+                let (pt, barrier, acq, rel) =
+                    amda_hal::decode_aql_header(u16::from_le_bytes([pkt[0], pkt[1]]));
+                if pt == AqlPacketType::KernelDispatch as u8 {
+                    self.headers.lock().unwrap().push((barrier, acq, rel));
+                    let dp = KernelDispatchPacket::from_bytes(pkt);
+                    if dp.kernel_object >= 0x9000_0000u64 {
+                        if dp.completion_signal != 0 {
+                            self.signal_store(SignalId(dp.completion_signal), 0)?;
+                        }
+                        return Ok(());
+                    }
+                    if dp.completion_signal != 0 {
+                        self.signal_store(SignalId(dp.completion_signal), 0)?;
+                        return Ok(());
+                    }
+                }
+                self.inner.submit_aql_packet(q, pkt)
+            }
+        }
+
+        let rec = Arc::new(FenceCaptureBackend {
+            inner: MockBackend::with_isa(IsaTarget::Gfx942),
+            headers: Mutex::new(Vec::new()),
+            native_objs: Mutex::new(std::collections::HashMap::new()),
+        });
+        let rt = Runtime::with_backend(rec.clone());
+        let ctx = rt.create_context(0).unwrap();
+
+        let sym_params: String = (0..8)
+            .map(|i| format!(".param .u64 s{i}, "))
+            .chain((0..8).map(|i| format!(".param .u64 c{i}, ")))
+            .collect();
+        let ptx = format!(
+            ".version 7.8\n.target sm_80\n.address_size 64\n\
+             .visible .entry amda_tile_gemv_tn_f16(\
+               .param .u64 p0, .param .u64 p1, .param .u64 p2,\
+               .param .u32 p3, .param .u32 p4, .param .u32 p5, .param .u32 p6, .param .u32 p7, .param .u32 p8,\
+               .param .u64 p9, .param .u64 p10, .param .u64 p11,\
+               .param .u32 p12, .param .u32 p13, .param .f32 p14, .param .f32 p15, .param .u32 p16\
+             ) {{ ret; }}\n\
+             .visible .entry amda_nccl_xgmi_oneshot_f16(\
+               .param .u64 sptr, .param .u64 rptr, {sym_params}\
+               .param .u32 rk, .param .u32 nr, .param .u64 nv, .param .u32 opf, .param .u64 ss\
+             ) {{ ret; }}\n\
+             .visible .entry amda_tp_residual_add_f16(\
+               .param .u64 ho, .param .u64 ari, .param .u64 ri, .param .u64 cnt\
+             ) {{ ret; }}\n\
+             .visible .entry amda_tp_rmsnorm_f16(\
+               .param .u64 no, .param .u64 hi, .param .u64 w, .param .u64 cnt, .param .f32 eps\
+             ) {{ ret; }}\n\
+             .visible .entry post_consumer(.param .u64 p) {{ ret; }}\n"
+        );
+        let m = ctx.load_module(ptx.as_bytes()).unwrap();
+        let f_gemv = m.get_function("amda_tile_gemv_tn_f16").unwrap();
+        let f_os = m.get_function("amda_nccl_xgmi_oneshot_f16").unwrap();
+        let f_ra = m.get_function("amda_tp_residual_add_f16").unwrap();
+        let f_rn = m.get_function("amda_tp_rmsnorm_f16").unwrap();
+        let f_post = m.get_function("post_consumer").unwrap();
+
+        let w = ctx.alloc(4096 * 512 * 2).unwrap();
+        let x = ctx.alloc(512 * 2).unwrap();
+        let partial = ctx.alloc(4096 * 2).unwrap();
+        let ar_out = ctx.alloc(4096 * 2).unwrap();
+        let res = ctx.alloc(4096 * 2).unwrap();
+        let hidden = ctx.alloc(4096 * 2).unwrap();
+        let weight = ctx.alloc(4096 * 2).unwrap();
+        let norm = ctx.alloc(4096 * 2).unwrap();
+
+        let mut ka_gemv = vec![0u8; 92];
+        ka_gemv[0..8].copy_from_slice(&w.to_le_bytes());
+        ka_gemv[8..16].copy_from_slice(&x.to_le_bytes());
+        ka_gemv[16..24].copy_from_slice(&partial.to_le_bytes());
+        ka_gemv[24..28].copy_from_slice(&4096u32.to_le_bytes());
+        ka_gemv[28..32].copy_from_slice(&1u32.to_le_bytes());
+        ka_gemv[32..36].copy_from_slice(&512u32.to_le_bytes());
+        ka_gemv[36..40].copy_from_slice(&512u32.to_le_bytes());
+        ka_gemv[72..76].copy_from_slice(&1u32.to_le_bytes()); // trans_a = OP_T
+        ka_gemv[80..84].copy_from_slice(&1.0_f32.to_le_bytes());
+
+        let mut ka_os = vec![0u8; 176];
+        ka_os[0..8].copy_from_slice(&partial.to_le_bytes());
+        ka_os[8..16].copy_from_slice(&ar_out.to_le_bytes());
+        ka_os[16..24].copy_from_slice(&0xDEAD_0000u64.to_le_bytes());
+        ka_os[80..88].copy_from_slice(&0xBEEF_0000u64.to_le_bytes());
+        ka_os[144..148].copy_from_slice(&0u32.to_le_bytes());
+        ka_os[148..152].copy_from_slice(&8u32.to_le_bytes());
+        ka_os[152..160].copy_from_slice(&512u64.to_le_bytes()); // 4096 f16 = 512 vec16
+        ka_os[168..176].copy_from_slice(&(2 * 1024 * 1024u64).to_le_bytes());
+
+        let mut ka_ra = vec![0u8; 32];
+        ka_ra[0..8].copy_from_slice(&hidden.to_le_bytes());
+        ka_ra[8..16].copy_from_slice(&ar_out.to_le_bytes());
+        ka_ra[16..24].copy_from_slice(&res.to_le_bytes());
+        ka_ra[24..32].copy_from_slice(&4096u64.to_le_bytes());
+
+        let mut ka_rn = vec![0u8; 36];
+        ka_rn[0..8].copy_from_slice(&norm.to_le_bytes());
+        ka_rn[8..16].copy_from_slice(&hidden.to_le_bytes());
+        ka_rn[16..24].copy_from_slice(&weight.to_le_bytes());
+        ka_rn[24..32].copy_from_slice(&4096u64.to_le_bytes());
+        ka_rn[32..36].copy_from_slice(&1e-5_f32.to_le_bytes());
+
+        let ka_post = norm.to_le_bytes().to_vec();
+
+        // 1. Unfused path verifies System acquire/release fences around `amda_nccl_xgmi_oneshot_f16`.
+        let mut g4 = ExecutionGraph::new();
+        let n0 = g4.add_kernel_node(&f_gemv, [1024, 1, 1], [256, 1, 1], 0, ka_gemv, &[]).unwrap();
+        let n1 = g4.add_kernel_node(&f_os, [64, 1, 1], [256, 1, 1], 0, ka_os.clone(), &[n0]).unwrap();
+        let n2 = g4.add_kernel_node(&f_ra, [16, 1, 1], [256, 1, 1], 0, ka_ra.clone(), &[n1]).unwrap();
+        let n3 = g4.add_kernel_node(&f_rn, [1, 1, 1], [256, 1, 1], 0, ka_rn.clone(), &[n2]).unwrap();
+        let _n4 = g4.add_kernel_node(&f_post, [1, 1, 1], [64, 1, 1], 0, ka_post.clone(), &[n3]).unwrap();
+
+        let exec_unfused = ctx.instantiate_graph_with_fusion(&g4, false).unwrap();
+        assert_eq!(exec_unfused.fused_pairs(), 0);
+        ctx.launch_graph(&exec_unfused, None).unwrap();
+        ctx.synchronize().unwrap();
+        {
+            let mut hdrs = rec.headers.lock().unwrap();
+            assert_eq!(hdrs.len(), 5);
+            // Packet 0 (`gemv`) releases System for Packet 1 (`oneshot`).
+            assert_eq!(hdrs[0].2, FenceScope::System);
+            // Packet 1 (`oneshot`) has barrier=true + System acquire & System release.
+            assert!(hdrs[1].0);
+            assert_eq!(hdrs[1].1, FenceScope::System);
+            assert_eq!(hdrs[1].2, FenceScope::System);
+            // Packet 2 (`residual_add`) has barrier=true + System acquire after `oneshot`.
+            assert!(hdrs[2].0);
+            assert_eq!(hdrs[2].1, FenceScope::System);
+            hdrs.clear();
+        }
+        drop(exec_unfused);
+
+        // 2. When LLVM / AOT is available, both 4-node (4->1, fused_pairs=3) and 3-node (3->1, fused_pairs=2) fuse!
+        if amda_compiler::LlvmToolchain::discover().has_codegen_tools()
+            || amda_compiler::aot_bundle_summary().embedded_entries > 0
+        {
+            let exec4 = ctx.instantiate_graph_with_fusion(&g4, true).unwrap();
+            assert_eq!(exec4.fused_pairs(), 3, "4-node TP sequence must fuse 4->1");
+            ctx.launch_graph(&exec4, None).unwrap();
+            ctx.synchronize().unwrap();
+            {
+                let mut hdrs = rec.headers.lock().unwrap();
+                assert_eq!(hdrs.len(), 2, "fused TP step + post_consumer = 2 dispatches");
+                assert_eq!(hdrs[0], (true, FenceScope::System, FenceScope::System));
+                assert!(hdrs[1].0);
+                assert_eq!(hdrs[1].1, FenceScope::System);
+                hdrs.clear();
+            }
+
+            let mut g3 = ExecutionGraph::new();
+            let c0 = g3.add_kernel_node(&f_os, [64, 1, 1], [256, 1, 1], 0, ka_os, &[]).unwrap();
+            let c1 = g3.add_kernel_node(&f_ra, [16, 1, 1], [256, 1, 1], 0, ka_ra, &[c0]).unwrap();
+            let c2 = g3.add_kernel_node(&f_rn, [1, 1, 1], [256, 1, 1], 0, ka_rn, &[c1]).unwrap();
+            let _c3 = g3.add_kernel_node(&f_post, [1, 1, 1], [64, 1, 1], 0, ka_post, &[c2]).unwrap();
+            let exec3 = ctx.instantiate_graph_with_fusion(&g3, true).unwrap();
+            assert_eq!(exec3.fused_pairs(), 2, "3-node TP sequence must fuse 3->1");
+        }
+
+        for p in [w, x, partial, ar_out, res, hidden, weight, norm] {
+            ctx.free(p).unwrap();
+        }
+        ctx.unload_module(m).unwrap();
+    }
 }

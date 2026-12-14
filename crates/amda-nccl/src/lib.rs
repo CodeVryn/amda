@@ -185,6 +185,11 @@ pub struct NcclCudaDispatchTable {
         *mut *mut c_void,
         *mut *mut c_void,
     ) -> c_int,
+    pub cuda_stream_is_capturing: Option<extern "C" fn(CudaStreamT, *mut c_int) -> c_int>,
+    pub amda_alloc_coherent_peer_vram: Option<extern "C" fn(*mut *mut c_void, usize) -> c_int>,
+    pub amda_free_coherent_peer_vram: Option<extern "C" fn(*mut c_void) -> c_int>,
+    pub amda_ensure_peer_mapped: Option<extern "C" fn(*const c_void, usize, *mut c_int) -> c_int>,
+    pub amda_is_hardware_backend: Option<extern "C" fn(*mut c_int) -> c_int>,
 }
 
 static NCCL_CUDA_DISPATCH: OnceLock<NcclCudaDispatchTable> = OnceLock::new();
@@ -296,6 +301,21 @@ fn resolve_cuda() -> Result<&'static NcclCudaDispatchTable, NcclResultT> {
                 cu_module_get_function: mget,
                 cu_module_unload: munld,
                 cu_launch_kernel: lnch,
+                cuda_stream_is_capturing: resolve_dyn_symbol::<
+                    extern "C" fn(CudaStreamT, *mut c_int) -> c_int,
+                >(c"cudaStreamIsCapturing"),
+                amda_alloc_coherent_peer_vram: resolve_dyn_symbol::<
+                    extern "C" fn(*mut *mut c_void, usize) -> c_int,
+                >(c"amda_alloc_coherent_peer_vram"),
+                amda_free_coherent_peer_vram: resolve_dyn_symbol::<
+                    extern "C" fn(*mut c_void) -> c_int,
+                >(c"amda_free_coherent_peer_vram"),
+                amda_ensure_peer_mapped: resolve_dyn_symbol::<
+                    extern "C" fn(*const c_void, usize, *mut c_int) -> c_int,
+                >(c"amda_ensure_peer_mapped"),
+                amda_is_hardware_backend: resolve_dyn_symbol::<
+                    extern "C" fn(*mut c_int) -> c_int,
+                >(c"amda_is_hardware_backend"),
             });
             return NCCL_CUDA_DISPATCH
                 .get()
@@ -372,6 +392,28 @@ fn resolve_cuda() -> Result<&'static NcclCudaDispatchTable, NcclResultT> {
         ) -> c_int {
             amda_cuda::cuLaunchKernel(f, gx, gy, gz, bx, by, bz, sm, st, kp, ex) as c_int
         }
+        extern "C" fn w_iscap(st: CudaStreamT, status: *mut c_int) -> c_int {
+            let mut drv = amda_cuda::CudaStreamCaptureStatus::cudaStreamCaptureStatusNone;
+            let rc = amda_cuda::cudaStreamIsCapturing(st, &mut drv);
+            if rc == amda_cuda::CudaErrorT::CudaSuccess && !status.is_null() {
+                unsafe {
+                    *status = drv as c_int;
+                }
+            }
+            rc as c_int
+        }
+        extern "C" fn w_alloc_coh(p: *mut *mut c_void, bytes: usize) -> c_int {
+            amda_cuda::amda_alloc_coherent_peer_vram(p, bytes)
+        }
+        extern "C" fn w_free_coh(p: *mut c_void) -> c_int {
+            amda_cuda::amda_free_coherent_peer_vram(p)
+        }
+        extern "C" fn w_ensure_peer(p: *const c_void, bytes: usize, out: *mut c_int) -> c_int {
+            amda_cuda::amda_ensure_peer_mapped(p, bytes, out)
+        }
+        extern "C" fn w_is_hw(out: *mut c_int) -> c_int {
+            amda_cuda::amda_is_hardware_backend(out)
+        }
         let _ = NCCL_CUDA_DISPATCH.set(NcclCudaDispatchTable {
             cuda_get_device_count: w_cnt,
             cuda_get_device: w_gdev,
@@ -387,6 +429,11 @@ fn resolve_cuda() -> Result<&'static NcclCudaDispatchTable, NcclResultT> {
             cu_module_get_function: w_mget,
             cu_module_unload: w_munld,
             cu_launch_kernel: w_lnch,
+            cuda_stream_is_capturing: Some(w_iscap),
+            amda_alloc_coherent_peer_vram: Some(w_alloc_coh),
+            amda_free_coherent_peer_vram: Some(w_free_coh),
+            amda_ensure_peer_mapped: Some(w_ensure_peer),
+            amda_is_hardware_backend: Some(w_is_hw),
         });
         NCCL_CUDA_DISPATCH
             .get()
@@ -480,12 +527,62 @@ struct MultiThreadRound {
     last_status: NcclResultT,
 }
 
+const XGMI_MODULE_REQUEST: &[u8] = b"; AMDA_NCCL_XGMI_MODULE v1\0";
+const XGMI_ONESHOT_WGS: u32 = 64;
+const XGMI_BLOCK_THREADS: u32 = 256;
+const XGMI_DEFAULT_TWOSHOT_WGS: u32 = 240;
+const XGMI_CTRL_BYTES: usize = 64 * 1024;
+const XGMI_DEFAULT_ONESHOT_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+struct XgmiRankFuncs {
+    cuda_dev: c_int,
+    module: usize,
+    oneshot: [usize; 3],       // f32, f16, bf16
+    twoshot: [usize; 3],       // f32, f16, bf16
+    allgather: usize,          // b128
+    reducescatter: [usize; 3], // f32, f16, bf16
+}
+
+struct XgmiCliqueState {
+    oneshot_max_bytes: usize,
+    sym_ptrs: [u64; 8],
+    ctrl_ptrs: [u64; 8],
+    rank_fns: Vec<XgmiRankFuncs>,
+}
+
+enum XgmiStateSlot {
+    Ready(Arc<XgmiCliqueState>),
+    Disabled,
+}
+
+impl XgmiCliqueState {
+    fn teardown(&self, api: &NcclCudaDispatchTable) {
+        let _dev_guard = SavedDeviceGuard::capture(api);
+        for (r, rf) in self.rank_fns.iter().enumerate() {
+            let _ = (api.cuda_set_device)(rf.cuda_dev);
+            if rf.module != 0 {
+                let _ = (api.cu_module_unload)(rf.module as CUmodule);
+            }
+            if let Some(free_fn) = api.amda_free_coherent_peer_vram {
+                if self.sym_ptrs[r] != 0 {
+                    let _ = free_fn(self.sym_ptrs[r] as *mut c_void);
+                }
+                if self.ctrl_ptrs[r] != 0 {
+                    let _ = free_fn(self.ctrl_ptrs[r] as *mut c_void);
+                }
+            }
+        }
+    }
+}
+
 struct Clique {
     nranks: usize,
     members: Mutex<Vec<Option<Arc<CliqueMember>>>>,
     init_cv: Condvar,
     mt_round: Mutex<MultiThreadRound>,
     mt_cv: Condvar,
+    xgmi: Mutex<Option<XgmiStateSlot>>,
 }
 
 impl Clique {
@@ -504,6 +601,7 @@ impl Clique {
                 last_status: NcclResultT::ncclSuccess,
             }),
             mt_cv: Condvar::new(),
+            xgmi: Mutex::new(None),
         })
     }
 
@@ -832,6 +930,575 @@ fn enable_clique_p2p(api: &NcclCudaDispatchTable, clique: &Clique) {
     }
 }
 
+fn xgmi_env_disabled() -> bool {
+    std::env::var("AMDA_NCCL_DISABLE_XGMI").as_deref() == Ok("1")
+}
+
+fn xgmi_oneshot_max_bytes() -> usize {
+    let parsed = std::env::var("AMDA_NCCL_ONESHOT_MAX_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(XGMI_DEFAULT_ONESHOT_MAX_BYTES);
+    parsed
+        .clamp(64 * 1024, 16 * 1024 * 1024)
+        .div_ceil(4096)
+        * 4096
+}
+
+fn xgmi_twoshot_wgs() -> u32 {
+    std::env::var("AMDA_NCCL_TWOSHOT_WGS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .map_or(XGMI_DEFAULT_TWOSHOT_WGS, |v| v.clamp(16, 512))
+}
+
+fn xgmi_twoshot_mode_flag() -> u32 {
+    match std::env::var("AMDA_NCCL_TWOSHOT_MODE").as_deref() {
+        Ok("1") => 2,
+        _ => 0,
+    }
+}
+
+fn xgmi_dtype_index(dt: NcclDataTypeT) -> Option<usize> {
+    match dt {
+        NcclDataTypeT::ncclFloat32 => Some(0),
+        NcclDataTypeT::ncclFloat16 => Some(1),
+        NcclDataTypeT::ncclBfloat16 => Some(2),
+        _ => None,
+    }
+}
+
+fn get_fn_sym(
+    api: &NcclCudaDispatchTable,
+    module: CUmodule,
+    name: &CStr,
+) -> Option<usize> {
+    let mut f: CUfunction = core::ptr::null_mut();
+    if (api.cu_module_get_function)(&mut f, module, name.as_ptr()) == CUDA_SUCCESS && !f.is_null()
+    {
+        Some(f as usize)
+    } else {
+        None
+    }
+}
+
+fn ensure_xgmi_state(
+    api: &NcclCudaDispatchTable,
+    clique: &Clique,
+    members: &[Arc<CliqueMember>],
+) -> Option<Arc<XgmiCliqueState>> {
+    let nranks = members.len();
+    if !(2..=8).contains(&nranks) || xgmi_env_disabled() {
+        return None;
+    }
+    {
+        let g = clique.xgmi.lock().expect("xgmi lock");
+        match &*g {
+            Some(XgmiStateSlot::Ready(st)) => return Some(Arc::clone(st)),
+            Some(XgmiStateSlot::Disabled) => return None,
+            None => {}
+        }
+    }
+
+    let (Some(is_hw_fn), Some(alloc_coh), Some(free_coh)) = (
+        api.amda_is_hardware_backend,
+        api.amda_alloc_coherent_peer_vram,
+        api.amda_free_coherent_peer_vram,
+    ) else {
+        *clique.xgmi.lock().expect("xgmi lock") = Some(XgmiStateSlot::Disabled);
+        return None;
+    };
+
+    let mut is_hw: c_int = 0;
+    if (is_hw_fn)(&mut is_hw) != CUDA_SUCCESS || is_hw == 0 {
+        *clique.xgmi.lock().expect("xgmi lock") = Some(XgmiStateSlot::Disabled);
+        return None;
+    }
+
+    let oneshot_max_bytes = xgmi_oneshot_max_bytes();
+    let sym_alloc_bytes = oneshot_max_bytes.saturating_mul(4);
+    let mut sym_ptrs = [0u64; 8];
+    let mut ctrl_ptrs = [0u64; 8];
+    let mut rank_fns = Vec::with_capacity(nranks);
+
+    let cleanup = |rank_fns: &[XgmiRankFuncs], sym_ptrs: &[u64; 8], ctrl_ptrs: &[u64; 8]| {
+        for (idx, rf) in rank_fns.iter().enumerate() {
+            let _ = (api.cuda_set_device)(rf.cuda_dev);
+            if rf.module != 0 {
+                let _ = (api.cu_module_unload)(rf.module as CUmodule);
+            }
+            if sym_ptrs[idx] != 0 {
+                let _ = (free_coh)(sym_ptrs[idx] as *mut c_void);
+            }
+            if ctrl_ptrs[idx] != 0 {
+                let _ = (free_coh)(ctrl_ptrs[idx] as *mut c_void);
+            }
+        }
+    };
+
+    for (r, m) in members.iter().enumerate() {
+        if (api.cuda_set_device)(m.cuda_dev) != CUDA_SUCCESS {
+            cleanup(&rank_fns, &sym_ptrs, &ctrl_ptrs);
+            *clique.xgmi.lock().expect("xgmi lock") = Some(XgmiStateSlot::Disabled);
+            return None;
+        }
+        let mut s_ptr: *mut c_void = core::ptr::null_mut();
+        let mut c_ptr: *mut c_void = core::ptr::null_mut();
+        if (alloc_coh)(&mut s_ptr, sym_alloc_bytes) != CUDA_SUCCESS || s_ptr.is_null() {
+            cleanup(&rank_fns, &sym_ptrs, &ctrl_ptrs);
+            *clique.xgmi.lock().expect("xgmi lock") = Some(XgmiStateSlot::Disabled);
+            return None;
+        }
+        sym_ptrs[r] = s_ptr as u64;
+        if (alloc_coh)(&mut c_ptr, XGMI_CTRL_BYTES) != CUDA_SUCCESS || c_ptr.is_null() {
+            let _ = (free_coh)(s_ptr);
+            sym_ptrs[r] = 0;
+            cleanup(&rank_fns, &sym_ptrs, &ctrl_ptrs);
+            *clique.xgmi.lock().expect("xgmi lock") = Some(XgmiStateSlot::Disabled);
+            return None;
+        }
+        ctrl_ptrs[r] = c_ptr as u64;
+
+        let mut module: CUmodule = core::ptr::null_mut();
+        if (api.cu_module_load_data)(&mut module, XGMI_MODULE_REQUEST.as_ptr().cast()) != CUDA_SUCCESS
+            || module.is_null()
+        {
+            let _ = (free_coh)(s_ptr);
+            let _ = (free_coh)(c_ptr);
+            sym_ptrs[r] = 0;
+            ctrl_ptrs[r] = 0;
+            cleanup(&rank_fns, &sym_ptrs, &ctrl_ptrs);
+            *clique.xgmi.lock().expect("xgmi lock") = Some(XgmiStateSlot::Disabled);
+            return None;
+        }
+
+        let Some((os0, os1, os2, ts0, ts1, ts2, ag, rs0, rs1, rs2)) = (|| {
+            Some((
+                get_fn_sym(api, module, c"amda_nccl_xgmi_oneshot_f32")?,
+                get_fn_sym(api, module, c"amda_nccl_xgmi_oneshot_f16")?,
+                get_fn_sym(api, module, c"amda_nccl_xgmi_oneshot_bf16")?,
+                get_fn_sym(api, module, c"amda_nccl_xgmi_twoshot_f32")?,
+                get_fn_sym(api, module, c"amda_nccl_xgmi_twoshot_f16")?,
+                get_fn_sym(api, module, c"amda_nccl_xgmi_twoshot_bf16")?,
+                get_fn_sym(api, module, c"amda_nccl_xgmi_allgather_b128")?,
+                get_fn_sym(api, module, c"amda_nccl_xgmi_reducescatter_f32")?,
+                get_fn_sym(api, module, c"amda_nccl_xgmi_reducescatter_f16")?,
+                get_fn_sym(api, module, c"amda_nccl_xgmi_reducescatter_bf16")?,
+            ))
+        })() else {
+            let _ = (api.cu_module_unload)(module);
+            let _ = (free_coh)(s_ptr);
+            let _ = (free_coh)(c_ptr);
+            sym_ptrs[r] = 0;
+            ctrl_ptrs[r] = 0;
+            cleanup(&rank_fns, &sym_ptrs, &ctrl_ptrs);
+            *clique.xgmi.lock().expect("xgmi lock") = Some(XgmiStateSlot::Disabled);
+            return None;
+        };
+
+        rank_fns.push(XgmiRankFuncs {
+            cuda_dev: m.cuda_dev,
+            module: module as usize,
+            oneshot: [os0, os1, os2],
+            twoshot: [ts0, ts1, ts2],
+            allgather: ag,
+            reducescatter: [rs0, rs1, rs2],
+        });
+    }
+
+    for r in nranks..8 {
+        sym_ptrs[r] = sym_ptrs[0];
+        ctrl_ptrs[r] = ctrl_ptrs[0];
+    }
+
+    enable_clique_p2p(api, clique);
+
+    let state = Arc::new(XgmiCliqueState {
+        oneshot_max_bytes,
+        sym_ptrs,
+        ctrl_ptrs,
+        rank_fns,
+    });
+    let mut g = clique.xgmi.lock().expect("xgmi lock");
+    *g = Some(XgmiStateSlot::Ready(Arc::clone(&state)));
+    Some(state)
+}
+
+fn ensure_all_peers_mapped(
+    api: &NcclCudaDispatchTable,
+    members: &[Arc<CliqueMember>],
+    ptrs: &[(u64, usize)],
+) -> bool {
+    let Some(ensure_fn) = api.amda_ensure_peer_mapped else {
+        return false;
+    };
+    for (r, &(ptr, len)) in ptrs.iter().enumerate() {
+        if len == 0 {
+            continue;
+        }
+        if (api.cuda_set_device)(members[r].cuda_dev) != CUDA_SUCCESS {
+            return false;
+        }
+        let mut mapped: c_int = 0;
+        if (ensure_fn)(ptr as *const c_void, len, &mut mapped) != CUDA_SUCCESS || mapped == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn try_execute_xgmi_collective(
+    api: &NcclCudaDispatchTable,
+    clique: &Clique,
+    members: &[Arc<CliqueMember>],
+    subs: &[RankSubmission],
+    elem_bytes_total: usize,
+) -> Result<bool, NcclResultT> {
+    if elem_bytes_total == 0 || (elem_bytes_total & 15) != 0 {
+        return Ok(false);
+    }
+    if subs.iter().any(|s| ((s.send_ptr | s.recv_ptr) & 15) != 0) {
+        return Ok(false);
+    }
+    let Some(xgmi) = ensure_xgmi_state(api, clique, members) else {
+        return Ok(false);
+    };
+
+    let nranks = members.len();
+    let first = subs[0];
+    let nvec16 = (elem_bytes_total / 16) as u64;
+
+    match first.kind {
+        CollectiveKind::AllReduce { op }
+            if matches!(op, NcclRedOpT::ncclSum | NcclRedOpT::ncclAvg) =>
+        {
+            let Some(dt_idx) = xgmi_dtype_index(first.dtype) else {
+                return Ok(false);
+            };
+            let is_avg_flag = u32::from(op == NcclRedOpT::ncclAvg);
+            if elem_bytes_total <= xgmi.oneshot_max_bytes {
+                let mut nr_u32 = nranks as u32;
+                let mut nv = nvec16;
+                let mut opf = is_avg_flag;
+                let mut stride = xgmi.oneshot_max_bytes as u64;
+                for (r, sub) in subs.iter().enumerate().take(nranks) {
+                    let rf = &xgmi.rank_fns[r];
+                    if (api.cuda_set_device)(rf.cuda_dev) != CUDA_SUCCESS {
+                        return Err(NcclResultT::ncclUnhandledCudaError);
+                    }
+                    let mut s_ptr = sub.send_ptr;
+                    let mut r_ptr = sub.recv_ptr;
+                    let mut syms = xgmi.sym_ptrs;
+                    let mut ctrls = xgmi.ctrl_ptrs;
+                    let mut rank_u32 = r as u32;
+                    let mut params: [*mut c_void; 23] = [
+                        (&mut s_ptr as *mut u64).cast(),
+                        (&mut r_ptr as *mut u64).cast(),
+                        (&mut syms[0] as *mut u64).cast(),
+                        (&mut syms[1] as *mut u64).cast(),
+                        (&mut syms[2] as *mut u64).cast(),
+                        (&mut syms[3] as *mut u64).cast(),
+                        (&mut syms[4] as *mut u64).cast(),
+                        (&mut syms[5] as *mut u64).cast(),
+                        (&mut syms[6] as *mut u64).cast(),
+                        (&mut syms[7] as *mut u64).cast(),
+                        (&mut ctrls[0] as *mut u64).cast(),
+                        (&mut ctrls[1] as *mut u64).cast(),
+                        (&mut ctrls[2] as *mut u64).cast(),
+                        (&mut ctrls[3] as *mut u64).cast(),
+                        (&mut ctrls[4] as *mut u64).cast(),
+                        (&mut ctrls[5] as *mut u64).cast(),
+                        (&mut ctrls[6] as *mut u64).cast(),
+                        (&mut ctrls[7] as *mut u64).cast(),
+                        (&mut rank_u32 as *mut u32).cast(),
+                        (&mut nr_u32 as *mut u32).cast(),
+                        (&mut nv as *mut u64).cast(),
+                        (&mut opf as *mut u32).cast(),
+                        (&mut stride as *mut u64).cast(),
+                    ];
+                    if (api.cu_launch_kernel)(
+                        rf.oneshot[dt_idx] as CUfunction,
+                        XGMI_ONESHOT_WGS,
+                        1,
+                        1,
+                        XGMI_BLOCK_THREADS,
+                        1,
+                        1,
+                        0,
+                        sub.stream as CUstream,
+                        params.as_mut_ptr(),
+                        core::ptr::null_mut(),
+                    ) != CUDA_SUCCESS
+                    {
+                        return Err(NcclResultT::ncclUnhandledCudaError);
+                    }
+                }
+                return Ok(true);
+            }
+
+            // Two-Shot (`> oneshot_max_bytes`): requires direct peer visibility to user `send` & `recv`.
+            let mut send_checks = Vec::with_capacity(nranks);
+            let mut recv_checks = Vec::with_capacity(nranks);
+            for s in subs.iter().take(nranks) {
+                send_checks.push((s.send_ptr, elem_bytes_total));
+                recv_checks.push((s.recv_ptr, elem_bytes_total));
+            }
+            if !ensure_all_peers_mapped(api, members, &send_checks)
+                || !ensure_all_peers_mapped(api, members, &recv_checks)
+            {
+                return Ok(false);
+            }
+
+            let mut send_arr = [subs[0].send_ptr; 8];
+            let mut recv_arr = [subs[0].recv_ptr; 8];
+            for r in 0..nranks {
+                send_arr[r] = subs[r].send_ptr;
+                recv_arr[r] = subs[r].recv_ptr;
+            }
+            let twoshot_wgs = xgmi_twoshot_wgs();
+            let mut opf = is_avg_flag | xgmi_twoshot_mode_flag();
+            let mut nr_u32 = nranks as u32;
+            let mut nv = nvec16;
+            for (r, sub) in subs.iter().enumerate().take(nranks) {
+                let rf = &xgmi.rank_fns[r];
+                if (api.cuda_set_device)(rf.cuda_dev) != CUDA_SUCCESS {
+                    return Err(NcclResultT::ncclUnhandledCudaError);
+                }
+                let mut s_a = send_arr;
+                let mut r_a = recv_arr;
+                let mut ctrls = xgmi.ctrl_ptrs;
+                let mut rank_u32 = r as u32;
+                let mut params: [*mut c_void; 28] = [
+                    (&mut s_a[0] as *mut u64).cast(),
+                    (&mut s_a[1] as *mut u64).cast(),
+                    (&mut s_a[2] as *mut u64).cast(),
+                    (&mut s_a[3] as *mut u64).cast(),
+                    (&mut s_a[4] as *mut u64).cast(),
+                    (&mut s_a[5] as *mut u64).cast(),
+                    (&mut s_a[6] as *mut u64).cast(),
+                    (&mut s_a[7] as *mut u64).cast(),
+                    (&mut r_a[0] as *mut u64).cast(),
+                    (&mut r_a[1] as *mut u64).cast(),
+                    (&mut r_a[2] as *mut u64).cast(),
+                    (&mut r_a[3] as *mut u64).cast(),
+                    (&mut r_a[4] as *mut u64).cast(),
+                    (&mut r_a[5] as *mut u64).cast(),
+                    (&mut r_a[6] as *mut u64).cast(),
+                    (&mut r_a[7] as *mut u64).cast(),
+                    (&mut ctrls[0] as *mut u64).cast(),
+                    (&mut ctrls[1] as *mut u64).cast(),
+                    (&mut ctrls[2] as *mut u64).cast(),
+                    (&mut ctrls[3] as *mut u64).cast(),
+                    (&mut ctrls[4] as *mut u64).cast(),
+                    (&mut ctrls[5] as *mut u64).cast(),
+                    (&mut ctrls[6] as *mut u64).cast(),
+                    (&mut ctrls[7] as *mut u64).cast(),
+                    (&mut rank_u32 as *mut u32).cast(),
+                    (&mut nr_u32 as *mut u32).cast(),
+                    (&mut nv as *mut u64).cast(),
+                    (&mut opf as *mut u32).cast(),
+                ];
+                if (api.cu_launch_kernel)(
+                    rf.twoshot[dt_idx] as CUfunction,
+                    twoshot_wgs,
+                    1,
+                    1,
+                    XGMI_BLOCK_THREADS,
+                    1,
+                    1,
+                    0,
+                    sub.stream as CUstream,
+                    params.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                ) != CUDA_SUCCESS
+                {
+                    return Err(NcclResultT::ncclUnhandledCudaError);
+                }
+            }
+            Ok(true)
+        }
+        CollectiveKind::AllGather => {
+            let mut send_checks = Vec::with_capacity(nranks);
+            let recv_total = elem_bytes_total.saturating_mul(nranks);
+            let mut recv_checks = Vec::with_capacity(nranks);
+            for s in subs.iter().take(nranks) {
+                send_checks.push((s.send_ptr, elem_bytes_total));
+                recv_checks.push((s.recv_ptr, recv_total));
+            }
+            if !ensure_all_peers_mapped(api, members, &send_checks)
+                || !ensure_all_peers_mapped(api, members, &recv_checks)
+            {
+                return Ok(false);
+            }
+            let mut send_arr = [subs[0].send_ptr; 8];
+            let mut recv_arr = [subs[0].recv_ptr; 8];
+            for r in 0..nranks {
+                send_arr[r] = subs[r].send_ptr;
+                recv_arr[r] = subs[r].recv_ptr;
+            }
+            let twoshot_wgs = xgmi_twoshot_wgs();
+            let mut nr_u32 = nranks as u32;
+            let mut slice_nv = nvec16;
+            let mut opf = 0u32;
+            for (r, sub) in subs.iter().enumerate().take(nranks) {
+                let rf = &xgmi.rank_fns[r];
+                if (api.cuda_set_device)(rf.cuda_dev) != CUDA_SUCCESS {
+                    return Err(NcclResultT::ncclUnhandledCudaError);
+                }
+                let mut s_a = send_arr;
+                let mut r_a = recv_arr;
+                let mut ctrls = xgmi.ctrl_ptrs;
+                let mut rank_u32 = r as u32;
+                let mut params: [*mut c_void; 28] = [
+                    (&mut s_a[0] as *mut u64).cast(),
+                    (&mut s_a[1] as *mut u64).cast(),
+                    (&mut s_a[2] as *mut u64).cast(),
+                    (&mut s_a[3] as *mut u64).cast(),
+                    (&mut s_a[4] as *mut u64).cast(),
+                    (&mut s_a[5] as *mut u64).cast(),
+                    (&mut s_a[6] as *mut u64).cast(),
+                    (&mut s_a[7] as *mut u64).cast(),
+                    (&mut r_a[0] as *mut u64).cast(),
+                    (&mut r_a[1] as *mut u64).cast(),
+                    (&mut r_a[2] as *mut u64).cast(),
+                    (&mut r_a[3] as *mut u64).cast(),
+                    (&mut r_a[4] as *mut u64).cast(),
+                    (&mut r_a[5] as *mut u64).cast(),
+                    (&mut r_a[6] as *mut u64).cast(),
+                    (&mut r_a[7] as *mut u64).cast(),
+                    (&mut ctrls[0] as *mut u64).cast(),
+                    (&mut ctrls[1] as *mut u64).cast(),
+                    (&mut ctrls[2] as *mut u64).cast(),
+                    (&mut ctrls[3] as *mut u64).cast(),
+                    (&mut ctrls[4] as *mut u64).cast(),
+                    (&mut ctrls[5] as *mut u64).cast(),
+                    (&mut ctrls[6] as *mut u64).cast(),
+                    (&mut ctrls[7] as *mut u64).cast(),
+                    (&mut rank_u32 as *mut u32).cast(),
+                    (&mut nr_u32 as *mut u32).cast(),
+                    (&mut slice_nv as *mut u64).cast(),
+                    (&mut opf as *mut u32).cast(),
+                ];
+                if (api.cu_launch_kernel)(
+                    rf.allgather as CUfunction,
+                    twoshot_wgs,
+                    1,
+                    1,
+                    XGMI_BLOCK_THREADS,
+                    1,
+                    1,
+                    0,
+                    sub.stream as CUstream,
+                    params.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                ) != CUDA_SUCCESS
+                {
+                    return Err(NcclResultT::ncclUnhandledCudaError);
+                }
+            }
+            Ok(true)
+        }
+        CollectiveKind::ReduceScatter { op }
+            if matches!(op, NcclRedOpT::ncclSum | NcclRedOpT::ncclAvg) =>
+        {
+            let Some(dt_idx) = xgmi_dtype_index(first.dtype) else {
+                return Ok(false);
+            };
+            let send_total = elem_bytes_total.saturating_mul(nranks);
+            let mut send_checks = Vec::with_capacity(nranks);
+            let mut recv_checks = Vec::with_capacity(nranks);
+            for s in subs.iter().take(nranks) {
+                send_checks.push((s.send_ptr, send_total));
+                recv_checks.push((s.recv_ptr, elem_bytes_total));
+            }
+            if !ensure_all_peers_mapped(api, members, &send_checks)
+                || !ensure_all_peers_mapped(api, members, &recv_checks)
+            {
+                return Ok(false);
+            }
+            let mut send_arr = [subs[0].send_ptr; 8];
+            let mut recv_arr = [subs[0].recv_ptr; 8];
+            for r in 0..nranks {
+                send_arr[r] = subs[r].send_ptr;
+                recv_arr[r] = subs[r].recv_ptr;
+            }
+            let twoshot_wgs = xgmi_twoshot_wgs();
+            let mut nr_u32 = nranks as u32;
+            let mut slice_nv = nvec16;
+            let mut opf = u32::from(op == NcclRedOpT::ncclAvg);
+            for (r, sub) in subs.iter().enumerate().take(nranks) {
+                let rf = &xgmi.rank_fns[r];
+                if (api.cuda_set_device)(rf.cuda_dev) != CUDA_SUCCESS {
+                    return Err(NcclResultT::ncclUnhandledCudaError);
+                }
+                let mut s_a = send_arr;
+                let mut r_a = recv_arr;
+                let mut ctrls = xgmi.ctrl_ptrs;
+                let mut rank_u32 = r as u32;
+                let mut params: [*mut c_void; 28] = [
+                    (&mut s_a[0] as *mut u64).cast(),
+                    (&mut s_a[1] as *mut u64).cast(),
+                    (&mut s_a[2] as *mut u64).cast(),
+                    (&mut s_a[3] as *mut u64).cast(),
+                    (&mut s_a[4] as *mut u64).cast(),
+                    (&mut s_a[5] as *mut u64).cast(),
+                    (&mut s_a[6] as *mut u64).cast(),
+                    (&mut s_a[7] as *mut u64).cast(),
+                    (&mut r_a[0] as *mut u64).cast(),
+                    (&mut r_a[1] as *mut u64).cast(),
+                    (&mut r_a[2] as *mut u64).cast(),
+                    (&mut r_a[3] as *mut u64).cast(),
+                    (&mut r_a[4] as *mut u64).cast(),
+                    (&mut r_a[5] as *mut u64).cast(),
+                    (&mut r_a[6] as *mut u64).cast(),
+                    (&mut r_a[7] as *mut u64).cast(),
+                    (&mut ctrls[0] as *mut u64).cast(),
+                    (&mut ctrls[1] as *mut u64).cast(),
+                    (&mut ctrls[2] as *mut u64).cast(),
+                    (&mut ctrls[3] as *mut u64).cast(),
+                    (&mut ctrls[4] as *mut u64).cast(),
+                    (&mut ctrls[5] as *mut u64).cast(),
+                    (&mut ctrls[6] as *mut u64).cast(),
+                    (&mut ctrls[7] as *mut u64).cast(),
+                    (&mut rank_u32 as *mut u32).cast(),
+                    (&mut nr_u32 as *mut u32).cast(),
+                    (&mut slice_nv as *mut u64).cast(),
+                    (&mut opf as *mut u32).cast(),
+                ];
+                if (api.cu_launch_kernel)(
+                    rf.reducescatter[dt_idx] as CUfunction,
+                    twoshot_wgs,
+                    1,
+                    1,
+                    XGMI_BLOCK_THREADS,
+                    1,
+                    1,
+                    0,
+                    sub.stream as CUstream,
+                    params.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                ) != CUDA_SUCCESS
+                {
+                    return Err(NcclResultT::ncclUnhandledCudaError);
+                }
+            }
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn is_stream_capturing(api: &NcclCudaDispatchTable, dev: c_int, stream: CudaStreamT) -> bool {
+    let Some(is_cap) = api.cuda_stream_is_capturing else {
+        return false;
+    };
+    if (api.cuda_set_device)(dev) != CUDA_SUCCESS {
+        return false;
+    }
+    let mut status: c_int = 0;
+    (is_cap)(stream, &mut status) == CUDA_SUCCESS && status == 1
+}
+
 fn execute_collective_batch(
     api: &NcclCudaDispatchTable,
     clique: &Clique,
@@ -857,18 +1524,47 @@ fn execute_collective_batch(
         .ok_or(NcclResultT::ncclInvalidArgument)?;
 
     let mut members = Vec::with_capacity(nranks);
-    for (r, sub) in subs.iter().enumerate().take(nranks) {
-        let m = clique.member(r)?;
-        if (api.cuda_set_device)(m.cuda_dev) != CUDA_SUCCESS {
-            return Err(NcclResultT::ncclUnhandledCudaError);
-        }
-        if (api.cuda_stream_synchronize)(sub.stream as CudaStreamT) != CUDA_SUCCESS {
-            return Err(NcclResultT::ncclUnhandledCudaError);
-        }
-        members.push(m);
+    for r in 0..nranks {
+        members.push(clique.member(r)?);
     }
 
     if count == 0 {
+        return Ok(());
+    }
+
+    if try_execute_xgmi_collective(api, clique, &members, subs, elem_bytes_total)? {
+        return Ok(());
+    }
+
+    // Fallback: synchronize non-capturing streams before P2P copies; for single-GPU stream-capture
+    // tests (`nranks == 1`), `amda_nccl_avg_*` with `nranks = 1` performs a capturable GPU copy.
+    let mut any_capturing = false;
+    for (r, sub) in subs.iter().enumerate().take(nranks) {
+        let dev = members[r].cuda_dev;
+        if is_stream_capturing(api, dev, sub.stream as CudaStreamT) {
+            any_capturing = true;
+            continue;
+        }
+        if (api.cuda_set_device)(dev) != CUDA_SUCCESS
+            || (api.cuda_stream_synchronize)(sub.stream as CudaStreamT) != CUDA_SUCCESS
+        {
+            return Err(NcclResultT::ncclUnhandledCudaError);
+        }
+    }
+
+    if any_capturing && nranks == 1 {
+        if subs[0].send_ptr != subs[0].recv_ptr {
+            launch_avg_scale(
+                api,
+                &members[0],
+                subs[0].recv_ptr,
+                subs[0].send_ptr,
+                count,
+                dtype,
+                1,
+                subs[0].stream as CudaStreamT,
+            )?;
+        }
         return Ok(());
     }
 
@@ -1546,15 +2242,26 @@ pub extern "C" fn ncclCommDestroy(comm: NcclCommT) -> NcclResultT {
         if comm.is_null() {
             return Ok(());
         }
-        let removed = nccl_state()
-            .lock()
-            .expect("nccl state lock")
-            .comms
-            .remove(&(comm as usize))
-            .ok_or(NcclResultT::ncclInvalidArgument)?;
+        let (removed, teardown_xgmi) = {
+            let mut st = nccl_state().lock().expect("nccl state lock");
+            let removed = st
+                .comms
+                .remove(&(comm as usize))
+                .ok_or(NcclResultT::ncclInvalidArgument)?;
+            let still_used = st
+                .comms
+                .values()
+                .any(|c| Arc::ptr_eq(&c.clique, &removed.clique));
+            (removed, !still_used)
+        };
 
         if let Ok(api) = resolve_cuda() {
             let _dev_guard = SavedDeviceGuard::capture(api);
+            if teardown_xgmi {
+                if let Some(XgmiStateSlot::Ready(xg)) = removed.clique.xgmi.lock().expect("xgmi lock").take() {
+                    xg.teardown(api);
+                }
+            }
             if let Ok(member) = removed.clique.member(removed.rank) {
                 if member.comm_id == comm as usize {
                     let _ = (api.cuda_set_device)(removed.cuda_dev);
@@ -2300,6 +3007,145 @@ mod tests {
         }
 
         // Restore default single-GPU runtime for subsequent tests in the same process.
+        install_cuda_runtime_override(None);
+    }
+
+    #[test]
+    fn nccl_f16_bf16_collectives_and_stream_capture() {
+        use amda_cuda::{
+            cudaGraphDestroy, cudaGraphExecDestroy, cudaGraphInstantiate, cudaGraphLaunch,
+            cudaStreamBeginCapture, cudaStreamCreate, cudaStreamDestroy, cudaStreamEndCapture,
+            cudaStreamSynchronize, CudaGraphExecT, CudaGraphT, CudaStreamCaptureMode,
+        };
+
+        let _guard = NCCL_TEST_LOCK.lock().expect("nccl test lock");
+        let backend = Arc::new(MockBackend::with_device_count(2, IsaTarget::Gfx942));
+        let rt = Arc::new(Runtime::with_backend(backend));
+        install_cuda_runtime_override(Some(rt));
+
+        let mut comms = [core::ptr::null_mut(); 2];
+        let devs = [0, 1];
+        assert_eq!(ncclCommInitAll(comms.as_mut_ptr(), 2, devs.as_ptr()), NcclResultT::ncclSuccess);
+
+        let elems = 32usize;
+        let mut s_f16 = [core::ptr::null_mut(); 2];
+        let mut r_f16 = [core::ptr::null_mut(); 2];
+        let mut s_bf16 = [core::ptr::null_mut(); 2];
+        let mut r_bf16 = [core::ptr::null_mut(); 2];
+        // f16(1.0)=0x3C00, f16(2.0)=0x4000; bf16(1.5)=0x3FC0, bf16(2.5)=0x4020
+        let h_f16_0 = vec![0x3C00u16; elems];
+        let h_f16_1 = vec![0x4000u16; elems];
+        let h_bf16_0 = vec![0x3FC0u16; elems];
+        let h_bf16_1 = vec![0x4020u16; elems];
+        for r in 0..2 {
+            assert_eq!(cudaSetDevice(r as c_int), CudaErrorT::CudaSuccess);
+            assert_eq!(cudaMalloc(&mut s_f16[r], elems * 2), CudaErrorT::CudaSuccess);
+            assert_eq!(cudaMalloc(&mut r_f16[r], elems * 2), CudaErrorT::CudaSuccess);
+            assert_eq!(cudaMalloc(&mut s_bf16[r], elems * 2), CudaErrorT::CudaSuccess);
+            assert_eq!(cudaMalloc(&mut r_bf16[r], elems * 2), CudaErrorT::CudaSuccess);
+            let src16 = if r == 0 { &h_f16_0 } else { &h_f16_1 };
+            let srcb = if r == 0 { &h_bf16_0 } else { &h_bf16_1 };
+            assert_eq!(
+                cudaMemcpy(s_f16[r], src16.as_ptr().cast(), elems * 2, CudaMemcpyKind::HostToDevice),
+                CudaErrorT::CudaSuccess
+            );
+            assert_eq!(
+                cudaMemcpy(s_bf16[r], srcb.as_ptr().cast(), elems * 2, CudaMemcpyKind::HostToDevice),
+                CudaErrorT::CudaSuccess
+            );
+        }
+
+        assert_eq!(ncclGroupStart(), NcclResultT::ncclSuccess);
+        for r in 0..2 {
+            assert_eq!(
+                ncclAllReduce(
+                    s_f16[r],
+                    r_f16[r],
+                    elems,
+                    NcclDataTypeT::ncclFloat16 as c_int,
+                    NcclRedOpT::ncclSum as c_int,
+                    comms[r],
+                    core::ptr::null_mut(),
+                ),
+                NcclResultT::ncclSuccess
+            );
+            assert_eq!(
+                ncclAllReduce(
+                    s_bf16[r],
+                    r_bf16[r],
+                    elems,
+                    NcclDataTypeT::ncclBfloat16 as c_int,
+                    NcclRedOpT::ncclAvg as c_int,
+                    comms[r],
+                    core::ptr::null_mut(),
+                ),
+                NcclResultT::ncclSuccess
+            );
+        }
+        assert_eq!(ncclGroupEnd(), NcclResultT::ncclSuccess);
+
+        assert_eq!(cudaSetDevice(1), CudaErrorT::CudaSuccess);
+        let mut out_f16 = vec![0u16; elems];
+        let mut out_bf16 = vec![0u16; elems];
+        assert_eq!(
+            cudaMemcpy(out_f16.as_mut_ptr().cast(), r_f16[1], elems * 2, CudaMemcpyKind::DeviceToHost),
+            CudaErrorT::CudaSuccess
+        );
+        assert_eq!(
+            cudaMemcpy(out_bf16.as_mut_ptr().cast(), r_bf16[1], elems * 2, CudaMemcpyKind::DeviceToHost),
+            CudaErrorT::CudaSuccess
+        );
+        // 1.0 + 2.0 = 3.0 -> 0x4200 (f16); (1.5 + 2.5)/2 = 2.0 -> 0x4000 (bf16)
+        assert_eq!(out_f16[0], 0x4200);
+        assert_eq!(out_bf16[0], 0x4000);
+
+        // Clean 1-rank stream-capture test
+        let mut c1: NcclCommT = core::ptr::null_mut();
+        let dev0 = [0];
+        assert_eq!(ncclCommInitAll(&mut c1, 1, dev0.as_ptr()), NcclResultT::ncclSuccess);
+        assert_eq!(cudaSetDevice(0), CudaErrorT::CudaSuccess);
+        let mut st: amda_cuda::CudaStreamT = core::ptr::null_mut();
+        assert_eq!(cudaStreamCreate(&mut st), CudaErrorT::CudaSuccess);
+        assert_eq!(
+            cudaStreamBeginCapture(st, CudaStreamCaptureMode::cudaStreamCaptureModeGlobal),
+            CudaErrorT::CudaSuccess
+        );
+        assert_eq!(
+            ncclAllReduce(
+                s_f16[0],
+                r_f16[0],
+                elems,
+                NcclDataTypeT::ncclFloat16 as c_int,
+                NcclRedOpT::ncclSum as c_int,
+                c1,
+                st.cast(),
+            ),
+            NcclResultT::ncclSuccess
+        );
+        let mut g: CudaGraphT = core::ptr::null_mut();
+        assert_eq!(cudaStreamEndCapture(st, &mut g), CudaErrorT::CudaSuccess);
+        let mut ge: CudaGraphExecT = core::ptr::null_mut();
+        assert_eq!(cudaGraphInstantiate(&mut ge, g, 0), CudaErrorT::CudaSuccess);
+        assert_eq!(cudaGraphLaunch(ge, st), CudaErrorT::CudaSuccess);
+        assert_eq!(cudaStreamSynchronize(st), CudaErrorT::CudaSuccess);
+        assert_eq!(
+            cudaMemcpy(out_f16.as_mut_ptr().cast(), r_f16[0], elems * 2, CudaMemcpyKind::DeviceToHost),
+            CudaErrorT::CudaSuccess
+        );
+        assert_eq!(out_f16[0], 0x3C00);
+
+        let _ = cudaGraphExecDestroy(ge);
+        let _ = cudaGraphDestroy(g);
+        let _ = cudaStreamDestroy(st);
+        let _ = ncclCommDestroy(c1);
+        for r in 0..2 {
+            let _ = cudaSetDevice(r as c_int);
+            let _ = cudaFree(s_f16[r]);
+            let _ = cudaFree(r_f16[r]);
+            let _ = cudaFree(s_bf16[r]);
+            let _ = cudaFree(r_bf16[r]);
+            let _ = ncclCommDestroy(comms[r]);
+        }
         install_cuda_runtime_override(None);
     }
 }

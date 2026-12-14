@@ -54,6 +54,7 @@ pub const KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE: u32 = 1 << 28;
 pub const KFD_IOC_ALLOC_MEM_FLAGS_AQL_QUEUE_MEM: u32 = 1 << 27;
 pub const KFD_IOC_ALLOC_MEM_FLAGS_COHERENT: u32 = 1 << 26;
 pub const KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED: u32 = 1 << 25;
+pub const KFD_IOC_ALLOC_MEM_FLAGS_EXT_COHERENT: u32 = 1 << 24;
 
 // KFD queue types
 pub const KFD_IOC_QUEUE_TYPE_COMPUTE: u32 = 0;
@@ -3232,6 +3233,129 @@ pub mod linux {
             Ok(rec.gpu_va)
         }
 
+        fn alloc_coherent_vram(
+            &self,
+            device: usize,
+            size: usize,
+            align: usize,
+            map_all_gpus: bool,
+        ) -> Result<u64, HalError> {
+            let rec = self
+                .alloc_kfd_buffer_with_flags(
+                    device,
+                    size,
+                    align,
+                    false,
+                    false,
+                    KFD_IOC_ALLOC_MEM_FLAGS_COHERENT | KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED,
+                    1,
+                    map_all_gpus,
+                )
+                .or_else(|_| {
+                    self.alloc_kfd_buffer_with_flags(
+                        device,
+                        size,
+                        align,
+                        false,
+                        false,
+                        KFD_IOC_ALLOC_MEM_FLAGS_EXT_COHERENT,
+                        1,
+                        map_all_gpus,
+                    )
+                })
+                .or_else(|_| {
+                    self.alloc_kfd_buffer_with_flags(
+                        device,
+                        size,
+                        align,
+                        false,
+                        false,
+                        KFD_IOC_ALLOC_MEM_FLAGS_COHERENT,
+                        1,
+                        map_all_gpus,
+                    )
+                })
+                .or_else(|_| {
+                    self.alloc_coherent_control_buffer_ext(device, size, align, false, map_all_gpus)
+                })?;
+            if rec.host_addr != 0 {
+                unsafe {
+                    core::ptr::write_bytes(rec.host_addr as *mut u8, 0, rec.map_len);
+                }
+                fence(Ordering::SeqCst);
+            } else {
+                let zeros = vec![0u8; size.max(1)];
+                self.copy_htod(device, rec.gpu_va, &zeros)?;
+            }
+            Ok(rec.gpu_va)
+        }
+
+        fn ensure_peer_mapped(&self, device: usize, ptr: u64, len: usize) -> Result<bool, HalError> {
+            self.check_device(device)?;
+            let total_devs = self.dev_rt.len();
+            if total_devs <= 1 {
+                return Ok(true);
+            }
+            if self.shared_va_alloc.is_none() || ptr == 0 {
+                return Ok(false);
+            }
+            let check_len = len.max(1);
+            let mut key_va = None;
+            {
+                let allocs = self.allocations.read().expect("allocations read lock");
+                if let Some((&base, rec)) = allocs.range(..=ptr).next_back() {
+                    let off = (ptr - base) as usize;
+                    if off.saturating_add(check_len) <= rec.map_len {
+                        if rec.mapped_gpu_ids.len() >= total_devs {
+                            return Ok(true);
+                        }
+                        key_va = Some(base);
+                    }
+                }
+            }
+            let Some(base_va) = key_va else {
+                return Ok(false);
+            };
+            let mut allocs = self.allocations.write().expect("allocations write lock");
+            let Some(rec) = allocs.get_mut(&base_va) else {
+                return Ok(false);
+            };
+            let mut missing_gids: Vec<u32> = self
+                .dev_rt
+                .iter()
+                .map(|d| d.gpu_id)
+                .filter(|gid| !rec.mapped_gpu_ids.contains(gid))
+                .collect();
+            if !missing_gids.is_empty() {
+                let mut map_args = KfdIoctlMapMemoryToGpuArgs {
+                    handle: rec.kfd_handle,
+                    device_ids_array_ptr: missing_gids.as_mut_ptr() as u64,
+                    n_devices: missing_gids.len() as u32,
+                    n_success: 0,
+                };
+                let rc = unsafe {
+                    ioctl(
+                        self.kfd_fd,
+                        c_ulong::from(AMDKFD_IOC_MAP_MEMORY_TO_GPU),
+                        &mut map_args as *mut KfdIoctlMapMemoryToGpuArgs as *mut c_void,
+                    )
+                };
+                if rc == 0 {
+                    let mapped_n = (map_args.n_success as usize).min(missing_gids.len());
+                    for &gid in &missing_gids[..mapped_n] {
+                        if !rec.mapped_gpu_ids.contains(&gid) {
+                            rec.mapped_gpu_ids.push(gid);
+                        }
+                    }
+                }
+            }
+            Ok(rec.mapped_gpu_ids.len() >= total_devs)
+        }
+
+        fn is_hardware_backend(&self) -> bool {
+            true
+        }
+
         fn free_vram(&self, device: usize, ptr: u64) -> Result<(), HalError> {
             self.check_device(device)?;
             self.free_kfd_buffer(ptr)
@@ -4469,6 +4593,24 @@ pub mod linux {
 
         fn alloc_vram(&self, device: usize, size: usize, align: usize) -> Result<u64, HalError> {
             self.0.alloc_vram(device, size, align)
+        }
+
+        fn alloc_coherent_vram(
+            &self,
+            device: usize,
+            size: usize,
+            align: usize,
+            map_all_gpus: bool,
+        ) -> Result<u64, HalError> {
+            self.0.alloc_coherent_vram(device, size, align, map_all_gpus)
+        }
+
+        fn ensure_peer_mapped(&self, device: usize, ptr: u64, len: usize) -> Result<bool, HalError> {
+            self.0.ensure_peer_mapped(device, ptr, len)
+        }
+
+        fn is_hardware_backend(&self) -> bool {
+            self.0.is_hardware_backend()
         }
 
         fn free_vram(&self, device: usize, ptr: u64) -> Result<(), HalError> {

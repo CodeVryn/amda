@@ -14,6 +14,7 @@ pub mod fusion;
 pub mod ir;
 pub mod llvm_toolchain;
 pub mod mmq;
+pub mod nccl_xgmi;
 pub mod ptx;
 pub mod q4_gemv;
 pub mod tier;
@@ -95,6 +96,12 @@ pub use mmq::{
     pack_ggml_mmq_kernargs, parse_ggml_mmq_symbol, DecodedGgmlMmqLaunch, MmqTileVariant,
     ParsedGgmlMmqSymbol, GGML_MMQ_KERNARG_BYTES, GGML_MMQ_THREADS, MMQ_AOT_TAG,
     MMQ_KERNEL_COUNT, MMQ_MODULE_SENTINEL,
+};
+pub use nccl_xgmi::{
+    emit_nccl_xgmi_llvm_ir, is_nccl_xgmi_module_request, nccl_xgmi_kernel_metadata,
+    NCCL_XGMI_AOT_TAG, NCCL_XGMI_BLOCK_THREADS, NCCL_XGMI_CTRL_BYTES, NCCL_XGMI_KERNEL_COUNT,
+    NCCL_XGMI_MODULE_SENTINEL, NCCL_XGMI_ONESHOT_MAX_BYTES, NCCL_XGMI_ONESHOT_WGS,
+    NCCL_XGMI_TWOSHOT_WGS,
 };
 pub use ptx::{parse_ptx, scan_ptx_entries_fast, slice_ptx_for_single_entry, PtxModule};
 pub use tier::{promote_threshold_from_env, select_tier, CompileTier, TierPolicy};
@@ -831,6 +838,9 @@ impl Compiler {
         if is_mmq_module_request(data) {
             return self.compile_mmq_module(target);
         }
+        if is_nccl_xgmi_module_request(data) {
+            return self.compile_nccl_xgmi_module(target);
+        }
         let wrap_hsaco = |bytes: Vec<u8>| -> Result<CompiledArtifact, CompileError> {
             let parsed = parse_hsaco(&bytes)
                 .map_err(|e| CompileError::InvalidFatbin(format!("invalid HSACO: {e}")))?;
@@ -1080,6 +1090,90 @@ impl Compiler {
         let llvm = emit_mmq_module_llvm_ir(target)?;
         let llvm_hsaco = compile_llvm_ir_to_hsaco(&llvm, target)?;
         let mut metas = mmq_module_kernel_metadata_list(target);
+        let descriptors = patch_metadata_from_linked_descriptors(&llvm_hsaco, &mut metas);
+        let hsaco =
+            amda_elf::append_amda_sections_to_hsaco(&llvm_hsaco, &metas, None).unwrap_or(llvm_hsaco);
+        let text_len = parse_hsaco(&hsaco)
+            .ok()
+            .and_then(|img| img.sections.iter().find(|s| s.name == ".text").map(|s| s.data.len()))
+            .unwrap_or(0);
+        let regalloc = synthesize_regalloc_from_descriptors(
+            target,
+            &descriptors,
+            text_len,
+            &empty_ir(),
+            Some(&metas),
+        );
+        self.cache.put(key, &hsaco)?;
+        Ok(CompiledArtifact {
+            tier: CompileTier::Tier1Optimizing,
+            hsaco,
+            llvm_ir: Some(llvm),
+            native_asm: None,
+            regalloc,
+            ir: empty_ir(),
+            cache_hit: false,
+        })
+    }
+
+    /// Compiles the native xGMI4 multi-GPU collective & fused TP module (`; AMDA_NCCL_XGMI_MODULE v1`).
+    pub fn compile_nccl_xgmi_module(
+        &self,
+        target: IsaTarget,
+    ) -> Result<CompiledArtifact, CompileError> {
+        let src_tag = NCCL_XGMI_AOT_TAG;
+        let empty_ir = || IrModule {
+            target,
+            kernels: Vec::new(),
+        };
+        let aot_key = ArtifactCache::compute_aot_key(target, CompileTier::Tier1Optimizing, src_tag);
+        if let Some(hsaco) = lookup_aot_hsaco(&aot_key) {
+            if parse_hsaco(&hsaco)
+                .is_ok_and(|img| img.isa == target && img.kernels.len() == NCCL_XGMI_KERNEL_COUNT)
+            {
+                self.cache.record_hit();
+                return Ok(CompiledArtifact {
+                    tier: CompileTier::Tier1Optimizing,
+                    hsaco,
+                    llvm_ir: None,
+                    native_asm: None,
+                    regalloc: Vec::new(),
+                    ir: empty_ir(),
+                    cache_hit: true,
+                });
+            }
+        }
+        let key = ArtifactCache::compute_key(target, CompileTier::Tier1Optimizing, src_tag);
+        if let Some(hsaco) = self.cache.get(&key) {
+            if parse_hsaco(&hsaco)
+                .is_ok_and(|img| img.isa == target && img.kernels.len() == NCCL_XGMI_KERNEL_COUNT)
+            {
+                return Ok(CompiledArtifact {
+                    tier: CompileTier::Tier1Optimizing,
+                    hsaco,
+                    llvm_ir: None,
+                    native_asm: None,
+                    regalloc: Vec::new(),
+                    ir: empty_ir(),
+                    cache_hit: true,
+                });
+            }
+        }
+        if !crate::cache::tier1_has_external_llvm() {
+            return Err(CompileError::LoweringError(
+                "NCCL xGMI4 module requires external LLVM (llc + ld.lld) or AOT bundle".to_owned(),
+            ));
+        }
+        let llvm = emit_nccl_xgmi_llvm_ir(target);
+        let llvm_hsaco = compile_llvm_ir_to_hsaco(&llvm, target)?;
+        let parsed = parse_hsaco(&llvm_hsaco)
+            .map_err(|e| CompileError::InvalidFatbin(format!("invalid nccl_xgmi HSACO: {e}")))?;
+        let mut metas = Vec::with_capacity(parsed.kernels.len());
+        for k in &parsed.kernels {
+            if let Some(m) = nccl_xgmi_kernel_metadata(target, &k.name) {
+                metas.push(m);
+            }
+        }
         let descriptors = patch_metadata_from_linked_descriptors(&llvm_hsaco, &mut metas);
         let hsaco =
             amda_elf::append_amda_sections_to_hsaco(&llvm_hsaco, &metas, None).unwrap_or(llvm_hsaco);

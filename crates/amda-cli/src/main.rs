@@ -4,7 +4,7 @@ use amda_compiler::{
     aot_bundle_summary, build_cu_target, mmq_matrix_supported, parse_hex_key, parse_ptx,
     scan_embedded_fatbin_ptx, sha256, tile_matrix_core_supported, AotBundleBuilder, AotIndex,
     ArtifactCache, ClangBuildOptions, ClangDeviceMode, ClangOutputKind, CompileTier, Compiler,
-    LlvmToolchain, TierPolicy, MMQ_AOT_TAG,
+    LlvmToolchain, TierPolicy, MMQ_AOT_TAG, NCCL_XGMI_AOT_TAG,
 };
 use amda_cublas::{
     cublasCreate_v2, cublasDestroy_v2, cublasSgemm_v2, register_cuda_dispatch, CudaDispatchTable,
@@ -1761,6 +1761,8 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
     }
 
     let mut builtin = false;
+    let mut xgmi_only = false;
+    let mut merge_aot: Option<String> = None;
     let mut binary_paths: Vec<String> = Vec::new();
     let mut cache_dirs: Vec<String> = Vec::new();
     let mut inspect_path: Option<String> = None;
@@ -1779,6 +1781,12 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
     while i < args.len() {
         match args[i].as_str() {
             "--builtin" => builtin = true,
+            "--xgmi-only" => xgmi_only = true,
+            "--merge-aot" => {
+                i += 1;
+                let p = args.get(i).ok_or("missing path after --merge-aot")?;
+                merge_aot = Some(p.to_owned());
+            }
             "--from-binary" => {
                 i += 1;
                 let p = args.get(i).ok_or("missing path after --from-binary")?;
@@ -1830,14 +1838,20 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
     }
 
     let out_file = output_path.ok_or("missing -o/--output <file.amda-aot>")?;
-    if !builtin && binary_paths.is_empty() && cache_dirs.is_empty() {
-        return Err("specify at least one of --builtin, --from-binary, or --from-cache".to_owned());
+    if !builtin && !xgmi_only && binary_paths.is_empty() && cache_dirs.is_empty() {
+        return Err("specify at least one of --builtin, --xgmi-only, --from-binary, or --from-cache".to_owned());
     }
 
     let mut builder = AotBundleBuilder::new();
+    if let Some(ref existing_path) = merge_aot {
+        let raw = fs::read(existing_path)
+            .map_err(|e| format!("read --merge-aot '{existing_path}': {e}"))?;
+        let idx = AotIndex::from_bytes(raw).map_err(|e| e.to_string())?;
+        builder.import_existing(&idx).map_err(|e| e.to_string())?;
+    }
     let t0 = Instant::now();
 
-    if builtin || !binary_paths.is_empty() {
+    if builtin || xgmi_only || !binary_paths.is_empty() {
         let tc = LlvmToolchain::discover();
         if !tc.has_codegen_tools() {
             return Err(
@@ -1845,11 +1859,26 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
                     .to_owned(),
             );
         }
-        // Temporarily bypass existing AOT hits while generating fresh artifacts when `--builtin` is requested.
-        if builtin {
+        // Temporarily bypass existing AOT hits while generating fresh artifacts when `--builtin`/`--xgmi-only` is requested.
+        if builtin || xgmi_only {
             env::set_var("AMDA_DISABLE_AOT", "1");
         }
         let compiler = Compiler::with_cache_dir(None);
+
+        if xgmi_only && !builtin {
+            for &target in &targets {
+                let xgmi_art = compiler
+                    .compile_nccl_xgmi_module(target)
+                    .map_err(|e| format!("NCCL xGMI4 AOT ({target}): {e}"))?;
+                let xgmi_key = ArtifactCache::compute_aot_key(
+                    target,
+                    CompileTier::Tier1Optimizing,
+                    NCCL_XGMI_AOT_TAG,
+                );
+                builder.insert(xgmi_key, target, CompileTier::Tier1Optimizing, xgmi_art.hsaco);
+            }
+            env::remove_var("AMDA_DISABLE_AOT");
+        }
 
         if builtin {
             let fast_ptx = amda_cublas::fast_kernels::fast_gemm_kernels_ptx().trim_end_matches('\0');
@@ -1888,6 +1917,16 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
                     );
                     builder.insert(mmq_key, target, CompileTier::Tier1Optimizing, mmq_art.hsaco);
                 }
+
+                let xgmi_art = compiler
+                    .compile_nccl_xgmi_module(target)
+                    .map_err(|e| format!("NCCL xGMI4 AOT ({target}): {e}"))?;
+                let xgmi_key = ArtifactCache::compute_aot_key(
+                    target,
+                    CompileTier::Tier1Optimizing,
+                    NCCL_XGMI_AOT_TAG,
+                );
+                builder.insert(xgmi_key, target, CompileTier::Tier1Optimizing, xgmi_art.hsaco);
 
                 let q4_art = compiler
                     .compile_q4_gemv_module(target)

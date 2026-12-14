@@ -525,6 +525,81 @@ pub extern "C" fn amda_submit_deferred_q4_0_gemm(
     CUresult::CUDA_SUCCESS as c_int
 }
 
+#[no_mangle]
+pub extern "C" fn amda_alloc_coherent_peer_vram(
+    out_ptr: *mut *mut c_void,
+    bytes: usize,
+) -> c_int {
+    if out_ptr.is_null() || bytes == 0 {
+        return CUresult::CUDA_ERROR_INVALID_VALUE as c_int;
+    }
+    match current_context().and_then(|(_, ctx)| {
+        ctx.alloc_coherent_vram(bytes, true)
+            .map_err(map_runtime_err)
+    }) {
+        Ok(ptr) => {
+            unsafe {
+                *out_ptr = ptr as *mut c_void;
+            }
+            CUresult::CUDA_SUCCESS as c_int
+        }
+        Err(e) => e as c_int,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn amda_free_coherent_peer_vram(ptr: *mut c_void) -> c_int {
+    if ptr.is_null() {
+        return CUresult::CUDA_SUCCESS as c_int;
+    }
+    match current_context().and_then(|(_, ctx)| {
+        ctx.free_coherent_vram(ptr as u64)
+            .map_err(map_runtime_err)
+    }) {
+        Ok(()) => CUresult::CUDA_SUCCESS as c_int,
+        Err(e) => e as c_int,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn amda_ensure_peer_mapped(
+    ptr: *const c_void,
+    bytes: usize,
+    out_mapped: *mut c_int,
+) -> c_int {
+    if ptr.is_null() || out_mapped.is_null() {
+        return CUresult::CUDA_ERROR_INVALID_VALUE as c_int;
+    }
+    match current_context().and_then(|(_, ctx)| {
+        ctx.ensure_peer_mapped(ptr as u64, bytes)
+            .map_err(map_runtime_err)
+    }) {
+        Ok(mapped) => {
+            unsafe {
+                *out_mapped = i32::from(mapped);
+            }
+            CUresult::CUDA_SUCCESS as c_int
+        }
+        Err(e) => e as c_int,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn amda_is_hardware_backend(out_is_hw: *mut c_int) -> c_int {
+    if out_is_hw.is_null() {
+        return CUresult::CUDA_ERROR_INVALID_VALUE as c_int;
+    }
+    match current_context() {
+        Ok((_, ctx)) => {
+            unsafe {
+                *out_is_hw = i32::from(ctx.is_hardware_backend());
+            }
+            CUresult::CUDA_SUCCESS as c_int
+        }
+        Err(e) => e as c_int,
+    }
+}
+
 thread_local! {
     static CTX_STACK: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
 }

@@ -549,6 +549,37 @@ impl Context {
         self.memory.free(&*self.backend, self.device_index, ptr)
     }
 
+    /// Allocates coherent device memory bypassing the slab allocator, optionally mapped on all GPUs.
+    pub fn alloc_coherent_vram(&self, size: usize, map_all_gpus: bool) -> Result<u64, RuntimeError> {
+        if self.device_info.backend_name == "kfd" {
+            self.flush_dirty_queues()?;
+        }
+        Ok(self
+            .backend
+            .alloc_coherent_vram(self.device_index, size, 4096, map_all_gpus)?)
+    }
+
+    /// Frees a coherent device memory buffer allocated by [`Self::alloc_coherent_vram`].
+    pub fn free_coherent_vram(&self, ptr: u64) -> Result<(), RuntimeError> {
+        if ptr == 0 {
+            return Ok(());
+        }
+        self.flush_dirty_queues()?;
+        Ok(self.backend.free_vram(self.device_index, ptr)?)
+    }
+
+    /// Ensures `[ptr .. ptr + len)` is mapped in all active peer GPUs' page tables.
+    pub fn ensure_peer_mapped(&self, ptr: u64, len: usize) -> Result<bool, RuntimeError> {
+        Ok(self
+            .backend
+            .ensure_peer_mapped(self.device_index, ptr, len)?)
+    }
+
+    /// Returns `true` when executing on physical `/dev/kfd` hardware.
+    pub fn is_hardware_backend(&self) -> bool {
+        self.backend.is_hardware_backend()
+    }
+
     /// Returns slab memory pool statistics.
     pub fn memory_stats(&self) -> MemoryStats {
         self.memory.stats()

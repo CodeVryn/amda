@@ -251,6 +251,27 @@ impl AotBundleBuilder {
         self.entries.insert(key, (target, tier, hsaco));
     }
 
+    /// Imports every entry from an existing parsed [`AotIndex`] into this builder.
+    ///
+    /// Used to preserve pre-built HSACOs (such as M8 LLVM 18.1.3 `gfx942` tile kernels)
+    /// when adding new AOT module entries.
+    pub fn import_existing(&mut self, index: &AotIndex) -> Result<(), CompileError> {
+        for rec in index.records.iter() {
+            let target = IsaTarget::from_elf_flags(rec.elf_flags).map_err(|_| {
+                CompileError::InvalidFatbin(format!("unknown ISA flags 0x{:x}", rec.elf_flags))
+            })?;
+            let tier = match rec.tier_tag {
+                0 => CompileTier::Tier0Fast,
+                _ => CompileTier::Tier1Optimizing,
+            };
+            let hsaco = index.get(&rec.key).ok_or_else(|| {
+                CompileError::InvalidFatbin("failed to decompress existing AOT entry".to_owned())
+            })?;
+            self.entries.insert(rec.key, (target, tier, hsaco));
+        }
+        Ok(())
+    }
+
     /// Number of unique entries queued for serialization.
     pub fn len(&self) -> usize {
         self.entries.len()

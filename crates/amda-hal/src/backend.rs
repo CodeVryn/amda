@@ -28,8 +28,31 @@ pub trait DeviceBackend: Send + Sync {
     /// Allocates `size` bytes of device VRAM aligned to `align`, returning a GPU virtual address.
     fn alloc_vram(&self, device: usize, size: usize, align: usize) -> Result<u64, HalError>;
 
+    /// Allocates `size` bytes of coherent device memory (suitable for multi-GPU atomic flags &
+    /// low-latency symmetric buffers), optionally mapped into all GPUs' GPUVM page tables.
+    fn alloc_coherent_vram(
+        &self,
+        device: usize,
+        size: usize,
+        align: usize,
+        _map_all_gpus: bool,
+    ) -> Result<u64, HalError> {
+        self.alloc_vram(device, size, align)
+    }
+
     /// Frees a previously allocated VRAM buffer.
     fn free_vram(&self, device: usize, ptr: u64) -> Result<(), HalError>;
+
+    /// Ensures `[ptr .. ptr + len)` is mapped in all active peer GPUs' page tables.
+    fn ensure_peer_mapped(&self, device: usize, _ptr: u64, _len: usize) -> Result<bool, HalError> {
+        let _ = device;
+        Ok(self.devices().len() > 1)
+    }
+
+    /// Returns `true` when backed by real GPU hardware (`/dev/kfd`) rather than `MockBackend`.
+    fn is_hardware_backend(&self) -> bool {
+        false
+    }
 
     /// Maps an existing host virtual range `[host_ptr .. host_ptr + size)` directly into GPU
     /// virtual memory (`KFD_IOC_ALLOC_MEM_FLAGS_USERPTR` on `/dev/kfd`), returning the GPU virtual
