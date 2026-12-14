@@ -460,6 +460,40 @@ Measured on an identical **MI325X (`gfx942`, `255.69 GiB` HBM3E, 304 CUs)** Digi
 
 ---
 
+### 14. M8.6 Same-Droplet Single-GPU Head-to-Head vs. Stock ROCm 10.2 (`MI325X`, `gfx942`)
+
+Measured on live **MI325X (`gfx942`, `255.69 GiB` HBM3E, 304 CUs)** DigitalOcean droplet running **Stock ROCm 10.2.0 (`HIP 7.17.26434`, `hipBLASLt`, `ggml-hip`)** alongside AMDA's **`9.84 MiB` Core Runtime** (`42` embedded HSACOs, `4,076.2 KiB` LZ4 with LLVM `22.1.8` zero-spill `gfx942` bundle, `BAD_LDD=0`, `amda doctor` **HEALTHY**, `DMESG` zero new `amdgpu`/`kfd` faults); see [`docs/hardware_reports/gfx942-20261214-m86.md`](hardware_reports/gfx942-20261214-m86.md).
+
+#### 14.1 Dense Math & Attention (`c_m8_bench` vs. Stock ROCm 10.2 `hipBLASLt`)
+
+| Operation | Shape | AMDA M8.6 Default | AMDA M8.6 Best Mode | Stock ROCm 10.2 (`hipBLASLt`) | M8.6 / ROCm 10.2 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| **FP16 GEMM (`tile256`)** | `4096×4096×4096` | `658.79 TFLOP/s` (`0.209 ms`) | `662.18 TFLOP/s` (`0.208 ms`) | **`823.02 TFLOP/s`** (`0.1670 ms`) | `0.80×` (`err=0.00000`) |
+| **BF16 GEMM (`tile256`)** | `4096×4096×4096` | `650.69 TFLOP/s` (`0.211 ms`) | `655.92 TFLOP/s` (`autotune`) | **`828.83 TFLOP/s`** (`0.1658 ms`) | `0.79×` (`err=0.00000`) |
+| **FP8 `E4M3×E4M3` (`tile256`)** | `4096×4096×4096` | `953.24 TFLOP/s` (`0.144 ms`) | `953.24 TFLOP/s` | **`1,491.41 TFLOP/s`** (`0.0922 ms`) | `0.64×` (`err=0.00037`) |
+| **FP8 `E4M3×E5M2` (`tile256`)** | `4096×4096×4096` | `940.65 TFLOP/s` (`0.146 ms`) | `960.80 TFLOP/s` (`FNUZ_FAST=1`) | **`1,499.10 TFLOP/s`** (`0.0917 ms`) | `0.64×` (`err=0.00049`) |
+| **Non-Square FP16 (`Stream-K`)** | `3584×512×3584` | `145.90 TFLOP/s` (`1.72×` DP) | `166.88 TFLOP/s` (`autotune`) | **`513.36 TFLOP/s`** (`0.0256 ms`) | `0.33×` (`err=0.00000`) |
+| **Non-Square FP16 (`Stream-K`)** | `18944×512×3584` | `413.83 TFLOP/s` (`0.99×` DP) | `456.09 TFLOP/s` (`0.152 ms`) | **`820.79 TFLOP/s`** (`0.0847 ms`) | `0.56×` (`err=0.00000`) |
+| **Non-Square FP16 (`Stream-K`)** | `4096×256×4096` | `127.23 TFLOP/s` (`2.51×` DP) | `176.20 TFLOP/s` (`autotune`) | **`402.29 TFLOP/s`** (`0.0214 ms`) | `0.44×` (`err=0.00000`) |
+| **GQA FA2 (`F16` / `BF16`)** | `28Q/4KV S=2048 D=128` | **`273.47`** (`Br=64`) / `244.59` (`Br=128`) | **`273.47`** / **`240.64`** (`BF16`) | `N/A` (`torch` absent) | `err=0.00000` / `0.00002` |
+
+#### 14.2 Matched-Commit Upstream `llama-bench` (`e1d0e16f7`, `-p 128,512 -n 64,128 -r 5 -ngl 99`)
+
+| Model (`Q4_0`, `-ngl 99`) | Test | **AMDA M8.6 (`build-cuda61-cublas`)** | Stock ROCm 10.2 (`build-hip`) | M8.6 / ROCm 10.2 |
+| --- | --- | ---: | ---: | ---: |
+| **`Qwen2.5-0.5B-Instruct`** | **`pp128`** | **`17,578.47 ± 2,455.09 tok/s`** | `13,066.42 ± 5,831.42 tok/s` | **`1.35×` (AMDA win)** |
+| `Qwen2.5-0.5B-Instruct` | `pp512` | `52,867.70 ± 3,291.16 tok/s` | **`57,702.09 ± 15,120.41 tok/s`** | `0.92×` |
+| **`Qwen2.5-0.5B-Instruct`** | **`tg64`** | **`987.18 ± 8.14 tok/s`** | `660.14 ± 284.77 tok/s` | **`1.50×` (AMDA win)** |
+| **`Qwen2.5-0.5B-Instruct`** | **`tg128`** | **`991.72 ± 4.29 tok/s`** | `783.77 ± 2.83 tok/s` | **`1.27×` (AMDA win)** |
+| `Qwen2.5-7B-Instruct` | `pp128` | `7,231.53 ± 567.01 tok/s` | **`7,295.08 ± 3,328.28 tok/s`** | `0.99×` (parity) |
+| **`Qwen2.5-7B-Instruct`** | **`pp512`** | **`18,090.84 ± 532.19 tok/s`** | `13,722.56 ± 1,755.23 tok/s` | **`1.32×` (AMDA win)** |
+| **`Qwen2.5-7B-Instruct`** | **`tg64`** | **`366.90 ± 0.80 tok/s`** | `346.42 ± 1.00 tok/s` | **`1.06×` (AMDA win)** |
+| **`Qwen2.5-7B-Instruct`** | **`tg128`** | **`368.16 ± 0.65 tok/s`** | `346.05 ± 0.51 tok/s` | **`1.06×` (AMDA win)** |
+
+- **M8.6 Summary**: Adding `V3Master` + `NativeRmsNormQ8_1Direct` (`arg[26]` `block_q8_1` decode & barrier tracking), double-buffered `mmq.rs` + `T64x64`, `Skinny128x64` / `PersistSk128x64` 32×32 MFMA, packed BF16 epilogues, and `s_setprio` FA2 puts AMDA ahead of Stock ROCm 10.2 on **`0.5B pp128` (`1.35×`), `0.5B tg64/128` (`1.50×`/`1.27×`), `7B pp512` (`1.32×`), and `7B tg64/128` (`1.06×`)** with token-for-token greedy parity, while raising `GQA FA2` to **`273.47 TFLOP/s`**. Stock ROCm 10.2 `hipBLASLt` retains a `1.25×`–`3.08×` lead on dense `c_m8_bench` GEMMs (`823` FP16 / `1,491` FP8 TFLOP/s).
+
+---
+
 ## Analysis of Each Benchmark Section
 
 ### [1] Tiered JIT Compile Latency

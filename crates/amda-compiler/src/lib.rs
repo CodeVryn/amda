@@ -120,16 +120,21 @@ pub use tile::{
 };
 pub use tile_m8::{
     tile256_lt_kernel_name, tile_fp8_mfma_supported, tile_fp8_native_supported,
-    tile_fp8_wmma_supported, tile_pingpong_supported, tile_q4_0_mfma_kernel_args,
-    tile_splitk_reduce_kernel_args, tile_splitk_reduce_lt_kernel_args,
-    tile_streamk_gemm_kernel_args, tile_streamk_lt_gemm_kernel_args, tile_streamk_lt_kernel_name,
-    TILE256_GEMM_BF16, TILE256_GEMM_F16, TILE256_GEMM_LDS_BYTES, TILE_Q4_0_128_MFMA_GEMM,
-    TILE_Q4_0_128_MFMA_LDS_BYTES, TILE_Q4_0_256_MFMA_GEMM, TILE_Q4_0_256_MFMA_LDS_BYTES,
-    TILE_Q4_0_F32_MFMA_GEMM, TILE_Q4_0_MFMA_KERNARG_BYTES, TILE_Q4_0_MFMA_LDS_BYTES,
-    TILE_Q4_0_SPLITK_REDUCE, TILE_SPLITK_REDUCE, TILE_SPLITK_REDUCE_KERNARG_BYTES,
-    TILE_SPLITK_REDUCE_LT, TILE_SPLITK_REDUCE_LT_KERNARG_BYTES, TILE_STREAMK_GEMM_BF16,
-    TILE_STREAMK_GEMM_F16, TILE_STREAMK_GEMM_LDS_BYTES, TILE_STREAMK_KERNARG_BYTES,
-    TILE_STREAMK_LT_KERNARG_BYTES, TILE_STREAMK_PARTIAL_ELEMS,
+    tile_fp8_wmma_supported, tile_persist_sk_128x64_lt_kernel_name, tile_pingpong_supported,
+    tile_q4_0_mfma_kernel_args, tile_skinny_128x64_lt_kernel_name,
+    tile_skinny_64x64_lt_kernel_name, tile_splitk_reduce_kernel_args,
+    tile_splitk_reduce_lt_kernel_args, tile_streamk_gemm_kernel_args,
+    tile_streamk_lt_gemm_kernel_args, tile_streamk_lt_kernel_name, TILE256_GEMM_BF16,
+    TILE256_GEMM_F16, TILE256_GEMM_LDS_BYTES, TILE_PERSIST_SK_128X64_BF16,
+    TILE_PERSIST_SK_128X64_F16, TILE_Q4_0_128_MFMA_GEMM, TILE_Q4_0_128_MFMA_LDS_BYTES,
+    TILE_Q4_0_256_MFMA_GEMM, TILE_Q4_0_256_MFMA_LDS_BYTES, TILE_Q4_0_F32_MFMA_GEMM,
+    TILE_Q4_0_MFMA_KERNARG_BYTES, TILE_Q4_0_MFMA_LDS_BYTES, TILE_Q4_0_SPLITK_REDUCE,
+    TILE_SKINNY_128X64_BF16, TILE_SKINNY_128X64_F16, TILE_SKINNY_128X64_LDS_BYTES,
+    TILE_SKINNY_64X64_BF16, TILE_SKINNY_64X64_F16, TILE_SKINNY_64X64_LDS_BYTES,
+    TILE_SPLITK_REDUCE, TILE_SPLITK_REDUCE_LT, TILE_SPLITK_REDUCE_KERNARG_BYTES,
+    TILE_SPLITK_REDUCE_LT_KERNARG_BYTES, TILE_STREAMK_GEMM_BF16, TILE_STREAMK_GEMM_F16,
+    TILE_STREAMK_GEMM_LDS_BYTES, TILE_STREAMK_KERNARG_BYTES, TILE_STREAMK_LT_KERNARG_BYTES,
+    TILE_STREAMK_PARTIAL_ELEMS,
 };
 
 use amda_elf::{

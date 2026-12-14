@@ -2419,6 +2419,52 @@ impl ExecutionGraph {
         )))
     }
 
+    /// Replaces a single `e1d0e16+` `rms_norm_f32<..., block_q8_1>` 1D node directly with native
+    /// `amda_ggml_rms_norm_q8_1` (`dst_f32_ptr = rms.dst_ptr`, `vy_q8_1_ptr = rms.convert_q8_1_ptr`).
+    fn try_replace_rms_norm_q8_1_direct_staged(
+        &self,
+        topo: &[usize],
+        pos: usize,
+        mmvq_table: &MmvqNativeTable,
+        flags: &GraphFusionFlags,
+    ) -> Option<StagedStep> {
+        if !flags.quantize_mmvq_fusion {
+            return None;
+        }
+        let r_idx = topo[pos];
+        let rms = decode_ggml_rms_norm_f32_node(&self.nodes[r_idx])?;
+        if rms.convert_q8_1_ptr == 0 || !validate_rms_norm_q8_1_direct(&rms) {
+            return None;
+        }
+        let entry = &mmvq_table.rms_norm_q8_1;
+        let ka = pack_ggml_rms_norm_q8_1_kernargs(
+            rms.x_ptr,
+            rms.mul_ptr,
+            rms.add_ptr,
+            rms.dst_ptr,
+            rms.convert_q8_1_ptr,
+            rms.ncols,
+            rms.ncols,
+            rms.eps,
+            rms.scale_out,
+        );
+        let access = rms_norm_q8_1_direct_access_profile(&rms);
+        Some(StagedStep::Kernel {
+            kernel_handle: entry.handle,
+            metadata: entry.metadata.clone(),
+            grid_dim: [1, 1, 1],
+            block_dim: [amda_compiler::q4_gemv::GGML_RMS_NORM_Q8_1_THREADS, 1, 1],
+            shared_mem: 0,
+            kernarg_bytes: ka.to_vec(),
+            access,
+            recipe: Box::new(PacketRecipeKind::NativeRmsNormQ8_1Direct {
+                rms_idx: r_idx,
+                rms_orig_handle: rms.orig_handle,
+                native_meta: entry.metadata.clone(),
+            }),
+        })
+    }
+
     /// Fuses a 1D `rms_norm_f32` launch immediately followed by `quantize_q8_1` into a single
     /// `1,024`-thread `amda_ggml_rms_norm_q8_1` dispatch producing both `dst_f32` and `vy_q8_1`.
     fn try_fuse_rms_norm_quantize_q8_1_staged(
@@ -2440,6 +2486,9 @@ impl ExecutionGraph {
             return None;
         }
         let rms = decode_ggml_rms_norm_f32_node(&self.nodes[r_idx])?;
+        if rms.convert_q8_1_ptr != 0 {
+            return None;
+        }
         let q0 = decode_ggml_quantize_q8_1_node(&self.nodes[q_idx])?;
         if !validate_rms_norm_quantize_pair(&rms, &q0) {
             return None;
@@ -3794,6 +3843,16 @@ impl ExecutionGraph {
                         }
                     }
                     if let Some(table) = mmvq_table.as_deref() {
+                        if let Some(fused_rms) = self.try_replace_rms_norm_q8_1_direct_staged(
+                            &topo,
+                            pos,
+                            table,
+                            &fusion_flags,
+                        ) {
+                            staged_steps.push(fused_rms);
+                            pos += 1;
+                            continue;
+                        }
                         if let Some((fused_rms, consumed, q_src_idx, q0_live)) =
                             self.try_fuse_rms_norm_quantize_q8_1_staged(
                                 &topo,
@@ -5089,6 +5148,11 @@ enum PacketRecipeKind {
         quant_orig_handle: KernelHandle,
         native_meta: KernelMetadata,
     },
+    NativeRmsNormQ8_1Direct {
+        rms_idx: usize,
+        rms_orig_handle: KernelHandle,
+        native_meta: KernelMetadata,
+    },
     NativeFattnCombineQ8_1 {
         fc_idx: usize,
         fc_orig_handle: KernelHandle,
@@ -5743,6 +5807,9 @@ fn packet_recipe_unchanged(
         PacketRecipeKind::RegularKernel { node_idx, .. }
         | PacketRecipeKind::GpuMemopDtoD { node_idx, .. }
         | PacketRecipeKind::GpuMemopMemset { node_idx, .. }
+        | PacketRecipeKind::NativeRmsNormQ8_1Direct {
+            rms_idx: node_idx, ..
+        }
         | PacketRecipeKind::Barrier { node_idx } => !changed_nodes[*node_idx],
         PacketRecipeKind::NativeRmsNormQ8_1 {
             rms_idx, quant_idx, ..
@@ -5884,6 +5951,8 @@ struct DecodedRmsNormF32MultiRow {
     add_bytes: u64,
     eps: f32,
     scale_out: f32,
+    convert_q8_1_ptr: u64,
+    convert_q8_1_bytes: u64,
 }
 
 impl DecodedRmsNormF32MultiRow {
@@ -5912,7 +5981,15 @@ impl DecodedRmsNormF32MultiRow {
         if let Some(ad) = self.add_interval() {
             reads.push(ad);
         }
-        StepAccessProfile::exact(reads, vec![self.dst_interval()])
+        let mut writes = Vec::with_capacity(2);
+        writes.push(self.dst_interval());
+        if self.convert_q8_1_ptr != 0 {
+            writes.push(ByteInterval::from_base_len(
+                self.convert_q8_1_ptr,
+                self.convert_q8_1_bytes,
+            ));
+        }
+        StepAccessProfile::exact(reads, writes)
     }
 }
 
@@ -5926,6 +6003,7 @@ struct DecodedRmsNormF32 {
     ncols: u32,
     eps: f32,
     scale_out: f32,
+    convert_q8_1_ptr: u64,
 }
 
 fn decode_ggml_rms_norm_f32_params(
@@ -5934,7 +6012,7 @@ fn decode_ggml_rms_norm_f32_params(
     grid_dim: [u32; 3],
     kernarg_bytes: &[u8],
 ) -> Option<DecodedRmsNormF32MultiRow> {
-    if grid_dim[0] == 0 || grid_dim[1] != 1 || grid_dim[2] != 1 || metadata.args.len() != 26 {
+    if grid_dim[0] == 0 || grid_dim[1] != 1 || grid_dim[2] != 1 || metadata.args.len() < 26 {
         return None;
     }
     let rest = metadata.name.strip_prefix("_Z12rms_norm_f32IfLi")?;
@@ -5969,7 +6047,17 @@ fn decode_ggml_rms_norm_f32_params(
         Some(b'1') => true,
         _ => return None,
     };
-    let _ = rest.get(1..)?.strip_prefix("EfEv")?;
+    let tail = rest.get(1..)?;
+    let has_convert_q8_1 = if tail.starts_with("EfEv") && metadata.args.len() == 26 {
+        false
+    } else if tail.starts_with("Ef10block_q8_1Ev")
+        && metadata.args.len() == 27
+        && metadata.args[26].size >= 32
+    {
+        true
+    } else {
+        return None;
+    };
 
     let a = &metadata.args;
     if a[0].size != 8
@@ -6054,6 +6142,23 @@ fn decode_ggml_rms_norm_f32_params(
     let dst_bytes = u64::from(nrows)
         .saturating_mul(u64::from(ncols))
         .saturating_mul(4);
+    let (convert_q8_1_ptr, convert_q8_1_bytes) = if has_convert_q8_1 {
+        let c_ptr = read_ka_u64(kernarg_bytes, a[26].offset as usize)?;
+        let c_stride_row = read_ka_u64(kernarg_bytes, a[26].offset as usize + 8)? as i64;
+        if c_ptr == 0
+            || c_stride_row < 0
+            || (nrows > 1 && c_stride_row < i64::from(ncols / 32))
+        {
+            return None;
+        }
+        let c_bytes = u64::from(nrows.saturating_sub(1))
+            .saturating_mul(c_stride_row as u64)
+            .saturating_add(u64::from(ncols / 32))
+            .saturating_mul(36);
+        (c_ptr, c_bytes)
+    } else {
+        (0, 0)
+    };
     Some(DecodedRmsNormF32MultiRow {
         orig_handle: kernel_handle,
         x_ptr,
@@ -6068,6 +6173,8 @@ fn decode_ggml_rms_norm_f32_params(
         add_bytes,
         eps,
         scale_out,
+        convert_q8_1_ptr,
+        convert_q8_1_bytes,
     })
 }
 
@@ -6099,7 +6206,53 @@ fn decode_ggml_rms_norm_f32_node(node: &GraphNode) -> Option<DecodedRmsNormF32> 
         ncols: dec.ncols,
         eps: dec.eps,
         scale_out: dec.scale_out,
+        convert_q8_1_ptr: dec.convert_q8_1_ptr,
     })
+}
+
+fn validate_rms_norm_q8_1_direct(rms: &DecodedRmsNormF32) -> bool {
+    if rms.convert_q8_1_ptr == 0 {
+        return false;
+    }
+    let f32_bytes = u64::from(rms.ncols).saturating_mul(4);
+    let q8_bytes = u64::from(rms.ncols / 32).saturating_mul(36);
+    let vy_iv = ByteInterval::from_base_len(rms.convert_q8_1_ptr, q8_bytes);
+    if ByteInterval::from_base_len(rms.x_ptr, f32_bytes).overlaps(vy_iv)
+        || ByteInterval::from_base_len(rms.dst_ptr, f32_bytes).overlaps(vy_iv)
+    {
+        return false;
+    }
+    if rms.mul_ptr != 0 && ByteInterval::from_base_len(rms.mul_ptr, f32_bytes).overlaps(vy_iv) {
+        return false;
+    }
+    if rms.add_ptr != 0 && ByteInterval::from_base_len(rms.add_ptr, f32_bytes).overlaps(vy_iv) {
+        return false;
+    }
+    if rms.dst_ptr != rms.x_ptr
+        && ByteInterval::from_base_len(rms.dst_ptr, f32_bytes)
+            .overlaps(ByteInterval::from_base_len(rms.x_ptr, f32_bytes))
+    {
+        return false;
+    }
+    true
+}
+
+fn rms_norm_q8_1_direct_access_profile(rms: &DecodedRmsNormF32) -> StepAccessProfile {
+    let f32_bytes = u64::from(rms.ncols).saturating_mul(4);
+    let q8_bytes = u64::from(rms.ncols / 32).saturating_mul(36);
+    let mut reads = Vec::with_capacity(3);
+    reads.push(ByteInterval::from_base_len(rms.x_ptr, f32_bytes));
+    if rms.mul_ptr != 0 {
+        reads.push(ByteInterval::from_base_len(rms.mul_ptr, f32_bytes));
+    }
+    if rms.add_ptr != 0 {
+        reads.push(ByteInterval::from_base_len(rms.add_ptr, f32_bytes));
+    }
+    let writes = vec![
+        ByteInterval::from_base_len(rms.dst_ptr, f32_bytes),
+        ByteInterval::from_base_len(rms.convert_q8_1_ptr, q8_bytes),
+    ];
+    StepAccessProfile::exact(reads, writes)
 }
 
 fn validate_rms_norm_quantize_pair(rms: &DecodedRmsNormF32, q0: &DecodedQuantizeQ8_1) -> bool {
@@ -9192,6 +9345,51 @@ impl ExecutableGraph {
                                 )?;
                                 set_access(rms_norm_q8_1_access_profile(&rms, &q0));
                             }
+                            PacketRecipeKind::NativeRmsNormQ8_1Direct {
+                                rms_idx,
+                                rms_orig_handle,
+                                native_meta,
+                            } => {
+                                let Some(rms) =
+                                    nodes.get(*rms_idx).and_then(decode_ggml_rms_norm_f32_node)
+                                else {
+                                    return Ok(Some(false));
+                                };
+                                if rms.convert_q8_1_ptr == 0
+                                    || rms.orig_handle != *rms_orig_handle
+                                    || !validate_rms_norm_q8_1_direct(&rms)
+                                {
+                                    return Ok(Some(false));
+                                }
+                                let ka = pack_ggml_rms_norm_q8_1_kernargs(
+                                    rms.x_ptr,
+                                    rms.mul_ptr,
+                                    rms.add_ptr,
+                                    rms.dst_ptr,
+                                    rms.convert_q8_1_ptr,
+                                    rms.ncols,
+                                    rms.ncols,
+                                    rms.eps,
+                                    rms.scale_out,
+                                );
+                                if !write_ka(&ka) {
+                                    return Ok(Some(false));
+                                }
+                                let cur_handle = KernelHandle(u64::from_le_bytes([
+                                    pkt[32], pkt[33], pkt[34], pkt[35], pkt[36], pkt[37], pkt[38],
+                                    pkt[39],
+                                ]));
+                                patch_packet_geometry_and_ka(
+                                    pkt,
+                                    cur_handle,
+                                    native_meta,
+                                    [1, 1, 1],
+                                    [amda_compiler::q4_gemv::GGML_RMS_NORM_Q8_1_THREADS, 1, 1],
+                                    0,
+                                    ka_va,
+                                )?;
+                                set_access(rms_norm_q8_1_direct_access_profile(&rms));
+                            }
                             PacketRecipeKind::NativeFattnCombineQ8_1 {
                                 fc_idx,
                                 fc_orig_handle,
@@ -10700,6 +10898,7 @@ impl ExecutableGraph {
                 }
                 Some(
                     PacketRecipeKind::NativeRmsNormQ8_1 { native_meta, .. }
+                    | PacketRecipeKind::NativeRmsNormQ8_1Direct { native_meta, .. }
                     | PacketRecipeKind::NativeFattnCombineQ8_1 { native_meta, .. }
                     | PacketRecipeKind::NativeMmvqGluQ8_1 { native_meta, .. }
                     | PacketRecipeKind::NativeRopeQkSetRowsV { native_meta, .. }

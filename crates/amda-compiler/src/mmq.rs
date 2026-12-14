@@ -180,8 +180,10 @@ impl MmqTileVariant {
         lds_a + lds_b + lds_da + lds_ma + lds_db + lds_sb
     }
 
-    const fn uses_double_buffer(self, _arch: MmqArch, _qtype: GgmlMmQuantType) -> bool {
-        false
+    const fn uses_double_buffer(self, arch: MmqArch, qtype: GgmlMmQuantType) -> bool {
+        matches!(arch, MmqArch::CdnaMfma)
+            && !(self.has_glu() && matches!(qtype, GgmlMmQuantType::Q6K))
+            && self.lds_bytes(qtype) * 2 <= 65536
     }
 
     const fn total_lds_bytes(self, arch: MmqArch, qtype: GgmlMmQuantType) -> u32 {
@@ -430,16 +432,16 @@ pub fn decode_ggml_mmq_launch_for_target(
     let use_glu = parsed.has_fusion && x_gate_ptr != 0;
     let variant = if use_glu {
         MmqTileVariant::GluT64x64
-    } else if ncols_dst >= 256 && nrows_x >= 1024 {
-        if is_cdna {
-            if nrows_x >= 8192 {
-                MmqTileVariant::T128x64
-            } else {
-                MmqTileVariant::T64x64
-            }
-        } else {
+    } else if is_cdna {
+        if ncols_dst >= 256 && nrows_x >= 8192 {
             MmqTileVariant::T128x64
+        } else if ncols_dst >= 128 && nrows_x >= 1024 {
+            MmqTileVariant::T64x64
+        } else {
+            MmqTileVariant::T64x32
         }
+    } else if ncols_dst >= 256 && nrows_x >= 1024 {
+        MmqTileVariant::T128x64
     } else {
         MmqTileVariant::T64x32
     };
@@ -451,13 +453,14 @@ pub fn decode_ggml_mmq_launch_for_target(
         GgmlMmQuantType::Q4K | GgmlMmQuantType::Q6K => k_blocks_x << 1,
     };
     let base_ctas = n_tiles_m.saturating_mul(n_tiles_n);
+    let sk_cutoff = ((cu_count.saturating_mul(3)) / 4).max(1);
     let cu_target = cu_count.saturating_mul(2);
     let split_k = if is_cdna
         && cu_count > 0
         && !use_glu
         && nchannels_y == 1
         && nsamples_y == 1
-        && base_ctas < cu_target
+        && base_ctas < sk_cutoff
         && n_chunks >= 64
         && std::env::var("AMDA_MMQ_DISABLE_SPLIT_K").as_deref() != Ok("1")
     {
@@ -3248,19 +3251,19 @@ mod tests {
 
         let dec_cdna =
             decode_ggml_mmq_launch_for_target(parsed, &meta, &ka, 304, true).expect("decode cdna pp128");
-        assert_eq!(dec_cdna.variant, MmqTileVariant::T64x32);
+        assert_eq!(dec_cdna.variant, MmqTileVariant::T64x64);
         assert_eq!(dec_cdna.split_k, 1);
-        assert_eq!(dec_cdna.grid_dim, [56, 4, 1]);
+        assert_eq!(dec_cdna.grid_dim, [56, 2, 1]);
         assert_eq!(dec_cdna.dst_clear_words, 0);
 
-        // Deep K projection (Down: 3584 x 128 x 18944 -> k_blocks_x = 592) triggers Split-K on CDNA.
+        // Deep K projection (Down: 3584 x 128 x 18944 -> k_blocks_x = 592) triggers Split-K on CDNA (`112 < 228`).
         wr_u3(&mut ka, 12, 592);
         wr_u32(&mut ka, 15, 592);
         let dec_cdna_sk =
             decode_ggml_mmq_launch_for_target(parsed, &meta, &ka, 304, true).expect("decode cdna down pp128");
-        assert_eq!(dec_cdna_sk.variant, MmqTileVariant::T64x32);
-        assert_eq!(dec_cdna_sk.split_k, 3);
-        assert_eq!(dec_cdna_sk.grid_dim, [56, 4, 3]);
+        assert_eq!(dec_cdna_sk.variant, MmqTileVariant::T64x64);
+        assert_eq!(dec_cdna_sk.split_k, 4);
+        assert_eq!(dec_cdna_sk.grid_dim, [56, 2, 4]);
         assert_eq!(dec_cdna_sk.dst_clear_words, 3584 * 128);
 
         wr_u3(&mut ka, 12, 112);
@@ -3277,14 +3280,14 @@ mod tests {
         assert_eq!(dec512_cdna.split_k, 1);
         assert_eq!(dec512_cdna.grid_dim, [56, 8, 1]);
 
-        // Deep K Down on pp512 (`448` tiles < `608` target): `split_k = 2`.
+        // Deep K Down on pp512 (`448 >= 228` CTAs) avoids `atomicrmw` Split-K contention (`split_k = 1`).
         wr_u3(&mut ka, 12, 592);
         wr_u32(&mut ka, 15, 592);
         let dec512_down =
             decode_ggml_mmq_launch_for_target(parsed, &meta, &ka, 304, true).expect("decode cdna down pp512");
         assert_eq!(dec512_down.variant, MmqTileVariant::T64x64);
-        assert_eq!(dec512_down.split_k, 2);
-        assert_eq!(dec512_down.grid_dim, [56, 8, 2]);
+        assert_eq!(dec512_down.split_k, 1);
+        assert_eq!(dec512_down.grid_dim, [56, 8, 1]);
         wr_u3(&mut ka, 12, 112);
         wr_u32(&mut ka, 15, 112);
 

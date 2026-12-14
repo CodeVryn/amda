@@ -4496,8 +4496,8 @@ mod tests {
         {
             let mut disp = rec.dispatched.lock().unwrap();
             assert_eq!(disp.len(), 4, "2 mock qmmq + 4 native dispatches");
-            assert_eq!(disp[0].0, "amda_ggml_mmq_t64x32_q4_0");
-            assert_eq!(disp[1].0, "amda_ggml_mmq_t64x32_q4_0");
+            assert_eq!(disp[0].0, "amda_ggml_mmq_t64x64_q4_0");
+            assert_eq!(disp[1].0, "amda_ggml_mmq_t64x64_q4_0");
             assert_eq!(disp[2].0, amda_compiler::GGML_FATTN_MFMA_F16);
             assert_eq!(disp[3].0, "amda_ggml_mmq_glu_t64x64_q4_0");
             assert_eq!(rec.mock_launches.load(Ordering::Relaxed), 2);
@@ -4934,7 +4934,7 @@ mod tests {
             let mmq_pos: Vec<(usize, bool)> = sub
                 .iter()
                 .enumerate()
-                .filter(|(_, (n, _))| n == "amda_ggml_mmq_t64x32_q4_0")
+                .filter(|(_, (n, _))| n == "amda_ggml_mmq_t64x64_q4_0")
                 .map(|(idx, (_, b))| (idx, *b))
                 .collect();
             assert_eq!(mmq_pos.len(), 2, "two MMQ dispatches (Q and K)");
@@ -5305,6 +5305,120 @@ mod tests {
         }
 
         for p in [w, x, partial, ar_out, res, hidden, weight, norm] {
+            ctx.free(p).unwrap();
+        }
+        ctx.unload_module(m).unwrap();
+    }
+
+    #[test]
+    fn e1d0e16_rms_norm_q8_1_and_mmvq_v3_interception() {
+        let mock = Arc::new(MockBackend::with_isa(IsaTarget::Gfx942));
+        let rec = RecordingNativeBackend::new(Arc::clone(&mock), 0x9500_0000);
+        let rt = Runtime::with_backend(Arc::clone(&rec) as Arc<dyn amda_hal::DeviceBackend>);
+        let ctx = rt.create_context(0).unwrap();
+        ctx.set_force_mmvq_fastpath(true);
+
+        let rms_name = "_Z12rms_norm_f32IfLi256ELi1ELb1ELb0ELb0ELb0Ef10block_q8_1EvPKT_PS1_iiilllfPKflll5uint3S7_S7_S7_PKT6_lllS7_S7_S7_S7_f20rms_norm_convert_dstIT7_E";
+        let qkv_name = "_Z13mul_mat_vec_qIL9ggml_type2ELi1ELb1ELb1ELb0EEvPKvS2_PKi31ggml_cuda_mm_fusion_args_devicePvS0_j5uint3jjjS7_jjjS7_jjjj";
+        let ptx = format!(
+            ".version 8.0\n.target sm_61\n.address_size 64\n\
+             .visible .entry {rms_name}(\
+               .param .u64 p0, .param .u64 p1, .param .u32 p2, .param .u32 p3, .param .u32 p4,\
+               .param .u64 p5, .param .u64 p6, .param .u64 p7, .param .f32 p8,\
+               .param .u64 p9, .param .u64 p10, .param .u64 p11, .param .u64 p12,\
+               .param .align 4 .b8 p13[12], .param .align 4 .b8 p14[12], .param .align 4 .b8 p15[12], .param .align 4 .b8 p16[12],\
+               .param .u64 p17, .param .u64 p18, .param .u64 p19, .param .u64 p20,\
+               .param .align 4 .b8 p21[12], .param .align 4 .b8 p22[12], .param .align 4 .b8 p23[12], .param .align 4 .b8 p24[12],\
+               .param .f32 p25, .param .align 8 .b8 p26[32]\
+             ) {{ ret; }}\n\
+             .visible .entry {qkv_name}(\
+               .param .u64 vx, .param .u64 vy, .param .u64 ids,\
+               .param .align 8 .b8 fus[80], .param .u64 dst, .param .u32 td,\
+               .param .u32 ncols_x, .param .align 4 .b8 nch[12],\
+               .param .u32 srx, .param .u32 scy, .param .u32 scd,\
+               .param .align 4 .b8 cr[12], .param .u32 scx, .param .u32 scyy, .param .u32 scdd,\
+               .param .align 4 .b8 sr[12], .param .u32 ssx, .param .u32 ssy, .param .u32 ssd,\
+               .param .u32 isd\
+             ) {{ ret; }}\n"
+        );
+        let m = ctx.load_module(ptx.as_bytes()).unwrap();
+        let f_rms = m.get_function(rms_name).unwrap();
+        let f_qkv = m.get_function(qkv_name).unwrap();
+
+        let x = ctx.alloc(896 * 4).unwrap();
+        let w_mul = ctx.alloc(896 * 4).unwrap();
+        let dst_f32 = ctx.alloc(896 * 4).unwrap();
+        let vy_q8 = ctx.alloc((896 / 32) * 36).unwrap();
+        let wq = ctx.alloc((896 / 32) * 18 * 896).unwrap();
+        let wk = ctx.alloc((896 / 32) * 18 * 128).unwrap();
+        let wv = ctx.alloc((896 / 32) * 18 * 128).unwrap();
+        let dq = ctx.alloc(896 * 4).unwrap();
+        let dk = ctx.alloc(128 * 4).unwrap();
+        let dv = ctx.alloc(128 * 4).unwrap();
+
+        let write_field = |buf: &mut [u8], meta: &amda_elf::KernelMetadata, idx: usize, bytes: &[u8]| {
+            let off = meta.args[idx].offset as usize;
+            buf[off..off + bytes.len()].copy_from_slice(bytes);
+        };
+        let rms_meta = &f_rms.metadata;
+        let mut ka_rms = vec![0u8; rms_meta.kernarg_segment_size as usize];
+        write_field(&mut ka_rms, rms_meta, 0, &x.to_le_bytes());
+        write_field(&mut ka_rms, rms_meta, 1, &dst_f32.to_le_bytes());
+        write_field(&mut ka_rms, rms_meta, 2, &896u32.to_le_bytes());
+        write_field(&mut ka_rms, rms_meta, 3, &1u32.to_le_bytes());
+        write_field(&mut ka_rms, rms_meta, 4, &1u32.to_le_bytes());
+        write_field(&mut ka_rms, rms_meta, 5, &896u64.to_le_bytes());
+        write_field(&mut ka_rms, rms_meta, 8, &1e-6_f32.to_le_bytes());
+        write_field(&mut ka_rms, rms_meta, 9, &w_mul.to_le_bytes());
+        write_field(&mut ka_rms, rms_meta, 10, &896u64.to_le_bytes());
+        let m_nc = rms_meta.args[13].offset as usize + 8;
+        ka_rms[m_nc..m_nc + 4].copy_from_slice(&896u32.to_le_bytes());
+        let m_nr = rms_meta.args[14].offset as usize + 8;
+        ka_rms[m_nr..m_nr + 4].copy_from_slice(&1u32.to_le_bytes());
+        let conv_off = rms_meta.args[26].offset as usize;
+        ka_rms[conv_off..conv_off + 8].copy_from_slice(&vy_q8.to_le_bytes());
+        ka_rms[conv_off + 8..conv_off + 16].copy_from_slice(&(896u64 / 32).to_le_bytes());
+
+        let qkv_meta = &f_qkv.metadata;
+        let make_mmvq_ka = |vx: u64, dst: u64, nrows_dst: u32| {
+            let mut ka = vec![0u8; qkv_meta.kernarg_segment_size as usize];
+            write_field(&mut ka, qkv_meta, 0, &vx.to_le_bytes());
+            write_field(&mut ka, qkv_meta, 1, &vy_q8.to_le_bytes());
+            write_field(&mut ka, qkv_meta, 4, &dst.to_le_bytes());
+            write_field(&mut ka, qkv_meta, 5, &0u32.to_le_bytes()); // GGML_TYPE_F32
+            write_field(&mut ka, qkv_meta, 6, &896u32.to_le_bytes());
+            write_field(&mut ka, qkv_meta, 8, &28u32.to_le_bytes()); // stride_row_x = 896 / 32
+            write_field(&mut ka, qkv_meta, 10, &nrows_dst.to_le_bytes());
+            let cr_off = qkv_meta.args[11].offset as usize + 8;
+            ka[cr_off..cr_off + 4].copy_from_slice(&1u32.to_le_bytes());
+            let sr_off = qkv_meta.args[15].offset as usize + 8;
+            ka[sr_off..sr_off + 4].copy_from_slice(&1u32.to_le_bytes());
+            ka
+        };
+
+        let mut g = ExecutionGraph::new();
+        let n_rms = g.add_kernel_node(&f_rms, [1, 1, 1], [256, 1, 1], 0, ka_rms, &[]).unwrap();
+        let n_q = g.add_kernel_node(&f_qkv, [448, 1, 1], [32, 2, 1], 0, make_mmvq_ka(wq, dq, 896), &[n_rms]).unwrap();
+        let n_k = g.add_kernel_node(&f_qkv, [64, 1, 1], [32, 2, 1], 0, make_mmvq_ka(wk, dk, 128), &[n_q]).unwrap();
+        let _n_v = g.add_kernel_node(&f_qkv, [64, 1, 1], [32, 2, 1], 0, make_mmvq_ka(wv, dv, 128), &[n_k]).unwrap();
+
+        let exec = ctx.instantiate_graph_with_fusion(&g, true).unwrap();
+        // Q+K+V horizontally fuse (3->1 => fused_pairs == 2) AND rms_norm<block_q8_1> uses native `amda_ggml_rms_norm_q8_1`.
+        assert_eq!(exec.fused_pairs(), 2, "e1d0e16 QKV mmvq must fuse cleanly");
+        ctx.launch_graph(&exec, None).unwrap();
+        ctx.synchronize().unwrap();
+        let dispatches = rec.dispatched.lock().unwrap().clone();
+        assert!(
+            dispatches.iter().any(|(d, _)| d == "amda_ggml_rms_norm_q8_1"),
+            "expected native amda_ggml_rms_norm_q8_1, got {dispatches:?}"
+        );
+        assert!(
+            dispatches.iter().any(|(d, _)| d.starts_with("amda_ggml_mmvq_qkv3_")),
+            "expected native amda_ggml_mmvq_qkv3, got {dispatches:?}"
+        );
+        let _ = n_q;
+
+        for p in [x, w_mul, vy_q8, wq, wk, wv, dq, dk, dv] {
             ctx.free(p).unwrap();
         }
         ctx.unload_module(m).unwrap();

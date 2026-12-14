@@ -555,6 +555,12 @@ struct FastKernels {
     tile128_bf16: usize,
     tile256_f16: usize,
     tile256_bf16: usize,
+    skinny_128x64_f16: usize,
+    skinny_128x64_bf16: usize,
+    skinny_64x64_f16: usize,
+    skinny_64x64_bf16: usize,
+    persist_sk_f16: usize,
+    persist_sk_bf16: usize,
     streamk_f16: usize,
     streamk_bf16: usize,
     splitk_reduce: usize,
@@ -587,6 +593,11 @@ const TILE128_MN: u32 = 128;
 const TILE256_M: u32 = 256;
 const TILE256_N: u32 = 224;
 const TILE256_THREADS: u32 = 512;
+const SKINNY_128X64_M: u32 = 128;
+const SKINNY_128X64_N: u32 = 64;
+const SKINNY_64X64_MN: u32 = 64;
+const SKINNY_THREADS: u32 = 256;
+const PERSIST_SK_MAX_TILES: u32 = 4096;
 const STREAMK_THREADS: u32 = 256;
 const STREAMK_PARTIAL_ELEMS: usize = 128 * 128;
 const STREAMK_MAX_WGS: u32 = 608;
@@ -611,44 +622,109 @@ fn use_tile128(m: u32, n: u32, batch: u32) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GemmStrategy {
     Tile256,
+    PersistStreamK,
+    Skinny128x64,
+    Skinny64x64,
     StreamK,
     Tile128,
     Tile64,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+struct GemmKernelCaps {
+    has_256: bool,
+    has_persist_sk: bool,
+    has_skinny_128x64: bool,
+    has_skinny_64x64: bool,
+    has_sk: bool,
+    has_128: bool,
+}
+
 fn select_gemm_strategy(
     m: u32,
     n: u32,
     k: u32,
     batch: u32,
     cu_count: u32,
-    has_256: bool,
-    has_sk: bool,
-    has_128: bool,
+    caps: GemmKernelCaps,
 ) -> GemmStrategy {
     let allow_256 = match std::env::var("AMDA_CUBLAS_TILE256").as_deref() {
         Ok("0") => false,
-        Ok("1") if has_256 && m >= 128 && n >= 128 => return GemmStrategy::Tile256,
+        Ok("1") if caps.has_256 && m >= 128 && n >= 128 => return GemmStrategy::Tile256,
         _ => true,
     };
-    let allow_sk = match std::env::var("AMDA_CUBLAS_STREAMK").as_deref() {
+    let sk_env = std::env::var("AMDA_CUBLAS_STREAMK");
+    let allow_persist_sk = match std::env::var("AMDA_CUBLAS_PERSIST_SK").as_deref() {
         Ok("0") => false,
-        Ok("1") if has_sk && batch.max(1) == 1 && m >= 128 && n >= 128 => {
-            return GemmStrategy::StreamK
+        Ok("1")
+            if caps.has_persist_sk
+                && batch.max(1) == 1
+                && m >= 128
+                && n >= 64
+                && (m.div_ceil(SKINNY_128X64_M) * n.div_ceil(SKINNY_128X64_N))
+                    <= PERSIST_SK_MAX_TILES =>
+        {
+            return GemmStrategy::PersistStreamK;
         }
-        _ => true,
+        _ => !matches!(sk_env.as_deref(), Ok("0")),
     };
+    let allow_sk = !matches!(sk_env.as_deref(), Ok("0"));
     let batch = batch.max(1);
     let cu = u64::from(cu_count.max(1));
+    let tiles_128x64 = u64::from(m.div_ceil(SKINNY_128X64_M))
+        * u64::from(n.div_ceil(SKINNY_128X64_N))
+        * u64::from(batch);
+    let tiles_64x64 = u64::from(m.div_ceil(SKINNY_64X64_MN))
+        * u64::from(n.div_ceil(SKINNY_64X64_MN))
+        * u64::from(batch);
     let tiles_128 = u64::from(m.div_ceil(TILE128_MN))
         * u64::from(n.div_ceil(TILE128_MN))
         * u64::from(batch);
     let tiles_256 = u64::from(m.div_ceil(TILE256_M))
         * u64::from(n.div_ceil(TILE256_N))
         * u64::from(batch);
-    if allow_sk
-        && has_sk
+    if matches!(sk_env.as_deref(), Ok("1")) && batch == 1 {
+        if allow_persist_sk
+            && caps.has_persist_sk
+            && m >= SKINNY_128X64_M
+            && n >= SKINNY_128X64_N
+            && tiles_128x64 < cu
+            && tiles_128x64 <= u64::from(PERSIST_SK_MAX_TILES)
+        {
+            return GemmStrategy::PersistStreamK;
+        }
+        if caps.has_skinny_128x64
+            && m >= SKINNY_128X64_M
+            && n >= SKINNY_128X64_N
+            && tiles_128x64 >= cu
+            && (n < TILE256_N || tiles_256 < cu / 2 || (!n.is_multiple_of(TILE256_N) && n <= 1024))
+        {
+            return GemmStrategy::Skinny128x64;
+        }
+        if caps.has_sk && m >= 128 && n >= 128 {
+            return GemmStrategy::StreamK;
+        }
+    }
+    if allow_persist_sk
+        && caps.has_persist_sk
+        && batch == 1
+        && m >= SKINNY_128X64_M
+        && n >= SKINNY_128X64_N
+        && k >= 256
+        && tiles_128x64 < cu
+        && tiles_128x64 <= u64::from(PERSIST_SK_MAX_TILES)
+    {
+        GemmStrategy::PersistStreamK
+    } else if caps.has_skinny_128x64
+        && m >= SKINNY_128X64_M
+        && n >= SKINNY_128X64_N
+        && tiles_128x64 >= cu
+        && (n < TILE256_N || tiles_256 < cu / 2 || (!n.is_multiple_of(TILE256_N) && n <= 1024))
+    {
+        GemmStrategy::Skinny128x64
+    } else if allow_sk
+        && !caps.has_persist_sk
+        && caps.has_sk
         && batch == 1
         && m >= 256
         && n >= 256
@@ -656,9 +732,22 @@ fn select_gemm_strategy(
         && tiles_128 < 2 * cu
     {
         GemmStrategy::StreamK
-    } else if allow_256 && has_256 && m >= TILE256_M && n >= TILE256_N && k >= 128 && tiles_256 >= 16 {
+    } else if allow_256
+        && caps.has_256
+        && m >= TILE256_M
+        && n >= TILE256_N
+        && k >= 128
+        && tiles_256 >= 16
+    {
         GemmStrategy::Tile256
-    } else if has_128 && use_tile128(m, n, batch) {
+    } else if caps.has_skinny_64x64
+        && m >= SKINNY_64X64_MN
+        && n >= SKINNY_64X64_MN
+        && (n <= 256 || !caps.has_128)
+        && tiles_64x64 >= 16
+    {
+        GemmStrategy::Skinny64x64
+    } else if caps.has_128 && use_tile128(m, n, batch) {
         GemmStrategy::Tile128
     } else {
         GemmStrategy::Tile64
@@ -705,6 +794,12 @@ struct LoadedTileKernels {
     bf16_128: usize,
     f16_256: usize,
     bf16_256: usize,
+    skinny_128x64_f16: usize,
+    skinny_128x64_bf16: usize,
+    skinny_64x64_f16: usize,
+    skinny_64x64_bf16: usize,
+    persist_sk_f16: usize,
+    persist_sk_bf16: usize,
     f16_sk: usize,
     bf16_sk: usize,
     splitk_reduce: usize,
@@ -781,6 +876,12 @@ impl FastKernels {
                     tile128_bf16: tk.bf16_128,
                     tile256_f16: tk.f16_256,
                     tile256_bf16: tk.bf16_256,
+                    skinny_128x64_f16: tk.skinny_128x64_f16,
+                    skinny_128x64_bf16: tk.skinny_128x64_bf16,
+                    skinny_64x64_f16: tk.skinny_64x64_f16,
+                    skinny_64x64_bf16: tk.skinny_64x64_bf16,
+                    persist_sk_f16: tk.persist_sk_f16,
+                    persist_sk_bf16: tk.persist_sk_bf16,
                     streamk_f16: tk.f16_sk,
                     streamk_bf16: tk.bf16_sk,
                     splitk_reduce: tk.splitk_reduce,
@@ -843,6 +944,12 @@ impl FastKernels {
             bf16_128: get(c"amda_tile128_gemm_bf16"),
             f16_256: get(c"amda_tile256_gemm_f16"),
             bf16_256: get(c"amda_tile256_gemm_bf16"),
+            skinny_128x64_f16: get(c"amda_tile_skinny_128x64_f16"),
+            skinny_128x64_bf16: get(c"amda_tile_skinny_128x64_bf16"),
+            skinny_64x64_f16: get(c"amda_tile_skinny_64x64_f16"),
+            skinny_64x64_bf16: get(c"amda_tile_skinny_64x64_bf16"),
+            persist_sk_f16: get(c"amda_tile_persist_sk_128x64_f16"),
+            persist_sk_bf16: get(c"amda_tile_persist_sk_128x64_bf16"),
             f16_sk: get(c"amda_tile_streamk_gemm_f16"),
             bf16_sk: get(c"amda_tile_streamk_gemm_bf16"),
             splitk_reduce: get(c"amda_tile_splitk_reduce"),
@@ -1227,7 +1334,7 @@ fn ensure_streamk_workspace(
     let memset32 = ext.cu_memset_d32?;
     let num_wgs = cu_count.max(1).saturating_mul(2).min(STREAMK_MAX_WGS);
     let partials_bytes = usize::try_from(num_wgs).ok()? * STREAMK_PARTIAL_ELEMS * 4;
-    let flags_words = usize::try_from(num_wgs).ok()?;
+    let flags_words = usize::try_from(num_wgs.max(PERSIST_SK_MAX_TILES)).ok()?;
     let flags_bytes = flags_words * 4;
     let mut p_ptr: CUdeviceptr = 0;
     let mut f_ptr: CUdeviceptr = 0;
@@ -1935,13 +2042,36 @@ fn dispatch_gemm(
         }
     }
     let launch_std = |strat: GemmStrategy,
-                          sk_ws: Option<(u64, u64, u32)>|
+                          sk_ws: Option<(u64, u64, u32)>,
+                          cu_count: u32|
      -> Result<(), CublasStatusT> {
         let mut sk_p: u64 = 0;
         let mut sk_f: u64 = 0;
         let mut sk_n: u32 = 0;
         let mut red_is_bf16: u32 = u32::from(matches!(prec, GemmPrecision::Bf16 { .. }));
-        let (fn_handle, gx, gy, gz_launch, bx, by, use_p20) = if strat == GemmStrategy::StreamK {
+        let (fn_handle, gx, gy, gz_launch, bx, by, use_p20) = if strat == GemmStrategy::PersistStreamK
+        {
+            let (wp, wf, nwgs) = sk_ws.ok_or(CublasStatusT::CUBLAS_STATUS_INTERNAL_ERROR)?;
+            let ps_fn = match prec {
+                GemmPrecision::F16 { .. } => fast.persist_sk_f16,
+                GemmPrecision::Bf16 { .. } => fast.persist_sk_bf16,
+                GemmPrecision::F32 => 0,
+            };
+            if ps_fn == 0 {
+                return Err(CublasStatusT::CUBLAS_STATUS_NOT_SUPPORTED);
+            }
+            let total_units = u64::from((m as u32).div_ceil(SKINNY_128X64_M).max(1))
+                * u64::from((n as u32).div_ceil(SKINNY_128X64_N).max(1))
+                * u64::from((k as u32).div_ceil(64).max(1));
+            let w_launch = u32::try_from(total_units.min(u64::from(cu_count.max(1))))
+                .unwrap_or(cu_count.max(1))
+                .min(nwgs)
+                .max(1);
+            sk_p = wp;
+            sk_f = wf;
+            sk_n = w_launch;
+            (ps_fn as CUfunction, w_launch, 1, gz, SKINNY_THREADS, 1, true)
+        } else if strat == GemmStrategy::StreamK {
             let (wp, wf, nwgs) = sk_ws.ok_or(CublasStatusT::CUBLAS_STATUS_INTERNAL_ERROR)?;
             let sk_fn = match prec {
                 GemmPrecision::F16 { .. } => fast.streamk_f16,
@@ -1972,6 +2102,36 @@ fn dispatch_gemm(
                         (n as u32).div_ceil(TILE256_N),
                         gz,
                         TILE256_THREADS,
+                        1,
+                    )
+                }
+                GemmStrategy::Skinny128x64 => {
+                    let f = match prec {
+                        GemmPrecision::F16 { .. } => fast.skinny_128x64_f16,
+                        GemmPrecision::Bf16 { .. } => fast.skinny_128x64_bf16,
+                        GemmPrecision::F32 => 0,
+                    };
+                    (
+                        f as CUfunction,
+                        (m as u32).div_ceil(SKINNY_128X64_M),
+                        (n as u32).div_ceil(SKINNY_128X64_N),
+                        gz,
+                        SKINNY_THREADS,
+                        1,
+                    )
+                }
+                GemmStrategy::Skinny64x64 => {
+                    let f = match prec {
+                        GemmPrecision::F16 { .. } => fast.skinny_64x64_f16,
+                        GemmPrecision::Bf16 { .. } => fast.skinny_64x64_bf16,
+                        GemmPrecision::F32 => 0,
+                    };
+                    (
+                        f as CUfunction,
+                        (m as u32).div_ceil(SKINNY_64X64_MN),
+                        (n as u32).div_ceil(SKINNY_64X64_MN),
+                        gz,
+                        SKINNY_THREADS,
                         1,
                     )
                 }
@@ -2064,7 +2224,7 @@ fn dispatch_gemm(
         if rc != CUDA_SUCCESS {
             return Err(CublasStatusT::CUBLAS_STATUS_EXECUTION_FAILED);
         }
-        if use_p20 && sk_n > 1 {
+        if strat == GemmStrategy::StreamK && sk_n > 1 {
             if fast.splitk_reduce == 0 {
                 return Err(CublasStatusT::CUBLAS_STATUS_NOT_SUPPORTED);
             }
@@ -2160,18 +2320,34 @@ fn dispatch_gemm(
         };
     }
 
-    let (fn256, fn_sk, fn128, prec_tag) = match prec {
-        GemmPrecision::F32 => (0usize, 0usize, 0usize, 0u8),
-        GemmPrecision::F16 { .. } => (fast.tile256_f16, fast.streamk_f16, fast.tile128_f16, 1u8),
-        GemmPrecision::Bf16 { .. } => (fast.tile256_bf16, fast.streamk_bf16, fast.tile128_bf16, 2u8),
+    let (fn256, fn_ps, fn_s128, fn_s64, fn_sk, fn128, prec_tag) = match prec {
+        GemmPrecision::F32 => (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0u8),
+        GemmPrecision::F16 { .. } => (
+            fast.tile256_f16,
+            fast.persist_sk_f16,
+            fast.skinny_128x64_f16,
+            fast.skinny_64x64_f16,
+            fast.streamk_f16,
+            fast.tile128_f16,
+            1u8,
+        ),
+        GemmPrecision::Bf16 { .. } => (
+            fast.tile256_bf16,
+            fast.persist_sk_bf16,
+            fast.skinny_128x64_bf16,
+            fast.skinny_64x64_bf16,
+            fast.streamk_bf16,
+            fast.tile128_bf16,
+            2u8,
+        ),
     };
-    let cu_count = if fn256 != 0 || fn_sk != 0 {
+    let cu_count = if fn256 != 0 || fn_sk != 0 || fn_ps != 0 {
         device_cu_count(ext)
     } else {
         304
     };
-    let has_sk = fn_sk != 0 && gz == 1;
-    let sk_ws = if has_sk {
+    let has_ws_sk = (fn_sk != 0 || fn_ps != 0) && gz == 1;
+    let sk_ws = if has_ws_sk {
         ensure_streamk_workspace(handle as usize, ext, cu_count)
     } else {
         None
@@ -2182,15 +2358,37 @@ fn dispatch_gemm(
         k as u32,
         gz,
         cu_count,
-        fn256 != 0,
-        sk_ws.is_some(),
-        fn128 != 0,
+        GemmKernelCaps {
+            has_256: fn256 != 0,
+            has_persist_sk: fn_ps != 0 && sk_ws.is_some(),
+            has_skinny_128x64: fn_s128 != 0,
+            has_skinny_64x64: fn_s64 != 0,
+            has_sk: fn_sk != 0 && sk_ws.is_some(),
+            has_128: fn128 != 0,
+        },
     );
-    let mut cands = Vec::with_capacity(4);
+    let tiles_128x64_std =
+        (m as u32).div_ceil(SKINNY_128X64_M).saturating_mul((n as u32).div_ceil(SKINNY_128X64_N));
+    let mut cands = Vec::with_capacity(6);
     if fn256 != 0 && (m as u32) >= TILE256_M && (n as u32) >= TILE256_N {
         cands.push(GemmStrategy::Tile256);
     }
-    if sk_ws.is_some() && gz == 1 && (m as u32) >= 128 && (n as u32) >= 128 {
+    if fn_ps != 0
+        && sk_ws.is_some()
+        && gz == 1
+        && (m as u32) >= SKINNY_128X64_M
+        && (n as u32) >= SKINNY_128X64_N
+        && tiles_128x64_std <= PERSIST_SK_MAX_TILES
+    {
+        cands.push(GemmStrategy::PersistStreamK);
+    }
+    if fn_s128 != 0 && (m as u32) >= SKINNY_128X64_M && (n as u32) >= SKINNY_128X64_N {
+        cands.push(GemmStrategy::Skinny128x64);
+    }
+    if fn_s64 != 0 && (m as u32) >= SKINNY_64X64_MN && (n as u32) >= SKINNY_64X64_MN {
+        cands.push(GemmStrategy::Skinny64x64);
+    }
+    if fn_sk != 0 && sk_ws.is_some() && gz == 1 && (m as u32) >= 128 && (n as u32) >= 128 {
         cands.push(GemmStrategy::StreamK);
     }
     if fn128 != 0 && (m as u32) >= TILE128_MN && (n as u32) >= TILE128_MN {
@@ -2212,9 +2410,9 @@ fn dispatch_gemm(
         ext,
         stream as CUstream,
         beta == 0.0,
-        |cand| launch_std(cand, sk_ws),
+        |cand| launch_std(cand, sk_ws, cu_count),
     );
-    launch_std(chosen, sk_ws)
+    launch_std(chosen, sk_ws, cu_count)
 }
 
 #[no_mangle]
@@ -4750,6 +4948,9 @@ fn dispatch_gemm_lt(handle: CublasHandleT, args: LtGemmArgs) -> Result<(), Cubla
     };
     let base_lt = fast_kernels::lt_kernel_name(args.a_elem, args.b_elem);
     let fn256 = get_lt_fn(kernels.fast.tile_module, "amda_tile256_gemm_lt_", &base_lt);
+    let fn_ps = get_lt_fn(kernels.fast.tile_module, "amda_tile_persist_sk_128x64_gemm_lt_", &base_lt);
+    let fn_s128 = get_lt_fn(kernels.fast.tile_module, "amda_tile_skinny_128x64_gemm_lt_", &base_lt);
+    let fn_s64 = get_lt_fn(kernels.fast.tile_module, "amda_tile_skinny_64x64_gemm_lt_", &base_lt);
     let fn_sk = get_lt_fn(kernels.fast.tile_module, "amda_tile_streamk_gemm_lt_", &base_lt);
     let fn128 = get_lt_fn(kernels.fast.tile_module, "amda_tile128_gemm_lt_", &base_lt);
     let fn64 = get_lt_fn(kernels.fast.tile_module, "amda_tile_gemm_lt_", &base_lt);
@@ -4765,7 +4966,15 @@ fn dispatch_gemm_lt(handle: CublasHandleT, args: LtGemmArgs) -> Result<(), Cubla
             0
         }
     };
-    if fn256 == 0 && fn_sk == 0 && fn128 == 0 && fn64 == 0 && fn_ptx == 0 {
+    if fn256 == 0
+        && fn_ps == 0
+        && fn_s128 == 0
+        && fn_s64 == 0
+        && fn_sk == 0
+        && fn128 == 0
+        && fn64 == 0
+        && fn_ptx == 0
+    {
         return Err(CublasStatusT::CUBLAS_STATUS_NOT_SUPPORTED);
     }
 
@@ -4800,22 +5009,42 @@ fn dispatch_gemm_lt(handle: CublasHandleT, args: LtGemmArgs) -> Result<(), Cubla
             fast_kernels::LtElem::E4m3 | fast_kernels::LtElem::E5m2
         )
     );
-    let cu_count = if fn256 != 0 || fn_sk != 0 {
+    if is_fp8 && std::env::var("AMDA_FP8_FNUZ_FAST").as_deref() == Ok("1") {
+        flags |= 0x100;
+    }
+    let cu_count = if fn256 != 0 || fn_sk != 0 || fn_ps != 0 {
         device_cu_count(ext)
     } else {
         304
     };
-    let sk_ws = if fn_sk != 0 && args.batch_count == 1 {
+    let sk_ws = if (fn_sk != 0 || fn_ps != 0) && args.batch_count == 1 {
         ensure_streamk_workspace(handle as usize, ext, cu_count)
     } else {
         None
     };
+    let tiles_128x64_lt =
+        m.div_ceil(SKINNY_128X64_M).saturating_mul(n.div_ceil(SKINNY_128X64_N));
 
-    let mut cands = Vec::with_capacity(4);
+    let mut cands = Vec::with_capacity(6);
     if fn256 != 0 && m >= TILE256_M && n >= TILE256_N {
         cands.push(GemmStrategy::Tile256);
     }
-    if sk_ws.is_some() && args.batch_count == 1 && m >= 128 && n >= 128 {
+    if fn_ps != 0
+        && sk_ws.is_some()
+        && args.batch_count == 1
+        && m >= SKINNY_128X64_M
+        && n >= SKINNY_128X64_N
+        && tiles_128x64_lt <= PERSIST_SK_MAX_TILES
+    {
+        cands.push(GemmStrategy::PersistStreamK);
+    }
+    if fn_s128 != 0 && m >= SKINNY_128X64_M && n >= SKINNY_128X64_N {
+        cands.push(GemmStrategy::Skinny128x64);
+    }
+    if fn_s64 != 0 && m >= SKINNY_64X64_MN && n >= SKINNY_64X64_MN {
+        cands.push(GemmStrategy::Skinny64x64);
+    }
+    if fn_sk != 0 && sk_ws.is_some() && args.batch_count == 1 && m >= 128 && n >= 128 {
         cands.push(GemmStrategy::StreamK);
     }
     if fn128 != 0 && m >= TILE128_MN && n >= TILE128_MN {
@@ -4830,9 +5059,14 @@ fn dispatch_gemm_lt(handle: CublasHandleT, args: LtGemmArgs) -> Result<(), Cubla
         k,
         args.batch_count as u32,
         cu_count,
-        fn256 != 0,
-        sk_ws.is_some(),
-        fn128 != 0,
+        GemmKernelCaps {
+            has_256: fn256 != 0,
+            has_persist_sk: fn_ps != 0 && sk_ws.is_some(),
+            has_skinny_128x64: fn_s128 != 0,
+            has_skinny_64x64: fn_s64 != 0,
+            has_sk: fn_sk != 0 && sk_ws.is_some(),
+            has_128: fn128 != 0,
+        },
     );
     let prec_tag = 10u8 + (args.a_elem as u8) * 4 + (args.b_elem as u8);
     let at_key = AutotuneKey {
@@ -4847,6 +5081,22 @@ fn dispatch_gemm_lt(handle: CublasHandleT, args: LtGemmArgs) -> Result<(), Cubla
 
     let mut launch_lt = |strat: GemmStrategy| -> Result<(), CublasStatusT> {
         let (f, gx, gy, gz, bx) = match strat {
+            GemmStrategy::PersistStreamK => {
+                let (wp, wf, nwgs) =
+                    sk_ws.ok_or(CublasStatusT::CUBLAS_STATUS_INTERNAL_ERROR)?;
+                let bk = if is_fp8 { 128 } else { 64 };
+                let total_units = u64::from(m.div_ceil(SKINNY_128X64_M).max(1))
+                    * u64::from(n.div_ceil(SKINNY_128X64_N).max(1))
+                    * u64::from(k.div_ceil(bk).max(1));
+                let w_launch = u32::try_from(total_units.min(u64::from(cu_count.max(1))))
+                    .unwrap_or(cu_count.max(1))
+                    .min(nwgs)
+                    .max(1);
+                sk_p = wp;
+                sk_f = wf;
+                sk_n = w_launch;
+                (fn_ps, w_launch, 1, args.batch_count as u32, SKINNY_THREADS)
+            }
             GemmStrategy::StreamK => {
                 let (wp, wf, nwgs) =
                     sk_ws.ok_or(CublasStatusT::CUBLAS_STATUS_INTERNAL_ERROR)?;
@@ -4868,6 +5118,20 @@ fn dispatch_gemm_lt(handle: CublasHandleT, args: LtGemmArgs) -> Result<(), Cubla
                 n.div_ceil(TILE256_N),
                 args.batch_count as u32,
                 TILE256_THREADS,
+            ),
+            GemmStrategy::Skinny128x64 => (
+                fn_s128,
+                m.div_ceil(SKINNY_128X64_M),
+                n.div_ceil(SKINNY_128X64_N),
+                args.batch_count as u32,
+                SKINNY_THREADS,
+            ),
+            GemmStrategy::Skinny64x64 => (
+                fn_s64,
+                m.div_ceil(SKINNY_64X64_MN),
+                n.div_ceil(SKINNY_64X64_MN),
+                args.batch_count as u32,
+                SKINNY_THREADS,
             ),
             GemmStrategy::Tile128 => (
                 fn128,
@@ -8302,25 +8566,31 @@ mod tests {
     #[test]
     fn m8_gemm_strategy_selection_and_bf16_paged_fa2_match_cpu() {
         // Strategy heuristic checks
+        let caps = GemmKernelCaps {
+            has_256: true,
+            has_persist_sk: true,
+            has_skinny_128x64: true,
+            has_skinny_64x64: true,
+            has_sk: true,
+            has_128: true,
+        };
+        assert_eq!(select_gemm_strategy(4096, 4096, 4096, 1, 304, caps), GemmStrategy::Tile256);
+        assert_eq!(select_gemm_strategy(8192, 8192, 4096, 1, 304, caps), GemmStrategy::Tile256);
         assert_eq!(
-            select_gemm_strategy(4096, 4096, 4096, 1, 304, true, true, true),
-            GemmStrategy::Tile256
+            select_gemm_strategy(3584, 512, 18944, 1, 304, caps),
+            GemmStrategy::PersistStreamK
         );
         assert_eq!(
-            select_gemm_strategy(8192, 8192, 4096, 1, 304, true, true, true),
-            GemmStrategy::Tile256
+            select_gemm_strategy(4096, 256, 4096, 1, 304, caps),
+            GemmStrategy::PersistStreamK
         );
         assert_eq!(
-            select_gemm_strategy(3584, 512, 3584, 1, 304, true, true, true),
-            GemmStrategy::StreamK
+            select_gemm_strategy(18944, 512, 3584, 1, 304, caps),
+            GemmStrategy::Skinny128x64
         );
         assert_eq!(
-            select_gemm_strategy(18944, 512, 3584, 1, 304, true, true, true),
-            GemmStrategy::StreamK
-        );
-        assert_eq!(
-            select_gemm_strategy(4096, 256, 4096, 1, 304, true, true, true),
-            GemmStrategy::StreamK
+            select_gemm_strategy(16384, 256, 4096, 1, 304, caps),
+            GemmStrategy::Skinny128x64
         );
 
         let _guard = BLAS_TEST_LOCK.lock().expect("blas lock");

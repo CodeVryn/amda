@@ -280,6 +280,13 @@ pub enum GgmlMmvqAbi {
         /// Whether template parameter `small_k` is `true` (`Lb1E`, `rows_per_block = nwarps`).
         small_k: bool,
     },
+    /// `llama.cpp` `e1d0e16+` 20-parameter ABI adding `ggml_type type_dst` (`a[5]`) after `dst` (`a[4]`).
+    V3Master {
+        /// Whether template parameter `has_fusion` is `true` (`Lb1E`).
+        has_fusion: bool,
+        /// Whether template parameter `small_k` is `true` (`Lb1E`, `rows_per_block = nwarps`).
+        small_k: bool,
+    },
 }
 
 /// Parsed and ABI-verified `mul_mat_vec_q` PTX symbol descriptor.
@@ -362,54 +369,70 @@ pub fn parse_ggml_mmvq_symbol(name: &str, meta: &KernelMetadata) -> Option<Parse
         return None;
     }
 
-    // `llama.cpp` master: `template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k, bool halve_iters>`
-    // Mangled suffix after `ELi1`: `ELb<0|1>ELb<0|1>ELb<0|1>EE...` (or 1-2 bools in intermediate revisions).
-    if let Some(after_b0) = after_ncols.strip_prefix("Lb") {
-        let has_fusion = match after_b0.as_bytes().first().copied() {
-            Some(b'0') => false,
-            Some(b'1') => true,
-            _ => return None,
-        };
-        let tail0 = after_b0.get(1..)?.strip_prefix('E')?;
-        let small_k = if let Some(after_b1) = tail0.strip_prefix("Lb") {
-            match after_b1.as_bytes().first().copied() {
+    // `llama.cpp` master: `template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k, bool halve_iters, ...>`
+    // Mangled suffix after `ELi1`: `ELb<0|1>ELb<0|1>...EE...`.
+    if after_ncols.starts_with("Lb") {
+        let mut cursor = after_ncols;
+        let mut bools = [false; 4];
+        let mut n_bools = 0usize;
+        while let Some(after_b) = cursor.strip_prefix("Lb") {
+            let val = match after_b.as_bytes().first().copied() {
                 Some(b'0') => false,
                 Some(b'1') => true,
                 _ => return None,
+            };
+            if n_bools < bools.len() {
+                bools[n_bools] = val;
             }
-        } else {
-            false
+            n_bools += 1;
+            cursor = after_b.get(1..)?.strip_prefix('E')?;
+        }
+        if !cursor.starts_with('E') || n_bools == 0 {
+            return None;
+        }
+        let has_fusion = bools[0];
+        let small_k = bools[1];
+        let a = &meta.args;
+        let check_tail = |base: usize| -> bool {
+            a.len() >= base + 14
+                && a[base].size == 4
+                && a[base + 1].size == 12
+                && a[base + 2].size == 4
+                && a[base + 3].size == 4
+                && a[base + 4].size == 4
+                && a[base + 5].size == 12
+                && a[base + 6].size == 4
+                && a[base + 7].size == 4
+                && a[base + 8].size == 4
+                && a[base + 9].size == 12
+                && a[base + 10].size == 4
+                && a[base + 11].size == 4
+                && a[base + 12].size == 4
+                && a[base + 13].size == 4
         };
-        if meta.args.len() == 19 {
-            let a = &meta.args;
-            let sizes_ok = a[0].size == 8
-                && a[1].size == 8
-                && a[2].size == 8
-                && a[3].size >= 76
-                && a[4].size == 8
-                && a[5].size == 4
-                && a[6].size == 12
-                && a[7].size == 4
-                && a[8].size == 4
-                && a[9].size == 4
-                && a[10].size == 12
-                && a[11].size == 4
-                && a[12].size == 4
-                && a[13].size == 4
-                && a[14].size == 12
-                && a[15].size == 4
-                && a[16].size == 4
-                && a[17].size == 4
-                && a[18].size == 4;
-            if sizes_ok {
-                return Some(ParsedGgmlMmvqSymbol {
-                    qtype,
-                    abi: GgmlMmvqAbi::V2Master {
-                        has_fusion,
-                        small_k,
-                    },
-                });
-            }
+        let common_head_ok = a.len() >= 19
+            && a[0].size == 8
+            && a[1].size == 8
+            && a[2].size == 8
+            && a[3].size >= 76
+            && a[4].size == 8;
+        if common_head_ok && a.len() == 19 && check_tail(5) {
+            return Some(ParsedGgmlMmvqSymbol {
+                qtype,
+                abi: GgmlMmvqAbi::V2Master {
+                    has_fusion,
+                    small_k,
+                },
+            });
+        }
+        if common_head_ok && a.len() == 20 && a[5].size == 4 && check_tail(6) {
+            return Some(ParsedGgmlMmvqSymbol {
+                qtype,
+                abi: GgmlMmvqAbi::V3Master {
+                    has_fusion,
+                    small_k,
+                },
+            });
         }
     }
 
@@ -563,7 +586,13 @@ pub fn decode_ggml_mmvq_launch(
         GgmlMmvqAbi::V2Master {
             has_fusion,
             small_k,
+        }
+        | GgmlMmvqAbi::V3Master {
+            has_fusion,
+            small_k,
         } => {
+            let is_v3 = matches!(parsed.abi, GgmlMmvqAbi::V3Master { .. });
+            let s = usize::from(is_v3);
             let a = &meta.args;
             let vx_ptr = read_le_u64(ptx_kernargs, a[0].offset as usize)?;
             let vy_ptr = read_le_u64(ptx_kernargs, a[1].offset as usize)?;
@@ -590,7 +619,14 @@ pub fn decode_ggml_mmvq_launch(
             };
 
             let dst_ptr = read_le_u64(ptx_kernargs, a[4].offset as usize)?;
-            let ncols_x = read_le_u32(ptx_kernargs, a[5].offset as usize)?;
+            if is_v3 {
+                // `V3Master`: only intercept `GGML_TYPE_F32` (`type_dst == 0`) outputs.
+                let type_dst = read_le_u32(ptx_kernargs, a[5].offset as usize)?;
+                if type_dst != 0 {
+                    return None;
+                }
+            }
+            let ncols_x = read_le_u32(ptx_kernargs, a[5 + s].offset as usize)?;
             if dst_ptr == 0
                 || ncols_x == 0
                 || ncols_x > GGML_MMVQ_MAX_LDS_NCOLS
@@ -598,17 +634,17 @@ pub fn decode_ggml_mmvq_launch(
             {
                 return None;
             }
-            let stride_row_x = read_le_u32(ptx_kernargs, a[7].offset as usize)?;
-            let stride_col_y = read_le_u32(ptx_kernargs, a[8].offset as usize)?;
-            let stride_col_dst = read_le_u32(ptx_kernargs, a[9].offset as usize)?;
-            let channel_ratio_d = read_le_u32(ptx_kernargs, a[10].offset as usize + 8)?.max(1);
-            let stride_channel_x = read_le_u32(ptx_kernargs, a[11].offset as usize)?;
-            let stride_channel_y = read_le_u32(ptx_kernargs, a[12].offset as usize)?;
-            let stride_channel_dst = read_le_u32(ptx_kernargs, a[13].offset as usize)?;
-            let sample_ratio_d = read_le_u32(ptx_kernargs, a[14].offset as usize + 8)?.max(1);
-            let stride_sample_x = read_le_u32(ptx_kernargs, a[15].offset as usize)?;
-            let stride_sample_y = read_le_u32(ptx_kernargs, a[16].offset as usize)?;
-            let stride_sample_dst = read_le_u32(ptx_kernargs, a[17].offset as usize)?;
+            let stride_row_x = read_le_u32(ptx_kernargs, a[7 + s].offset as usize)?;
+            let stride_col_y = read_le_u32(ptx_kernargs, a[8 + s].offset as usize)?;
+            let stride_col_dst = read_le_u32(ptx_kernargs, a[9 + s].offset as usize)?;
+            let channel_ratio_d = read_le_u32(ptx_kernargs, a[10 + s].offset as usize + 8)?.max(1);
+            let stride_channel_x = read_le_u32(ptx_kernargs, a[11 + s].offset as usize)?;
+            let stride_channel_y = read_le_u32(ptx_kernargs, a[12 + s].offset as usize)?;
+            let stride_channel_dst = read_le_u32(ptx_kernargs, a[13 + s].offset as usize)?;
+            let sample_ratio_d = read_le_u32(ptx_kernargs, a[14 + s].offset as usize + 8)?.max(1);
+            let stride_sample_x = read_le_u32(ptx_kernargs, a[15 + s].offset as usize)?;
+            let stride_sample_y = read_le_u32(ptx_kernargs, a[16 + s].offset as usize)?;
+            let stride_sample_dst = read_le_u32(ptx_kernargs, a[17 + s].offset as usize)?;
 
             let nrows_dst = if small_k {
                 let max_launched = orig_grid[0].checked_mul(orig_block[1].max(1))?;
@@ -2582,7 +2618,7 @@ fn emit_mmvq_single_kernel(
         "define amdgpu_kernel void @{kname}(\
          ptr addrspace(1) readonly %vx_ptr, \
          ptr addrspace(1) readonly %vy_ptr, \
-         ptr addrspace(1) noalias writeonly %dst_ptr, \
+         ptr addrspace(1) writeonly %dst_ptr, \
          ptr addrspace(1) readonly %x_bias_ptr, \
          ptr addrspace(1) readonly %gate_ptr, \
          ptr addrspace(1) readonly %gate_bias_ptr, \
@@ -4933,5 +4969,71 @@ mod tests {
         assert_eq!(dec_v2.glu_op, 2);
         assert!(!dec_v2.is_simple_1d);
         assert_eq!(MmvqWaveWidth::select_for_ncols(18944), MmvqWaveWidth::W256);
+
+        // 3. `llama.cpp` e1d0e16 20-arg ABI (`type_dst` at arg[5]) on `Q4_0` (`2`)
+        let v3_name = "_Z13mul_mat_vec_qIL9ggml_type2ELi1ELb1ELb1ELb0EEvPKvS2_PKi31ggml_cuda_mm_fusion_args_devicePvS0_j5uint3jjjS7_jjjS7_jjjj";
+        let v3_meta = KernelMetadata {
+            name: v3_name.to_owned(),
+            symbol: format!("{v3_name}.kd"),
+            kernarg_segment_size: 204,
+            group_segment_fixed_size: 0,
+            private_segment_fixed_size: 0,
+            wavefront_size: 64,
+            max_flat_workgroup_size: 128,
+            args: vec![
+                ptr_arg("vx", 0),
+                ptr_arg("vy", 8),
+                ptr_arg("ids", 16),
+                struct_arg("fusion", 24, 80),
+                ptr_arg("dst", 104),
+                val32_arg("type_dst", 112),
+                val32_arg("ncols_x", 116),
+                struct_arg("nchannels_y", 120, 12),
+                val32_arg("stride_row_x", 132),
+                val32_arg("stride_col_y", 136),
+                val32_arg("stride_col_dst", 140),
+                struct_arg("channel_ratio", 144, 12),
+                val32_arg("stride_channel_x", 156),
+                val32_arg("stride_channel_y", 160),
+                val32_arg("stride_channel_dst", 164),
+                struct_arg("sample_ratio", 168, 12),
+                val32_arg("stride_sample_x", 180),
+                val32_arg("stride_sample_y", 184),
+                val32_arg("stride_sample_dst", 188),
+                val32_arg("ids_stride", 192),
+            ],
+        };
+        let parsed_v3 = parse_ggml_mmvq_symbol(v3_name, &v3_meta).expect("v3 must match");
+        assert_eq!(parsed_v3.qtype, GgmlMmQuantType::Q4_0);
+        assert_eq!(
+            parsed_v3.abi,
+            GgmlMmvqAbi::V3Master {
+                has_fusion: true,
+                small_k: true,
+            }
+        );
+
+        let mut v3_ka = [0u8; 204];
+        v3_ka[0..8].copy_from_slice(&0xA000u64.to_le_bytes());
+        v3_ka[8..16].copy_from_slice(&0xB000u64.to_le_bytes());
+        v3_ka[104..112].copy_from_slice(&0xE000u64.to_le_bytes());
+        v3_ka[112..116].copy_from_slice(&0u32.to_le_bytes()); // type_dst = F32
+        v3_ka[116..120].copy_from_slice(&896u32.to_le_bytes()); // ncols_x
+        v3_ka[132..136].copy_from_slice(&28u32.to_le_bytes()); // stride_row_x = 896/32
+        v3_ka[140..144].copy_from_slice(&896u32.to_le_bytes()); // stride_col_dst
+        v3_ka[152..156].copy_from_slice(&1u32.to_le_bytes()); // channel_ratio.z
+        v3_ka[176..180].copy_from_slice(&1u32.to_le_bytes()); // sample_ratio.z
+        let dec_v3 =
+            decode_ggml_mmvq_launch(parsed_v3, &v3_meta, [448, 1, 1], [32, 2, 1], &v3_ka)
+                .expect("decode v3");
+        assert_eq!(dec_v3.ncols_x, 896);
+        assert_eq!(dec_v3.nrows_dst, 896);
+        assert!(dec_v3.is_simple_1d);
+
+        // Non-F32 `type_dst` must cleanly reject native decode.
+        v3_ka[112..116].copy_from_slice(&1u32.to_le_bytes());
+        assert!(
+            decode_ggml_mmvq_launch(parsed_v3, &v3_meta, [448, 1, 1], [32, 2, 1], &v3_ka).is_none()
+        );
     }
 }

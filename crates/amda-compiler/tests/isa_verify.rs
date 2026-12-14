@@ -712,6 +712,12 @@ fn tile_gemm_module_compiles_to_mfma_hsaco_with_ptx_compatible_metadata() {
     for meta in &image.kernels {
         let expected_lds = if meta.name.starts_with("amda_tile256_") {
             amda_compiler::TILE256_GEMM_LDS_BYTES
+        } else if meta.name.starts_with("amda_tile_skinny_128x64_")
+            || meta.name.starts_with("amda_tile_persist_sk_128x64_")
+        {
+            amda_compiler::TILE_SKINNY_128X64_LDS_BYTES
+        } else if meta.name.starts_with("amda_tile_skinny_64x64_") {
+            amda_compiler::TILE_SKINNY_64X64_LDS_BYTES
         } else if meta.name == amda_compiler::TILE_Q4_0_F32_MFMA_GEMM {
             amda_compiler::TILE_Q4_0_MFMA_LDS_BYTES
         } else if meta.name == amda_compiler::TILE_Q4_0_128_MFMA_GEMM {
@@ -758,7 +764,9 @@ fn tile_gemm_module_compiles_to_mfma_hsaco_with_ptx_compatible_metadata() {
         } else if meta.name == amda_compiler::TILE_SPLITK_REDUCE {
             assert!(meta.kernarg_segment_size >= 56);
             assert_eq!(offsets, vec![0, 8, 16, 20, 24, 28, 32, 40, 44, 48, 52]);
-        } else if meta.name.starts_with("amda_tile_streamk_gemm_lt_") {
+        } else if meta.name.starts_with("amda_tile_streamk_gemm_lt_")
+            || meta.name.starts_with("amda_tile_persist_sk_128x64_gemm_lt_")
+        {
             assert!(meta.kernarg_segment_size >= 148);
             assert_eq!(
                 offsets,
@@ -767,7 +775,9 @@ fn tile_gemm_module_compiles_to_mfma_hsaco_with_ptx_compatible_metadata() {
                     112, 120, 128, 136, 144
                 ]
             );
-        } else if meta.name.starts_with("amda_tile_streamk_") {
+        } else if meta.name.starts_with("amda_tile_streamk_")
+            || meta.name.starts_with("amda_tile_persist_sk_")
+        {
             assert!(meta.kernarg_segment_size >= 116);
             assert_eq!(
                 offsets,
@@ -990,7 +1000,7 @@ fn m4_rdna3_strix_halo_and_rdna4_wmma_tile_and_flash_attn_compile_zero_spill() {
         let tile_img = amda_elf::parse_hsaco(&tile_art.hsaco).expect("parse tile hsaco");
         assert_eq!(tile_img.isa, target);
         let expected_tile_kernels = if amda_compiler::tile_pingpong_supported(target) {
-            40
+            64
         } else {
             18
         };

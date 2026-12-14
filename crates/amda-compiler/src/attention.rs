@@ -1372,7 +1372,9 @@ fn emit_cdna_m8_flash_attn_br128_32x32(
              \x20 %fv_v8_{r} = load <8 x {q_elem_ty}>, ptr addrspace(1) %fv_p_{r}, align 16\n"
         );
     }
+    out.push_str("  call void @llvm.amdgcn.s.setprio(i16 1)\n");
     emit_m8_32x32_kq(out, name, op_vec_ty, mfma_intr, "fkq", "fst_", true, "%l32_swz_f", "%lg_f");
+    out.push_str("  call void @llvm.amdgcn.s.setprio(i16 0)\n");
     emit_m8_v_transpose_store_lds(out, name, "fv", "fvt", q_elem_ty, "%r_chunk_f");
     emit_m8_32x32_softmax(
         out,
@@ -1408,7 +1410,9 @@ fn emit_cdna_m8_flash_attn_br128_32x32(
         );
     }
     out.push_str(barrier);
+    out.push_str("  call void @llvm.amdgcn.s.setprio(i16 1)\n");
     emit_m8_32x32_pv(out, name, op_vec_ty, mfma_intr, "fpv", "%oaf_", "%f_alpha", "f_pfrag_", "f_on_", true, "%l32_swz_f", "%lg_f");
+    out.push_str("  call void @llvm.amdgcn.s.setprio(i16 0)\n");
     emit_m8_k_store_lds(out, name, "fkn", "fkn_st", q_elem_ty);
     out.push_str(barrier);
     out.push_str(
@@ -2613,7 +2617,9 @@ fn emit_cdna_m8_flash_attn_kernel(
                  \x20 %fv_v8_{r} = load <8 x {q_elem_ty}>, ptr addrspace(1) %fv_p_{r}, align 16\n"
             );
         }
+        out.push_str("  call void @llvm.amdgcn.s.setprio(i16 1)\n");
         emit_m8_kq_block_fast128(out, name, &cfg, op_vec_ty, mfma_intr, "fkq", "fst_");
+        out.push_str("  call void @llvm.amdgcn.s.setprio(i16 0)\n");
         emit_m8_v_transpose_store_lds(out, name, "fv", "fvt", q_elem_ty, "%r_chunk");
         emit_m8_softmax_core(
             out,
@@ -2649,7 +2655,9 @@ fn emit_cdna_m8_flash_attn_kernel(
             );
         }
         out.push_str(barrier);
+        out.push_str("  call void @llvm.amdgcn.s.setprio(i16 1)\n");
         emit_m8_pv_block_fast128(out, name, &cfg, op_vec_ty, mfma_intr, "fpv", "%oaf_", "%f_avec_", "%f_pfrag_", "f_on_");
+        out.push_str("  call void @llvm.amdgcn.s.setprio(i16 0)\n");
         emit_m8_k_store_lds(out, name, "fkn", "fkn_st", q_elem_ty);
         out.push_str(barrier);
         out.push_str(
