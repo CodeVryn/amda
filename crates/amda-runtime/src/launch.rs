@@ -242,7 +242,8 @@ impl KernargRing {
         self.seg_fences.iter().map(Vec::len).sum()
     }
 
-    /// Reserves a kernarg block of `len` bytes for a dispatch on `queue`.
+    /// Reserves a kernarg block of `len` bytes for a dispatch on `queue`, returning `(addr, wrapped)`
+    /// where `wrapped` is `true` when advancing segments reclaimed a previously fenced segment.
     ///
     /// Returns `Ok(None)` when `len` exceeds one segment (callers fall back to the blocking path).
     /// The caller must keep the ring locked until the dispatch packet has been submitted so that
@@ -253,14 +254,16 @@ impl KernargRing {
         pool: &Mutex<Vec<SignalId>>,
         len: usize,
         queue: QueueId,
-    ) -> Result<Option<u64>, RuntimeError> {
+    ) -> Result<Option<(u64, bool)>, RuntimeError> {
         let need = kernarg_block_len(len);
         if self.seg_size == 0 || need > self.seg_size {
             return Ok(None);
         }
+        let mut wrapped = false;
         if self.seg_used + need > self.seg_size {
             let next = (self.cur_seg + 1) % KERNARG_RING_SEGMENTS;
             self.fence_segment(backend, pool, self.cur_seg);
+            wrapped = !self.seg_fences[next].is_empty();
             self.reclaim_segment(backend, pool, next)?;
             self.cur_seg = next;
             self.seg_used = 0;
@@ -272,7 +275,7 @@ impl KernargRing {
         let offset = seg * self.seg_size + self.seg_used;
         self.seg_used += need;
         debug_assert!(offset + need <= self.capacity);
-        Ok(Some(self.base + offset as u64))
+        Ok(Some((self.base + offset as u64, wrapped)))
     }
 
     /// Enqueues a signalled barrier on every queue that used segment `seg`.
@@ -366,7 +369,7 @@ mod tests {
         let mut seen = Vec::new();
         for _ in 0..(KERNARG_RING_SEGMENTS * 3) {
             for _ in 0..4 {
-                let addr = ring
+                let (addr, _wrapped) = ring
                     .reserve(&backend, &pool, 200, queue)
                     .expect("reserve")
                     .expect("fits");

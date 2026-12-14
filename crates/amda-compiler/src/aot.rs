@@ -564,7 +564,12 @@ mod tests {
             assert!(tile_art.cache_hit);
             let parsed_tile = amda_elf::parse_hsaco(&tile_art.hsaco).expect("parse tile HSACO");
             assert_eq!(parsed_tile.isa, target);
-            assert_eq!(parsed_tile.kernels.len(), 18);
+            let expected_tile_kernels = if crate::tile_m8::tile_pingpong_supported(target) {
+                40
+            } else {
+                18
+            };
+            assert_eq!(parsed_tile.kernels.len(), expected_tile_kernels);
 
             let fa_art = compiler
                 .compile_flash_attn_module(target)
@@ -572,7 +577,7 @@ mod tests {
             assert!(fa_art.cache_hit);
             let parsed_fa = amda_elf::parse_hsaco(&fa_art.hsaco).expect("parse FA HSACO");
             assert_eq!(parsed_fa.isa, target);
-            let expected_fa_kernels = if target == IsaTarget::Gfx942 { 3 } else { 2 };
+            let expected_fa_kernels = if target == IsaTarget::Gfx942 { 6 } else { 2 };
             assert_eq!(parsed_fa.kernels.len(), expected_fa_kernels);
 
             let q4_art = compiler

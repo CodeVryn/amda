@@ -266,20 +266,27 @@ impl MemoryPool {
         }
     }
 
-    /// Fast-path allocation from an already-cached slab bucket without calling `backend.alloc_vram`.
-    pub fn try_alloc_cached(&self, size: usize, align: usize) -> Option<u64> {
-        let bucket = if size == 0 {
+    fn pool_bucket(size: usize) -> usize {
+        if size == 0 {
             MIN_BUCKET_SIZE
         } else if size <= MAX_POOL_BUCKET_SIZE {
             size.max(MIN_BUCKET_SIZE).next_power_of_two()
         } else {
-            return None;
-        };
-        if align > MIN_BUCKET_SIZE {
+            size
+        }
+    }
+
+    /// Fast-path allocation from an already-cached slab bucket without calling `backend.alloc_vram`.
+    pub fn try_alloc_cached(&self, size: usize, align: usize) -> Option<u64> {
+        let bucket = Self::pool_bucket(size);
+        if bucket > MAX_POOL_BUCKET_SIZE {
             return None;
         }
+        let align_u64 = u64::try_from(align.max(1)).ok()?;
         let mut st = self.state.lock().expect("memory pool lock");
-        let ptr = st.free_buckets.get_mut(&bucket)?.pop()?;
+        let list = st.free_buckets.get_mut(&bucket)?;
+        let pos = list.iter().rposition(|&p| p % align_u64 == 0)?;
+        let ptr = list.swap_remove(pos);
         st.stats.pool_hits += 1;
         st.stats.pooled_bytes = st.stats.pooled_bytes.saturating_sub(bucket);
         st.stats.active_allocations += 1;
@@ -296,28 +303,11 @@ impl MemoryPool {
         size: usize,
         align: usize,
     ) -> Result<u64, RuntimeError> {
-        let bucket = if size == 0 {
-            MIN_BUCKET_SIZE
-        } else if size <= MAX_POOL_BUCKET_SIZE {
-            size.max(MIN_BUCKET_SIZE).next_power_of_two()
-        } else {
-            size
-        };
-
-        if bucket <= MAX_POOL_BUCKET_SIZE && align <= MIN_BUCKET_SIZE {
-            let mut st = self.state.lock().expect("memory pool lock");
-            if let Some(list) = st.free_buckets.get_mut(&bucket) {
-                if let Some(ptr) = list.pop() {
-                    st.stats.pool_hits += 1;
-                    st.stats.pooled_bytes = st.stats.pooled_bytes.saturating_sub(bucket);
-                    st.stats.active_allocations += 1;
-                    st.stats.active_bytes += bucket;
-                    st.live.insert(ptr, bucket);
-                    return Ok(ptr);
-                }
-            }
+        if let Some(ptr) = self.try_alloc_cached(size, align) {
+            return Ok(ptr);
         }
 
+        let bucket = Self::pool_bucket(size);
         let ptr = backend.alloc_vram(device, bucket, align.max(MIN_BUCKET_SIZE))?;
         let mut st = self.state.lock().expect("memory pool lock");
         st.stats.pool_misses += 1;
@@ -986,5 +976,26 @@ impl VmmRegistry {
             .into_values()
             .filter_map(|r| r.pool_backed.then_some(r.va_base))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MemoryPool;
+    use amda_elf::IsaTarget;
+    use amda_hal::MockBackend;
+
+    #[test]
+    fn pool_reuses_page_aligned_slabs() {
+        let backend = MockBackend::with_isa(IsaTarget::Gfx942);
+        let pool = MemoryPool::new();
+        let size = 256 * 1024;
+        let p1 = pool.alloc(&backend, 0, size, 4096).unwrap();
+        assert_eq!(p1 % 4096, 0);
+        pool.free(&backend, 0, p1).unwrap();
+        let p2 = pool.alloc(&backend, 0, size, 4096).unwrap();
+        assert_eq!(p2, p1);
+        assert_eq!(pool.stats().pool_hits, 1);
+        pool.free(&backend, 0, p2).unwrap();
     }
 }

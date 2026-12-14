@@ -1862,7 +1862,7 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
                     let tile_key = ArtifactCache::compute_aot_key(
                         target,
                         CompileTier::Tier1Optimizing,
-                        b"; AMDA_TILE_GEMM_MODULE v6",
+                        amda_compiler::TILE_GEMM_AOT_TAG,
                     );
                     builder.insert(tile_key, target, CompileTier::Tier1Optimizing, tile_art.hsaco);
 

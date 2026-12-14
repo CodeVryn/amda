@@ -1451,12 +1451,11 @@ fn emit_ir_inst_body(
             let is_signed = matches!(ty, IrType::I8 | IrType::I16 | IrType::I32 | IrType::I64);
             let gfx11 = is_gfx11_plus(e.isa);
 
-            // Reversed vector shifts (`v_lshlrev_b32`, `v_lshrrev_b32`, `v_ashrrev_i32`) compute
-            // `vdst = vsrc1 << (src0 & 31)` -> put shift amount (`rhs`) in `src0` and value (`lhs`) in `vsrc1`!
+            // Reversed vector shifts (`v_lshlrev_b{32,64}`, `v_lshrrev_b{32,64}`, `v_ashrrev_i{32,64}`) compute
+            // `vdst = vsrc1 << (src0 & mask)` -> put shift amount (`rhs`) in `src0` and value (`lhs`) in `vsrc1`!
             if matches!(op, BinOp::Shl | BinOp::Shr)
                 && matches!(dst_reg, PhysReg::Vgpr(_) | PhysReg::VgprPair(_))
             {
-                let vdst = dst_reg.base_idx();
                 let (r_enc, r_lit, r_desc) = load_operand_into_src0_with_scratch(
                     e,
                     alloc,
@@ -1472,28 +1471,93 @@ fn emit_ir_inst_body(
                 } else {
                     r_enc
                 };
-                let val_vsrc1 = ensure_vgpr_with_scratch(
-                    e,
-                    alloc,
-                    kernel.wave_mode,
-                    lhs,
-                    SCRATCH_S1,
-                    SCRATCH_V0,
-                );
-                let (opc, mnem) = match (*op, is_signed) {
-                    (BinOp::Shl, _) => (if gfx11 { 0x18 } else { 0x12 }, "v_lshlrev_b32"),
-                    (BinOp::Shr, true) => (if gfx11 { 0x1A } else { 0x11 }, "v_ashrrev_i32"),
-                    (BinOp::Shr, false) => (if gfx11 { 0x19 } else { 0x10 }, "v_lshrrev_b32"),
+                match dst_reg {
+                    PhysReg::Vgpr(vdst) => {
+                        let val_vsrc1 = ensure_vgpr_with_scratch(
+                            e,
+                            alloc,
+                            kernel.wave_mode,
+                            lhs,
+                            SCRATCH_S1,
+                            SCRATCH_V0,
+                        );
+                        let (opc, mnem) = match (*op, is_signed) {
+                            (BinOp::Shl, _) => (if gfx11 { 0x18 } else { 0x12 }, "v_lshlrev_b32"),
+                            (BinOp::Shr, true) => {
+                                (if gfx11 { 0x1A } else { 0x11 }, "v_ashrrev_i32")
+                            }
+                            (BinOp::Shr, false) => {
+                                (if gfx11 { 0x19 } else { 0x10 }, "v_lshrrev_b32")
+                            }
+                            _ => unreachable!(),
+                        };
+                        e.emit_vop2(
+                            opc,
+                            mnem,
+                            vdst,
+                            shift_src0,
+                            val_vsrc1,
+                            &format!("{r_desc}, v{val_vsrc1}"),
+                        );
+                    }
+                    PhysReg::VgprPair(vdst) => {
+                        let (l_lo, l_lo_lit, l_lo_desc) = load_operand_into_src0_with_scratch(
+                            e,
+                            alloc,
+                            kernel.wave_mode,
+                            lhs,
+                            false,
+                            SCRATCH_S1,
+                            SCRATCH_V0,
+                        );
+                        if l_lo != 256 + u32::from(SCRATCH_V0) || l_lo_lit.is_some() {
+                            e.emit_v_mov_b32(SCRATCH_V0, l_lo, l_lo_lit, &l_lo_desc);
+                        }
+                        let l_hi = resolve_src0_hi(alloc, lhs);
+                        e.emit_v_mov_b32(SCRATCH_V1, l_hi.0, l_hi.1, &l_hi.2);
+                        let (opc, mnem) = match (*op, is_signed) {
+                            (BinOp::Shl, _) => {
+                                if e.isa.is_gfx12_family() {
+                                    (0x11F, "v_lshlrev_b64")
+                                } else if gfx11 {
+                                    (0x33C, "v_lshlrev_b64")
+                                } else if e.isa == IsaTarget::Gfx1030 {
+                                    (0x2FF, "v_lshlrev_b64")
+                                } else {
+                                    (0x28F, "v_lshlrev_b64")
+                                }
+                            }
+                            (BinOp::Shr, true) => {
+                                if gfx11 {
+                                    (0x33E, "v_ashrrev_i64")
+                                } else if e.isa == IsaTarget::Gfx1030 {
+                                    (0x301, "v_ashrrev_i64")
+                                } else {
+                                    (0x291, "v_ashrrev_i64")
+                                }
+                            }
+                            (BinOp::Shr, false) => {
+                                if gfx11 {
+                                    (0x33D, "v_lshrrev_b64")
+                                } else if e.isa == IsaTarget::Gfx1030 {
+                                    (0x300, "v_lshrrev_b64")
+                                } else {
+                                    (0x290, "v_lshrrev_b64")
+                                }
+                            }
+                            _ => unreachable!(),
+                        };
+                        e.emit_vop3_2src(
+                            opc,
+                            mnem,
+                            vdst,
+                            shift_src0,
+                            256 + u32::from(SCRATCH_V0),
+                            &format!("{r_desc}, v[{SCRATCH_V0}:{SCRATCH_V1}]"),
+                        );
+                    }
                     _ => unreachable!(),
-                };
-                e.emit_vop2(
-                    opc,
-                    mnem,
-                    vdst,
-                    shift_src0,
-                    val_vsrc1,
-                    &format!("{r_desc}, v{val_vsrc1}"),
-                );
+                }
                 return Ok(());
             }
 
@@ -1962,6 +2026,39 @@ fn emit_ir_inst_body(
                                 l_hi_enc,
                                 256 + u32::from(SCRATCH_V1),
                                 &format!("{}, {}, vcc ; ptr hi", l_hi.2, r_hi.2),
+                            );
+                        }
+                        BinOp::And | BinOp::Or | BinOp::Xor => {
+                            let (opc, mnem) = match op {
+                                BinOp::And => (if gfx11 { 0x1B } else { 0x13 }, "v_and_b32"),
+                                BinOp::Or => (if gfx11 { 0x1C } else { 0x14 }, "v_or_b32"),
+                                BinOp::Xor => (if gfx11 { 0x1D } else { 0x15 }, "v_xor_b32"),
+                                _ => unreachable!(),
+                            };
+                            e.emit_vop2(
+                                opc,
+                                mnem,
+                                vdst,
+                                src0,
+                                vsrc1,
+                                &format!("{l_desc}, v{vsrc1} ; lo64"),
+                            );
+                            let l_hi = resolve_src0_hi(alloc, lhs);
+                            let r_hi = resolve_src0_hi(alloc, rhs);
+                            let l_hi_enc = if l_hi.1.is_some() {
+                                e.emit_v_mov_b32(SCRATCH_V0, l_hi.0, l_hi.1, &l_hi.2);
+                                256 + u32::from(SCRATCH_V0)
+                            } else {
+                                l_hi.0
+                            };
+                            e.emit_v_mov_b32(SCRATCH_V1, r_hi.0, r_hi.1, &r_hi.2);
+                            e.emit_vop2(
+                                opc,
+                                mnem,
+                                vdst + 1,
+                                l_hi_enc,
+                                SCRATCH_V1,
+                                &format!("{}, {} ; hi64", l_hi.2, r_hi.2),
                             );
                         }
                         _ => {
@@ -2539,7 +2636,9 @@ fn emit_ir_inst_body(
             len,
         } => {
             e.emit_waitcnt_all();
-            let vdst = alloc.reg_map[*dst as usize].base_idx();
+            let dst_reg = alloc.reg_map[*dst as usize];
+            let is_64 = matches!(dst_reg, PhysReg::VgprPair(_));
+            let vdst = dst_reg.base_idx();
             let gfx11 = is_gfx11_plus(e.isa);
             let bfi_op = if gfx11 { 0x212 } else { 0x1CA };
             let lshl_op = if gfx11 { 0x18 } else { 0x12 };
@@ -2551,6 +2650,96 @@ fn emit_ir_inst_body(
                     _ => None,
                 }
             };
+
+            if is_64 {
+                if let (Some(raw_pos), Some(raw_len)) = (const_u32(pos), const_u32(len)) {
+                    let p = raw_pos & 0xff;
+                    let l = raw_len & 0xff;
+                    let mask64: u64 = if l == 0 || p >= 64 {
+                        0
+                    } else if l >= 64 {
+                        u64::MAX << p
+                    } else {
+                        ((1u64 << l) - 1) << p
+                    };
+                    if mask64 == 0 {
+                        emit_mov_value(e, alloc, kernel.wave_mode, *dst, IrType::U64, base);
+                        return Ok(());
+                    }
+                    if mask64 == u64::MAX {
+                        emit_mov_value(e, alloc, kernel.wave_mode, *dst, IrType::U64, insert);
+                        return Ok(());
+                    }
+                    let (ins_lo, ins_lo_lit, ins_lo_desc) = load_operand_into_src0_with_scratch(
+                        e,
+                        alloc,
+                        kernel.wave_mode,
+                        insert,
+                        false,
+                        SCRATCH_S0,
+                        SCRATCH_V0,
+                    );
+                    if ins_lo != 256 + u32::from(SCRATCH_V0) || ins_lo_lit.is_some() {
+                        e.emit_v_mov_b32(SCRATCH_V0, ins_lo, ins_lo_lit, &ins_lo_desc);
+                    }
+                    let ins_hi = resolve_src0_hi(alloc, insert);
+                    e.emit_v_mov_b32(SCRATCH_V1, ins_hi.0, ins_hi.1, &ins_hi.2);
+                    if p > 0 {
+                        let shl64_op = if e.isa.is_gfx12_family() {
+                            0x11F
+                        } else if gfx11 {
+                            0x33C
+                        } else if e.isa == IsaTarget::Gfx1030 {
+                            0x2FF
+                        } else {
+                            0x28F
+                        };
+                        e.emit_vop3_2src(
+                            shl64_op,
+                            "v_lshlrev_b64",
+                            SCRATCH_V0,
+                            128 + p,
+                            256 + u32::from(SCRATCH_V0),
+                            &format!("{p}, v[{SCRATCH_V0}:{SCRATCH_V1}] ; bfi64 ins << pos"),
+                        );
+                    }
+                    let base_lo_src = operand_to_vop3_src(
+                        e,
+                        alloc,
+                        kernel.wave_mode,
+                        base,
+                        SCRATCH_S1,
+                        SCRATCH_V3,
+                    );
+                    let mask_lo = mask64 as u32;
+                    let (ml_enc, ml_lit, ml_desc) = encode_u32_src0(mask_lo);
+                    e.emit_v_mov_b32(SCRATCH_V2, ml_enc, ml_lit, &ml_desc);
+                    e.emit_vop3(
+                        bfi_op,
+                        "v_bfi_b32",
+                        vdst,
+                        256 + u32::from(SCRATCH_V2),
+                        256 + u32::from(SCRATCH_V0),
+                        base_lo_src,
+                        &format!("v{SCRATCH_V2}, v{SCRATCH_V0}, base_lo ; bfi64 lo"),
+                    );
+                    let b_hi = resolve_src0_hi(alloc, base);
+                    e.emit_v_mov_b32(SCRATCH_V3, b_hi.0, b_hi.1, &b_hi.2);
+                    let mask_hi = (mask64 >> 32) as u32;
+                    let (mh_enc, mh_lit, mh_desc) = encode_u32_src0(mask_hi);
+                    e.emit_v_mov_b32(SCRATCH_V2, mh_enc, mh_lit, &mh_desc);
+                    e.emit_vop3(
+                        bfi_op,
+                        "v_bfi_b32",
+                        vdst + 1,
+                        256 + u32::from(SCRATCH_V2),
+                        256 + u32::from(SCRATCH_V1),
+                        256 + u32::from(SCRATCH_V3),
+                        &format!("v{SCRATCH_V2}, v{SCRATCH_V1}, v{SCRATCH_V3} ; bfi64 hi"),
+                    );
+                    return Ok(());
+                }
+            }
 
             if let (Some(raw_pos), Some(raw_len)) = (const_u32(pos), const_u32(len)) {
                 let p = raw_pos & 0xff;
@@ -4965,6 +5154,176 @@ mod tests {
                 assert!(objdump_txt.contains("v_cvt_f16_f32"));
                 assert!(objdump_txt.contains("v_perm_b32"));
             }
+        }
+    }
+
+    #[test]
+    fn test_tier0_64bit_shifts_dtod_and_memset() {
+        const DTOD_MEMSET_PTX: &str = r#"
+            .version 7.0
+            .target sm_70
+            .address_size 64
+
+            .visible .entry amda_dtod_v4_u32(
+                .param .u64 dst_ptr,
+                .param .u64 src_ptr,
+                .param .u64 n_vec
+            )
+            {
+                .reg .pred %p<2>;
+                .reg .b32 %r<10>;
+                .reg .b64 %rd<12>;
+
+                ld.param.u64 %rd1, [dst_ptr];
+                ld.param.u64 %rd2, [src_ptr];
+                ld.param.u64 %rd3, [n_vec];
+                cvta.to.global.u64 %rd1, %rd1;
+                cvta.to.global.u64 %rd2, %rd2;
+
+                mov.u32 %r1, %ctaid.x;
+                mov.u32 %r2, %ntid.x;
+                mov.u32 %r3, %tid.x;
+                mov.u32 %r4, %nctaid.x;
+                mul.wide.u32 %rd4, %r1, %r2;
+                cvt.u64.u32 %rd5, %r3;
+                add.u64 %rd4, %rd4, %rd5;
+                mul.wide.u32 %rd6, %r4, %r2;
+
+            $L_COPY:
+                setp.ge.u64 %p1, %rd4, %rd3;
+                @%p1 bra $L_DONE;
+                shl.b64 %rd7, %rd4, 4;
+                add.u64 %rd8, %rd2, %rd7;
+                add.u64 %rd9, %rd1, %rd7;
+                ld.global.v4.u32 {%r5, %r6, %r7, %r8}, [%rd8];
+                st.global.v4.u32 [%rd9], {%r5, %r6, %r7, %r8};
+                add.u64 %rd4, %rd4, %rd6;
+                bra $L_COPY;
+
+            $L_DONE:
+                ret;
+            }
+
+            .visible .entry amda_memset_d32(
+                .param .u64 dst_ptr,
+                .param .u32 fill_val,
+                .param .u64 n_words
+            )
+            {
+                .reg .pred %p<2>;
+                .reg .b32 %r<6>;
+                .reg .b64 %rd<9>;
+
+                ld.param.u64 %rd1, [dst_ptr];
+                ld.param.u32 %r5, [fill_val];
+                ld.param.u64 %rd3, [n_words];
+                cvta.to.global.u64 %rd1, %rd1;
+
+                mov.u32 %r1, %ctaid.x;
+                mov.u32 %r2, %ntid.x;
+                mov.u32 %r3, %tid.x;
+                mov.u32 %r4, %nctaid.x;
+                mul.wide.u32 %rd4, %r1, %r2;
+                cvt.u64.u32 %rd5, %r3;
+                add.u64 %rd4, %rd4, %rd5;
+                mul.wide.u32 %rd6, %r4, %r2;
+
+            $L_FILL:
+                setp.ge.u64 %p1, %rd4, %rd3;
+                @%p1 bra $L_DONE_F;
+                shl.b64 %rd7, %rd4, 2;
+                add.u64 %rd8, %rd1, %rd7;
+                st.global.u32 [%rd8], %r5;
+                add.u64 %rd4, %rd4, %rd6;
+                bra $L_FILL;
+
+            $L_DONE_F:
+                ret;
+            }
+        "#;
+
+        let ptx = parse_ptx(DTOD_MEMSET_PTX).expect("parse dtod/memset PTX");
+        let compiler = Compiler::with_cache_dir(None);
+        for target in [IsaTarget::Gfx942, IsaTarget::Gfx1100, IsaTarget::Gfx1200] {
+            let ir = lower_ptx_to_ir(&ptx, target).expect("lower dtod/memset IR");
+            let native = compile_tier0_native(&ir, target).expect("Tier 0 dtod/memset compile");
+            for nk in &native.kernels {
+                verify_encoded_machine_code(&nk.machine_code, target)
+                    .expect("verify_encoded_machine_code on 64-bit shift kernel");
+                assert!(
+                    nk.disasm.contains("v_lshlrev_b64"),
+                    "{} on {:?} should use 64-bit shift:\n{}",
+                    nk.name,
+                    target,
+                    nk.disasm
+                );
+            }
+            let art = compiler
+                .compile_ptx_with_policy(DTOD_MEMSET_PTX, target, TierPolicy::ForceTier0)
+                .expect("HSACO Tier 0 dtod/memset compile");
+            if let Some(objdump_txt) = run_objdump_if_available(&art.hsaco, target) {
+                assert!(
+                    objdump_txt.contains("v_lshlrev_b64"),
+                    "llvm-objdump missing v_lshlrev_b64 for {target:?}:\n{objdump_txt}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_tier0_64bit_bitwise_and_bfi_b64_verify() {
+        const DEQUANT_BITWISE_BFI64_PTX: &str = r#"
+            .version 7.0
+            .target sm_61
+            .address_size 64
+            .visible .entry dequant_bfi64_probe(
+                .param .u64 p_in,
+                .param .u64 p_out
+            ) {
+                .reg .b32 %r<3>;
+                .reg .b64 %rd<7>;
+                ld.param.u64 %rd1, [p_in];
+                ld.param.u64 %rd2, [p_out];
+                mov.u32 %r1, %ctaid.x;
+                cvt.u64.u32 %rd3, %r1;
+                mov.u32 %r2, %tid.x;
+                cvt.u64.u32 %rd4, %r2;
+                and.b64 %rd5, %rd4, 7;
+                bfi.b64 %rd6, %rd3, %rd5, 3, 32;
+                shl.b64 %rd6, %rd6, 2;
+                add.u64 %rd6, %rd2, %rd6;
+                st.global.u32 [%rd6], %r2;
+                ret;
+            }
+        "#;
+
+        let ptx = parse_ptx(DEQUANT_BITWISE_BFI64_PTX).expect("parse bfi64 PTX");
+        let compiler = Compiler::with_cache_dir(None);
+        for target in [IsaTarget::Gfx942, IsaTarget::Gfx1100, IsaTarget::Gfx1200] {
+            let ir = lower_ptx_to_ir(&ptx, target).expect("lower bfi64 IR");
+            let native = compile_tier0_native(&ir, target).expect("Tier 0 bfi64 compile");
+            for nk in &native.kernels {
+                verify_encoded_machine_code(&nk.machine_code, target)
+                    .expect("verify_encoded_machine_code on 64-bit bitwise/bfi kernel");
+                assert!(
+                    nk.disasm.contains("v_and_b32") && nk.disasm.contains("; hi64"),
+                    "{} on {:?} should emit 64-bit v_and_b32 (not v_add_u32):\n{}",
+                    nk.name,
+                    target,
+                    nk.disasm
+                );
+                assert!(
+                    nk.disasm.contains("; bfi64 lo") && nk.disasm.contains("; bfi64 hi"),
+                    "{} on {:?} should write both lo/hi 32-bit halves of bfi.b64:\n{}",
+                    nk.name,
+                    target,
+                    nk.disasm
+                );
+            }
+            let art = compiler
+                .compile_ptx_with_policy(DEQUANT_BITWISE_BFI64_PTX, target, TierPolicy::ForceTier0)
+                .expect("HSACO Tier 0 bfi64 compile");
+            let _ = run_objdump_if_available(&art.hsaco, target);
         }
     }
 }

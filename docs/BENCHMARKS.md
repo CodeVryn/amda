@@ -388,6 +388,44 @@ Measured head-to-head on identical live `AMD Instinct MI325X` silicon (`gfx942`,
 
 ---
 
+### 12. M8 Complete on Live MI325X (`gfx942`, 256 GiB HBM3E): 8-Wave `tile256` FP16/BF16/FP8 (`1,056.9 TFLOP/s`), Stream-K, `251.9 TFLOP/s` FA2, & Full Prefill/Decode Dominance vs. Stock ROCm 10.2
+
+Measured with [`examples/c_m8_bench.c`](../examples/c_m8_bench.c) and unmodified upstream `llama.cpp` (`1e9833634`, `build-cuda61-cublas`, `-ngl 99`, zero env overrides) running strictly out of the **`9.23 MiB` Core Runtime** (`/tmp/amda-clean`, `BAD_LDD=0`, zero `/opt/rocm` runtime dependencies) on live **AMD Instinct MI325X (`gfx942`, 256 GiB HBM3E, 304 CUs)**; see [`docs/hardware_reports/gfx942-20261214-m8.md`](hardware_reports/gfx942-20261214-m8.md).
+
+#### 12.1 M8 Microbenchmarks ([`examples/c_m8_bench.c`](../examples/c_m8_bench.c))
+
+| Kernel / Operation | Shape / Config | Latency | Throughput / Speedup | Accuracy / Status |
+| --- | --- | ---: | ---: | --- |
+| **`tile256` FP16 GEMM (`cublasGemmEx`)** | `4096 × 4096 × 4096` | `0.213 ms` | **`644.14 TFLOP/s`** (target `>= 600`) | `err = 0.00000` (**PASS**) |
+| **`tile256` BF16 GEMM (`cublasGemmEx`)** | `4096 × 4096 × 4096` | `0.216 ms` | **`637.72 TFLOP/s`** | `err = 0.00000` (**PASS**) |
+| **`tile256` Native OCP FP8 `E4M3×E4M3`** | `4096 × 4096 × 4096` | `0.130 ms` | **`1,056.91 TFLOP/s`** (target `>= 1,050`) | `err = 0.00037` (**PASS**) |
+| **`tile256` Native OCP FP8 `E4M3×E5M2`** | `4096 × 4096 × 4096` | `0.131 ms` | **`1,047.12 TFLOP/s`** | `err = 0.00049` (**PASS**) |
+| **FP8 `-0.0` / Subnormal Edge Check** | `128³` | — | — | `max_abs_err = 0.000000` (**PASS**) |
+| **Persistent Stream-K FP16 vs. DP** | `3584 × 512 × 3584` | `0.079 ms` vs `0.155 ms` | **`165.93` vs `84.77 TFLOP/s` (`1.96×`)** | `err = 0.00000` (**PASS**) |
+| **Persistent Stream-K FP16 vs. DP** | `18944 × 512 × 3584` | `0.153 ms` vs `0.177 ms` | **`454.96` vs `391.93 TFLOP/s` (`1.16×`)** | `err = 0.00000` (**PASS**) |
+| **Persistent Stream-K FP16 vs. DP** | `4096 × 256 × 4096` | `0.063 ms` vs `0.172 ms` | **`136.00` vs `50.02 TFLOP/s` (`2.72×`)** | `err = 0.00000` (**PASS**) |
+| **GQA FlashAttention-2 `F16` (`Br=64`)** | `28Q/4KV, S=2048, D=128` | `0.119 ms` | **`251.87 TFLOP/s`** (target `>= 250`) | `err = 0.00000` (**PASS**) |
+| **GQA FlashAttention-2 `F16` (`Br=128`)** | `28Q/4KV, S=2048, D=128` | `0.121 ms` | **`247.93 TFLOP/s`** | `err = 0.00000` (**PASS**) |
+| **GQA FlashAttention-2 `BF16` (`Br=128`)** | `28Q/4KV, S=2048, D=128` | `0.126 ms` | **`238.38 TFLOP/s`** | `err = 0.00002` (**PASS**) |
+| **PagedAttention `FP16 KV` / `FP8 E4M3 KV`** | `B=2, 8Q/2KV, bs=16` | — | — | `max_abs_err = 0.00004` / `0.00000` (**PASS**) |
+
+#### 12.2 Upstream `llama-bench` (`-p 128,512 -n 64,128 -r 5 -ngl 99`) vs. Stock ROCm 10.2
+
+| Model (`Q4_0`, `-ngl 99`) | Test | **AMDA M8 (`build-cuda61-cublas`, 0 ROCm)** | Stock ROCm 10.2 | M8 Gate / Speedup |
+| --- | --- | ---: | ---: | --- |
+| **`Qwen2.5-0.5B-Instruct`** | **`pp128`** | **`17,648.53 ± 2,510.05 tok/s`** | — | **PASS** (`>= 15,964`) |
+| **`Qwen2.5-0.5B-Instruct`** | **`pp512`** | **`52,352.42 ± 3,983.71 tok/s`** | `46,943.24 tok/s` | **`1.12×` Stock ROCm 10.2** (`>= 51,638`) |
+| **`Qwen2.5-0.5B-Instruct`** | **`tg64`** | **`981.30 ± 10.13 tok/s`** | — | **PASS** |
+| **`Qwen2.5-0.5B-Instruct`** | **`tg128`** | **`985.96 ± 5.05 tok/s`** | — | **PASS** (`>= 800`) |
+| **`Qwen2.5-7B-Instruct`** | **`pp128`** | **`7,002.30 ± 606.19 tok/s`** | — | **PASS** (`>= 4,905`) |
+| **`Qwen2.5-7B-Instruct`** | **`pp512`** | **`17,709.92 ± 616.48 tok/s`** | `15,324.94 tok/s` | **`1.16×` Stock ROCm 10.2** (`>= 16,857`) |
+| **`Qwen2.5-7B-Instruct`** | **`tg64`** | **`374.51 ± 1.37 tok/s`** | — | **PASS** |
+| **`Qwen2.5-7B-Instruct`** | **`tg128`** | **`367.45 ± 6.13 tok/s`** | — | **PASS** (`>= 360`) |
+
+- **Clean-Room & Safety**: `amda-core-linux-x86_64.tar.gz` = **`9.23 MiB`** (`<20 MiB` PASS, `36` embedded HSACOs = `3,729.7 KiB`), `BAD_LDD=0`, `amda doctor` **HEALTHY**, greedy parity `"The capital of France is Paris."` on both `0.5B` and `7B`, `DMESG_BEFORE=1433` / `DMESG_AFTER=1433` (`0` new GPU/VM faults).
+
+---
+
 ## Analysis of Each Benchmark Section
 
 ### [1] Tiered JIT Compile Latency

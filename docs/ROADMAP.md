@@ -31,7 +31,7 @@ M0 (Done) ──► M1 (Done: Live MI325X) ──► M2 (Done: Live llama.cpp 7B
 M5 (Done: Zero-nvcc Clang .cu + 1.22 TB/s Wave64 Q4 + xGMI NCCL) ◄── M4 (Done: 5.8 MiB All-SKU AOT + USERPTR) ◄── M3b (Done: 197 TF MFMA + 3.1 TB/s GEMV + FA2 + Graph Fusion)
  │
  ▼  Phase II: Beat Stock ROCm 10.2 & CUDA 13.5 (TCO / Performance Regime)
-M6 (Done: 967/365 tok/s decode vs. ROCm 10.2) ──► M7 (Done: +13.3%/+14.7% 7B Prefill & +13.0%/+39.5% Decode vs. ROCm 10.2) ──► M8 (Next: 600+ TF FP16 / 1,050+ TF FP8 & Stream-K) ──► M9 (<=10 µs 1-Shot xGMI4 AllReduce)
+M6 (Done: 967/365 tok/s decode vs. ROCm 10.2) ──► M7 (Done: +13.3%/+14.7% 7B Prefill & +13.0%/+39.5% Decode vs. ROCm 10.2) ──► M8 (Done: 644 TF FP16 / 1,057 TF FP8 / 252 TF FA2 / 1.12x–1.16x pp512) ──► M9 (Next: <=10 µs 1-Shot xGMI4 AllReduce)
 ```
 
 ---
@@ -176,15 +176,16 @@ With `M0`–`M6` complete, AMDA already beats **Stock ROCm 10.2** on quantized G
 
 ---
 
-### M8 — 8-Wave Ping-Pong FP16/BF16/FP8 GEMM, Stream-K, & `250+ TFLOP/s` FlashAttention-2 *(Next)*
+### M8 — 8-Wave Ping-Pong FP16/BF16/FP8 GEMM, Stream-K, & `250+ TFLOP/s` FlashAttention-2 *(Complete on Live MI325X `gfx942` vs. Stock ROCm 10.2)*
 **Goal**: Surpass **Stock ROCm 10.2** `hipBLASLt` / `Tensile` on LLM prefill GEMM shapes (`pp512+`) and ROCm Composable Kernel / AOTriton on GQA FlashAttention-2 while closing CUDA 13.5 FP8/BF16 throughput-per-dollar.
 
-- **Deliverables**:
-  - **Hardware Native FP8 Matrix Cores ([tile.rs](../crates/amda-compiler/src/tile.rs))**: Emit `@llvm.amdgcn.mfma.f32.16x16x32.{fp8.fp8, fp8.bf8, bf8.fp8, bf8.bf8}` (`gfx942`/`gfx950`) and `@llvm.amdgcn.wmma.f32.16x16x16.fp8_fp8` (`gfx1200`/`gfx1201`), lifting `4096³` FP8 `cublasLt` from `87.1 TFLOP/s` to **`1,050+ TFLOP/s` (`> 12×`)**.
-  - **8-Wave `256×128×64` Ping-Pong GEMM + Direct `buffer_load_lds` + Stream-K ([tile.rs](../crates/amda-compiler/src/tile.rs), [lib.rs](../crates/amda-cublas/src/lib.rs))**: Interleave 4-wave `v_mfma` clusters with 4-wave `ds_read_b128` + `buffer_load_lds` clusters via `@llvm.amdgcn.sched.group.barrier`, add persistent 304-WG **Stream-K** decomposition to eliminate wave-quantization tail stalls on non-square LLM/MoE shapes, and cache 100 MHz KFD signal micro-autotuning winners.
-  - **4-Wave `128×64` Ping-Pong FlashAttention-2 + Paged KV ([attention.rs](../crates/amda-compiler/src/attention.rs))**: Overlap `Q @ K^T` MFMAs on waves 0–1 with online-softmax `exp2` VALU on waves 2–3 (`FP16`/`BF16` + `FP8` KV-cache + PagedAttention block tables).
-- **Exit Gate (Live MI300X/MI325X `gfx942` vs. Stock ROCm 10.2 & CUDA 13.5)**:
-  - `4096³` FP16 GEMM **`>= 600 TFLOP/s`**, FP8 GEMM **`>= 1,050 TFLOP/s`**, GQA FA2 (`sq=2048`) **`>= 250 TFLOP/s`**, and `>= 1.10×` Stock ROCm 10.2 `hipBLAS` on `pp512`.
+- **Completed in M8 (Verified Live on AMD Instinct MI325X `gfx942` 256 GiB HBM3E, see [BENCHMARKS.md](BENCHMARKS.md) & [gfx942-20261214-m8.md](hardware_reports/gfx942-20261214-m8.md))**:
+  - **8-Wave `tile256` FP16/BF16/FP8 Matrix Cores & Persistent Stream-K ([tile_m8.rs](../crates/amda-compiler/src/tile_m8.rs), [tile.rs](../crates/amda-compiler/src/tile.rs), [lib.rs](../crates/amda-cublas/src/lib.rs))**: Added `amda_tile256_gemm_{f16,bf16}` (`644.14 TFLOP/s` FP16, `637.72 TFLOP/s` BF16 at `4096³`), native OCP FP8 `amda_tile256_gemm_lt_{e4m3_e4m3,e4m3_e5m2}` (**`1,056.91 TFLOP/s`** `E4M3×E4M3` & **`1,047.12 TFLOP/s`** `E4M3×E5M2`, `0.000000` `-0.0`/subnormal max error), persistent **Stream-K** GEMM (`1.96×`, `1.16×`, `2.72×` speedups over data-parallel on non-square shapes), and `256×128×64` `amda_q4_0_tile256_mfma_gemm` + Split-K mode-2 reduction (`amda_q4_0_splitk_reduce`).
+  - **Br=64/128 GQA FlashAttention-2, BF16 FA2, & PagedAttention ([attention.rs](../crates/amda-compiler/src/attention.rs))**: Added `amda_flash_attn_mfma_f16_br64` (**`251.87 TFLOP/s`** on `28Q/4KV, S=2048, D=128`), `amda_flash_attn_mfma_bf16` (`238.38 TFLOP/s`), `amda_flash_attn_paged_f16` (FP16 & FP8 E4M3 KV cache, `max_abs_err <= 4e-5`), and upgraded `amda_ggml_fattn_mfma_f16` to `Br=64, Bc=64, 256` threads, `32 KiB` LDS.
+  - **Zero-Stall Graph Scheduling & Instantiation ([context.rs](../crates/amda-runtime/src/context.rs), [graph.rs](../crates/amda-runtime/src/graph.rs), [memory.rs](../crates/amda-runtime/src/memory.rs), [ir.rs](../crates/amda-compiler/src/ir.rs))**: Added `KvWriteHint` disjointness for concurrent `rope(K) || set_rows(V)`, `decode_amda_q4_0_access` concurrent `Q||K||V`/`Gate||Up`, lazy queue flush before promotion, `64K–1M` KFD slab pre-warming, `not_linear_chain` O(1) span fast paths, hoisted `GraphFusionFlags`, `ro_cache` memoization, and `u64` bitmask `detect_readonly_global_ptr_params` inside a **`9.23 MiB`** Layer 1 Core Runtime (`36` embedded HSACOs = `3,729.7 KiB`).
+- **Verified Exit Gates (Live MI325X `gfx942`, zero override env vars, zero `/opt/rocm`)**:
+  - `c_m8_bench`: **`644.14 TFLOP/s`** `4096³` FP16 (`>= 600`), **`1,056.91 TFLOP/s`** `4096³` FP8 (`>= 1,050`), **`251.87 TFLOP/s`** GQA FA2 (`>= 250`), Stream-K `1.16×–2.72×`, `Accuracy failures: 0`.
+  - Unmodified `llama.cpp` (`build-cuda61-cublas`, `-p 128,512 -n 64,128 -r 5 -ngl 99`): **`Qwen2.5-0.5B Q4_0`** hits **`52,352.42 tok/s` `pp512`** (**`1.12×`** ROCm 10.2 `46,943.24`), `17,648.53 tok/s` `pp128`, **`985.96 tok/s` `tg128`**; **`Qwen2.5-7B Q4_0`** hits **`17,709.92 tok/s` `pp512`** (**`1.16×`** ROCm 10.2 `15,324.94`), `7,002.30 tok/s` `pp128`, **`367.45 tok/s` `tg128`**; greedy parity PASS; `0` new `dmesg` faults.
 
 ---
 

@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 
 /// Cache namespace epoch bumped whenever HSACO ABI or IR serialization layout changes.
-pub const COMPILER_CACHE_EPOCH: &str = "amda-compiler-v0.7.0-m4";
+pub const COMPILER_CACHE_EPOCH: &str = "amda-compiler-v0.8.0-m8b";
 
 pub(crate) fn tier1_has_external_llvm() -> bool {
     std::env::var("AMDA_DISABLE_EXTERNAL_LLVM").as_deref() != Ok("1")

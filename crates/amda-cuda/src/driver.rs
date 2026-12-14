@@ -167,6 +167,364 @@ impl GlobalState {
 
 static GLOBAL: OnceLock<Mutex<GlobalState>> = OnceLock::new();
 
+#[derive(Clone)]
+struct PendingRawLaunch {
+    func: usize,
+    grid: [c_uint; 3],
+    block: [c_uint; 3],
+    shared_mem: c_uint,
+    stream: usize,
+    packed_kernargs: Vec<u8>,
+    src_ptr: u64,
+    dst_ptr: u64,
+    elem_count: u64,
+}
+
+#[derive(Clone)]
+struct PendingQ4GemmLaunch {
+    func: usize,
+    grid: [c_uint; 3],
+    block: [c_uint; 3],
+    stream: usize,
+    kernargs: [u8; 80],
+    c_f16_ptr: u64,
+    c_elems: u64,
+}
+
+#[derive(Default)]
+struct DeferredStreamFusion {
+    pending_q4_gemm: Option<PendingQ4GemmLaunch>,
+    pending_dequant: Option<PendingRawLaunch>,
+    pending_f32_to_f16: Option<PendingRawLaunch>,
+}
+
+static DEFERRED_FUSION: OnceLock<Mutex<HashMap<usize, DeferredStreamFusion>>> = OnceLock::new();
+
+fn deferred_fusion_map() -> &'static Mutex<HashMap<usize, DeferredStreamFusion>> {
+    DEFERRED_FUSION.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn q4_cublas_fusion_enabled() -> bool {
+    std::env::var("AMDA_DISABLE_Q4_CUBLAS_FUSION").as_deref() != Ok("1")
+}
+
+fn canonical_stream_key(hStream: CUstream) -> usize {
+    if is_default_stream(hStream) {
+        0
+    } else {
+        hStream as usize
+    }
+}
+
+fn read_u64_le(bytes: &[u8], off: usize) -> Option<u64> {
+    bytes
+        .get(off..off + 8)
+        .and_then(|s| s.try_into().ok())
+        .map(u64::from_le_bytes)
+}
+
+fn read_i32_le(bytes: &[u8], off: usize) -> Option<i32> {
+    bytes
+        .get(off..off + 4)
+        .and_then(|s| s.try_into().ok())
+        .map(i32::from_le_bytes)
+}
+
+fn read_i64_le(bytes: &[u8], off: usize) -> Option<i64> {
+    bytes
+        .get(off..off + 8)
+        .and_then(|s| s.try_into().ok())
+        .map(i64::from_le_bytes)
+}
+
+fn launch_kernel_with_packed_args(
+    f: CUfunction,
+    grid: [c_uint; 3],
+    block: [c_uint; 3],
+    shared_mem: c_uint,
+    hStream: CUstream,
+    packed_kernargs: &[u8],
+) -> Result<(), CUresult> {
+    if f.is_null() {
+        return Err(CUresult::CUDA_ERROR_INVALID_HANDLE);
+    }
+    let (ctx_id, ctx, func, stream, capturing) = {
+        let g = global().lock().expect("global lock");
+        let sf = g
+            .functions
+            .get(&(f as usize))
+            .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+        let ctx = g
+            .contexts
+            .get(&sf.ctx_id)
+            .cloned()
+            .ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?;
+        let (stream, capturing) = if is_default_stream(hStream) {
+            (None, g.default_stream_captures.contains_key(&sf.ctx_id))
+        } else {
+            let st = g
+                .streams
+                .get(&(hStream as usize))
+                .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+            if st.ctx_id != sf.ctx_id {
+                return Err(CUresult::CUDA_ERROR_INVALID_CONTEXT);
+            }
+            (Some(st.stream), st.capture.is_some())
+        };
+        (sf.ctx_id, ctx, sf.func.clone(), stream, capturing)
+    };
+
+    if capturing {
+        let cap_ka = if packed_kernargs.len() >= func.metadata.kernarg_segment_size as usize {
+            packed_kernargs[..func.metadata.kernarg_segment_size as usize].to_vec()
+        } else {
+            let mut buf = vec![0u8; func.metadata.kernarg_segment_size as usize];
+            buf[..packed_kernargs.len()].copy_from_slice(packed_kernargs);
+            buf
+        };
+        let mut g = global().lock().expect("global lock");
+        let cap = if is_default_stream(hStream) {
+            g.default_stream_captures.get_mut(&ctx_id)
+        } else {
+            g.streams
+                .get_mut(&(hStream as usize))
+                .and_then(|st| st.capture.as_mut())
+        }
+        .ok_or(CUresult::CUDA_ERROR_INVALID_VALUE)?;
+        if cap.invalidated {
+            return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED);
+        }
+        let deps: [usize; 1];
+        let deps_slice: &[usize] = match cap.last_node {
+            Some(prev) => {
+                deps = [prev];
+                &deps
+            }
+            None => &[],
+        };
+        let node_idx = cap
+            .graph
+            .add_kernel_node(&func, grid, block, shared_mem, cap_ka, deps_slice)
+            .map_err(map_runtime_err)?;
+        cap.last_node = Some(node_idx);
+        return Ok(());
+    }
+
+    let mut refs: Vec<&[u8]> = Vec::with_capacity(func.metadata.args.len());
+    for arg in &func.metadata.args {
+        let start = arg.offset as usize;
+        let end = start + arg.size as usize;
+        let slice = packed_kernargs
+            .get(start..end)
+            .ok_or(CUresult::CUDA_ERROR_INVALID_VALUE)?;
+        refs.push(slice);
+    }
+    ctx.launch_kernel(&func, grid, block, shared_mem, stream, &refs)
+        .map_err(map_runtime_err)
+}
+
+fn replay_pending_raw(p: PendingRawLaunch) -> Result<(), CUresult> {
+    launch_kernel_with_packed_args(
+        p.func as CUfunction,
+        p.grid,
+        p.block,
+        p.shared_mem,
+        p.stream as CUstream,
+        &p.packed_kernargs,
+    )
+}
+
+fn replay_pending_q4_gemm(p: PendingQ4GemmLaunch) -> Result<(), CUresult> {
+    launch_kernel_with_packed_args(
+        p.func as CUfunction,
+        p.grid,
+        p.block,
+        0,
+        p.stream as CUstream,
+        &p.kernargs,
+    )
+}
+
+fn flush_deferred_stream(hStream: CUstream) -> Result<(), CUresult> {
+    let key = canonical_stream_key(hStream);
+    let (q4, deq, f32_f16) = {
+        let mut map = deferred_fusion_map().lock().expect("deferred fusion lock");
+        let Some(entry) = map.get_mut(&key) else {
+            return Ok(());
+        };
+        (
+            entry.pending_q4_gemm.take(),
+            entry.pending_dequant.take(),
+            entry.pending_f32_to_f16.take(),
+        )
+    };
+    if let Some(p) = q4 {
+        replay_pending_q4_gemm(p)?;
+    }
+    if let Some(p) = deq {
+        replay_pending_raw(p)?;
+    }
+    if let Some(p) = f32_f16 {
+        replay_pending_raw(p)?;
+    }
+    Ok(())
+}
+
+fn flush_all_deferred_streams() -> Result<(), CUresult> {
+    let drained: Vec<DeferredStreamFusion> = {
+        let mut map = deferred_fusion_map().lock().expect("deferred fusion lock");
+        if map.is_empty() {
+            return Ok(());
+        }
+        map.drain().map(|(_, v)| v).collect()
+    };
+    for mut entry in drained {
+        if let Some(p) = entry.pending_q4_gemm.take() {
+            replay_pending_q4_gemm(p)?;
+        }
+        if let Some(p) = entry.pending_dequant.take() {
+            replay_pending_raw(p)?;
+        }
+        if let Some(p) = entry.pending_f32_to_f16.take() {
+            replay_pending_raw(p)?;
+        }
+    }
+    Ok(())
+}
+
+#[no_mangle]
+pub extern "C" fn amda_take_deferred_q4_0_gemm_inputs(
+    stream: CUstream,
+    a_f16: u64,
+    b_f16: u64,
+    a_elems: u64,
+    b_elems: u64,
+    out_q4_src: *mut u64,
+    out_b_f32_src: *mut u64,
+) -> c_int {
+    let key = canonical_stream_key(stream);
+    let mut flush_list: (
+        Option<PendingQ4GemmLaunch>,
+        Option<PendingRawLaunch>,
+        Option<PendingRawLaunch>,
+    ) = (None, None, None);
+    let mut matched = false;
+    let mut q4_src = 0u64;
+    let mut b_f32_src = 0u64;
+
+    {
+        let mut map = deferred_fusion_map().lock().expect("deferred fusion lock");
+        if let Some(entry) = map.get_mut(&key) {
+            flush_list.0 = entry.pending_q4_gemm.take();
+            if q4_cublas_fusion_enabled() && a_f16 != 0 && a_elems != 0 {
+                if let Some(deq) = entry.pending_dequant.take() {
+                    if deq.dst_ptr == a_f16 && deq.elem_count == a_elems {
+                        q4_src = deq.src_ptr;
+                        matched = true;
+                        if let Some(conv) = entry.pending_f32_to_f16.take() {
+                            if b_f16 != 0 && conv.dst_ptr == b_f16 && conv.elem_count == b_elems {
+                                b_f32_src = conv.src_ptr;
+                            } else {
+                                flush_list.2 = Some(conv);
+                            }
+                        }
+                    } else {
+                        flush_list.1 = Some(deq);
+                        flush_list.2 = entry.pending_f32_to_f16.take();
+                    }
+                } else {
+                    flush_list.2 = entry.pending_f32_to_f16.take();
+                }
+            } else {
+                flush_list.1 = entry.pending_dequant.take();
+                flush_list.2 = entry.pending_f32_to_f16.take();
+            }
+        }
+    }
+
+    if let Some(p) = flush_list.0 {
+        if replay_pending_q4_gemm(p).is_err() {
+            return 0;
+        }
+    }
+    if let Some(p) = flush_list.1 {
+        if replay_pending_raw(p).is_err() {
+            return 0;
+        }
+    }
+    if let Some(p) = flush_list.2 {
+        if replay_pending_raw(p).is_err() {
+            return 0;
+        }
+    }
+    unsafe {
+        if !out_q4_src.is_null() {
+            *out_q4_src = q4_src;
+        }
+        if !out_b_f32_src.is_null() {
+            *out_b_f32_src = b_f32_src;
+        }
+    }
+    i32::from(matched)
+}
+
+#[no_mangle]
+pub extern "C" fn amda_submit_deferred_q4_0_gemm(
+    stream: CUstream,
+    fn_handle: CUfunction,
+    gx: c_uint,
+    gy: c_uint,
+    gz: c_uint,
+    bx: c_uint,
+    by: c_uint,
+    bz: c_uint,
+    ka_ptr: *const u8,
+    ka_len: usize,
+    c_f16: u64,
+    c_elems: u64,
+) -> c_int {
+    if fn_handle.is_null() || ka_ptr.is_null() || ka_len < 80 {
+        return CUresult::CUDA_ERROR_INVALID_VALUE as c_int;
+    }
+    let mut kernargs = [0u8; 80];
+    unsafe {
+        core::ptr::copy_nonoverlapping(ka_ptr, kernargs.as_mut_ptr(), 80);
+    }
+    if !q4_cublas_fusion_enabled() {
+        return match replay_pending_q4_gemm(PendingQ4GemmLaunch {
+            func: fn_handle as usize,
+            grid: [gx, gy, gz],
+            block: [bx, by, bz],
+            stream: stream as usize,
+            kernargs,
+            c_f16_ptr: c_f16,
+            c_elems,
+        }) {
+            Ok(()) => CUresult::CUDA_SUCCESS as c_int,
+            Err(e) => e as c_int,
+        };
+    }
+    let prev = {
+        let mut map = deferred_fusion_map().lock().expect("deferred fusion lock");
+        let entry = map.entry(canonical_stream_key(stream)).or_default();
+        entry.pending_q4_gemm.replace(PendingQ4GemmLaunch {
+            func: fn_handle as usize,
+            grid: [gx, gy, gz],
+            block: [bx, by, bz],
+            stream: stream as usize,
+            kernargs,
+            c_f16_ptr: c_f16,
+            c_elems,
+        })
+    };
+    if let Some(old) = prev {
+        if let Err(e) = replay_pending_q4_gemm(old) {
+            return e as c_int;
+        }
+    }
+    CUresult::CUDA_SUCCESS as c_int
+}
+
 thread_local! {
     static CTX_STACK: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
 }
@@ -1352,6 +1710,7 @@ pub(crate) fn invalidate_device_captures(dev: usize) -> bool {
 #[no_mangle]
 pub extern "C" fn cuCtxSynchronize() -> CUresult {
     ffi_try(|| {
+        flush_all_deferred_streams()?;
         let (ctx_id, ctx) = current_context()?;
         let global_mode =
             crate::types::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_GLOBAL as c_uint;
@@ -1423,6 +1782,7 @@ pub extern "C" fn cuMemFree_v2(dptr: CUdeviceptr) -> CUresult {
         if dptr == 0 {
             return Ok(());
         }
+        flush_all_deferred_streams()?;
         let (_, ctx) = current_context()?;
         if let Some(managed_res) = crate::runtime::try_free_managed_zero_copy(&ctx, dptr) {
             return managed_res;
@@ -1598,6 +1958,7 @@ pub extern "C" fn cuMemAllocAsync(
 #[no_mangle]
 pub extern "C" fn cuMemFreeAsync(dptr: CUdeviceptr, hStream: CUstream) -> CUresult {
     ffi_try(|| {
+        flush_deferred_stream(hStream)?;
         let (ctx_for_capture, valid_ptr_for_capture) = if dptr != 0 {
             let ctx = if is_default_stream(hStream) {
                 current_context()?.1
@@ -1678,6 +2039,7 @@ pub extern "C" fn cuMemcpyHtoD_v2(
         if byteCount == 0 {
             return Ok(());
         }
+        flush_all_deferred_streams()?;
         if dstDevice == 0 || srcHost.is_null() || byteCount > isize::MAX as usize {
             return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
         }
@@ -1697,6 +2059,7 @@ pub extern "C" fn cuMemcpyDtoH_v2(
         if byteCount == 0 {
             return Ok(());
         }
+        flush_all_deferred_streams()?;
         if dstHost.is_null() || srcDevice == 0 || byteCount > isize::MAX as usize {
             return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
         }
@@ -1716,6 +2079,7 @@ pub extern "C" fn cuMemcpyDtoD_v2(
         if byteCount == 0 {
             return Ok(());
         }
+        flush_all_deferred_streams()?;
         if dstDevice == 0 || srcDevice == 0 {
             return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
         }
@@ -1777,6 +2141,7 @@ pub extern "C" fn cuMemsetD8Async(
     hStream: CUstream,
 ) -> CUresult {
     ffi_try(|| {
+        flush_deferred_stream(hStream)?;
         let maybe_ctx = try_capture_stream_op(hStream, |cap| {
             if N == 0 {
                 return Ok(());
@@ -1820,6 +2185,7 @@ pub extern "C" fn cuMemsetD32Async(
     hStream: CUstream,
 ) -> CUresult {
     ffi_try(|| {
+        flush_deferred_stream(hStream)?;
         let _ = N
             .checked_mul(4)
             .ok_or(CUresult::CUDA_ERROR_INVALID_VALUE)?;
@@ -1866,6 +2232,7 @@ pub extern "C" fn cuMemcpyHtoDAsync_v2(
     hStream: CUstream,
 ) -> CUresult {
     ffi_try(|| {
+        flush_deferred_stream(hStream)?;
         let maybe_ctx = try_capture_stream_op(hStream, |cap| {
             if ByteCount == 0 {
                 return Ok(());
@@ -1910,6 +2277,7 @@ pub extern "C" fn cuMemcpyDtoHAsync_v2(
     hStream: CUstream,
 ) -> CUresult {
     ffi_try(|| {
+        flush_deferred_stream(hStream)?;
         let maybe_ctx = try_capture_stream_op(hStream, |cap| {
             if ByteCount == 0 {
                 return Ok(());
@@ -1954,6 +2322,7 @@ pub extern "C" fn cuMemcpyDtoDAsync_v2(
     hStream: CUstream,
 ) -> CUresult {
     ffi_try(|| {
+        flush_deferred_stream(hStream)?;
         let maybe_ctx = try_capture_stream_op(hStream, |cap| {
             if ByteCount == 0 {
                 return Ok(());
@@ -2650,6 +3019,121 @@ pub extern "C" fn cuLaunchKernel(
             (sf.ctx_id, ctx, sf.func.clone(), stream, capturing)
         };
 
+        if q4_cublas_fusion_enabled() && extra.is_null() {
+            let skey = canonical_stream_key(hStream);
+            if func.name == "_Z21dequantize_block_q4_0I6__halfEvPKvPT_i" {
+                let packed =
+                    unsafe { extract_packed_kernargs(&func.metadata, kernelParams, extra)? };
+                if let (Some(src_q4), Some(dst_f16), Some(nb_blocks)) = (
+                    read_u64_le(&packed, 0),
+                    read_u64_le(&packed, 8),
+                    read_i32_le(&packed, 16),
+                ) {
+                    if nb_blocks > 0 {
+                        let (prev_q4, prev_deq) = {
+                            let mut map = deferred_fusion_map().lock().expect("deferred fusion lock");
+                            let entry = map.entry(skey).or_default();
+                            (
+                                entry.pending_q4_gemm.take(),
+                                entry.pending_dequant.replace(PendingRawLaunch {
+                                    func: f as usize,
+                                    grid: [gridDimX, gridDimY, gridDimZ],
+                                    block: [blockDimX, blockDimY, blockDimZ],
+                                    shared_mem: sharedMemBytes,
+                                    stream: hStream as usize,
+                                    packed_kernargs: packed,
+                                    src_ptr: src_q4,
+                                    dst_ptr: dst_f16,
+                                    elem_count: (nb_blocks as u64) * 32,
+                                }),
+                            )
+                        };
+                        if let Some(p) = prev_q4 {
+                            replay_pending_q4_gemm(p)?;
+                        }
+                        if let Some(p) = prev_deq {
+                            replay_pending_raw(p)?;
+                        }
+                        return Ok(());
+                    }
+                }
+            } else if func.name == "_Z23convert_unary_cont_vec4If6__halfEvPKvPT0_l" {
+                let packed =
+                    unsafe { extract_packed_kernargs(&func.metadata, kernelParams, extra)? };
+                if let (Some(src_f32), Some(dst_f16), Some(n_vec4)) = (
+                    read_u64_le(&packed, 0),
+                    read_u64_le(&packed, 8),
+                    read_i64_le(&packed, 16),
+                ) {
+                    if n_vec4 > 0 {
+                        let (prev_q4, prev_conv) = {
+                            let mut map = deferred_fusion_map().lock().expect("deferred fusion lock");
+                            let entry = map.entry(skey).or_default();
+                            (
+                                entry.pending_q4_gemm.take(),
+                                entry.pending_f32_to_f16.replace(PendingRawLaunch {
+                                    func: f as usize,
+                                    grid: [gridDimX, gridDimY, gridDimZ],
+                                    block: [blockDimX, blockDimY, blockDimZ],
+                                    shared_mem: sharedMemBytes,
+                                    stream: hStream as usize,
+                                    packed_kernargs: packed,
+                                    src_ptr: src_f32,
+                                    dst_ptr: dst_f16,
+                                    elem_count: (n_vec4 as u64) * 4,
+                                }),
+                            )
+                        };
+                        if let Some(p) = prev_q4 {
+                            replay_pending_q4_gemm(p)?;
+                        }
+                        if let Some(p) = prev_conv {
+                            replay_pending_raw(p)?;
+                        }
+                        return Ok(());
+                    }
+                }
+            } else if func.name == "_Z23convert_unary_cont_vec4I6__halffEvPKvPT0_l" {
+                let packed =
+                    unsafe { extract_packed_kernargs(&func.metadata, kernelParams, extra)? };
+                if let (Some(src_f16), Some(dst_f32), Some(n_vec4)) = (
+                    read_u64_le(&packed, 0),
+                    read_u64_le(&packed, 8),
+                    read_i64_le(&packed, 16),
+                ) {
+                    if n_vec4 > 0 {
+                        let n_elems = (n_vec4 as u64) * 4;
+                        let matched = {
+                            let mut map = deferred_fusion_map().lock().expect("deferred fusion lock");
+                            if let Some(entry) = map.get_mut(&skey) {
+                                if entry
+                                    .pending_q4_gemm
+                                    .as_ref()
+                                    .is_some_and(|p| p.c_f16_ptr == src_f16 && p.c_elems == n_elems)
+                                {
+                                    entry.pending_q4_gemm.take()
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(mut gemm) = matched {
+                            gemm.kernargs[16..24].copy_from_slice(&dst_f32.to_le_bytes());
+                            gemm.kernargs[56..60].copy_from_slice(&1u32.to_le_bytes());
+                            return replay_pending_q4_gemm(gemm);
+                        }
+                    }
+                }
+                flush_deferred_stream(hStream)?;
+            } else {
+                flush_deferred_stream(hStream)?;
+            }
+        } else {
+            flush_deferred_stream(hStream)?;
+        }
+
         if capturing {
             let kernarg_bytes =
                 unsafe { extract_packed_kernargs(&func.metadata, kernelParams, extra)? };
@@ -2811,6 +3295,7 @@ pub extern "C" fn cuStreamEndCapture(hStream: CUstream, phGraph: *mut CUgraph) -
         if phGraph.is_null() {
             return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
         }
+        flush_deferred_stream(hStream)?;
         let (ctx_id, ctx, mut cap) = if is_default_stream(hStream) {
             let (ctx_id, ctx) = current_context()?;
             let mut g = global().lock().expect("global lock");
@@ -2930,6 +3415,7 @@ pub extern "C" fn cuStreamDestroy_v2(hStream: CUstream) -> CUresult {
         if hStream.is_null() {
             return Err(CUresult::CUDA_ERROR_INVALID_HANDLE);
         }
+        let _ = flush_deferred_stream(hStream);
         let id = hStream as usize;
         let (mut stored, ctx) = {
             let mut g = global().lock().expect("global lock");
@@ -2955,6 +3441,7 @@ pub extern "C" fn cuStreamDestroy_v2(hStream: CUstream) -> CUresult {
 #[no_mangle]
 pub extern "C" fn cuStreamSynchronize(hStream: CUstream) -> CUresult {
     ffi_try(|| {
+        flush_deferred_stream(hStream)?;
         if is_default_stream(hStream) {
             let (ctx_id, ctx) = current_context()?;
             {
@@ -3002,6 +3489,7 @@ pub extern "C" fn cuStreamWaitEvent(
         if hEvent.is_null() {
             return Err(CUresult::CUDA_ERROR_INVALID_HANDLE);
         }
+        flush_deferred_stream(hStream)?;
         let g = global().lock().expect("global lock");
         let ev = g
             .events
@@ -3091,6 +3579,7 @@ pub extern "C" fn cuEventRecord(hEvent: CUevent, hStream: CUstream) -> CUresult 
         if hEvent.is_null() {
             return Err(CUresult::CUDA_ERROR_INVALID_HANDLE);
         }
+        flush_deferred_stream(hStream)?;
         let g = global().lock().expect("global lock");
         let ev = g
             .events
@@ -3443,6 +3932,7 @@ pub extern "C" fn cuGraphLaunch(hGraphExec: CUgraphExec, hStream: CUstream) -> C
         if hGraphExec.is_null() {
             return Err(CUresult::CUDA_ERROR_INVALID_HANDLE);
         }
+        flush_deferred_stream(hStream)?;
         let (ctx, exec, stream) = {
             let mut g = global().lock().expect("global lock");
             let (ctx_id, exec) = {

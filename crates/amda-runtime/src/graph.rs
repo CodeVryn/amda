@@ -183,10 +183,36 @@ const SYNTHETIC_TRANSIENT_BASE: u64 = 0x0000_7A00_0000_0000;
 pub struct ExecutionGraph {
     nodes: Vec<GraphNode>,
     edges: Vec<(usize, usize)>,
+    not_linear_chain: bool,
     captured_allocs: Option<Arc<CapturedAllocsGuard>>,
     transient_allocs: Vec<TransientAlloc>,
     next_synthetic_transient_va: u64,
     force_gpu_memops: bool,
+}
+
+#[derive(Clone, Copy)]
+struct GraphFusionFlags {
+    dup_quant_elision: bool,
+    mmq_glu_fusion: bool,
+    mmvq_qkv_fusion: bool,
+    quantize_mmvq_fusion: bool,
+    rope_qk_set_rows_fusion: bool,
+}
+
+impl GraphFusionFlags {
+    fn from_env() -> Self {
+        Self {
+            dup_quant_elision: std::env::var("AMDA_DISABLE_DUP_QUANT_ELISION").as_deref()
+                != Ok("1"),
+            mmq_glu_fusion: std::env::var("AMDA_DISABLE_MMQ_GLU_FUSION").as_deref() != Ok("1"),
+            mmvq_qkv_fusion: std::env::var("AMDA_DISABLE_MMVQ_QKV_FUSION").as_deref() != Ok("1"),
+            quantize_mmvq_fusion: std::env::var("AMDA_DISABLE_QUANTIZE_MMVQ_FUSION").as_deref()
+                != Ok("1"),
+            rope_qk_set_rows_fusion: std::env::var("AMDA_DISABLE_ROPE_QK_SET_ROWS_FUSION")
+                .as_deref()
+                != Ok("1"),
+        }
+    }
 }
 
 type StagedFattnCombineMatch = Option<(
@@ -286,6 +312,9 @@ impl ExecutionGraph {
         let n = self.nodes.len();
         if n == 0 {
             return Ok(Vec::new());
+        }
+        if !self.not_linear_chain || self.edges.is_empty() {
+            return Ok((0..n).collect());
         }
         let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
         let mut in_deg: Vec<usize> = vec![0usize; n];
@@ -564,6 +593,9 @@ impl ExecutionGraph {
 
     fn push_node(&mut self, node: GraphNode, deps: &[usize]) -> Result<usize, RuntimeError> {
         let idx = self.nodes.len();
+        if (idx == 0 && !deps.is_empty()) || (idx > 0 && deps != [idx - 1]) {
+            self.not_linear_chain = true;
+        }
         self.nodes.push(node);
         for &dep in deps {
             if dep >= idx {
@@ -895,6 +927,34 @@ impl ExecutionGraph {
         {
             return Ok(None);
         }
+        // Fast-peek the second node before cloning `first_ir` or `kernarg_bytes` so
+        // non-fusible adjacent kernels inside large LLM replay graphs cost O(1).
+        if !(pos + 1 < topo.len() && topo[pos + 1] == first + 1) {
+            return Ok(None);
+        }
+        let Some(GraphNode::KernelLaunch {
+            shared_mem: next_sm,
+            mmvq_symbol: None,
+            mmq_symbol: None,
+            is_mmq_fixup: false,
+            fattn_tile_symbol: None,
+            is_fattn_combine: false,
+            grid_dim: next_grid,
+            block_dim: next_block,
+            ir_kernel: Some(next_ir),
+            ..
+        }) = self.nodes.get(first + 1)
+        else {
+            return Ok(None);
+        };
+        if *next_sm != 0
+            || next_ir.shared_bytes != 0
+            || next_ir.insts.len() > 512
+            || *next_grid != *grid_dim
+            || *next_block != *block_dim
+        {
+            return Ok(None);
+        }
         let mut cur_ir: IrKernel = (**first_ir).clone();
         let mut cur_ka: Vec<u8> = kernarg_bytes.clone();
         let mut len = 1usize;
@@ -939,6 +999,7 @@ impl ExecutionGraph {
             &fused_meta,
             Some(&fused_mod.kernels[0]),
             &cur_ka,
+            None,
         );
 
         Ok(Some((
@@ -980,19 +1041,6 @@ impl ExecutionGraph {
         if idx_b != idx_a + 1 {
             return Ok(None);
         }
-        if !self.edges.is_empty()
-            && (!self.edges.contains(&(idx_a, idx_b))
-                || self
-                    .edges
-                    .iter()
-                    .any(|&(src, dst)| dst == idx_b && src != idx_a)
-                || self
-                    .edges
-                    .iter()
-                    .any(|&(src, dst)| src == idx_a && dst != idx_b))
-        {
-            return Ok(None);
-        }
 
         let GraphNode::KernelLaunch {
             metadata: prod_meta,
@@ -1015,6 +1063,20 @@ impl ExecutionGraph {
             | "amda_tile128_gemm_bf16" => (IrType::Bf16, true),
             _ => return Ok(None),
         };
+        if self.not_linear_chain
+            && !self.edges.is_empty()
+            && (!self.edges.contains(&(idx_a, idx_b))
+                || self
+                    .edges
+                    .iter()
+                    .any(|&(src, dst)| dst == idx_b && src != idx_a)
+                || self
+                    .edges
+                    .iter()
+                    .any(|&(src, dst)| src == idx_a && dst != idx_b))
+        {
+            return Ok(None);
+        }
         let min_ka = if has_out_flag { 92usize } else { 88usize };
         if prod_ka.len() < min_ka {
             return Ok(None);
@@ -1273,12 +1335,13 @@ impl ExecutionGraph {
         live_quant: Option<(usize, usize, DecodedQuantizeQ8_1)>,
         elided_quants_out: &mut Vec<ElidedQuantizeRule>,
         alt_q_scratch_ptr: &mut Option<u64>,
+        flags: &GraphFusionFlags,
+        ro_cache: &mut HashMap<usize, Vec<bool>>,
     ) -> Result<Option<(Vec<StagedStep>, usize, usize)>, RuntimeError> {
-        if std::env::var("AMDA_DISABLE_MMVQ_QKV_FUSION").as_deref() == Ok("1") {
+        if !flags.mmvq_qkv_fusion {
             return Ok(None);
         }
-        let allow_quant_fuse =
-            std::env::var("AMDA_DISABLE_QUANTIZE_MMVQ_FUSION").as_deref() != Ok("1");
+        let allow_quant_fuse = flags.quantize_mmvq_fusion;
         let start_idx = topo[pos];
         let mut cur = pos;
 
@@ -1637,6 +1700,7 @@ impl ExecutionGraph {
                 rope_arg0_override,
                 mmvq_table,
                 memory,
+                flags,
             ) {
                 emitted.push(fused_rk);
                 cur += 2;
@@ -1647,6 +1711,7 @@ impl ExecutionGraph {
                     promoted_kernels,
                     warp_pack_allowed,
                     rope_arg0_override,
+                    Some(ro_cache),
                 )?);
             }
         }
@@ -1667,10 +1732,9 @@ impl ExecutionGraph {
         q_src_override: Option<(u64, u64)>,
         mmvq_table: &MmvqNativeTable,
         memory: &MemoryPool,
+        flags: &GraphFusionFlags,
     ) -> Option<StagedStep> {
-        if std::env::var("AMDA_DISABLE_ROPE_QK_SET_ROWS_FUSION").as_deref() == Ok("1")
-            || cur + 1 >= topo.len()
-        {
+        if !flags.rope_qk_set_rows_fusion || cur + 1 >= topo.len() {
             return None;
         }
         let n_a = topo[cur];
@@ -1727,10 +1791,9 @@ impl ExecutionGraph {
         pos: usize,
         mmvq_table: &MmvqNativeTable,
         memory: &MemoryPool,
+        flags: &GraphFusionFlags,
     ) -> Option<(StagedStep, usize)> {
-        if std::env::var("AMDA_DISABLE_ROPE_QK_SET_ROWS_FUSION").as_deref() == Ok("1")
-            || pos + 2 >= topo.len()
-        {
+        if !flags.rope_qk_set_rows_fusion || pos + 2 >= topo.len() {
             return None;
         }
         let q_idx = topo[pos];
@@ -1791,8 +1854,9 @@ impl ExecutionGraph {
         memory: &MemoryPool,
         device: usize,
         alt_vy_scratch_ptr: &mut Option<u64>,
+        flags: &GraphFusionFlags,
     ) -> Result<StagedFattnCombineMatch, RuntimeError> {
-        if std::env::var("AMDA_DISABLE_QUANTIZE_MMVQ_FUSION").as_deref() == Ok("1") {
+        if !flags.quantize_mmvq_fusion {
             return Ok(None);
         }
         let m_idx = topo[pos];
@@ -1962,8 +2026,9 @@ impl ExecutionGraph {
         topo: &[usize],
         pos: usize,
         mmvq_table: &MmvqNativeTable,
+        flags: &GraphFusionFlags,
     ) -> Option<(StagedStep, usize, usize, DecodedQuantizeQ8_1)> {
-        if std::env::var("AMDA_DISABLE_QUANTIZE_MMVQ_FUSION").as_deref() == Ok("1") {
+        if !flags.quantize_mmvq_fusion {
             return None;
         }
         let r_idx = topo[pos];
@@ -2030,8 +2095,9 @@ impl ExecutionGraph {
         memory: &MemoryPool,
         device: usize,
         alt_vy_scratch_ptr: &mut Option<u64>,
+        flags: &GraphFusionFlags,
     ) -> Result<StagedFattnCombineMatch, RuntimeError> {
-        if std::env::var("AMDA_DISABLE_QUANTIZE_MMVQ_FUSION").as_deref() == Ok("1") {
+        if !flags.quantize_mmvq_fusion {
             return Ok(None);
         }
         let fc_idx = topo[pos];
@@ -2247,6 +2313,7 @@ impl ExecutionGraph {
         live_qmmq: Option<&(usize, usize, DecodedQuantizeMmq)>,
         compute_units: u32,
         is_cdna: bool,
+        flags: &GraphFusionFlags,
     ) -> Option<(
         StagedStep,
         usize,
@@ -2254,7 +2321,7 @@ impl ExecutionGraph {
         Option<ElidedMmqFixupRule>,
         Option<ElidedMmqFixupRule>,
     )> {
-        if std::env::var("AMDA_DISABLE_MMQ_GLU_FUSION").as_deref() == Ok("1") {
+        if !flags.mmq_glu_fusion {
             return None;
         }
         let idx_a = topo[pos];
@@ -2285,7 +2352,7 @@ impl ExecutionGraph {
         }
         let mut dup_q_rule: Option<ElidedQuantizeRule> = None;
         let mut dup_q_match: Option<(usize, KernelHandle, usize)> = None;
-        if std::env::var("AMDA_DISABLE_DUP_QUANT_ELISION").as_deref() != Ok("1") {
+        if flags.dup_quant_elision {
             if let Some(qcand) = decode_ggml_quantize_mmq_node(&self.nodes[topo[cur]]) {
                 let (src_q_idx, prod_after_pos, qlive) = live_qmmq?;
                 if !self.is_redundant_live_quantize_mmq(topo, *prod_after_pos, qlive, cur, &qcand)
@@ -2440,8 +2507,9 @@ impl ExecutionGraph {
         topo: &[usize],
         pos: usize,
         mmvq_table: &MmvqNativeTable,
+        flags: &GraphFusionFlags,
     ) -> Option<(StagedStep, usize)> {
-        if std::env::var("AMDA_DISABLE_QUANTIZE_MMVQ_FUSION").as_deref() == Ok("1") {
+        if !flags.quantize_mmvq_fusion {
             return None;
         }
         let q_idx = topo[pos];
@@ -2497,8 +2565,16 @@ impl ExecutionGraph {
         memory: &MemoryPool,
         promoted_kernels: Option<&PromotedKernelMap>,
         warp_pack_allowed: bool,
+        ro_cache: Option<&mut HashMap<usize, Vec<bool>>>,
     ) -> Result<StagedStep, RuntimeError> {
-        self.stage_regular_kernel_node_ext(idx, memory, promoted_kernels, warp_pack_allowed, None)
+        self.stage_regular_kernel_node_ext(
+            idx,
+            memory,
+            promoted_kernels,
+            warp_pack_allowed,
+            None,
+            ro_cache,
+        )
     }
 
     fn stage_regular_kernel_node_ext(
@@ -2508,6 +2584,7 @@ impl ExecutionGraph {
         promoted_kernels: Option<&PromotedKernelMap>,
         warp_pack_allowed: bool,
         arg0_ptr_override: Option<(u64, u64)>,
+        ro_cache: Option<&mut HashMap<usize, Vec<bool>>>,
     ) -> Result<StagedStep, RuntimeError> {
         let GraphNode::KernelLaunch {
             kernel_handle,
@@ -2570,6 +2647,7 @@ impl ExecutionGraph {
             final_grid,
             final_block,
             &active_ka,
+            ro_cache,
         );
         Ok(StagedStep::Kernel {
             kernel_handle: final_handle,
@@ -2591,7 +2669,10 @@ impl ExecutionGraph {
     }
 
     fn is_linear_span(&self, first_idx: usize, last_idx: usize) -> bool {
-        if first_idx >= last_idx || self.edges.is_empty() {
+        if first_idx >= last_idx
+            || self.edges.is_empty()
+            || (!self.not_linear_chain && last_idx < self.nodes.len())
+        {
             return true;
         }
         for &(src, dst) in &self.edges {
@@ -3206,6 +3287,8 @@ impl ExecutionGraph {
             std::env::var("AMDA_GRAPH_SYSTEM_FENCE").as_deref() == Ok("1");
         let allow_concurrent =
             std::env::var("AMDA_DISABLE_CONCURRENT_GRAPH").as_deref() != Ok("1");
+        let fusion_flags = GraphFusionFlags::from_env();
+        let mut ro_cache: HashMap<usize, Vec<bool>> = HashMap::new();
 
         let mut staged_steps = Vec::with_capacity(topo.len());
         let mut steps: Vec<BakedStep> = Vec::with_capacity(topo.len());
@@ -3237,9 +3320,7 @@ impl ExecutionGraph {
                     pos += 1;
                     continue;
                 }
-                if enable_fusion
-                    && std::env::var("AMDA_DISABLE_DUP_QUANT_ELISION").as_deref() != Ok("1")
-                {
+                if enable_fusion && fusion_flags.dup_quant_elision {
                     if let Some((src_q_idx, prod_after_pos, ref qlive)) = live_quant {
                         if let Some(qcand) = decode_ggml_quantize_q8_1_node(&self.nodes[idx]) {
                             if self.is_redundant_live_quantize(
@@ -3302,6 +3383,7 @@ impl ExecutionGraph {
                             live_qmmq.as_ref(),
                             compute_units,
                             isa.is_cdna(),
+                            &fusion_flags,
                         ) {
                             let _ = (fix_a, fix_b);
                             staged_steps.push(fused_glu_mmq);
@@ -3312,7 +3394,12 @@ impl ExecutionGraph {
                     }
                     if let Some(table) = mmvq_table.as_deref() {
                         if let Some((fused_rms, consumed, q_src_idx, q0_live)) =
-                            self.try_fuse_rms_norm_quantize_q8_1_staged(&topo, pos, table)
+                            self.try_fuse_rms_norm_quantize_q8_1_staged(
+                                &topo,
+                                pos,
+                                table,
+                                &fusion_flags,
+                            )
                         {
                             staged_steps.push(fused_rms);
                             fused_pairs += consumed - 1;
@@ -3329,6 +3416,7 @@ impl ExecutionGraph {
                                 &memory,
                                 device,
                                 &mut alt_vy_scratch_ptr,
+                                &fusion_flags,
                             )?
                         {
                             staged_steps.extend(fused_fc_steps);
@@ -3350,6 +3438,8 @@ impl ExecutionGraph {
                                 live_quant,
                                 &mut elided_quants,
                                 &mut alt_q_scratch_ptr,
+                                &fusion_flags,
+                                &mut ro_cache,
                             )?
                         {
                             staged_steps.extend(emitted);
@@ -3366,6 +3456,7 @@ impl ExecutionGraph {
                                 &memory,
                                 device,
                                 &mut alt_vy_scratch_ptr,
+                                &fusion_flags,
                             )?
                         {
                             staged_steps.extend(fused_glu_steps);
@@ -3374,16 +3465,27 @@ impl ExecutionGraph {
                             live_quant = next_live_q;
                             continue;
                         }
-                        if let Some((fused_rope, consumed)) =
-                            self.try_fuse_rope_qk_set_rows_v_staged(&topo, pos, table, &memory)
+                        if let Some((fused_rope, consumed)) = self
+                            .try_fuse_rope_qk_set_rows_v_staged(
+                                &topo,
+                                pos,
+                                table,
+                                &memory,
+                                &fusion_flags,
+                            )
                         {
                             staged_steps.push(fused_rope);
                             fused_pairs += consumed - 1;
                             pos += consumed;
                             continue;
                         }
-                        if let Some((fused_mmvq, consumed)) =
-                            self.try_fuse_quantize_mmvq_single_staged(&topo, pos, table)
+                        if let Some((fused_mmvq, consumed)) = self
+                            .try_fuse_quantize_mmvq_single_staged(
+                                &topo,
+                                pos,
+                                table,
+                                &fusion_flags,
+                            )
                         {
                             staged_steps.push(fused_mmvq);
                             fused_pairs += consumed - 1;
@@ -3653,6 +3755,7 @@ impl ExecutionGraph {
                             &memory,
                             promoted_kernels,
                             warp_pack_allowed,
+                            Some(&mut ro_cache),
                         )?);
                     }
                     GraphNode::MemcpyDtoD { dst, src, len } => {
@@ -4312,7 +4415,11 @@ impl ExecutionGraph {
             return Err(err);
         }
 
-        let fusion_candidates = self.analyze_fusion_opportunities();
+        let fusion_candidates = if enable_fusion && self.nodes.len() <= 64 {
+            self.analyze_fusion_opportunities()
+        } else {
+            Vec::new()
+        };
         let initial_node_keys: Vec<NodeUpdateKey> = self
             .nodes
             .iter()
@@ -4384,12 +4491,22 @@ impl ByteInterval {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct KvWriteHint {
+    pool_base: u64,
+    dst_ptr: u64,
+    row_stride_elems: u64,
+    row_bytes: u64,
+    row_indices_ptr: u64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct StepAccessProfile {
     unknown: bool,
     is_explicit_barrier: bool,
     reads: Vec<ByteInterval>,
     writes: Vec<ByteInterval>,
+    kv_write_hint: Option<Box<KvWriteHint>>,
 }
 
 impl StepAccessProfile {
@@ -4399,6 +4516,7 @@ impl StepAccessProfile {
             is_explicit_barrier: false,
             reads: Vec::new(),
             writes: Vec::new(),
+            kv_write_hint: None,
         }
     }
 
@@ -4408,6 +4526,7 @@ impl StepAccessProfile {
             is_explicit_barrier: true,
             reads: Vec::new(),
             writes: Vec::new(),
+            kv_write_hint: None,
         }
     }
 
@@ -4417,6 +4536,21 @@ impl StepAccessProfile {
             is_explicit_barrier: false,
             reads,
             writes,
+            kv_write_hint: None,
+        }
+    }
+
+    fn exact_with_kv_hint(
+        reads: Vec<ByteInterval>,
+        writes: Vec<ByteInterval>,
+        kv_write_hint: KvWriteHint,
+    ) -> Self {
+        Self {
+            unknown: false,
+            is_explicit_barrier: false,
+            reads,
+            writes,
+            kv_write_hint: Some(Box::new(kv_write_hint)),
         }
     }
 
@@ -4424,6 +4558,19 @@ impl StepAccessProfile {
         if self.unknown || earlier.unknown {
             return true;
         }
+        let disjoint_kv_ww = matches!(
+            (self.kv_write_hint.as_deref(), earlier.kv_write_hint.as_deref()),
+            (Some(a), Some(b))
+                if self.writes.len() == 1
+                    && earlier.writes.len() == 1
+                    && a.pool_base == b.pool_base
+                    && a.row_indices_ptr != 0
+                    && a.row_indices_ptr == b.row_indices_ptr
+                    && a.row_stride_elems != 0
+                    && a.row_stride_elems == b.row_stride_elems
+                    && a.dst_ptr != b.dst_ptr
+                    && a.dst_ptr.abs_diff(b.dst_ptr) >= a.row_bytes.max(b.row_bytes).max(4096)
+        );
         // RAW (`self.reads` vs `earlier.writes`), WAW (`self.writes` vs `earlier.writes`),
         // WAR (`self.writes` vs `earlier.reads`).
         for r in &self.reads {
@@ -4432,7 +4579,7 @@ impl StepAccessProfile {
             }
         }
         for w in &self.writes {
-            if earlier.writes.iter().any(|ew| w.overlaps(*ew))
+            if (!disjoint_kv_ww && earlier.writes.iter().any(|ew| w.overlaps(*ew)))
                 || earlier.reads.iter().any(|er| w.overlaps(*er))
             {
                 return true;
@@ -6596,14 +6743,35 @@ impl DecodedGgmlRope {
                 u64::from(self.ne02).saturating_mul(8),
             ));
         }
-        let writes = if !self.has_set_rows {
-            vec![ByteInterval::from_base_len(self.dst_ptr, self.dst_bytes_1d)]
-        } else if let Some((base, sz)) = memory.allocation_bounds(self.dst_ptr) {
-            vec![ByteInterval::from_base_len(base, sz as u64)]
-        } else {
+        if !self.has_set_rows {
+            return StepAccessProfile::exact(
+                reads,
+                vec![ByteInterval::from_base_len(self.dst_ptr, self.dst_bytes_1d)],
+            );
+        }
+        let Some((base, sz)) = memory.allocation_bounds(self.dst_ptr) else {
             return StepAccessProfile::unknown();
         };
-        StepAccessProfile::exact(reads, writes)
+        let writes = vec![ByteInterval::from_base_len(base, sz as u64)];
+        if self.row_indices_ptr != 0 && self.set_rows_stride != 0 {
+            let row_bytes = u64::from(self.ne01.saturating_sub(1))
+                .saturating_mul(u64::from(self.s1))
+                .saturating_add(u64::from(self.ne00))
+                .saturating_mul(self.dst_elem_bytes);
+            StepAccessProfile::exact_with_kv_hint(
+                reads,
+                writes,
+                KvWriteHint {
+                    pool_base: base,
+                    dst_ptr: self.dst_ptr,
+                    row_stride_elems: u64::from(self.set_rows_stride),
+                    row_bytes,
+                    row_indices_ptr: self.row_indices_ptr,
+                },
+            )
+        } else {
+            StepAccessProfile::exact(reads, writes)
+        }
     }
 }
 
@@ -7296,11 +7464,107 @@ fn decode_ggml_set_rows_access(
     meta: &KernelMetadata,
     kernarg_bytes: &[u8],
 ) -> Option<StepAccessProfile> {
-    let (dst_ptr, r_src0, r_src1) = decode_ggml_set_rows_raw(meta, kernarg_bytes)?;
-    let (dst_base, dst_sz) = memory.allocation_bounds(dst_ptr)?;
-    let reads = vec![r_src0, r_src1];
+    let dec = decode_ggml_set_rows_struct(meta, kernarg_bytes, KernelHandle(0))?;
+    let (dst_base, dst_sz) = memory.allocation_bounds(dec.dst_ptr)?;
+    let reads = vec![
+        ByteInterval::from_base_len(dec.src0_ptr, dec.ne_total.saturating_mul(4)),
+        ByteInterval::from_base_len(
+            dec.src1_ptr,
+            dec.ne11.saturating_mul(dec.ne12).saturating_mul(8),
+        ),
+    ];
     let writes = vec![ByteInterval::from_base_len(dst_base, dst_sz as u64)];
-    Some(StepAccessProfile::exact(reads, writes))
+    if dec.src1_ptr != 0 && dec.s1 != 0 {
+        let elem_bytes = if dec.is_f32_i64_f16 { 2u64 } else { 4u64 };
+        Some(StepAccessProfile::exact_with_kv_hint(
+            reads,
+            writes,
+            KvWriteHint {
+                pool_base: dst_base,
+                dst_ptr: dec.dst_ptr,
+                row_stride_elems: dec.s1,
+                row_bytes: dec.s1.saturating_mul(elem_bytes),
+                row_indices_ptr: dec.src1_ptr,
+            },
+        ))
+    } else {
+        Some(StepAccessProfile::exact(reads, writes))
+    }
+}
+
+fn decode_amda_q4_0_access(
+    meta: &KernelMetadata,
+    kernarg_bytes: &[u8],
+) -> Option<StepAccessProfile> {
+    let rd_u32 = |off: usize| -> Option<u32> {
+        let bytes: [u8; 4] = kernarg_bytes.get(off..off + 4)?.try_into().ok()?;
+        Some(u32::from_le_bytes(bytes))
+    };
+    let rd_u64 = |off: usize| -> Option<u64> {
+        let bytes: [u8; 8] = kernarg_bytes.get(off..off + 8)?.try_into().ok()?;
+        Some(u64::from_le_bytes(bytes))
+    };
+    const Q4_SK_WS_BYTES: u64 = 48 * 1024 * 1024;
+    match meta.name.as_str() {
+        "amda_q4_0_f32_mfma_gemm"
+        | "amda_q4_0_tile128_mfma_gemm"
+        | "amda_q4_0_tile256_mfma_gemm" => {
+            if kernarg_bytes.len() < 72 {
+                return None;
+            }
+            let a_q4 = rd_u64(0)?;
+            let b_ptr = rd_u64(8)?;
+            let c_ptr = rd_u64(16)?;
+            let m = rd_u32(24)?;
+            let n = rd_u32(28)?;
+            let k = rd_u32(32)?;
+            let ldb = rd_u32(36)?;
+            let ldc = rd_u32(40)?;
+            let b_is_f32 = rd_u32(52)?;
+            let out_f32 = rd_u32(56)?;
+            let split_k = rd_u32(60)?;
+            let ws_partial = rd_u64(64)?;
+            let a_bytes = u64::from(m)
+                .saturating_mul(u64::from(k / 32).max(1))
+                .saturating_mul(18);
+            let b_elem = if b_is_f32 != 0 { 4u64 } else { 2u64 };
+            let b_bytes = u64::from(n)
+                .saturating_mul(u64::from(ldb))
+                .saturating_mul(b_elem);
+            let c_elem = if out_f32 != 0 { 4u64 } else { 2u64 };
+            let c_bytes = u64::from(n)
+                .saturating_mul(u64::from(ldc))
+                .saturating_mul(c_elem);
+            let reads = vec![
+                ByteInterval::from_base_len(a_q4, a_bytes),
+                ByteInterval::from_base_len(b_ptr, b_bytes),
+            ];
+            let writes = if split_k > 1 && ws_partial != 0 {
+                vec![ByteInterval::from_base_len(ws_partial, Q4_SK_WS_BYTES)]
+            } else {
+                vec![ByteInterval::from_base_len(c_ptr, c_bytes)]
+            };
+            Some(StepAccessProfile::exact(reads, writes))
+        }
+        "amda_q4_0_splitk_reduce" => {
+            if kernarg_bytes.len() < 64 {
+                return None;
+            }
+            let ws_partial = rd_u64(0)?;
+            let c_ptr = rd_u64(16)?;
+            let n = rd_u32(28)?;
+            let ldc = rd_u32(40)?;
+            let out_f32 = rd_u32(56)?;
+            let c_elem = if out_f32 != 0 { 4u64 } else { 2u64 };
+            let c_bytes = u64::from(n)
+                .saturating_mul(u64::from(ldc))
+                .saturating_mul(c_elem);
+            let reads = vec![ByteInterval::from_base_len(ws_partial, Q4_SK_WS_BYTES)];
+            let writes = vec![ByteInterval::from_base_len(c_ptr, c_bytes)];
+            Some(StepAccessProfile::exact(reads, writes))
+        }
+        _ => None,
+    }
 }
 
 fn compute_node_kernel_access(
@@ -7310,7 +7574,11 @@ fn compute_node_kernel_access(
     grid_dim: [u32; 3],
     block_dim: [u32; 3],
     kernarg_bytes: &[u8],
+    ro_cache: Option<&mut HashMap<usize, Vec<bool>>>,
 ) -> StepAccessProfile {
+    if let Some(q4_prof) = decode_amda_q4_0_access(meta, kernarg_bytes) {
+        return q4_prof;
+    }
     if let Some(bb) = decode_ggml_bin_bcast_f32_params(meta, kernarg_bytes) {
         return bb.access_profile();
     }
@@ -7359,7 +7627,7 @@ fn compute_node_kernel_access(
     if let Some(sprof) = decode_ggml_set_rows_access(memory, meta, kernarg_bytes) {
         return sprof;
     }
-    compute_ir_kernel_access(memory, meta, ir_kernel, kernarg_bytes)
+    compute_ir_kernel_access(memory, meta, ir_kernel, kernarg_bytes, ro_cache)
 }
 
 fn compute_ir_kernel_access(
@@ -7367,6 +7635,7 @@ fn compute_ir_kernel_access(
     meta: &KernelMetadata,
     ir_kernel: Option<&IrKernel>,
     kernarg_bytes: &[u8],
+    ro_cache: Option<&mut HashMap<usize, Vec<bool>>>,
 ) -> StepAccessProfile {
     let Some(ir_k) = ir_kernel else {
         return StepAccessProfile::unknown();
@@ -7374,7 +7643,16 @@ fn compute_ir_kernel_access(
     if meta.args.len() != ir_k.params.len() {
         return StepAccessProfile::unknown();
     }
-    let ro_flags = detect_readonly_global_ptr_params(ir_k);
+    let cached_ro;
+    let ro_flags: &[bool] = if let Some(cache) = ro_cache {
+        let key = ir_k as *const IrKernel as usize;
+        cache
+            .entry(key)
+            .or_insert_with(|| detect_readonly_global_ptr_params(ir_k))
+    } else {
+        cached_ro = detect_readonly_global_ptr_params(ir_k);
+        &cached_ro
+    };
     let mut reads = Vec::new();
     let mut writes = Vec::new();
     for (idx, arg_meta) in meta.args.iter().enumerate() {
@@ -8387,6 +8665,7 @@ impl ExecutableGraph {
                                     final_grid,
                                     final_block,
                                     &new_ka,
+                                    None,
                                 ));
                             }
                             PacketRecipeKind::NativeRmsNormQ8_1 {

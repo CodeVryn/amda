@@ -445,6 +445,46 @@ cublasStatus_t amdaFlashAttentionF16(
     int causal
 );
 
+/* AMDA Grouped-Query Scaled Dot-Product FlashAttention-2 (BHSD contiguous BF16, head_dim <= 128). */
+cublasStatus_t amdaFlashAttentionBf16(
+    cublasHandle_t handle,
+    const void *Q,
+    const void *K,
+    const void *V,
+    void *O,
+    int batch_size,
+    int num_heads_q,
+    int num_heads_kv,
+    int seq_q,
+    int seq_kv,
+    int head_dim,
+    float scale,
+    int causal
+);
+
+/* AMDA PagedAttention (K_cache/V_cache: [num_blocks, nh_kv, block_size, head_dim] FP16 or OCP FP8 E4M3). */
+cublasStatus_t amdaFlashAttentionPaged(
+    cublasHandle_t handle,
+    const void *Q,
+    const void *K_cache,
+    const void *V_cache,
+    void *O,
+    const int *block_tables,
+    const int *context_lens,
+    int batch_size,
+    int num_heads_q,
+    int num_heads_kv,
+    int seq_q,
+    int head_dim,
+    int block_size,
+    int max_blocks_per_seq,
+    float scale,
+    int causal,
+    int kv_is_fp8,
+    float k_scale,
+    float v_scale
+);
+
 /* AMDA Native Wave64/Wave32 Quantized Q4_0 x F32 -> F32 GEMV (18-byte 32-weight Q4_0 blocks). */
 cublasStatus_t amdaGemvQ4_0F32(
     cublasHandle_t handle,

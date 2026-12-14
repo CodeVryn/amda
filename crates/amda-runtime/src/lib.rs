@@ -4963,4 +4963,123 @@ mod tests {
         }
         ctx.unload_module(module).unwrap();
     }
+
+    #[test]
+    fn native_q4_0_graph_nodes_unlock_concurrent_wavefront_scheduling() {
+        use amda_elf::KernelMetadata;
+        use amda_hal::{
+            AqlPacketType, CodeObjectId, DeviceBackend, DeviceInfo, HalError,
+            KernelDispatchPacket, KernelHandle, QueueId, SignalId,
+        };
+        use std::sync::{Arc, Mutex};
+
+        struct Q4SchedBackend {
+            inner: MockBackend,
+            submitted: Mutex<Vec<bool>>,
+        }
+
+        impl DeviceBackend for Q4SchedBackend {
+            fn devices(&self) -> &[DeviceInfo] { self.inner.devices() }
+            fn alloc_vram(&self, d: usize, s: usize, a: usize) -> Result<u64, HalError> { self.inner.alloc_vram(d, s, a) }
+            fn free_vram(&self, d: usize, p: u64) -> Result<(), HalError> { self.inner.free_vram(d, p) }
+            fn copy_htod(&self, d: usize, dst: u64, src: &[u8]) -> Result<(), HalError> { self.inner.copy_htod(d, dst, src) }
+            fn copy_dtoh(&self, d: usize, dst: &mut [u8], src: u64) -> Result<(), HalError> { self.inner.copy_dtoh(d, dst, src) }
+            fn copy_dtod(&self, d: usize, dst: u64, src: u64, len: usize) -> Result<(), HalError> { self.inner.copy_dtod(d, dst, src, len) }
+            fn load_code_object(&self, d: usize, hsaco: &[u8]) -> Result<CodeObjectId, HalError> { self.inner.load_code_object(d, hsaco) }
+            fn unload_code_object(&self, o: CodeObjectId) -> Result<(), HalError> { self.inner.unload_code_object(o) }
+            fn get_kernel(&self, o: CodeObjectId, n: &str) -> Result<(KernelHandle, KernelMetadata), HalError> { self.inner.get_kernel(o, n) }
+            fn create_queue(&self, d: usize, s: usize) -> Result<QueueId, HalError> { self.inner.create_queue(d, s) }
+            fn destroy_queue(&self, q: QueueId) -> Result<(), HalError> { self.inner.destroy_queue(q) }
+            fn create_signal(&self, iv: i64) -> Result<SignalId, HalError> { self.inner.create_signal(iv) }
+            fn destroy_signal(&self, s: SignalId) -> Result<(), HalError> { self.inner.destroy_signal(s) }
+            fn signal_load(&self, s: SignalId) -> Result<i64, HalError> { self.inner.signal_load(s) }
+            fn signal_store(&self, s: SignalId, v: i64) -> Result<(), HalError> { self.inner.signal_store(s, v) }
+            fn signal_wait(&self, s: SignalId, exp: i64) -> Result<(), HalError> { self.inner.signal_wait(s, exp) }
+            fn submit_aql_packet(&self, q: QueueId, pkt: &[u8; 64]) -> Result<(), HalError> {
+                let (pt, barrier, _, _) =
+                    amda_hal::decode_aql_header(u16::from_le_bytes([pkt[0], pkt[1]]));
+                if pt == AqlPacketType::KernelDispatch as u8 {
+                    let dp = KernelDispatchPacket::from_bytes(pkt);
+                    self.submitted.lock().unwrap().push(barrier);
+                    if dp.completion_signal != 0 {
+                        self.signal_store(SignalId(dp.completion_signal), 0)?;
+                        return Ok(());
+                    }
+                }
+                self.inner.submit_aql_packet(q, pkt)
+            }
+        }
+
+        let rec = Arc::new(Q4SchedBackend {
+            inner: MockBackend::with_isa(IsaTarget::Gfx942),
+            submitted: Mutex::new(Vec::new()),
+        });
+        let rt = Runtime::with_backend(rec.clone());
+        let ctx = rt.create_context(0).unwrap();
+
+        let ptx = ".version 7.8\n.target sm_80\n.address_size 64\n\
+            .visible .entry amda_q4_0_tile128_mfma_gemm(\
+              .param .u64 p0, .param .u64 p1, .param .u64 p2,\
+              .param .u32 p3, .param .u32 p4, .param .u32 p5, .param .u32 p6, .param .u32 p7,\
+              .param .f32 p8, .param .f32 p9, .param .u32 p10, .param .u32 p11, .param .u32 p12,\
+              .param .u64 p13, .param .u64 p14\
+            ) { ret; }\n";
+        let mod_128 = ctx.load_module(ptx.as_bytes()).unwrap();
+        let f_128 = mod_128.get_function("amda_q4_0_tile128_mfma_gemm").unwrap();
+
+        let b_in = ctx.alloc(512 * 896 * 2).unwrap();
+        let w1 = ctx.alloc(4864 * 896).unwrap();
+        let w2 = ctx.alloc(4864 * 896).unwrap();
+        let c1 = ctx.alloc(4864 * 512 * 2).unwrap();
+        let c2 = ctx.alloc(4864 * 512 * 2).unwrap();
+        let ws = ctx.alloc(48 * 1024 * 1024).unwrap();
+
+        let make_q4_ka = |w: u64, c: u64, sk: u32| {
+            let mut ka = vec![0u8; 80];
+            ka[0..8].copy_from_slice(&w.to_le_bytes());
+            ka[8..16].copy_from_slice(&b_in.to_le_bytes());
+            ka[16..24].copy_from_slice(&c.to_le_bytes());
+            ka[24..28].copy_from_slice(&4864u32.to_le_bytes());
+            ka[28..32].copy_from_slice(&512u32.to_le_bytes());
+            ka[32..36].copy_from_slice(&896u32.to_le_bytes());
+            ka[36..40].copy_from_slice(&896u32.to_le_bytes());
+            ka[40..44].copy_from_slice(&4864u32.to_le_bytes());
+            ka[60..64].copy_from_slice(&sk.to_le_bytes());
+            ka[64..72].copy_from_slice(&ws.to_le_bytes());
+            ka
+        };
+
+        let mut g_par = ExecutionGraph::new();
+        g_par.add_kernel_node(&f_128, [38, 4, 1], [256, 1, 1], 0, make_q4_ka(w1, c1, 1), &[]).unwrap();
+        g_par.add_kernel_node(&f_128, [38, 4, 1], [256, 1, 1], 0, make_q4_ka(w2, c2, 1), &[]).unwrap();
+        let exec_par = ctx.instantiate_graph_with_fusion(&g_par, false).unwrap();
+        ctx.launch_graph(&exec_par, None).unwrap();
+        ctx.synchronize().unwrap();
+        {
+            let mut sub = rec.submitted.lock().unwrap();
+            assert_eq!(sub.len(), 2);
+            assert!(sub[0], "first Q4 dispatch starts wave");
+            assert!(!sub[1], "second independent Q4 dispatch sharing B_ptr must run concurrently (barrier=false)");
+            sub.clear();
+        }
+
+        let mut g_sk = ExecutionGraph::new();
+        g_sk.add_kernel_node(&f_128, [38, 4, 4], [256, 1, 1], 0, make_q4_ka(w1, c1, 4), &[]).unwrap();
+        g_sk.add_kernel_node(&f_128, [38, 4, 4], [256, 1, 1], 0, make_q4_ka(w2, c2, 4), &[]).unwrap();
+        let exec_sk = ctx.instantiate_graph_with_fusion(&g_sk, false).unwrap();
+        ctx.launch_graph(&exec_sk, None).unwrap();
+        ctx.synchronize().unwrap();
+        {
+            let sub = rec.submitted.lock().unwrap();
+            assert_eq!(sub.len(), 2);
+            assert!(sub[1], "Split-K Q4 dispatches sharing ws_partial must keep barrier=true");
+        }
+
+        drop(exec_sk);
+        drop(exec_par);
+        for p in [b_in, w1, w2, c1, c2, ws] {
+            ctx.free(p).unwrap();
+        }
+        ctx.unload_module(mod_128).unwrap();
+    }
 }

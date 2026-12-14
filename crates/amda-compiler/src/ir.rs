@@ -9562,11 +9562,137 @@ fn try_ptx_prmt_to_amd_perm(sel: &IrOperand) -> Option<u32> {
 /// Identifies 64-bit global pointer parameters on `kernel` that are provably never stored to,
 /// mutated via atomics, or escaped in memory.
 pub fn detect_readonly_global_ptr_params(kernel: &IrKernel) -> Vec<bool> {
-    const UNKNOWN_ORIGIN: u32 = u32::MAX;
     let n_params = kernel.params.len();
-    if n_params == 0 {
-        return Vec::new();
+    if n_params == 0 || !kernel.params.iter().any(|p| p.is_global_ptr) {
+        return vec![false; n_params];
     }
+    if n_params <= 63 {
+        const UNKNOWN_BIT: u64 = 1u64 << 63;
+        enum RegOriginTable {
+            Flat(Vec<u64>),
+            Sparse(HashMap<u32, u64>),
+        }
+        impl RegOriginTable {
+            fn get(&self, reg: u32) -> u64 {
+                match self {
+                    Self::Flat(v) => v.get(reg as usize).copied().unwrap_or(0),
+                    Self::Sparse(m) => m.get(&reg).copied().unwrap_or(0),
+                }
+            }
+            fn or_insert(&mut self, reg: u32, bits: u64) -> bool {
+                match self {
+                    Self::Flat(v) => {
+                        let slot = &mut v[reg as usize];
+                        let next = *slot | bits;
+                        let diff = next != *slot;
+                        *slot = next;
+                        diff
+                    }
+                    Self::Sparse(m) => {
+                        let slot = m.entry(reg).or_insert(0);
+                        let next = *slot | bits;
+                        let diff = next != *slot;
+                        *slot = next;
+                        diff
+                    }
+                }
+            }
+        }
+        let mut max_reg = 0u32;
+        for inst in &kernel.insts {
+            let dst = match &inst.op {
+                IrOp::LoadParam { dst, .. }
+                | IrOp::Mov { dst, .. }
+                | IrOp::CvtaToGlobal { dst, .. }
+                | IrOp::Cvt { dst, .. }
+                | IrOp::UnaryMath { dst, .. }
+                | IrOp::Bin { dst, .. }
+                | IrOp::Mad { dst, .. }
+                | IrOp::Selp { dst, .. } => *dst,
+                IrOp::Load { dst, ty, .. } if ty.byte_size() >= 8 => *dst,
+                _ => continue,
+            };
+            max_reg = max_reg.max(dst);
+        }
+        let mut origins = if max_reg < 65_536 {
+            RegOriginTable::Flat(vec![0u64; max_reg as usize + 1])
+        } else {
+            RegOriginTable::Sparse(HashMap::new())
+        };
+        let op_mask = |op: &IrOperand, table: &RegOriginTable| -> u64 {
+            match op {
+                IrOperand::Param(idx) if (*idx as usize) < n_params => 1u64 << *idx,
+                IrOperand::Reg(r) => table.get(*r),
+                _ => 0,
+            }
+        };
+
+        for _ in 0..4 {
+            let mut changed = false;
+            for inst in &kernel.insts {
+                let (dst, merged) = match &inst.op {
+                    IrOp::LoadParam { dst, param_idx, .. } => {
+                        let bit = if (*param_idx as usize) < n_params {
+                            1u64 << *param_idx
+                        } else {
+                            0
+                        };
+                        (*dst, bit)
+                    }
+                    IrOp::Mov { dst, src, .. }
+                    | IrOp::CvtaToGlobal { dst, src }
+                    | IrOp::Cvt { dst, src, .. }
+                    | IrOp::UnaryMath { dst, src, .. } => (*dst, op_mask(src, &origins)),
+                    IrOp::Bin { dst, lhs, rhs, .. } => {
+                        (*dst, op_mask(lhs, &origins) | op_mask(rhs, &origins))
+                    }
+                    IrOp::Mad { dst, a, b, c, .. } => (
+                        *dst,
+                        op_mask(a, &origins) | op_mask(b, &origins) | op_mask(c, &origins),
+                    ),
+                    IrOp::Selp { dst, a, b, .. } => {
+                        (*dst, op_mask(a, &origins) | op_mask(b, &origins))
+                    }
+                    IrOp::Load { dst, ty, .. } if ty.byte_size() >= 8 => (*dst, UNKNOWN_BIT),
+                    _ => continue,
+                };
+                if merged != 0 && origins.or_insert(dst, merged) {
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        let mut written_mask = 0u64;
+        for inst in &kernel.insts {
+            let base = match &inst.op {
+                IrOp::Store {
+                    space: AddressSpace::Global | AddressSpace::Generic,
+                    base,
+                    ..
+                }
+                | IrOp::Atomic {
+                    space: AddressSpace::Global | AddressSpace::Generic,
+                    base,
+                    ..
+                } => base,
+                _ => continue,
+            };
+            let src_mask = op_mask(base, &origins);
+            if src_mask == 0 || (src_mask & UNKNOWN_BIT) != 0 {
+                return vec![false; n_params];
+            }
+            written_mask |= src_mask;
+        }
+
+        return (0..n_params)
+            .map(|i| kernel.params[i].is_global_ptr && (written_mask & (1u64 << i)) == 0)
+            .collect();
+    }
+
+    const UNKNOWN_ORIGIN: u32 = u32::MAX;
     let mut origins: HashMap<u32, HashSet<u32>> = HashMap::new();
     let op_origins = |op: &IrOperand, map: &HashMap<u32, HashSet<u32>>| -> HashSet<u32> {
         let mut s = HashSet::new();
@@ -9940,9 +10066,12 @@ pub fn validate_llvm_ir(llvm_ir: &str) -> Result<(), String> {
             }
         }
 
-        if line.starts_with("br label %") {
-            let target = line.trim_start_matches("br label %").trim();
-            used_labels.push(target.to_owned());
+        if let Some(rest) = line.strip_prefix("br label %") {
+            let target: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.')
+                .collect();
+            used_labels.push(target);
             need_terminator = false;
             expect_label = true;
             continue;
@@ -9951,7 +10080,25 @@ pub fn validate_llvm_ir(llvm_ir: &str) -> Result<(), String> {
             for part in line.split(',') {
                 let trimmed = part.trim();
                 if let Some(rest) = trimmed.strip_prefix("label %") {
-                    used_labels.push(rest.trim().to_owned());
+                    let lbl: String = rest
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.')
+                        .collect();
+                    used_labels.push(lbl);
+                }
+            }
+            need_terminator = false;
+            expect_label = true;
+            continue;
+        }
+        if line.starts_with("switch ") {
+            for part in line.split("label %").skip(1) {
+                let lbl: String = part
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.')
+                    .collect();
+                if !lbl.is_empty() {
+                    used_labels.push(lbl);
                 }
             }
             need_terminator = false;

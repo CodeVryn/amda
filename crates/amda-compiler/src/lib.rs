@@ -18,6 +18,7 @@ pub mod ptx;
 pub mod q4_gemv;
 pub mod tier;
 pub mod tile;
+pub mod tile_m8;
 pub mod zstd_dec;
 
 pub use aot::{
@@ -30,14 +31,17 @@ pub use clang::{
 };
 pub use attention::{
     decode_ggml_fattn_combine_ptrs, decode_ggml_fattn_tile_launch, emit_flash_attn_module_llvm_ir,
-    flash_attn_kernel_args, flash_attn_module_kernel_metadata_list,
-    flash_attn_module_kernel_metadata_list_for_target, ggml_fattn_kernel_args,
-    is_flash_attn_module_request, is_ggml_fattn_combine_symbol, parse_ggml_fattn_tile_symbol,
-    patch_ggml_fattn_dst_ptr, DecodedGgmlFattnLaunch, ParsedGgmlFattnTileSymbol,
-    FLASH_ATTN_AOT_TAG, FLASH_ATTN_DECODE_F16, FLASH_ATTN_DECODE_LDS_BYTES,
-    FLASH_ATTN_DECODE_THREADS, FLASH_ATTN_KERNARG_BYTES, FLASH_ATTN_MFMA_BR, FLASH_ATTN_MFMA_F16,
+    emit_flash_attn_module_llvm_ir_for_abi, flash_attn_kernel_args,
+    flash_attn_module_kernel_metadata_list, flash_attn_module_kernel_metadata_list_for_target,
+    flash_attn_paged_kernel_args, ggml_fattn_kernel_args, is_flash_attn_module_request,
+    is_ggml_fattn_combine_symbol, parse_ggml_fattn_tile_symbol, patch_ggml_fattn_dst_ptr,
+    DecodedGgmlFattnLaunch, ParsedGgmlFattnTileSymbol, FLASH_ATTN_AOT_TAG, FLASH_ATTN_DECODE_F16,
+    FLASH_ATTN_DECODE_LDS_BYTES, FLASH_ATTN_DECODE_THREADS, FLASH_ATTN_KERNARG_BYTES,
+    FLASH_ATTN_M8_LDS_BYTES, FLASH_ATTN_M8_THREADS, FLASH_ATTN_MFMA_BR, FLASH_ATTN_MFMA_BR128,
+    FLASH_ATTN_MFMA_BR64, FLASH_ATTN_MFMA_F16, FLASH_ATTN_MFMA_F16_BR64, FLASH_ATTN_MFMA_BF16,
     FLASH_ATTN_MFMA_LDS_BYTES, FLASH_ATTN_MFMA_THREADS, FLASH_ATTN_MODULE_SENTINEL,
-    FLASH_ATTN_WMMA_LDS_BYTES, GGML_FATTN_KERNARG_BYTES, GGML_FATTN_MFMA_F16,
+    FLASH_ATTN_PAGED_F16, FLASH_ATTN_PAGED_KERNARG_BYTES, FLASH_ATTN_WMMA_LDS_BYTES,
+    GGML_FATTN_KERNARG_BYTES, GGML_FATTN_MFMA_F16, GGML_FATTN_MFMA_LDS_BYTES,
 };
 pub use backend::{
     allocate_registers, analyze_divergence, compile_tier0_native, verify_encoded_machine_code,
@@ -103,9 +107,22 @@ pub use tile::{
     tile_mfma_supported, tile_module_kernel_metadata_list,
     tile_module_kernel_metadata_list_for_target, tile_spec_kernel_metadata, tile_wmma_supported,
     Bf16OperandAbi, TileElemType, TileShape, TileSpec, TILE128_GEMM_BF16, TILE128_GEMM_F16,
-    TILE128_GEMM_LDS_BYTES, TILE_GEMM_BF16, TILE_GEMM_F16, TILE_GEMM_LDS_BYTES,
+    TILE128_GEMM_LDS_BYTES, TILE_GEMM_AOT_TAG, TILE_GEMM_BF16, TILE_GEMM_F16, TILE_GEMM_LDS_BYTES,
     TILE_GEMM_MODULE_SENTINEL, TILE_GEMV_LDS_BYTES, TILE_GEMV_ROWS_PER_BLOCK, TILE_GEMV_TN_BF16,
     TILE_GEMV_TN_F16,
+};
+pub use tile_m8::{
+    tile256_lt_kernel_name, tile_fp8_mfma_supported, tile_fp8_native_supported,
+    tile_fp8_wmma_supported, tile_pingpong_supported, tile_q4_0_mfma_kernel_args,
+    tile_splitk_reduce_kernel_args, tile_splitk_reduce_lt_kernel_args,
+    tile_streamk_gemm_kernel_args, tile_streamk_lt_gemm_kernel_args, tile_streamk_lt_kernel_name,
+    TILE256_GEMM_BF16, TILE256_GEMM_F16, TILE256_GEMM_LDS_BYTES, TILE_Q4_0_128_MFMA_GEMM,
+    TILE_Q4_0_128_MFMA_LDS_BYTES, TILE_Q4_0_256_MFMA_GEMM, TILE_Q4_0_256_MFMA_LDS_BYTES,
+    TILE_Q4_0_F32_MFMA_GEMM, TILE_Q4_0_MFMA_KERNARG_BYTES, TILE_Q4_0_MFMA_LDS_BYTES,
+    TILE_Q4_0_SPLITK_REDUCE, TILE_SPLITK_REDUCE, TILE_SPLITK_REDUCE_KERNARG_BYTES,
+    TILE_SPLITK_REDUCE_LT, TILE_SPLITK_REDUCE_LT_KERNARG_BYTES, TILE_STREAMK_GEMM_BF16,
+    TILE_STREAMK_GEMM_F16, TILE_STREAMK_GEMM_LDS_BYTES, TILE_STREAMK_KERNARG_BYTES,
+    TILE_STREAMK_LT_KERNARG_BYTES, TILE_STREAMK_PARTIAL_ELEMS,
 };
 
 use amda_elf::{
@@ -545,6 +562,7 @@ impl Compiler {
             });
         }
 
+        let base_metas = metas.clone();
         // Tier 1 Optimizing: emit LLVM IR first without running Tier 0 unconditionally up front.
         for k in &ir.kernels {
             if is_wave64_warp_pack_eligible(k, target) {
@@ -695,6 +713,8 @@ impl Compiler {
         let ir_bytes = ir.to_bytes();
         // External LLVM unavailable or disabled on Tier 1: try Tier 0 machine codegen as fallback,
         // and gracefully emit placeholder descriptors + s_endpgm if Tier 0 register caps are exceeded.
+        // Drop any Tier-1-only `__amda_wp64` companion metadata since Tier 0 only emits base kernels.
+        let metas = base_metas;
         match compile_tier0_native(&ir, target) {
             Ok(native) => {
                 let regalloc = native.kernels.iter().map(|k| k.summary.clone()).collect();
@@ -1108,7 +1128,7 @@ impl Compiler {
                 "tile GEMM module requires CDNA MFMA or RDNA3/4 WMMA matrix cores (target {target})"
             )));
         }
-        let src_tag = b"; AMDA_TILE_GEMM_MODULE v6";
+        let src_tag = TILE_GEMM_AOT_TAG;
         let empty_ir = || IrModule {
             target,
             kernels: Vec::new(),
@@ -1247,10 +1267,35 @@ impl Compiler {
                     .to_owned(),
             ));
         }
-        let llvm = emit_flash_attn_module_llvm_ir(target).ok_or_else(|| {
-            CompileError::LoweringError("FlashAttention module emission failed".to_owned())
-        })?;
-        let llvm_hsaco = compile_llvm_ir_to_hsaco(&llvm, target)?;
+        let variants: &[Option<Bf16OperandAbi>] = if tile_m8::tile_pingpong_supported(target) {
+            &[Some(Bf16OperandAbi::I16), Some(Bf16OperandAbi::Bfloat)]
+        } else {
+            &[None]
+        };
+        let mut last_err = None;
+        let mut compiled = None;
+        for &bf16 in variants {
+            let Some(ir) = emit_flash_attn_module_llvm_ir_for_abi(target, bf16) else {
+                continue;
+            };
+            match compile_llvm_ir_to_hsaco(&ir, target) {
+                Ok(h) => {
+                    compiled = Some((ir, h));
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                }
+            }
+        }
+        let (llvm, llvm_hsaco) = match compiled {
+            Some(pair) => pair,
+            None => {
+                return Err(last_err.unwrap_or_else(|| {
+                    CompileError::LoweringError("FlashAttention module emission failed".to_owned())
+                }));
+            }
+        };
         let mut metas = flash_attn_module_kernel_metadata_list_for_target(target);
         let descriptors = patch_metadata_from_linked_descriptors(&llvm_hsaco, &mut metas);
         let hsaco = amda_elf::append_amda_sections_to_hsaco(&llvm_hsaco, &metas, None)
@@ -2017,5 +2062,51 @@ mod tests {
         assert!(llvm.contains("getelementptr inbounds i8, ptr addrspace(4) %arg_args_blob, i32 8"));
         assert!(llvm.contains("@llvm.umax.i32"));
         assert!(llvm.contains("fcmp oge float %abs_x"));
+    }
+
+    #[test]
+    fn tier1_fallback_without_llvm_omits_wp64_metadata() {
+        let prev = std::env::var_os("AMDA_DISABLE_EXTERNAL_LLVM");
+        std::env::set_var("AMDA_DISABLE_EXTERNAL_LLVM", "1");
+
+        const WP_ELIGIBLE_PTX: &str = r#"
+            .version 7.8
+            .target sm_80
+            .address_size 64
+            .visible .entry wp_fallback_k(
+                .param .u64 out_ptr
+            ) {
+                .reg .u32 %r<2>;
+                .reg .u64 %rd<3>;
+                .reg .f32 %f<2>;
+                ld.param.u64 %rd1, [out_ptr];
+                mov.u32 %r1, %tid.x;
+                cvt.rn.f32.u32 %f1, %r1;
+                cvta.to.global.u64 %rd2, %rd1;
+                st.global.f32 [%rd2], %f1;
+                ret;
+            }
+        "#;
+
+        let compiler = Compiler::with_cache_dir(None);
+        let art = compiler
+            .compile_ptx_with_policy(
+                WP_ELIGIBLE_PTX,
+                IsaTarget::Gfx942,
+                TierPolicy::ForceTier1,
+            )
+            .expect("Tier 1 fallback with AMDA_DISABLE_EXTERNAL_LLVM=1 must succeed");
+        let parsed = parse_hsaco(&art.hsaco).expect("parse fallback HSACO");
+        let names: Vec<_> = parsed.kernels.iter().map(|k| k.name.as_str()).collect();
+        assert_eq!(names, vec!["wp_fallback_k"]);
+        assert!(
+            !names.iter().any(|n| n.ends_with(WARP_PACK64_SUFFIX)),
+            "Tier 0 fallback must not expose dangling wp64 kernel metadata: {names:?}"
+        );
+
+        match prev {
+            Some(v) => std::env::set_var("AMDA_DISABLE_EXTERNAL_LLVM", v),
+            None => std::env::remove_var("AMDA_DISABLE_EXTERNAL_LLVM"),
+        }
     }
 }

@@ -206,12 +206,32 @@ impl Runtime {
             (None, Vec::new())
         };
         let default_queue = self.backend.create_queue(device_index, 4096)?;
+        let memory = Arc::new(MemoryPool::new());
+        if info.backend_name == "kfd" {
+            let mut warm_ptrs = Vec::with_capacity(10);
+            for sz in [
+                64 * 1024,
+                128 * 1024,
+                256 * 1024,
+                512 * 1024,
+                1024 * 1024,
+            ] {
+                for _ in 0..2 {
+                    if let Ok(p) = memory.alloc(&*self.backend, device_index, sz, 4096) {
+                        warm_ptrs.push(p);
+                    }
+                }
+            }
+            for p in warm_ptrs {
+                let _ = memory.free(&*self.backend, device_index, p);
+            }
+        }
         Ok(Arc::new(Context {
             device_index,
             device_info: info,
             backend: Arc::clone(&self.backend),
             compiler: Arc::clone(&self.compiler),
-            memory: Arc::new(MemoryPool::new()),
+            memory,
             vmm: VmmRegistry::new(),
             default_queue,
             dirty_queues: Arc::new(Mutex::new(HashSet::new())),
@@ -1799,6 +1819,7 @@ impl Context {
 
         let t0 = trace_enabled().then(Instant::now);
         let mut ring_guard = self.kernarg_ring.lock().expect("kernarg ring lock");
+        let mut ring_wrapped = false;
         if active_meta.kernarg_segment_size > 0 {
             if ring_guard.is_none() {
                 let base = self
@@ -1812,7 +1833,7 @@ impl Context {
             if kernarg_bytes.len() > ring.max_block() {
                 return Ok(false);
             }
-            let Some(ptr) = ring.reserve(
+            let Some((ptr, wrapped)) = ring.reserve(
                 &*self.backend,
                 &self.signal_pool,
                 kernarg_bytes.len(),
@@ -1821,17 +1842,43 @@ impl Context {
             else {
                 return Ok(false);
             };
+            ring_wrapped = wrapped;
             self.backend
                 .copy_htod(self.device_index, ptr, kernarg_bytes)?;
             pkt.kernarg_address = ptr;
         }
 
-        self.backend
-            .submit_aql_packet(target_stream.queue_id, &pkt.to_bytes())?;
-        self.dirty_queues
+        let force_sys = std::env::var_os("AMDA_ASYNC_SYSTEM_FENCE").is_some_and(|v| v == "1");
+        let already_dirty = self
+            .dirty_queues
             .lock()
             .expect("dirty queues lock")
-            .insert(target_stream.queue_id);
+            .contains(&target_stream.queue_id);
+        let acquire_scope = if force_sys || !already_dirty || ring_wrapped {
+            FenceScope::System
+        } else {
+            FenceScope::Agent
+        };
+        let release_scope = if force_sys {
+            FenceScope::System
+        } else {
+            FenceScope::Agent
+        };
+        pkt.header = encode_aql_header(
+            AqlPacketType::KernelDispatch,
+            true,
+            acquire_scope,
+            release_scope,
+        );
+
+        self.backend
+            .submit_aql_packet(target_stream.queue_id, &pkt.to_bytes())?;
+        if !already_dirty {
+            self.dirty_queues
+                .lock()
+                .expect("dirty queues lock")
+                .insert(target_stream.queue_id);
+        }
         drop(ring_guard);
 
         if let Some(start) = t0 {
@@ -1969,15 +2016,13 @@ impl Context {
         graph: &ExecutionGraph,
         enable_fusion: bool,
     ) -> Result<ExecutableGraph, RuntimeError> {
-        if self.device_info.backend_name == "kfd" {
-            self.flush_dirty_queues()?;
-        }
         // For multi-kernel replay graphs (`>= 8` nodes, e.g. LLM token decode), pre-promote any
         // remaining Tier 0 kernels to Tier 1 LLVM before baking AQL packets so steady-state replay
         // reaches peak deterministic throughput from Repetition #1 without background JIT jitter.
         if graph.node_count() >= 8
             && amda_compiler::TierPolicy::from_env() != amda_compiler::TierPolicy::ForceTier0
         {
+            let mut flushed_for_promo = false;
             for (orig_handle, kname, ir_k) in graph.tier0_promotion_candidates() {
                 let needs_promo = {
                     let kt = self.kernel_tiers.lock().expect("kernel tiers lock");
@@ -2002,6 +2047,10 @@ impl Context {
                     // External LLVM unavailable (Core-Only mode): keep Tier 0 handle seamlessly.
                     break;
                 };
+                if !flushed_for_promo && self.device_info.backend_name == "kfd" {
+                    self.flush_dirty_queues()?;
+                    flushed_for_promo = true;
+                }
                 if let Ok(code_obj) = self
                     .backend
                     .load_code_object(self.device_index, &promoted.hsaco)

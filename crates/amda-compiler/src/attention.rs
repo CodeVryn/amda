@@ -19,27 +19,46 @@ use std::fmt::Write as _;
 /// Text sentinel passed to `cuModuleLoadData` to request the CDNA FlashAttention module.
 pub const FLASH_ATTN_MODULE_SENTINEL: &str = "; AMDA_FLASH_ATTN_MODULE";
 /// Versioned AOT / artifact-cache key tag for the FlashAttention module.
-pub const FLASH_ATTN_AOT_TAG: &[u8] = b"; AMDA_FLASH_ATTN_MODULE v4";
-/// CDNA MFMA prefill FlashAttention-2 kernel name (`grid = (ceil(seq_q / 32), num_heads_q, batch)`).
+pub const FLASH_ATTN_AOT_TAG: &[u8] = b"; AMDA_FLASH_ATTN_MODULE v14";
+/// CDNA MFMA prefill FlashAttention-2 kernel name (`grid = (ceil(seq_q / Br), num_heads_q, batch)`).
 pub const FLASH_ATTN_MFMA_F16: &str = "amda_flash_attn_mfma_f16";
+/// CDNA3/CDNA4 4-wave `Br=64` FlashAttention-2 kernel name (higher CU occupancy on moderate `seq_q`).
+pub const FLASH_ATTN_MFMA_F16_BR64: &str = "amda_flash_attn_mfma_f16_br64";
+/// CDNA3/CDNA4 4-wave `Br=128` BF16 FlashAttention-2 kernel name.
+pub const FLASH_ATTN_MFMA_BF16: &str = "amda_flash_attn_mfma_bf16";
+/// CDNA3/CDNA4 4-wave `Br=64` PagedAttention kernel name (FP16 or OCP E4M3 FP8 KV cache).
+pub const FLASH_ATTN_PAGED_F16: &str = "amda_flash_attn_paged_f16";
 /// Native CDNA MFMA kernel intercepting `llama.cpp` `flash_attn_tile` (`F32` Q/O, `F16` K/V/mask, GQA).
 pub const GGML_FATTN_MFMA_F16: &str = "amda_ggml_fattn_mfma_f16";
 /// CDNA Wave64 split-KV decode FlashAttention-2 kernel name (`grid = (seq_q, num_heads_q, batch)`).
 pub const FLASH_ATTN_DECODE_F16: &str = "amda_flash_attn_decode_f16";
-/// Query rows processed per workgroup by [`FLASH_ATTN_MFMA_F16`].
+/// Query rows processed per workgroup by RDNA and legacy CDNA2 [`FLASH_ATTN_MFMA_F16`].
 pub const FLASH_ATTN_MFMA_BR: u32 = 32;
-/// Threads per workgroup for [`FLASH_ATTN_MFMA_F16`].
+/// Query rows processed per workgroup by CDNA [`GGML_FATTN_MFMA_F16`] (`Br=64, Bc=64`).
+pub const GGML_FATTN_MFMA_BR: u32 = 64;
+/// Query rows processed per workgroup by CDNA3/4 4-wave [`FLASH_ATTN_MFMA_F16`] / [`FLASH_ATTN_MFMA_BF16`].
+pub const FLASH_ATTN_MFMA_BR128: u32 = 128;
+/// Query rows processed per workgroup by CDNA3/4 4-wave [`FLASH_ATTN_MFMA_F16_BR64`] / [`FLASH_ATTN_PAGED_F16`].
+pub const FLASH_ATTN_MFMA_BR64: u32 = 64;
+/// Threads per workgroup for RDNA and legacy CDNA2 [`FLASH_ATTN_MFMA_F16`].
 pub const FLASH_ATTN_MFMA_THREADS: u32 = 128;
+/// Threads per workgroup for CDNA [`GGML_FATTN_MFMA_F16`] (`4` Wave64s).
+pub const GGML_FATTN_MFMA_THREADS: u32 = 256;
+/// Threads per workgroup for M8 4-wave CDNA3/4 FlashAttention-2 & PagedAttention kernels.
+pub const FLASH_ATTN_M8_THREADS: u32 = 256;
 /// Threads per workgroup for [`FLASH_ATTN_DECODE_F16`].
 pub const FLASH_ATTN_DECODE_THREADS: u32 = 256;
 /// Kernarg bytes for 12-argument FlashAttention kernels.
 pub const FLASH_ATTN_KERNARG_BYTES: u32 = 64;
+/// Kernarg bytes for [`FLASH_ATTN_PAGED_F16`] (`6` ptrs = 48 B + `11` i32/f32 = 44 B -> `92` B).
+pub const FLASH_ATTN_PAGED_KERNARG_BYTES: u32 = 92;
 /// Kernarg bytes for [`GGML_FATTN_MFMA_F16`] (`5` ptrs + `4` `i64`s + `16` `i32`/`f32` = `136` B).
 pub const GGML_FATTN_KERNARG_BYTES: u32 = 136;
-/// LDS bytes for CDNA [`FLASH_ATTN_MFMA_F16`]:
-/// `lds_k` (`[2112 x half]` = 4224 B) + `lds_vt` (`[2560 x half]` = 5120 B) +
-/// `lds_red_m` (`[64 x float]` = 256 B) + `lds_red_l` (`[64 x float]` = 256 B) +
-/// `lds_alpha` (`[32 x float]` = 128 B) = 9,984 B.
+/// LDS bytes for M8 4-wave CDNA3/4 FlashAttention-2 & PagedAttention (`16 KiB lds_k + 16 KiB lds_vt`).
+pub const FLASH_ATTN_M8_LDS_BYTES: u32 = 32768;
+/// LDS bytes for CDNA `ggml_fattn` (`16 KiB lds_k + 16 KiB lds_vt`, `Br=64, Bc=64`).
+pub const GGML_FATTN_MFMA_LDS_BYTES: u32 = 32768;
+/// LDS bytes for legacy `Br=32` CDNA [`FLASH_ATTN_MFMA_F16`].
 pub const FLASH_ATTN_MFMA_LDS_BYTES: u32 = 4224 + 5120 + 256 + 256 + 128;
 /// LDS bytes for RDNA3/3.5/4 Wave32 WMMA [`FLASH_ATTN_MFMA_F16`]:
 /// `lds_q` (`[4224 x half]` = 8448 B) + `lds_k` (`[2112 x half]` = 4224 B) +
@@ -368,13 +387,48 @@ pub fn decode_ggml_fattn_tile_launch(
     ka[132..136].copy_from_slice(&m_s1.to_le_bytes());
 
     Some(DecodedGgmlFattnLaunch {
-        grid_dim: [seq_q.div_ceil(FLASH_ATTN_MFMA_BR), nh_q as u32, batch as u32],
-        block_dim: [FLASH_ATTN_MFMA_THREADS, 1, 1],
+        grid_dim: [seq_q.div_ceil(GGML_FATTN_MFMA_BR), nh_q as u32, batch as u32],
+        block_dim: [GGML_FATTN_MFMA_THREADS, 1, 1],
         dst_ptr,
         dst_meta_ptr,
         head_dim: parsed.dkq,
         kernarg: ka,
     })
+}
+
+/// 17-argument ABI (`92` bytes) for [`FLASH_ATTN_PAGED_F16`].
+pub fn flash_attn_paged_kernel_args() -> Vec<KernelArgMetadata> {
+    const ARGS: [(&str, u32, u32, bool); 17] = [
+        ("Q_ptr", 0, 8, true),
+        ("K_cache", 8, 8, true),
+        ("V_cache", 16, 8, true),
+        ("O_ptr", 24, 8, true),
+        ("block_tables", 32, 8, true),
+        ("context_lens", 40, 8, true),
+        ("nh_q", 48, 4, false),
+        ("nh_kv", 52, 4, false),
+        ("seq_q", 56, 4, false),
+        ("head_dim", 60, 4, false),
+        ("block_size", 64, 4, false),
+        ("max_blocks_per_seq", 68, 4, false),
+        ("scale", 72, 4, false),
+        ("causal", 76, 4, false),
+        ("kv_is_fp8", 80, 4, false),
+        ("k_scale", 84, 4, false),
+        ("v_scale", 88, 4, false),
+    ];
+    ARGS.iter()
+        .map(|&(name, offset, size, ptr)| KernelArgMetadata {
+            name: name.to_owned(),
+            offset,
+            size,
+            value_kind: if ptr {
+                ValueKind::GlobalBuffer
+            } else {
+                ValueKind::ByValue
+            },
+        })
+        .collect()
 }
 
 /// Ordered metadata list for kernels emitted by [`emit_flash_attn_module_llvm_ir`] on Wave64 CDNA.
@@ -385,10 +439,13 @@ pub fn flash_attn_module_kernel_metadata_list() -> Vec<KernelMetadata> {
 /// Ordered metadata list for kernels emitted by [`emit_flash_attn_module_llvm_ir`] on `target`.
 pub fn flash_attn_module_kernel_metadata_list_for_target(target: IsaTarget) -> Vec<KernelMetadata> {
     let wf = target.native_wave_size();
-    let prefill_lds = if crate::tile::tile_wmma_supported(target) {
-        FLASH_ATTN_WMMA_LDS_BYTES
+    let is_m8 = crate::tile_m8::tile_pingpong_supported(target);
+    let (prefill_lds, prefill_threads) = if crate::tile::tile_wmma_supported(target) {
+        (FLASH_ATTN_WMMA_LDS_BYTES, FLASH_ATTN_MFMA_THREADS)
+    } else if is_m8 {
+        (FLASH_ATTN_M8_LDS_BYTES, FLASH_ATTN_M8_THREADS)
     } else {
-        FLASH_ATTN_MFMA_LDS_BYTES
+        (FLASH_ATTN_MFMA_LDS_BYTES, FLASH_ATTN_MFMA_THREADS)
     };
     let mut out_metas = vec![
         KernelMetadata {
@@ -398,7 +455,7 @@ pub fn flash_attn_module_kernel_metadata_list_for_target(target: IsaTarget) -> V
             group_segment_fixed_size: prefill_lds,
             private_segment_fixed_size: 0,
             wavefront_size: wf,
-            max_flat_workgroup_size: FLASH_ATTN_MFMA_THREADS,
+            max_flat_workgroup_size: prefill_threads,
             args: flash_attn_kernel_args(),
         },
         KernelMetadata {
@@ -417,11 +474,35 @@ pub fn flash_attn_module_kernel_metadata_list_for_target(target: IsaTarget) -> V
             name: GGML_FATTN_MFMA_F16.to_owned(),
             symbol: format!("{GGML_FATTN_MFMA_F16}.kd"),
             kernarg_segment_size: GGML_FATTN_KERNARG_BYTES,
-            group_segment_fixed_size: FLASH_ATTN_MFMA_LDS_BYTES,
+            group_segment_fixed_size: GGML_FATTN_MFMA_LDS_BYTES,
             private_segment_fixed_size: 0,
             wavefront_size: wf,
-            max_flat_workgroup_size: FLASH_ATTN_MFMA_THREADS,
+            max_flat_workgroup_size: GGML_FATTN_MFMA_THREADS,
             args: ggml_fattn_kernel_args(),
+        });
+    }
+    if is_m8 {
+        for name in [FLASH_ATTN_MFMA_F16_BR64, FLASH_ATTN_MFMA_BF16] {
+            out_metas.push(KernelMetadata {
+                name: name.to_owned(),
+                symbol: format!("{name}.kd"),
+                kernarg_segment_size: FLASH_ATTN_KERNARG_BYTES,
+                group_segment_fixed_size: FLASH_ATTN_M8_LDS_BYTES,
+                private_segment_fixed_size: 0,
+                wavefront_size: wf,
+                max_flat_workgroup_size: FLASH_ATTN_M8_THREADS,
+                args: flash_attn_kernel_args(),
+            });
+        }
+        out_metas.push(KernelMetadata {
+            name: FLASH_ATTN_PAGED_F16.to_owned(),
+            symbol: format!("{FLASH_ATTN_PAGED_F16}.kd"),
+            kernarg_segment_size: FLASH_ATTN_PAGED_KERNARG_BYTES,
+            group_segment_fixed_size: FLASH_ATTN_M8_LDS_BYTES,
+            private_segment_fixed_size: 0,
+            wavefront_size: wf,
+            max_flat_workgroup_size: FLASH_ATTN_M8_THREADS,
+            args: flash_attn_paged_kernel_args(),
         });
     }
     out_metas
@@ -430,15 +511,24 @@ pub fn flash_attn_module_kernel_metadata_list_for_target(target: IsaTarget) -> V
 const ATTN_DATALAYOUT: &str = "e-p:64:64-p1:64:64-p2:32:32-p3:32:32-p4:64:64-p5:32:32-p6:32:32-p7:160:256:256:32-p8:128:128:128:48-p9:192:256:256:32-i64:64-v16:16-v24:32-v32:32-v48:64-v96:128-v192:256-v256:256-v512:512-v1024:1024-v2048:2048-n32:64-S32-A5-G1-ni:7:8:9";
 
 /// Emits the Matrix-Core FlashAttention-2 LLVM module (`MFMA` on CDNA, `WMMA` on RDNA3/3.5/4,
-/// plus split-KV decode), or `None` on targets without matrix cores (`gfx1030`).
+/// plus split-KV decode and PagedAttention), or `None` on targets without matrix cores (`gfx1030`).
 pub fn emit_flash_attn_module_llvm_ir(target: IsaTarget) -> Option<String> {
+    emit_flash_attn_module_llvm_ir_for_abi(target, Some(crate::tile::Bf16OperandAbi::I16))
+}
+
+/// Emits the Matrix-Core FlashAttention-2 LLVM module with explicit `bf16` MFMA operand ABI.
+pub fn emit_flash_attn_module_llvm_ir_for_abi(
+    target: IsaTarget,
+    bf16: Option<crate::tile::Bf16OperandAbi>,
+) -> Option<String> {
     let is_cdna = crate::tile::tile_mfma_supported(target);
     let is_wmma = crate::tile::tile_wmma_supported(target);
     if !is_cdna && !is_wmma {
         return None;
     }
+    let is_m8 = crate::tile_m8::tile_pingpong_supported(target);
     let is_gfx12 = target.is_gfx12_family();
-    let mut out = String::with_capacity(256 * 1024);
+    let mut out = String::with_capacity(512 * 1024);
     let _ = writeln!(out, "; ModuleID = 'amda_flash_attn'");
     let _ = writeln!(out, "target datalayout = \"{ATTN_DATALAYOUT}\"");
     let _ = writeln!(out, "target triple = \"amdgcn-amd-amdhsa\"\n");
@@ -449,6 +539,9 @@ pub fn emit_flash_attn_module_llvm_ir(target: IsaTarget) -> Option<String> {
          declare i32 @llvm.amdgcn.workgroup.id.z() #2\n\
          declare void @llvm.amdgcn.s.barrier() #3\n\
          declare i32 @llvm.amdgcn.ds.swizzle(i32, i32 immarg) #4\n\
+         declare i32 @llvm.amdgcn.ds.bpermute(i32, i32) #4\n\
+         declare i32 @llvm.amdgcn.perm(i32, i32, i32) #2\n\
+         declare i32 @llvm.amdgcn.readfirstlane(i32) #2\n\
          declare float @llvm.fma.f32(float, float, float) #2\n\
          declare float @llvm.exp2.f32(float) #2\n\
          declare float @llvm.maxnum.f32(float, float) #2\n\
@@ -456,9 +549,35 @@ pub fn emit_flash_attn_module_llvm_ir(target: IsaTarget) -> Option<String> {
     );
     if is_cdna {
         out.push_str(
-            "declare <4 x float> @llvm.amdgcn.mfma.f32.16x16x16f16(<4 x half>, <4 x half>, <4 x float>, i32 immarg, i32 immarg, i32 immarg) #4\n\n",
+            "declare <4 x float> @llvm.amdgcn.mfma.f32.16x16x16f16(<4 x half>, <4 x half>, <4 x float>, i32 immarg, i32 immarg, i32 immarg) #4\n\
+             declare <16 x float> @llvm.amdgcn.mfma.f32.32x32x8f16(<4 x half>, <4 x half>, <16 x float>, i32 immarg, i32 immarg, i32 immarg) #4\n\
+             declare void @llvm.amdgcn.sched.barrier(i32 immarg) #3\n\
+             declare void @llvm.amdgcn.sched.group.barrier(i32 immarg, i32 immarg, i32 immarg) #3\n\
+             declare <2 x half> @llvm.amdgcn.cvt.pkrtz(float, float) #2\n",
         );
-        emit_mfma_prefill_kernel(&mut out);
+        if is_m8 {
+            out.push_str("declare void @llvm.amdgcn.s.setprio(i16 immarg) #3\n");
+            let bf16_abi = bf16.unwrap_or(crate::tile::Bf16OperandAbi::I16);
+            match bf16_abi {
+                crate::tile::Bf16OperandAbi::I16 => out.push_str(
+                    "declare <4 x float> @llvm.amdgcn.mfma.f32.16x16x16bf16.1k(<4 x i16>, <4 x i16>, <4 x float>, i32 immarg, i32 immarg, i32 immarg) #4\n\
+                     declare <16 x float> @llvm.amdgcn.mfma.f32.32x32x8bf16.1k(<4 x i16>, <4 x i16>, <16 x float>, i32 immarg, i32 immarg, i32 immarg) #4\n",
+                ),
+                crate::tile::Bf16OperandAbi::Bfloat => out.push_str(
+                    "declare <4 x float> @llvm.amdgcn.mfma.f32.16x16x16bf16.1k(<4 x bfloat>, <4 x bfloat>, <4 x float>, i32 immarg, i32 immarg, i32 immarg) #4\n\
+                     declare <16 x float> @llvm.amdgcn.mfma.f32.32x32x8bf16.1k(<4 x bfloat>, <4 x bfloat>, <16 x float>, i32 immarg, i32 immarg, i32 immarg) #4\n",
+                ),
+            }
+            emit_fa_scalar_helpers(&mut out);
+            out.push('\n');
+            emit_cdna_m8_flash_attn_br128_32x32(&mut out, FLASH_ATTN_MFMA_F16, false, bf16_abi);
+            emit_cdna_m8_flash_attn_kernel(&mut out, FLASH_ATTN_MFMA_F16_BR64, FLASH_ATTN_MFMA_BR64, false, bf16_abi, false, true);
+            emit_cdna_m8_flash_attn_br128_32x32(&mut out, FLASH_ATTN_MFMA_BF16, true, bf16_abi);
+            emit_cdna_m8_flash_attn_kernel(&mut out, FLASH_ATTN_PAGED_F16, FLASH_ATTN_MFMA_BR64, false, bf16_abi, true, true);
+        } else {
+            out.push('\n');
+            emit_mfma_prefill_kernel(&mut out);
+        }
         emit_ggml_fattn_mfma_kernel(&mut out);
     } else if is_gfx12 {
         out.push_str(
@@ -491,7 +610,67 @@ pub fn emit_flash_attn_module_llvm_ir(target: IsaTarget) -> Option<String> {
     out.push_str("attributes #2 = { nocallback nofree nosync nounwind speculatable willreturn memory(none) }\n");
     out.push_str("attributes #3 = { convergent nocallback nofree nounwind willreturn }\n");
     out.push_str("attributes #4 = { convergent nocallback nofree nosync nounwind willreturn memory(none) }\n");
+    out.push_str("attributes #5 = { alwaysinline nocallback nofree nosync nounwind speculatable willreturn memory(none) }\n");
+    let _ = writeln!(
+        out,
+        "attributes #6 = {{ \"amdgpu-flat-work-group-size\"=\"256,256\" \"amdgpu-waves-per-eu\"=\"2,2\" \"target-cpu\"=\"{}\" \"target-features\"=\"{wave_features}\" \"uniform-work-group-size\"=\"true\" }}",
+        target.as_str()
+    );
+    let _ = writeln!(
+        out,
+        "attributes #7 = {{ \"amdgpu-flat-work-group-size\"=\"256,256\" \"amdgpu-waves-per-eu\"=\"1,2\" \"target-cpu\"=\"{}\" \"target-features\"=\"{wave_features}\" \"uniform-work-group-size\"=\"true\" }}",
+        target.as_str()
+    );
     Some(out)
+}
+
+fn emit_fa_scalar_helpers(out: &mut String) {
+    out.push_str(
+        "define internal half @__amda_e4m3_to_f16(i8 %b) #5 {\n\
+         entry:\n\
+         \x20 %u = zext i8 %b to i16\n\
+         \x20 %sb = and i16 %u, 128\n\
+         \x20 %sign = shl i16 %sb, 8\n\
+         \x20 %abs7 = and i16 %u, 127\n\
+         \x20 %e4 = lshr i16 %abs7, 3\n\
+         \x20 %m3 = and i16 %abs7, 7\n\
+         \x20 %m64 = zext i16 %m3 to i64\n\
+         \x20 %sh = shl i64 %m64, 3\n\
+         \x20 %tbl = lshr i64 2531622854572480512, %sh\n\
+         \x20 %thi = trunc i64 %tbl to i16\n\
+         \x20 %thi8 = and i16 %thi, 255\n\
+         \x20 %sub_mag = shl i16 %thi8, 8\n\
+         \x20 %a7s = shl i16 %abs7, 7\n\
+         \x20 %norm_mag = add i16 %a7s, 8192\n\
+         \x20 %is_nan = icmp eq i16 %abs7, 127\n\
+         \x20 %is_sub = icmp eq i16 %e4, 0\n\
+         \x20 %m1 = select i1 %is_nan, i16 32256, i16 %norm_mag\n\
+         \x20 %mag = select i1 %is_sub, i16 %sub_mag, i16 %m1\n\
+         \x20 %bits = or i16 %sign, %mag\n\
+         \x20 %h = bitcast i16 %bits to half\n\
+         \x20 ret half %h\n\
+         }\n\n\
+         define internal i16 @__amda_f32_to_bf16(float %v) #5 {\n\
+         entry:\n\
+         \x20 %b = bitcast float %v to i32\n\
+         \x20 %la = lshr i32 %b, 16\n\
+         \x20 %lsb = and i32 %la, 1\n\
+         \x20 %ra = add i32 %b, 32767\n\
+         \x20 %r = add i32 %ra, %lsb\n\
+         \x20 %nan = fcmp uno float %v, 0.0\n\
+         \x20 %q = select i1 %nan, i32 2143289344, i32 %r\n\
+         \x20 %s = lshr i32 %q, 16\n\
+         \x20 %t = trunc i32 %s to i16\n\
+         \x20 ret i16 %t\n\
+         }\n\n\
+         define internal float @__amda_bf16_to_f32(i16 %h) #5 {\n\
+         entry:\n\
+         \x20 %z = zext i16 %h to i32\n\
+         \x20 %s = shl i32 %z, 16\n\
+         \x20 %f = bitcast i32 %s to float\n\
+         \x20 ret float %f\n\
+         }\n",
+    );
 }
 
 fn emit_mfma_prefill_kernel(out: &mut String) {
@@ -862,16 +1041,19 @@ fn emit_mfma_prefill_kernel(out: &mut String) {
         "  %l_pos = fcmp ogt float %l_cur, 0.0\n  \
          %inv_r = fdiv float 1.0, %l_cur\n  \
          %inv_row = select i1 %l_pos, float %inv_r, float 0.0\n  \
-         br i1 %lg_eq0, label %iw0, label %iw_sync\n\
-         iw0:\n  %iwp = getelementptr inbounds float, ptr addrspace(3) @{name}.lds_alpha, i32 %al_wr_idx\n  \
-         store float %inv_row, ptr addrspace(3) %iwp, align 4\n  br label %iw_sync\n\
-         iw_sync:\n"
-    );
-    out.push_str(barrier);
-    let _ = write!(
-        out,
-        "  %irp = getelementptr inbounds float, ptr addrspace(3) @{name}.lds_alpha, i32 %al_rd_idx\n  \
-         %ivec = load <4 x float>, ptr addrspace(3) %irp, align 16\n"
+         %inv_i = bitcast float %inv_row to i32\n  \
+         %iv_i0 = call i32 @llvm.amdgcn.ds.bpermute(i32 %al_a0, i32 %inv_i)\n  \
+         %iv_i1 = call i32 @llvm.amdgcn.ds.bpermute(i32 %al_a1, i32 %inv_i)\n  \
+         %iv_i2 = call i32 @llvm.amdgcn.ds.bpermute(i32 %al_a2, i32 %inv_i)\n  \
+         %iv_i3 = call i32 @llvm.amdgcn.ds.bpermute(i32 %al_a3, i32 %inv_i)\n  \
+         %iv_f0 = bitcast i32 %iv_i0 to float\n  \
+         %iv_f1 = bitcast i32 %iv_i1 to float\n  \
+         %iv_f2 = bitcast i32 %iv_i2 to float\n  \
+         %iv_f3 = bitcast i32 %iv_i3 to float\n  \
+         %iv_v0 = insertelement <4 x float> poison, float %iv_f0, i32 0\n  \
+         %iv_v1 = insertelement <4 x float> %iv_v0, float %iv_f1, i32 1\n  \
+         %iv_v2 = insertelement <4 x float> %iv_v1, float %iv_f2, i32 2\n  \
+         %ivec = insertelement <4 x float> %iv_v2, float %iv_f3, i32 3\n"
     );
     for dt in 0..8u32 {
         let _ = writeln!(out, "  %ofn{dt} = fmul <4 x float> %oa{dt}, %ivec");
@@ -913,23 +1095,3219 @@ fn emit_mfma_prefill_kernel(out: &mut String) {
     let _ = writeln!(out, "{prev_lbl}:\n  br label %exit\nexit:\n  ret void\n}}\n");
 }
 
+struct CdnaM8FaCfg {
+    br: u32,
+    is_bf16: bool,
+    bf16_abi: crate::tile::Bf16OperandAbi,
+    is_paged: bool,
+}
+
+/// CDNA3/CDNA4 4-wave `Br=128, Bc=64` FlashAttention-2 via `v_mfma_f32_32x32x8`:
+/// * `256` threads = 4 Wave64s (`32` Q rows/wave), `32 KiB` LDS (`#6` = `waves-per-eu="2,2"`).
+/// * `O^T = V^T @ P^T` keeps `(Q_row = l32)` inside each lane so Softmax uses only `2`
+///   `ds_bpermute`s total (`lane ^ 32` for max & sum) and `O` epilogue uses `0` `ds_bpermute`s!
+#[allow(clippy::too_many_lines)]
+fn emit_cdna_m8_flash_attn_br128_32x32(
+    out: &mut String,
+    name: &str,
+    is_bf16: bool,
+    bf16_abi: crate::tile::Bf16OperandAbi,
+) {
+    let cfg = CdnaM8FaCfg {
+        br: 128,
+        is_bf16,
+        bf16_abi,
+        is_paged: false,
+    };
+    let q_elem_ty = if is_bf16 { "i16" } else { "half" };
+    let q_elem_zero = if is_bf16 { "0" } else { "0xH0000" };
+    let op_vec_ty = if is_bf16 {
+        match bf16_abi {
+            crate::tile::Bf16OperandAbi::I16 => "<4 x i16>",
+            crate::tile::Bf16OperandAbi::Bfloat => "<4 x bfloat>",
+        }
+    } else {
+        "<4 x half>"
+    };
+    let mfma_intr = if is_bf16 {
+        "llvm.amdgcn.mfma.f32.32x32x8bf16.1k"
+    } else {
+        "llvm.amdgcn.mfma.f32.32x32x8f16"
+    };
+    let barrier = "  fence syncscope(\"workgroup\") release\n  call void @llvm.amdgcn.s.barrier()\n  \
+                   fence syncscope(\"workgroup\") acquire\n";
+
+    let _ = writeln!(
+        out,
+        "@{name}.lds_k = internal addrspace(3) global [2048 x i64] undef, align 16\n\
+         @{name}.lds_vt = internal addrspace(3) global [2048 x i64] undef, align 16\n\
+         define amdgpu_kernel void @{name}(ptr addrspace(1) noalias readonly %Q, \
+         ptr addrspace(1) noalias readonly %K, ptr addrspace(1) noalias readonly %V, \
+         ptr addrspace(1) noalias writeonly %O, i32 %nh_q, i32 %nh_kv, i32 %seq_q, \
+         i32 %seq_kv, i32 %d, float %scale, i32 %causal, i32 %q_offset) #6 {{"
+    );
+
+    out.push_str(
+        "entry:\n\
+         \x20 %tid = call i32 @llvm.amdgcn.workitem.id.x()\n\
+         \x20 %bx_raw = call i32 @llvm.amdgcn.workgroup.id.x()\n\
+         \x20 %hq_raw = call i32 @llvm.amdgcn.workgroup.id.y()\n\
+         \x20 %bz = call i32 @llvm.amdgcn.workgroup.id.z()\n\
+         \x20 %sq_z = icmp eq i32 %seq_q, 0\n\
+         \x20 %d_z = icmp eq i32 %d, 0\n\
+         \x20 %any_z = or i1 %sq_z, %d_z\n\
+         \x20 br i1 %any_z, label %exit, label %chk_bx\n\
+         chk_bx:\n\
+         \x20 %qm1 = add i32 %seq_q, 127\n\
+         \x20 %grid_q = lshr i32 %qm1, 7\n\
+         \x20 %caus_nz = icmp ne i32 %causal, 0\n\
+         \x20 %gq_m1 = sub i32 %grid_q, 1\n\
+         \x20 %can_rev0 = icmp ult i32 %bx_raw, %grid_q\n\
+         \x20 %can_rev1 = icmp ult i32 %hq_raw, %nh_q\n\
+         \x20 %can_rev = and i1 %can_rev0, %can_rev1\n\
+         \x20 %do_rev = and i1 %caus_nz, %can_rev\n\
+         \x20 %li_0 = mul i32 %hq_raw, %grid_q\n\
+         \x20 %li = add i32 %li_0, %bx_raw\n\
+         \x20 %q_step = udiv i32 %li, %nh_q\n\
+         \x20 %hq_rem = urem i32 %li, %nh_q\n\
+         \x20 %bx_rev = sub i32 %gq_m1, %q_step\n\
+         \x20 %bx = select i1 %do_rev, i32 %bx_rev, i32 %bx_raw\n\
+         \x20 %hq = select i1 %do_rev, i32 %hq_rem, i32 %hq_raw\n\
+         \x20 %q_blk = shl i32 %bx, 7\n\
+         \x20 %blk_oob = icmp uge i32 %q_blk, %seq_q\n\
+         \x20 br i1 %blk_oob, label %exit, label %init\n\n\
+         init:\n\
+         \x20 %wave = lshr i32 %tid, 6\n\
+         \x20 %lane = and i32 %tid, 63\n\
+         \x20 %l32 = and i32 %lane, 31\n\
+         \x20 %lg = lshr i32 %lane, 5\n\
+         \x20 %lg4 = shl i32 %lg, 2\n\
+         \x20 %l32_swz = and i32 %l32, 15\n\
+         \x20 %lane_x32 = xor i32 %lane, 32\n\
+         \x20 %a_x32 = shl i32 %lane_x32, 2\n\
+         \x20 %bz64 = zext i32 %bz to i64\n\
+         \x20 %nhq64 = zext i32 %nh_q to i64\n\
+         \x20 %nhkv64 = zext i32 %nh_kv to i64\n\
+         \x20 %hq64 = zext i32 %hq to i64\n\
+         \x20 %sq64 = zext i32 %seq_q to i64\n\
+         \x20 %d64 = zext i32 %d to i64\n\
+         \x20 %gqa_grp = udiv i32 %nh_q, %nh_kv\n\
+         \x20 %hkv = udiv i32 %hq, %gqa_grp\n\
+         \x20 %hkv64 = zext i32 %hkv to i64\n\
+         \x20 %q_pi = ptrtoint ptr addrspace(1) %Q to i64\n\
+         \x20 %o_pi = ptrtoint ptr addrspace(1) %O to i64\n\
+         \x20 %q_pm = and i64 %q_pi, 7\n\
+         \x20 %o_pm = and i64 %o_pi, 7\n\
+         \x20 %q_pok = icmp eq i64 %q_pm, 0\n\
+         \x20 %o_pok = icmp eq i64 %o_pm, 0\n\
+         \x20 %d_m4 = and i32 %d, 3\n\
+         \x20 %d_m4ok = icmp eq i32 %d_m4, 0\n\
+         \x20 %q_vec_cfg = and i1 %q_pok, %d_m4ok\n\
+         \x20 %o_vec_cfg = and i1 %o_pok, %d_m4ok\n\
+         \x20 %scale_log2 = fmul float %scale, 0x3FF7154760000000\n\
+         \x20 %skv64 = zext i32 %seq_kv to i64\n\
+         \x20 %q_end0 = add i32 %q_blk, 128\n\
+         \x20 %q_end = call i32 @llvm.umin.i32(i32 %q_end0, i32 %seq_q)\n\
+         \x20 %q_max = sub i32 %q_end, 1\n\
+         \x20 %kv_c0 = add i32 %q_max, %q_offset\n\
+         \x20 %kv_c1 = add i32 %kv_c0, 1\n\
+         \x20 %kv_c_clamped = call i32 @llvm.umin.i32(i32 %kv_c1, i32 %seq_kv)\n\
+         \x20 %kv_limit_wg = select i1 %caus_nz, i32 %kv_c_clamped, i32 %seq_kv\n\
+         \x20 %wg_q_full = icmp ule i32 %q_end0, %seq_q\n\
+         \x20 %q_blk_plus_off = add i32 %q_blk, %q_offset\n\
+         \x20 %not_causal = xor i1 %caus_nz, true\n\
+         \x20 %qb0 = mul i64 %bz64, %nhq64\n\
+         \x20 %qh0 = add i64 %qb0, %hq64\n\
+         \x20 %q_seq_stride = mul i64 %sq64, %d64\n\
+         \x20 %q_bh_base = mul i64 %qh0, %q_seq_stride\n\
+         \x20 %kb0 = mul i64 %bz64, %nhkv64\n\
+         \x20 %kh0 = add i64 %kb0, %hkv64\n\
+         \x20 %kv_seq_stride = mul i64 %skv64, %d64\n\
+         \x20 %k_bh_base = mul i64 %kh0, %kv_seq_stride\n\
+         \x20 %v_bh_base = add i64 %k_bh_base, 0\n\
+         \x20 %wave_row_off = shl i32 %wave, 5\n\
+         \x20 %q_row_tile = add i32 %q_blk, %wave_row_off\n\
+         \x20 %q_pos = add i32 %q_row_tile, %l32\n\
+         \x20 %q_ok = icmp ult i32 %q_pos, %seq_q\n\
+         \x20 %q_caus_lim = add i32 %q_pos, %q_offset\n\
+         \x20 %q_pos64 = zext i32 %q_pos to i64\n\
+         \x20 %q_row_str = mul i64 %q_pos64, %d64\n\
+         \x20 %q_row_base = add i64 %q_bh_base, %q_row_str\n\
+         \x20 br i1 %q_vec_cfg, label %q_ld_vec, label %q_ld_scl\n\n\
+         q_ld_vec:\n",
+    );
+    for kd in 0..16u32 {
+        let d_sub = kd * 8;
+        let _ = write!(
+            out,
+            "  %qv_{kd}_d0 = add i32 %lg4, {d_sub}\n\
+             \x20 %qv_{kd}_dok = icmp ult i32 %qv_{kd}_d0, %d\n\
+             \x20 %qv_{kd}_ok = and i1 %q_ok, %qv_{kd}_dok\n\
+             \x20 %qv_{kd}_d64 = zext i32 %qv_{kd}_d0 to i64\n\
+             \x20 %qv_{kd}_i0 = add i64 %q_row_base, %qv_{kd}_d64\n\
+             \x20 %qv_{kd}_i = select i1 %qv_{kd}_ok, i64 %qv_{kd}_i0, i64 %q_bh_base\n\
+             \x20 %qv_{kd}_p = getelementptr inbounds {q_elem_ty}, ptr addrspace(1) %Q, i64 %qv_{kd}_i\n\
+             \x20 %qv_{kd}_ld = load <4 x {q_elem_ty}>, ptr addrspace(1) %qv_{kd}_p, align 8\n"
+        );
+        let dst = if is_bf16 && bf16_abi == crate::tile::Bf16OperandAbi::Bfloat {
+            format!("%qv_i_{kd}")
+        } else {
+            format!("%qv_{kd}")
+        };
+        let _ = writeln!(
+            out,
+            "  {dst} = select i1 %qv_{kd}_ok, <4 x {q_elem_ty}> %qv_{kd}_ld, <4 x {q_elem_ty}> zeroinitializer"
+        );
+        if is_bf16 && bf16_abi == crate::tile::Bf16OperandAbi::Bfloat {
+            let _ = writeln!(out, "  %qv_{kd} = bitcast <4 x i16> %qv_i_{kd} to <4 x bfloat>");
+        }
+    }
+    out.push_str("  br label %q_ld_mrg\n\nq_ld_scl:\n");
+    for kd in 0..16u32 {
+        let d_sub = kd * 8;
+        for e in 0..4u32 {
+            let tag = format!("qsc_{kd}_{e}");
+            let _ = write!(
+                out,
+                "  %{tag}_d0 = add i32 %lg4, {d_sub}\n\
+                 \x20 %{tag}_d = add i32 %{tag}_d0, {e}\n\
+                 \x20 %{tag}_dok = icmp ult i32 %{tag}_d, %d\n\
+                 \x20 %{tag}_ok = and i1 %q_ok, %{tag}_dok\n\
+                 \x20 %{tag}_d64 = zext i32 %{tag}_d to i64\n\
+                 \x20 %{tag}_i0 = add i64 %q_row_base, %{tag}_d64\n\
+                 \x20 %{tag}_i = select i1 %{tag}_ok, i64 %{tag}_i0, i64 %q_bh_base\n\
+                 \x20 %{tag}_p = getelementptr inbounds {q_elem_ty}, ptr addrspace(1) %Q, i64 %{tag}_i\n\
+                 \x20 %{tag}_ld = load {q_elem_ty}, ptr addrspace(1) %{tag}_p, align 2\n\
+                 \x20 %{tag}_v = select i1 %{tag}_ok, {q_elem_ty} %{tag}_ld, {q_elem_ty} {q_elem_zero}\n"
+            );
+            if e == 0 {
+                let _ = writeln!(out, "  %qfv_{kd}_0 = insertelement <4 x {q_elem_ty}> poison, {q_elem_ty} %{tag}_v, i32 0");
+            } else {
+                let prev = e - 1;
+                let dst = if e == 3 {
+                    if is_bf16 && bf16_abi == crate::tile::Bf16OperandAbi::Bfloat {
+                        format!("%qs_i_{kd}")
+                    } else {
+                        format!("%qs_{kd}")
+                    }
+                } else {
+                    format!("%qfv_{kd}_{e}")
+                };
+                let _ = writeln!(out, "  {dst} = insertelement <4 x {q_elem_ty}> %qfv_{kd}_{prev}, {q_elem_ty} %{tag}_v, i32 {e}");
+            }
+        }
+        if is_bf16 && bf16_abi == crate::tile::Bf16OperandAbi::Bfloat {
+            let _ = writeln!(out, "  %qs_{kd} = bitcast <4 x i16> %qs_i_{kd} to <4 x bfloat>");
+        }
+    }
+    out.push_str("  br label %q_ld_mrg\n\nq_ld_mrg:\n");
+    for kd in 0..16u32 {
+        let _ = writeln!(out, "  %qd_{kd} = phi {op_vec_ty} [ %qv_{kd}, %q_ld_vec ], [ %qs_{kd}, %q_ld_scl ]");
+    }
+
+    out.push_str(
+        "  %r_chunk = lshr i32 %tid, 4\n\
+         \x20 %w2 = and i32 %tid, 15\n\
+         \x20 %dcol8 = shl i32 %w2, 3\n\
+         \x20 %dcol8_64 = zext i32 %dcol8 to i64\n\
+         \x20 %dcol_ok = icmp ult i32 %dcol8, %d\n\
+         \x20 %d_gt64 = icmp ugt i32 %d, 64\n\
+         \x20 %dm7 = and i32 %d, 7\n\
+         \x20 %d_m8 = icmp eq i32 %dm7, 0\n\
+         \x20 %k_pi = ptrtoint ptr addrspace(1) %K to i64\n\
+         \x20 %v_pi = ptrtoint ptr addrspace(1) %V to i64\n\
+         \x20 %kv_por = or i64 %k_pi, %v_pi\n\
+         \x20 %kv_pm = and i64 %kv_por, 15\n\
+         \x20 %kv_pok = icmp eq i64 %kv_pm, 0\n\
+         \x20 %d_ge8 = icmp uge i32 %d, 8\n\
+         \x20 %kv_vc0 = and i1 %kv_pok, %d_m8\n\
+         \x20 %kv_vec_cfg = and i1 %kv_vc0, %d_ge8\n\
+         \x20 %has_kv_any = icmp ugt i32 %kv_limit_wg, 0\n\
+         \x20 br i1 %has_kv_any, label %kv_pro, label %epi_zero\n\
+         epi_zero:\n  br label %epi\n\n\
+         kv_pro:\n",
+    );
+    emit_m8_k_load(out, &cfg, "k0", "0");
+    emit_m8_k_store_lds(out, name, "k0", "k0", q_elem_ty);
+    out.push_str(barrier);
+    out.push_str(
+        "  %d_is_128 = icmp eq i32 %d, 128\n\
+         \x20 %fkv_0 = and i1 %wg_q_full, %kv_vec_cfg\n\
+         \x20 %fkv_1 = and i1 %fkv_0, %d_is_128\n\
+         \x20 %kv_fast_c = add i32 %q_blk_plus_off, 1\n\
+         \x20 %kv_fast_lim = select i1 %caus_nz, i32 %kv_fast_c, i32 %seq_kv\n\
+         \x20 %kv_fast_clamped = call i32 @llvm.umin.i32(i32 %kv_fast_lim, i32 %kv_limit_wg)\n\
+         \x20 %kv_fast_end = and i32 %kv_fast_clamped, -64\n\
+         \x20 %seq_kv_m1 = sub i32 %seq_kv, 1\n\
+         \x20 %has_fast_kv = icmp uge i32 %kv_fast_end, 64\n\
+         \x20 %go_fast_kv = and i1 %fkv_1, %has_fast_kv\n\
+         \x20 br i1 %go_fast_kv, label %kv_fast_pre, label %kv_loop_pre\n\n\
+         kv_fast_pre:\n  br label %kv_fast_hdr\n\n\
+         kv_fast_hdr:\n  %kf0 = phi i32 [ 0, %kv_fast_pre ], [ %kf_next, %kv_fast_cont ]\n\
+         \x20 %mf_cur = phi float [ 0xC180000000000000, %kv_fast_pre ], [ %f_m_new, %kv_fast_cont ]\n\
+         \x20 %lf_cur = phi float [ 0.0, %kv_fast_pre ], [ %f_l_new, %kv_fast_cont ]\n",
+    );
+    for dt in 0..4u32 {
+        let _ = writeln!(
+            out,
+            "  %oaf_{dt} = phi <16 x float> [ zeroinitializer, %kv_fast_pre ], [ %f_on_{dt}, %kv_fast_cont ]"
+        );
+    }
+    out.push_str(
+        "  %l32_swz_f = call i32 asm sideeffect \"\", \"=v,0\"(i32 %l32_swz)\n\
+         \x20 %lg_f = call i32 asm sideeffect \"\", \"=v,0\"(i32 %lg)\n\
+         \x20 %r_chunk_f = call i32 asm sideeffect \"\", \"=v,0\"(i32 %r_chunk)\n\
+         \x20 %fvr_base = shl i32 %r_chunk_f, 2\n",
+    );
+    for r in 0..4u32 {
+        let _ = write!(
+            out,
+            "  %fv_r_{r} = add i32 %fvr_base, {r}\n\
+             \x20 %fv_g_{r} = add i32 %kf0, %fv_r_{r}\n\
+             \x20 %fv_g64_{r} = zext i32 %fv_g_{r} to i64\n\
+             \x20 %fv_off_{r} = shl i64 %fv_g64_{r}, 7\n\
+             \x20 %fv_b_{r} = add i64 %v_bh_base, %fv_off_{r}\n\
+             \x20 %fv_i_{r} = add i64 %fv_b_{r}, %dcol8_64\n\
+             \x20 %fv_p_{r} = getelementptr inbounds {q_elem_ty}, ptr addrspace(1) %V, i64 %fv_i_{r}\n\
+             \x20 %fv_v8_{r} = load <8 x {q_elem_ty}>, ptr addrspace(1) %fv_p_{r}, align 16\n"
+        );
+    }
+    emit_m8_32x32_kq(out, name, op_vec_ty, mfma_intr, "fkq", "fst_", true, "%l32_swz_f", "%lg_f");
+    emit_m8_v_transpose_store_lds(out, name, "fv", "fvt", q_elem_ty, "%r_chunk_f");
+    emit_m8_32x32_softmax(
+        out,
+        is_bf16,
+        bf16_abi,
+        op_vec_ty,
+        "fsoft",
+        "fs",
+        true,
+        "%mf_cur",
+        "%lf_cur",
+        "%fst_",
+        "%kf0",
+        "%f_m_new",
+        "%f_l_new",
+        "%f_alpha",
+        "f_pfrag_",
+    );
+    out.push_str("  %kf_next = add i32 %kf0, 64\n");
+    for c in 0..4u32 {
+        let roff = c * 16;
+        let _ = write!(
+            out,
+            "  %fkn_r_{c} = add i32 %r_chunk_f, {roff}\n\
+             \x20 %fkn_g0_{c} = add i32 %kf_next, %fkn_r_{c}\n\
+             \x20 %fkn_g_{c} = call i32 @llvm.umin.i32(i32 %fkn_g0_{c}, i32 %seq_kv_m1)\n\
+             \x20 %fkn_g64_{c} = zext i32 %fkn_g_{c} to i64\n\
+             \x20 %fkn_off_{c} = shl i64 %fkn_g64_{c}, 7\n\
+             \x20 %fkn_b_{c} = add i64 %k_bh_base, %fkn_off_{c}\n\
+             \x20 %fkn_i_{c} = add i64 %fkn_b_{c}, %dcol8_64\n\
+             \x20 %fkn_p_{c} = getelementptr inbounds {q_elem_ty}, ptr addrspace(1) %K, i64 %fkn_i_{c}\n\
+             \x20 %fkn_v8_{c} = load <8 x {q_elem_ty}>, ptr addrspace(1) %fkn_p_{c}, align 16\n"
+        );
+    }
+    out.push_str(barrier);
+    emit_m8_32x32_pv(out, name, op_vec_ty, mfma_intr, "fpv", "%oaf_", "%f_alpha", "f_pfrag_", "f_on_", true, "%l32_swz_f", "%lg_f");
+    emit_m8_k_store_lds(out, name, "fkn", "fkn_st", q_elem_ty);
+    out.push_str(barrier);
+    out.push_str(
+        "  %has_more_fast = icmp ult i32 %kf_next, %kv_fast_end\n\
+         \x20 br i1 %has_more_fast, label %kv_fast_cont, label %kv_fast_exit\n\
+         kv_fast_cont:\n\
+         \x20 br label %kv_fast_hdr\n\n\
+         kv_fast_exit:\n\
+         \x20 %need_slow_tail = icmp ult i32 %kv_fast_end, %kv_limit_wg\n\
+         \x20 br i1 %need_slow_tail, label %kv_fast_to_slow, label %kv_fast_to_epi\n\
+         kv_fast_to_epi:\n  br label %epi\n\n\
+         kv_fast_to_slow:\n",
+    );
+    emit_m8_k_load(out, &cfg, "ftsk", "%kv_fast_end");
+    emit_m8_k_store_lds(out, name, "ftsk", "ftsk_st", q_elem_ty);
+    out.push_str(barrier);
+    out.push_str(
+        "  br label %kv_loop\n\n\
+         kv_loop_pre:\n  br label %kv_loop\n\n\
+         kv_loop:\n\
+         \x20 %kv0 = phi i32 [ 0, %kv_loop_pre ], [ %kv_fast_end, %ftsk_mrg ], [ %kv0n, %kv_cont ]\n\
+         \x20 %m_cur = phi float [ 0xC180000000000000, %kv_loop_pre ], [ %f_m_new, %ftsk_mrg ], [ %m_new, %kv_cont ]\n\
+         \x20 %l_cur = phi float [ 0.0, %kv_loop_pre ], [ %f_l_new, %ftsk_mrg ], [ %l_new, %kv_cont ]\n",
+    );
+    for dt in 0..4u32 {
+        let _ = writeln!(
+            out,
+            "  %oa_{dt} = phi <16 x float> [ zeroinitializer, %kv_loop_pre ], [ %f_on_{dt}, %ftsk_mrg ], [ %on_{dt}, %kv_cont ]"
+        );
+    }
+    out.push_str(
+        "  %l32_swz_kl = call i32 asm sideeffect \"\", \"=v,0\"(i32 %l32_swz)\n\
+         \x20 %lg_kl = call i32 asm sideeffect \"\", \"=v,0\"(i32 %lg)\n\
+         \x20 %r_chunk_kl = call i32 asm sideeffect \"\", \"=v,0\"(i32 %r_chunk)\n",
+    );
+    emit_m8_v_load(out, &cfg, "vc", "%kv0");
+    emit_m8_32x32_kq(out, name, op_vec_ty, mfma_intr, "kq", "st_", false, "%l32_swz_kl", "%lg_kl");
+    emit_m8_v_transpose_store_lds(out, name, "vc", "vc", q_elem_ty, "%r_chunk_kl");
+    out.push_str(barrier);
+    out.push_str(
+        "  %kv_end_t = add i32 %kv0, 64\n\
+         \x20 %kv_max_t = add i32 %kv0, 63\n\
+         \x20 %tkv_full = icmp ule i32 %kv_end_t, %seq_kv\n\
+         \x20 %t_full = and i1 %wg_q_full, %tkv_full\n\
+         \x20 %caus_sf = icmp ule i32 %kv_max_t, %q_blk_plus_off\n\
+         \x20 %caus_ok = or i1 %not_causal, %caus_sf\n\
+         \x20 %use_fast_soft = and i1 %t_full, %caus_ok\n\
+         \x20 br i1 %use_fast_soft, label %soft_fast, label %soft_masked\n\n\
+         soft_fast:\n",
+    );
+    emit_m8_32x32_softmax(
+        out,
+        is_bf16,
+        bf16_abi,
+        op_vec_ty,
+        "sf",
+        "sf",
+        true,
+        "%m_cur",
+        "%l_cur",
+        "%st_",
+        "%kv0",
+        "%sf_m_new",
+        "%sf_l_new",
+        "%sf_alpha",
+        "sf_pfrag_",
+    );
+    out.push_str("  br label %soft_done\n\nsoft_masked:\n");
+    emit_m8_32x32_softmax(
+        out,
+        is_bf16,
+        bf16_abi,
+        op_vec_ty,
+        "sm",
+        "sm",
+        false,
+        "%m_cur",
+        "%l_cur",
+        "%st_",
+        "%kv0",
+        "%sm_m_new",
+        "%sm_l_new",
+        "%sm_alpha",
+        "sm_pfrag_",
+    );
+    out.push_str(
+        "  br label %soft_done\n\n\
+         soft_done:\n\
+         \x20 %m_new = phi float [ %sf_m_new, %soft_fast ], [ %sm_m_new, %soft_masked ]\n\
+         \x20 %l_new = phi float [ %sf_l_new, %soft_fast ], [ %sm_l_new, %soft_masked ]\n\
+         \x20 %alpha = phi float [ %sf_alpha, %soft_fast ], [ %sm_alpha, %soft_masked ]\n",
+    );
+    for kstep in 0..8u32 {
+        let _ = writeln!(
+            out,
+            "  %pfrag_{kstep} = phi {op_vec_ty} [ %sf_pfrag_{kstep}, %soft_fast ], [ %sm_pfrag_{kstep}, %soft_masked ]"
+        );
+    }
+    out.push_str(
+        "  %kv0n = add i32 %kv0, 64\n\
+         \x20 %has_next_kv = icmp ult i32 %kv0n, %kv_limit_wg\n\
+         \x20 br label %pv_pre\n\
+         pv_pre:\n\
+         \x20 br i1 %has_next_kv, label %knext_ld, label %pv_entry\n\
+         knext_ld:\n",
+    );
+    emit_m8_k_load(out, &cfg, "kn", "%kv0n");
+    out.push_str("  br label %pv_entry\n\npv_entry:\n");
+    for c in 0..4u32 {
+        let _ = writeln!(
+            out,
+            "  %knext_v8_{c} = phi <8 x {q_elem_ty}> [ %kn_v8_{c}, %kn_mrg ], [ zeroinitializer, %pv_pre ]"
+        );
+    }
+    emit_m8_32x32_pv(out, name, op_vec_ty, mfma_intr, "pv", "%oa_", "%alpha", "pfrag_", "on_", false, "%l32_swz_kl", "%lg_kl");
+    out.push_str(
+        "  br i1 %has_next_kv, label %kv_cont, label %kv_fin\n\
+         kv_fin:\n  br label %epi\n\n\
+         kv_cont:\n",
+    );
+    emit_m8_k_store_lds(out, name, "knext", "kn_st", q_elem_ty);
+    out.push_str(barrier);
+    out.push_str("  br label %kv_loop\n\nepi:\n");
+    out.push_str(
+        "  %l_fin = phi float [ 0.0, %epi_zero ], [ %f_l_new, %kv_fast_to_epi ], [ %l_new, %kv_fin ]\n",
+    );
+    for dt in 0..4u32 {
+        let _ = writeln!(
+            out,
+            "  %oa_fin_{dt} = phi <16 x float> [ zeroinitializer, %epi_zero ], [ %f_on_{dt}, %kv_fast_to_epi ], [ %on_{dt}, %kv_fin ]"
+        );
+    }
+    emit_m8_32x32_epilogue(out, is_bf16);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_m8_32x32_kq(
+    out: &mut String,
+    name: &str,
+    op_vec_ty: &str,
+    mfma_intr: &str,
+    pfx: &str,
+    st_out_pfx: &str,
+    fast_d128: bool,
+    l32_swz_sym: &str,
+    lg_sym: &str,
+) {
+    let emit_k_step = |out: &mut String, kd: u32, pfx: &str| {
+        let _ = write!(
+            out,
+            "  %{pfx}_kx_{kd} = xor i32 {l32_swz_sym}, {kd}\n\
+             \x20 %{pfx}_kw0_{kd} = shl i32 %{pfx}_kx_{kd}, 1\n\
+             \x20 %{pfx}_kw_{kd} = or i32 %{pfx}_kw0_{kd}, {lg_sym}\n\
+             \x20 %{pfx}_ki0_{kd} = add i32 %{pfx}_l32_sh5, %{pfx}_kw_{kd}\n\
+             \x20 %{pfx}_ki1_{kd} = add i32 %{pfx}_ki0_{kd}, 1024\n\
+             \x20 %{pfx}_kp_0_{kd} = getelementptr inbounds i64, ptr addrspace(3) @{name}.lds_k, i32 %{pfx}_ki0_{kd}\n\
+             \x20 %{pfx}_kp_1_{kd} = getelementptr inbounds i64, ptr addrspace(3) @{name}.lds_k, i32 %{pfx}_ki1_{kd}\n\
+             \x20 %{pfx}_k64_0_{kd} = load i64, ptr addrspace(3) %{pfx}_kp_0_{kd}, align 8\n\
+             \x20 %{pfx}_k64_1_{kd} = load i64, ptr addrspace(3) %{pfx}_kp_1_{kd}, align 8\n\
+             \x20 %{pfx}_kf_0_{kd} = bitcast i64 %{pfx}_k64_0_{kd} to {op_vec_ty}\n\
+             \x20 %{pfx}_kf_1_{kd} = bitcast i64 %{pfx}_k64_1_{kd} to {op_vec_ty}\n"
+        );
+    };
+    let mut cur_st = ["zeroinitializer".to_owned(), "zeroinitializer".to_owned()];
+    let _ = writeln!(out, "  %{pfx}_l32_sh5 = shl i32 %l32, 5");
+    if fast_d128 {
+        emit_k_step(out, 0, pfx);
+        for kd in 0..16u32 {
+            out.push_str("  call void @llvm.amdgcn.sched.barrier(i32 0)\n");
+            if kd < 15 {
+                emit_k_step(out, kd + 1, pfx);
+            }
+            for kc in 0..2u32 {
+                let dst = if kd == 15 {
+                    format!("%{st_out_pfx}{kc}")
+                } else {
+                    format!("%{pfx}_st_{kc}_{kd}")
+                };
+                let _ = writeln!(
+                    out,
+                    "  {dst} = call <16 x float> @{mfma_intr}({op_vec_ty} %{pfx}_kf_{kc}_{kd}, {op_vec_ty} %qd_{kd}, <16 x float> {}, i32 0, i32 0, i32 0)",
+                    cur_st[kc as usize]
+                );
+                cur_st[kc as usize] = dst;
+            }
+            if kd < 15 {
+                out.push_str(
+                    "  call void @llvm.amdgcn.sched.group.barrier(i32 256, i32 2, i32 0)\n\
+                     \x20 call void @llvm.amdgcn.sched.group.barrier(i32 8, i32 2, i32 0)\n",
+                );
+            }
+        }
+        out.push_str("  call void @llvm.amdgcn.sched.barrier(i32 0)\n");
+    } else {
+        out.push_str("  br label %kq_lo\n\nkq_lo:\n");
+        let _ = writeln!(out, "  %{pfx}l_l32_sh5 = add i32 %{pfx}_l32_sh5, 0");
+        emit_k_step(out, 0, &format!("{pfx}l"));
+        for kd in 0..8u32 {
+            out.push_str("  call void @llvm.amdgcn.sched.barrier(i32 0)\n");
+            if kd < 7 {
+                emit_k_step(out, kd + 1, &format!("{pfx}l"));
+            }
+            for kc in 0..2u32 {
+                let dst = format!("%st_lo_{kc}_{kd}");
+                let _ = writeln!(
+                    out,
+                    "  {dst} = call <16 x float> @{mfma_intr}({op_vec_ty} %{pfx}l_kf_{kc}_{kd}, {op_vec_ty} %qd_{kd}, <16 x float> {}, i32 0, i32 0, i32 0)",
+                    cur_st[kc as usize]
+                );
+                cur_st[kc as usize] = dst;
+            }
+            if kd < 7 {
+                out.push_str(
+                    "  call void @llvm.amdgcn.sched.group.barrier(i32 256, i32 2, i32 0)\n\
+                     \x20 call void @llvm.amdgcn.sched.group.barrier(i32 8, i32 2, i32 0)\n",
+                );
+            }
+        }
+        out.push_str("  call void @llvm.amdgcn.sched.barrier(i32 0)\n  br i1 %d_gt64, label %kq_hi, label %kq_done\n\nkq_hi:\n");
+        let _ = writeln!(out, "  %{pfx}h_l32_sh5 = add i32 %{pfx}_l32_sh5, 0");
+        emit_k_step(out, 8, &format!("{pfx}h"));
+        for kd in 8..16u32 {
+            out.push_str("  call void @llvm.amdgcn.sched.barrier(i32 0)\n");
+            if kd < 15 {
+                emit_k_step(out, kd + 1, &format!("{pfx}h"));
+            }
+            for kc in 0..2u32 {
+                let dst = format!("%st_hi_{kc}_{kd}");
+                let _ = writeln!(
+                    out,
+                    "  {dst} = call <16 x float> @{mfma_intr}({op_vec_ty} %{pfx}h_kf_{kc}_{kd}, {op_vec_ty} %qd_{kd}, <16 x float> {}, i32 0, i32 0, i32 0)",
+                    cur_st[kc as usize]
+                );
+                cur_st[kc as usize] = dst;
+            }
+            if kd < 15 {
+                out.push_str(
+                    "  call void @llvm.amdgcn.sched.group.barrier(i32 256, i32 2, i32 0)\n\
+                     \x20 call void @llvm.amdgcn.sched.group.barrier(i32 8, i32 2, i32 0)\n",
+                );
+            }
+        }
+        out.push_str("  call void @llvm.amdgcn.sched.barrier(i32 0)\n  br label %kq_done\n\nkq_done:\n");
+        for kc in 0..2u32 {
+            let _ = writeln!(
+                out,
+                "  %{st_out_pfx}{kc} = phi <16 x float> [ %st_lo_{kc}_7, %kq_lo ], [ %st_hi_{kc}_15, %kq_hi ]"
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_m8_32x32_softmax(
+    out: &mut String,
+    is_bf16: bool,
+    bf16_abi: crate::tile::Bf16OperandAbi,
+    op_vec_ty: &str,
+    _lbl: &str,
+    pfx: &str,
+    is_fast: bool,
+    m_cur: &str,
+    l_cur: &str,
+    st_pfx: &str,
+    kv0_sym: &str,
+    out_m_new: &str,
+    out_l_new: &str,
+    out_alpha: &str,
+    out_pfrag_pfx: &str,
+) {
+    let _ = write!(
+        out,
+        "  %{pfx}_slog_v0 = insertelement <16 x float> poison, float %scale_log2, i32 0\n\
+         \x20 %{pfx}_slog_vec = shufflevector <16 x float> %{pfx}_slog_v0, <16 x float> poison, <16 x i32> zeroinitializer\n"
+    );
+    if !is_fast {
+        let _ = writeln!(out, "  %{pfx}_kv_lg = add i32 {kv0_sym}, %lg4");
+    }
+    let mut m_loc_sym = String::new();
+    for kc in 0..2u32 {
+        let _ = writeln!(
+            out,
+            "  %{pfx}_ssv_{kc} = fmul fast <16 x float> {st_pfx}{kc}, %{pfx}_slog_vec"
+        );
+        for b in 0..4u32 {
+            let kstep = kc * 4 + b;
+            let kbase = kstep * 8;
+            let b0 = b * 4;
+            let _ = writeln!(
+                out,
+                "  %{pfx}_ssv4_{kstep} = shufflevector <16 x float> %{pfx}_ssv_{kc}, <16 x float> poison, \
+                 <4 x i32> <i32 {b0}, i32 {}, i32 {}, i32 {}>",
+                b0 + 1,
+                b0 + 2,
+                b0 + 3
+            );
+            for e in 0..4u32 {
+                let _ = writeln!(
+                    out,
+                    "  %{pfx}_sr_{kstep}_{e} = extractelement <4 x float> %{pfx}_ssv4_{kstep}, i32 {e}"
+                );
+                if !is_fast {
+                    let ke = kbase + e;
+                    let _ = write!(
+                        out,
+                        "  %{pfx}_kvp_{kstep}_{e} = add i32 %{pfx}_kv_lg, {ke}\n\
+                         \x20 %{pfx}_kvok_{kstep}_{e} = icmp ult i32 %{pfx}_kvp_{kstep}_{e}, %seq_kv\n\
+                         \x20 %{pfx}_cok_{kstep}_{e} = icmp ule i32 %{pfx}_kvp_{kstep}_{e}, %q_caus_lim\n\
+                         \x20 %{pfx}_cgd_{kstep}_{e} = or i1 %not_causal, %{pfx}_cok_{kstep}_{e}\n\
+                         \x20 %{pfx}_qk_{kstep}_{e} = and i1 %q_ok, %{pfx}_kvok_{kstep}_{e}\n\
+                         \x20 %{pfx}_vok_{kstep}_{e} = and i1 %{pfx}_qk_{kstep}_{e}, %{pfx}_cgd_{kstep}_{e}\n\
+                         \x20 %{pfx}_s_{kstep}_{e} = select i1 %{pfx}_vok_{kstep}_{e}, float %{pfx}_sr_{kstep}_{e}, float 0xC180000000000000\n"
+                    );
+                }
+            }
+            let s_src = |e: u32| -> String {
+                if is_fast {
+                    format!("%{pfx}_sr_{kstep}_{e}")
+                } else {
+                    format!("%{pfx}_s_{kstep}_{e}")
+                }
+            };
+            let _ = write!(
+                out,
+                "  %{pfx}_m01_{kstep} = call fast float @llvm.maxnum.f32(float {}, float {})\n\
+                 \x20 %{pfx}_m23_{kstep} = call fast float @llvm.maxnum.f32(float {}, float {})\n\
+                 \x20 %{pfx}_mk_{kstep} = call fast float @llvm.maxnum.f32(float %{pfx}_m01_{kstep}, float %{pfx}_m23_{kstep})\n",
+                s_src(0),
+                s_src(1),
+                s_src(2),
+                s_src(3)
+            );
+            if kstep == 0 {
+                m_loc_sym = format!("%{pfx}_mk_0");
+            } else {
+                let next_m = if kstep == 7 {
+                    format!("%{pfx}_mloc")
+                } else {
+                    format!("%{pfx}_macc_{kstep}")
+                };
+                let _ = writeln!(
+                    out,
+                    "  {next_m} = call fast float @llvm.maxnum.f32(float {m_loc_sym}, float %{pfx}_mk_{kstep})"
+                );
+                m_loc_sym = next_m;
+            }
+        }
+    }
+    let _ = write!(
+        out,
+        "  %{pfx}_ml_i = bitcast float %{pfx}_mloc to i32\n\
+         \x20 %{pfx}_mp32_i = call i32 @llvm.amdgcn.ds.bpermute(i32 %a_x32, i32 %{pfx}_ml_i)\n\
+         \x20 %{pfx}_mp32 = bitcast i32 %{pfx}_mp32_i to float\n\
+         \x20 %{pfx}_mtile = call fast float @llvm.maxnum.f32(float %{pfx}_mloc, float %{pfx}_mp32)\n\
+         \x20 {out_m_new} = call fast float @llvm.maxnum.f32(float {m_cur}, float %{pfx}_mtile)\n\
+         \x20 %{pfx}_mdiff = fsub fast float {m_cur}, {out_m_new}\n\
+         \x20 {out_alpha} = call fast float @llvm.exp2.f32(float %{pfx}_mdiff)\n"
+    );
+    if is_fast {
+        let _ = write!(
+            out,
+            "  %{pfx}_mn_v0 = insertelement <4 x float> poison, float {out_m_new}, i32 0\n\
+             \x20 %{pfx}_mn_vec = shufflevector <4 x float> %{pfx}_mn_v0, <4 x float> poison, <4 x i32> zeroinitializer\n"
+        );
+    }
+    let p_el_ty = if is_bf16 { "i16" } else { "half" };
+    let mut l_loc_sym = String::new();
+    for kstep in 0..8u32 {
+        if is_fast && !is_bf16 {
+            let _ = writeln!(
+                out,
+                "  %{pfx}_sdv_{kstep} = fsub fast <4 x float> %{pfx}_ssv4_{kstep}, %{pfx}_mn_vec"
+            );
+            for e in 0..4u32 {
+                let _ = write!(
+                    out,
+                    "  %{pfx}_sd_{kstep}_{e} = extractelement <4 x float> %{pfx}_sdv_{kstep}, i32 {e}\n\
+                     \x20 %{pfx}_p_{kstep}_{e} = call fast float @llvm.exp2.f32(float %{pfx}_sd_{kstep}_{e})\n"
+                );
+            }
+            let _ = write!(
+                out,
+                "  %{pfx}_pk0_{kstep} = call <2 x half> @llvm.amdgcn.cvt.pkrtz(float %{pfx}_p_{kstep}_0, float %{pfx}_p_{kstep}_1)\n\
+                 \x20 %{pfx}_pk1_{kstep} = call <2 x half> @llvm.amdgcn.cvt.pkrtz(float %{pfx}_p_{kstep}_2, float %{pfx}_p_{kstep}_3)\n\
+                 \x20 %{out_pfrag_pfx}{kstep} = shufflevector <2 x half> %{pfx}_pk0_{kstep}, <2 x half> %{pfx}_pk1_{kstep}, <4 x i32> <i32 0, i32 1, i32 2, i32 3>\n"
+            );
+        } else {
+            for e in 0..4u32 {
+                let s_src = if is_fast {
+                    format!("%{pfx}_sr_{kstep}_{e}")
+                } else {
+                    format!("%{pfx}_s_{kstep}_{e}")
+                };
+                let _ = write!(
+                    out,
+                    "  %{pfx}_sd_{kstep}_{e} = fsub fast float {s_src}, {out_m_new}\n\
+                     \x20 %{pfx}_pe_{kstep}_{e} = call fast float @llvm.exp2.f32(float %{pfx}_sd_{kstep}_{e})\n"
+                );
+                if is_fast {
+                    let _ = writeln!(out, "  %{pfx}_p_{kstep}_{e} = fadd fast float %{pfx}_pe_{kstep}_{e}, 0.0");
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "  %{pfx}_p_{kstep}_{e} = select i1 %{pfx}_vok_{kstep}_{e}, float %{pfx}_pe_{kstep}_{e}, float 0.0"
+                    );
+                }
+                if is_bf16 {
+                    let _ = writeln!(
+                        out,
+                        "  %{pfx}_ph_{kstep}_{e} = call i16 @__amda_f32_to_bf16(float %{pfx}_p_{kstep}_{e})"
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "  %{pfx}_ph_{kstep}_{e} = fptrunc float %{pfx}_p_{kstep}_{e} to half"
+                    );
+                }
+                if e == 0 {
+                    let _ = writeln!(
+                        out,
+                        "  %{pfx}_pv_{kstep}_0 = insertelement <4 x {p_el_ty}> poison, {p_el_ty} %{pfx}_ph_{kstep}_0, i32 0"
+                    );
+                } else {
+                    let prev = e - 1;
+                    let dst = if e == 3 {
+                        if is_bf16 && bf16_abi == crate::tile::Bf16OperandAbi::Bfloat {
+                            format!("%{pfx}_pf_i_{kstep}")
+                        } else {
+                            format!("%{out_pfrag_pfx}{kstep}")
+                        }
+                    } else {
+                        format!("%{pfx}_pv_{kstep}_{e}")
+                    };
+                    let _ = writeln!(
+                        out,
+                        "  {dst} = insertelement <4 x {p_el_ty}> %{pfx}_pv_{kstep}_{prev}, {p_el_ty} %{pfx}_ph_{kstep}_{e}, i32 {e}"
+                    );
+                }
+            }
+            if is_bf16 && bf16_abi == crate::tile::Bf16OperandAbi::Bfloat {
+                let _ = writeln!(
+                    out,
+                    "  %{out_pfrag_pfx}{kstep} = bitcast <4 x i16> %{pfx}_pf_i_{kstep} to {op_vec_ty}"
+                );
+            }
+        }
+        let _ = write!(
+            out,
+            "  %{pfx}_l01_{kstep} = fadd fast float %{pfx}_p_{kstep}_0, %{pfx}_p_{kstep}_1\n\
+             \x20 %{pfx}_l23_{kstep} = fadd fast float %{pfx}_p_{kstep}_2, %{pfx}_p_{kstep}_3\n\
+             \x20 %{pfx}_lk_{kstep} = fadd fast float %{pfx}_l01_{kstep}, %{pfx}_l23_{kstep}\n"
+        );
+        if kstep == 0 {
+            l_loc_sym = format!("%{pfx}_lk_0");
+        } else {
+            let next_l = if kstep == 7 {
+                format!("%{pfx}_lloc")
+            } else {
+                format!("%{pfx}_lacc_{kstep}")
+            };
+            let _ = writeln!(out, "  {next_l} = fadd fast float {l_loc_sym}, %{pfx}_lk_{kstep}");
+            l_loc_sym = next_l;
+        }
+    }
+    let _ = write!(
+        out,
+        "  %{pfx}_ll_i = bitcast float %{pfx}_lloc to i32\n\
+         \x20 %{pfx}_lp32_i = call i32 @llvm.amdgcn.ds.bpermute(i32 %a_x32, i32 %{pfx}_ll_i)\n\
+         \x20 %{pfx}_lp32 = bitcast i32 %{pfx}_lp32_i to float\n\
+         \x20 %{pfx}_ltile = fadd fast float %{pfx}_lloc, %{pfx}_lp32\n\
+         \x20 {out_l_new} = call fast float @llvm.fma.f32(float {l_cur}, float {out_alpha}, float %{pfx}_ltile)\n"
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_m8_32x32_pv(
+    out: &mut String,
+    name: &str,
+    op_vec_ty: &str,
+    mfma_intr: &str,
+    pfx: &str,
+    oa_pfx: &str,
+    alpha_sym: &str,
+    pfrag_pfx: &str,
+    on_out_pfx: &str,
+    fast_d128: bool,
+    l32_swz_sym: &str,
+    lg_sym: &str,
+) {
+    let emit_v_ds_read = |out: &mut String, kstep: u32, dt_range: std::ops::Range<u32>, tag: &str| {
+        let ks2 = kstep * 2;
+        let _ = write!(
+            out,
+            "  %{tag}_rk_{kstep} = add i32 {lg_sym}, {ks2}\n\
+             \x20 %{tag}_vsw_{kstep} = xor i32 %{tag}_rk_{kstep}, {l32_swz_sym}\n\
+             \x20 %{tag}_vi0_{kstep} = add i32 %{pfx}_vr0, %{tag}_vsw_{kstep}\n"
+        );
+        for dt in dt_range {
+            let dt_off = dt * 512;
+            let _ = write!(
+                out,
+                "  %{tag}_vi_{dt}_{kstep} = add i32 %{tag}_vi0_{kstep}, {dt_off}\n\
+                 \x20 %{tag}_vp_{dt}_{kstep} = getelementptr inbounds i64, ptr addrspace(3) @{name}.lds_vt, i32 %{tag}_vi_{dt}_{kstep}\n\
+                 \x20 %{tag}_v64_{dt}_{kstep} = load i64, ptr addrspace(3) %{tag}_vp_{dt}_{kstep}, align 8\n\
+                 \x20 %{tag}_vf_{dt}_{kstep} = bitcast i64 %{tag}_v64_{dt}_{kstep} to {op_vec_ty}\n"
+            );
+        }
+    };
+    let _ = write!(
+        out,
+        "  %{pfx}_av0 = insertelement <16 x float> poison, float {alpha_sym}, i32 0\n\
+         \x20 %{pfx}_avec = shufflevector <16 x float> %{pfx}_av0, <16 x float> poison, <16 x i32> zeroinitializer\n\
+         \x20 %{pfx}_vr0 = shl i32 %l32, 4\n"
+    );
+    let mut o_cur = vec![String::new(); 4];
+    if fast_d128 {
+        emit_v_ds_read(out, 0, 0..4, pfx);
+        for dt in 0..4u32 {
+            let _ = writeln!(out, "  %{pfx}_os_{dt} = fmul fast <16 x float> {oa_pfx}{dt}, %{pfx}_avec");
+            o_cur[dt as usize] = format!("%{pfx}_os_{dt}");
+        }
+        for kstep in 0..8u32 {
+            out.push_str("  call void @llvm.amdgcn.sched.barrier(i32 0)\n");
+            if kstep < 7 {
+                emit_v_ds_read(out, kstep + 1, 0..4, pfx);
+            }
+            for dt in 0..4u32 {
+                let dst = if kstep == 7 {
+                    format!("%{on_out_pfx}{dt}")
+                } else {
+                    format!("%{pfx}_op_{dt}_{kstep}")
+                };
+                let _ = writeln!(
+                    out,
+                    "  {dst} = call <16 x float> @{mfma_intr}({op_vec_ty} %{pfx}_vf_{dt}_{kstep}, {op_vec_ty} %{pfrag_pfx}{kstep}, <16 x float> {}, i32 0, i32 0, i32 0)",
+                    o_cur[dt as usize]
+                );
+                o_cur[dt as usize] = dst;
+            }
+            if kstep < 7 {
+                out.push_str(
+                    "  call void @llvm.amdgcn.sched.group.barrier(i32 256, i32 4, i32 0)\n\
+                     \x20 call void @llvm.amdgcn.sched.group.barrier(i32 8, i32 4, i32 0)\n",
+                );
+            }
+        }
+        out.push_str("  call void @llvm.amdgcn.sched.barrier(i32 0)\n");
+    } else {
+        out.push_str("  br label %pv_lo\n\npv_lo:\n");
+        for dt in 0..2u32 {
+            let _ = writeln!(out, "  %{pfx}_os_{dt} = fmul fast <16 x float> {oa_pfx}{dt}, %{pfx}_avec");
+            o_cur[dt as usize] = format!("%{pfx}_os_{dt}");
+        }
+        emit_v_ds_read(out, 0, 0..2, &format!("{pfx}l"));
+        for kstep in 0..8u32 {
+            out.push_str("  call void @llvm.amdgcn.sched.barrier(i32 0)\n");
+            if kstep < 7 {
+                emit_v_ds_read(out, kstep + 1, 0..2, &format!("{pfx}l"));
+            }
+            for dt in 0..2u32 {
+                let dst = if kstep == 7 {
+                    format!("%{on_out_pfx}{dt}")
+                } else {
+                    format!("%{pfx}_op_{dt}_{kstep}")
+                };
+                let _ = writeln!(
+                    out,
+                    "  {dst} = call <16 x float> @{mfma_intr}({op_vec_ty} %{pfx}l_vf_{dt}_{kstep}, {op_vec_ty} %{pfrag_pfx}{kstep}, <16 x float> {}, i32 0, i32 0, i32 0)",
+                    o_cur[dt as usize]
+                );
+                o_cur[dt as usize] = dst;
+            }
+            if kstep < 7 {
+                out.push_str(
+                    "  call void @llvm.amdgcn.sched.group.barrier(i32 256, i32 2, i32 0)\n\
+                     \x20 call void @llvm.amdgcn.sched.group.barrier(i32 8, i32 2, i32 0)\n",
+                );
+            }
+        }
+        out.push_str("  call void @llvm.amdgcn.sched.barrier(i32 0)\n  br i1 %d_gt64, label %pv_hi, label %pv_done\n\npv_hi:\n");
+        for dt in 2..4u32 {
+            let _ = writeln!(out, "  %{pfx}_os_{dt} = fmul fast <16 x float> {oa_pfx}{dt}, %{pfx}_avec");
+            o_cur[dt as usize] = format!("%{pfx}_os_{dt}");
+        }
+        emit_v_ds_read(out, 0, 2..4, &format!("{pfx}h"));
+        for kstep in 0..8u32 {
+            out.push_str("  call void @llvm.amdgcn.sched.barrier(i32 0)\n");
+            if kstep < 7 {
+                emit_v_ds_read(out, kstep + 1, 2..4, &format!("{pfx}h"));
+            }
+            for dt in 2..4u32 {
+                let dst = if kstep == 7 {
+                    format!("%{on_out_pfx}_hi_{dt}")
+                } else {
+                    format!("%{pfx}_op_{dt}_{kstep}")
+                };
+                let _ = writeln!(
+                    out,
+                    "  {dst} = call <16 x float> @{mfma_intr}({op_vec_ty} %{pfx}h_vf_{dt}_{kstep}, {op_vec_ty} %{pfrag_pfx}{kstep}, <16 x float> {}, i32 0, i32 0, i32 0)",
+                    o_cur[dt as usize]
+                );
+                o_cur[dt as usize] = dst;
+            }
+            if kstep < 7 {
+                out.push_str(
+                    "  call void @llvm.amdgcn.sched.group.barrier(i32 256, i32 2, i32 0)\n\
+                     \x20 call void @llvm.amdgcn.sched.group.barrier(i32 8, i32 2, i32 0)\n",
+                );
+            }
+        }
+        out.push_str("  call void @llvm.amdgcn.sched.barrier(i32 0)\n  br label %pv_done\n\npv_done:\n");
+        for dt in 2..4u32 {
+            let _ = writeln!(
+                out,
+                "  %{on_out_pfx}{dt} = phi <16 x float> [ zeroinitializer, %pv_lo ], [ %{on_out_pfx}_hi_{dt}, %pv_hi ]"
+            );
+        }
+    }
+}
+
+fn emit_m8_32x32_epilogue(out: &mut String, is_bf16: bool) {
+    out.push_str(
+        "  %l_pos = fcmp ogt float %l_fin, 0.0\n\
+         \x20 %inv_r0 = fdiv float 1.0, %l_fin\n\
+         \x20 %inv_row = select i1 %l_pos, float %inv_r0, float 0.0\n\
+         \x20 %inv_v0 = insertelement <4 x float> poison, float %inv_row, i32 0\n\
+         \x20 %inv_vec = shufflevector <4 x float> %inv_v0, <4 x float> poison, <4 x i32> zeroinitializer\n\
+         \x20 %o_d_128 = icmp eq i32 %d, 128\n\
+         \x20 %of0 = and i1 %wg_q_full, %o_vec_cfg\n\
+         \x20 %o_use_fast = and i1 %of0, %o_d_128\n\
+         \x20 br i1 %o_use_fast, label %epi_fast_128, label %epi_slow\n\
+         epi_fast_128:\n\
+         \x20 %ef_lg4_64 = zext i32 %lg4 to i64\n\
+         \x20 %ef_rbase = add i64 %q_row_base, %ef_lg4_64\n",
+    );
+    for dt in 0..4u32 {
+        for b in 0..4u32 {
+            let d_sub = (dt * 32 + b * 8) as u64;
+            let b0 = b * 4;
+            let t = format!("ef_{dt}_{b}");
+            let _ = write!(
+                out,
+                "  %{t}_v4 = shufflevector <16 x float> %oa_fin_{dt}, <16 x float> poison, \
+                 <4 x i32> <i32 {b0}, i32 {}, i32 {}, i32 {}>\n\
+                 \x20 %{t}_s = fmul fast <4 x float> %{t}_v4, %inv_vec\n\
+                 \x20 %{t}_i = add i64 %ef_rbase, {d_sub}\n",
+                b0 + 1,
+                b0 + 2,
+                b0 + 3
+            );
+            if is_bf16 {
+                for e in 0..4u32 {
+                    let _ = write!(
+                        out,
+                        "  %{t}_f_{e} = extractelement <4 x float> %{t}_s, i32 {e}\n\
+                         \x20 %{t}_h_{e} = call i16 @__amda_f32_to_bf16(float %{t}_f_{e})\n"
+                    );
+                    if e == 0 {
+                        let _ = writeln!(out, "  %{t}_bv_0 = insertelement <4 x i16> poison, i16 %{t}_h_0, i32 0");
+                    } else {
+                        let prev = e - 1;
+                        let dst = if e == 3 { format!("%{t}_b4") } else { format!("%{t}_bv_{e}") };
+                        let _ = writeln!(out, "  {dst} = insertelement <4 x i16> %{t}_bv_{prev}, i16 %{t}_h_{e}, i32 {e}");
+                    }
+                }
+                let _ = write!(
+                    out,
+                    "  %{t}_p = getelementptr inbounds i16, ptr addrspace(1) %O, i64 %{t}_i\n\
+                     \x20 store <4 x i16> %{t}_b4, ptr addrspace(1) %{t}_p, align 8\n"
+                );
+            } else {
+                let _ = write!(
+                    out,
+                    "  %{t}_h4 = fptrunc <4 x float> %{t}_s to <4 x half>\n\
+                     \x20 %{t}_p = getelementptr inbounds half, ptr addrspace(1) %O, i64 %{t}_i\n\
+                     \x20 store <4 x half> %{t}_h4, ptr addrspace(1) %{t}_p, align 8\n"
+                );
+            }
+        }
+    }
+    out.push_str("  br label %exit\n\nepi_slow:\n  br i1 %q_ok, label %es_dt_0, label %exit\n");
+    for dt in 0..4u32 {
+        let next_dt = if dt == 3 { "exit".to_owned() } else { format!("es_dt_{}", dt + 1) };
+        let _ = writeln!(out, "es_dt_{dt}:");
+        for b in 0..4u32 {
+            let d_base = dt * 32 + b * 8;
+            let b0 = b * 4;
+            for e in 0..4u32 {
+                let t = format!("os_{dt}_{b}_{e}");
+                let nxt = if e == 3 && b == 3 {
+                    next_dt.clone()
+                } else if e == 3 {
+                    format!("es_b_{}_{}", dt, b + 1)
+                } else {
+                    format!("os_nxt_{dt}_{b}_{e}")
+                };
+                if e == 0 && b > 0 {
+                    let _ = writeln!(out, "es_b_{dt}_{b}:");
+                }
+                let d_off = d_base + e;
+                let _ = write!(
+                    out,
+                    "  %{t}_d = add i32 %lg4, {d_off}\n\
+                     \x20 %{t}_dok = icmp ult i32 %{t}_d, %d\n\
+                     \x20 br i1 %{t}_dok, label %ost_{t}, label %{nxt}\n\
+                     ost_{t}:\n\
+                     \x20 %{t}_oa = extractelement <16 x float> %oa_fin_{dt}, i32 {}\n\
+                     \x20 %{t}_vf = fmul float %{t}_oa, %inv_row\n\
+                     \x20 %{t}_d64 = zext i32 %{t}_d to i64\n\
+                     \x20 %{t}_i = add i64 %q_row_base, %{t}_d64\n",
+                    b0 + e
+                );
+                if is_bf16 {
+                    let _ = write!(
+                        out,
+                        "  %{t}_vb = call i16 @__amda_f32_to_bf16(float %{t}_vf)\n\
+                         \x20 %{t}_p = getelementptr inbounds i16, ptr addrspace(1) %O, i64 %{t}_i\n\
+                         \x20 store i16 %{t}_vb, ptr addrspace(1) %{t}_p, align 2\n"
+                    );
+                } else {
+                    let _ = write!(
+                        out,
+                        "  %{t}_vh = fptrunc float %{t}_vf to half\n\
+                         \x20 %{t}_p = getelementptr inbounds half, ptr addrspace(1) %O, i64 %{t}_i\n\
+                         \x20 store half %{t}_vh, ptr addrspace(1) %{t}_p, align 2\n"
+                    );
+                }
+                let _ = writeln!(out, "  br label %{nxt}");
+                if nxt.starts_with("os_nxt_") {
+                    let _ = writeln!(out, "{nxt}:");
+                }
+            }
+        }
+    }
+    out.push_str("exit:\n  ret void\n}\n\n");
+}
+
+fn emit_cdna_m8_flash_attn_kernel(
+    out: &mut String,
+    name: &str,
+    br: u32,
+    is_bf16: bool,
+    bf16_abi: crate::tile::Bf16OperandAbi,
+    is_paged: bool,
+    enable_pingpong: bool,
+) {
+    let cfg = CdnaM8FaCfg {
+        br,
+        is_bf16,
+        bf16_abi,
+        is_paged,
+    };
+    let br_shift: u32 = if br == 128 { 7 } else { 6 };
+    let qm_tiles: u32 = br / 64;
+    let q_elem_ty = if is_bf16 { "i16" } else { "half" };
+    let q_elem_zero = if is_bf16 { "0" } else { "0xH0000" };
+    let op_vec_ty = if is_bf16 {
+        match bf16_abi {
+            crate::tile::Bf16OperandAbi::I16 => "<4 x i16>",
+            crate::tile::Bf16OperandAbi::Bfloat => "<4 x bfloat>",
+        }
+    } else {
+        "<4 x half>"
+    };
+    let mfma_intr = if is_bf16 {
+        "llvm.amdgcn.mfma.f32.16x16x16bf16.1k"
+    } else {
+        "llvm.amdgcn.mfma.f32.16x16x16f16"
+    };
+    let barrier = "  fence syncscope(\"workgroup\") release\n  call void @llvm.amdgcn.s.barrier()\n  \
+                   fence syncscope(\"workgroup\") acquire\n";
+
+    let _ = writeln!(
+        out,
+        "@{name}.lds_k = internal addrspace(3) global [2048 x i64] undef, align 16\n\
+         @{name}.lds_vt = internal addrspace(3) global [2048 x i64] undef, align 16\n"
+    );
+    let attr_id = if qm_tiles > 1 { "#7" } else { "#6" };
+    if is_paged {
+        let _ = writeln!(
+            out,
+            "define amdgpu_kernel void @{name}(ptr addrspace(1) noalias readonly %Q, \
+             ptr addrspace(1) noalias readonly %K_cache, ptr addrspace(1) noalias readonly %V_cache, \
+             ptr addrspace(1) noalias writeonly %O, ptr addrspace(1) noalias readonly %block_tables, \
+             ptr addrspace(1) noalias readonly %context_lens, i32 %nh_q, i32 %nh_kv, i32 %seq_q, \
+             i32 %d, i32 %block_size, i32 %max_blocks_per_seq, float %scale, i32 %causal, \
+             i32 %kv_is_fp8, float %k_scale, float %v_scale) {attr_id} {{"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "define amdgpu_kernel void @{name}(ptr addrspace(1) noalias readonly %Q, \
+             ptr addrspace(1) noalias readonly %K, ptr addrspace(1) noalias readonly %V, \
+             ptr addrspace(1) noalias writeonly %O, i32 %nh_q, i32 %nh_kv, i32 %seq_q, \
+             i32 %seq_kv, i32 %d, float %scale, i32 %causal, i32 %q_offset) {attr_id} {{"
+        );
+    }
+
+    let extra_z = if is_paged {
+        "  %bs_z = icmp eq i32 %block_size, 0\n  %z0 = or i1 %sq_z, %d_z\n  %any_z = or i1 %z0, %bs_z\n"
+    } else {
+        "  %any_z = or i1 %sq_z, %d_z\n"
+    };
+    let y_bind = if is_paged { "%hq" } else { "%hq_raw" };
+    let wg_remap = if is_paged {
+        "  %bx_rev = sub i32 %gq_m1, %bx_raw\n\
+         \x20 %can_rev = icmp ult i32 %bx_raw, %grid_q\n\
+         \x20 %do_rev = and i1 %caus_nz, %can_rev\n\
+         \x20 %bx = select i1 %do_rev, i32 %bx_rev, i32 %bx_raw\n"
+    } else {
+        "  %can_rev0 = icmp ult i32 %bx_raw, %grid_q\n\
+         \x20 %can_rev1 = icmp ult i32 %hq_raw, %nh_q\n\
+         \x20 %can_rev = and i1 %can_rev0, %can_rev1\n\
+         \x20 %do_rev = and i1 %caus_nz, %can_rev\n\
+         \x20 %li_0 = mul i32 %hq_raw, %grid_q\n\
+         \x20 %li = add i32 %li_0, %bx_raw\n\
+         \x20 %q_step = udiv i32 %li, %nh_q\n\
+         \x20 %hq_rem = urem i32 %li, %nh_q\n\
+         \x20 %bx_rev = sub i32 %gq_m1, %q_step\n\
+         \x20 %bx = select i1 %do_rev, i32 %bx_rev, i32 %bx_raw\n\
+         \x20 %hq = select i1 %do_rev, i32 %hq_rem, i32 %hq_raw\n"
+    };
+    let _ = write!(
+        out,
+        "entry:\n\
+         \x20 %tid = call i32 @llvm.amdgcn.workitem.id.x()\n\
+         \x20 %bx_raw = call i32 @llvm.amdgcn.workgroup.id.x()\n\
+         \x20 {y_bind} = call i32 @llvm.amdgcn.workgroup.id.y()\n\
+         \x20 %bz = call i32 @llvm.amdgcn.workgroup.id.z()\n\
+         \x20 %sq_z = icmp eq i32 %seq_q, 0\n\
+         \x20 %d_z = icmp eq i32 %d, 0\n\
+         {extra_z}\
+         \x20 br i1 %any_z, label %exit, label %chk_bx\n\
+         chk_bx:\n\
+         \x20 %qm1 = add i32 %seq_q, {}\n\
+         \x20 %grid_q = lshr i32 %qm1, {br_shift}\n\
+         \x20 %caus_nz = icmp ne i32 %causal, 0\n\
+         \x20 %gq_m1 = sub i32 %grid_q, 1\n\
+         {wg_remap}\
+         \x20 %q_blk = shl i32 %bx, {br_shift}\n\
+         \x20 %blk_oob = icmp uge i32 %q_blk, %seq_q\n\
+         \x20 br i1 %blk_oob, label %exit, label %init\n\n\
+         init:\n",
+        br - 1
+    );
+
+    out.push_str(
+        "  %wave = lshr i32 %tid, 6\n\
+         \x20 %wave_u = call i32 @llvm.amdgcn.readfirstlane(i32 %wave)\n\
+         \x20 %is_cl1 = icmp uge i32 %wave_u, 2\n\
+         \x20 %lane = and i32 %tid, 63\n\
+         \x20 %l16 = and i32 %lane, 15\n\
+         \x20 %lg = lshr i32 %lane, 4\n\
+         \x20 %lk = shl i32 %lg, 2\n\
+         \x20 %lgx16 = xor i32 %lane, 16\n\
+         \x20 %lg_a16 = shl i32 %lgx16, 2\n\
+         \x20 %lgx32 = xor i32 %lane, 32\n\
+         \x20 %lg_a32 = shl i32 %lgx32, 2\n\
+         \x20 %al_a0 = shl i32 %lk, 2\n\
+         \x20 %al_a1 = add i32 %al_a0, 4\n\
+         \x20 %al_a2 = add i32 %al_a0, 8\n\
+         \x20 %al_a3 = add i32 %al_a0, 12\n\
+         \x20 %bz64 = zext i32 %bz to i64\n\
+         \x20 %nhq64 = zext i32 %nh_q to i64\n\
+         \x20 %nhkv64 = zext i32 %nh_kv to i64\n\
+         \x20 %hq64 = zext i32 %hq to i64\n\
+         \x20 %sq64 = zext i32 %seq_q to i64\n\
+         \x20 %d64 = zext i32 %d to i64\n\
+         \x20 %gqa_grp = udiv i32 %nh_q, %nh_kv\n\
+         \x20 %hkv = udiv i32 %hq, %gqa_grp\n\
+         \x20 %hkv64 = zext i32 %hkv to i64\n\
+         \x20 %q_pi = ptrtoint ptr addrspace(1) %Q to i64\n\
+         \x20 %q_pm = and i64 %q_pi, 7\n\
+         \x20 %q_pok = icmp eq i64 %q_pm, 0\n\
+         \x20 %d_m4 = and i32 %d, 3\n\
+         \x20 %d_m4ok = icmp eq i32 %d_m4, 0\n\
+         \x20 %q_vec_cfg = and i1 %q_pok, %d_m4ok\n",
+    );
+
+    if is_paged {
+        out.push_str(
+            "  %cl_ptr = getelementptr inbounds i32, ptr addrspace(1) %context_lens, i64 %bz64\n\
+             \x20 %seq_kv_raw = load i32, ptr addrspace(1) %cl_ptr, align 4\n\
+             \x20 %skv_neg = icmp slt i32 %seq_kv_raw, 0\n\
+             \x20 %seq_kv = select i1 %skv_neg, i32 0, i32 %seq_kv_raw\n\
+             \x20 %sq_le_skv = icmp ule i32 %seq_q, %seq_kv\n\
+             \x20 %qoff_d = sub i32 %seq_kv, %seq_q\n\
+             \x20 %qoff_v = select i1 %sq_le_skv, i32 %qoff_d, i32 0\n\
+             \x20 %q_offset = select i1 %caus_nz, i32 %qoff_v, i32 0\n\
+             \x20 %fp8_kv = icmp ne i32 %kv_is_fp8, 0\n\
+             \x20 %sc_fp8 = fmul float %scale, %k_scale\n\
+             \x20 %scale_eff = select i1 %fp8_kv, float %sc_fp8, float %scale\n\
+             \x20 %eff_v_scale = select i1 %fp8_kv, float %v_scale, float 1.0\n\
+             \x20 %bs64 = zext i32 %block_size to i64\n\
+             \x20 %mb64 = zext i32 %max_blocks_per_seq to i64\n\
+             \x20 %bt_bbase = mul i64 %bz64, %mb64\n",
+        );
+    } else {
+        out.push_str(
+            "  %scale_eff = fadd float %scale, 0.0\n\
+             \x20 %eff_v_scale = fadd float 1.0, 0.0\n",
+        );
+    }
+    let _ = write!(
+        out,
+        "  %scale_log2 = fmul float %scale_eff, 0x3FF7154760000000\n\
+         \x20 %skv64 = zext i32 %seq_kv to i64\n\
+         \x20 %q_end0 = add i32 %q_blk, {br}\n\
+         \x20 %q_end = call i32 @llvm.umin.i32(i32 %q_end0, i32 %seq_q)\n\
+         \x20 %q_max = sub i32 %q_end, 1\n\
+         \x20 %kv_c0 = add i32 %q_max, %q_offset\n\
+         \x20 %kv_c1 = add i32 %kv_c0, 1\n\
+         \x20 %kv_c_clamped = call i32 @llvm.umin.i32(i32 %kv_c1, i32 %seq_kv)\n\
+         \x20 %kv_limit_wg = select i1 %caus_nz, i32 %kv_c_clamped, i32 %seq_kv\n\
+         \x20 %wg_q_full = icmp ule i32 %q_end0, %seq_q\n\
+         \x20 %q_blk_plus_off = add i32 %q_blk, %q_offset\n\
+         \x20 %not_causal = xor i1 %caus_nz, true\n\
+         \x20 %qb0 = mul i64 %bz64, %nhq64\n\
+         \x20 %qh0 = add i64 %qb0, %hq64\n\
+         \x20 %q_seq_stride = mul i64 %sq64, %d64\n\
+         \x20 %q_bh_base = mul i64 %qh0, %q_seq_stride\n"
+    );
+    if !is_paged {
+        out.push_str(
+            "  %kb0 = mul i64 %bz64, %nhkv64\n\
+             \x20 %kh0 = add i64 %kb0, %hkv64\n\
+             \x20 %kv_seq_stride = mul i64 %skv64, %d64\n\
+             \x20 %k_bh_base = mul i64 %kh0, %kv_seq_stride\n\
+             \x20 %v_bh_base = add i64 %k_bh_base, 0\n",
+        );
+    }
+
+    // Q coordinates & vectorized Q preload (`<4 x half>` / `<4 x i16>` fast path with scalar fallback)
+    let _ = writeln!(
+        out,
+        "  %wave_row_off = mul i32 %wave, {}\n\
+         \x20 %q_wave_base = add i32 %q_blk, %wave_row_off",
+        qm_tiles * 16
+    );
+    for qm in 0..qm_tiles {
+        let qm_off = qm * 16;
+        let _ = write!(
+            out,
+            "  %q_row_tile_{qm} = add i32 %q_wave_base, {qm_off}\n\
+             \x20 %q_pos_{qm} = add i32 %q_row_tile_{qm}, %l16\n\
+             \x20 %q_ok_{qm} = icmp ult i32 %q_pos_{qm}, %seq_q\n\
+             \x20 %q_caus_lim_{qm} = add i32 %q_pos_{qm}, %q_offset\n\
+             \x20 %q_pos64_{qm} = zext i32 %q_pos_{qm} to i64\n\
+             \x20 %q_row_str_{qm} = mul i64 %q_pos64_{qm}, %d64\n\
+             \x20 %q_row_base_{qm} = add i64 %q_bh_base, %q_row_str_{qm}\n"
+        );
+    }
+    out.push_str("  br i1 %q_vec_cfg, label %q_ld_vec, label %q_ld_scl\n\nq_ld_vec:\n");
+    for qm in 0..qm_tiles {
+        for kd in 0..8u32 {
+            let d_sub = kd * 16;
+            let _ = write!(
+                out,
+                "  %qv_{qm}_{kd}_d0 = add i32 %lk, {d_sub}\n\
+                 \x20 %qv_{qm}_{kd}_dok = icmp ult i32 %qv_{qm}_{kd}_d0, %d\n\
+                 \x20 %qv_{qm}_{kd}_ok = and i1 %q_ok_{qm}, %qv_{qm}_{kd}_dok\n\
+                 \x20 %qv_{qm}_{kd}_d64 = zext i32 %qv_{qm}_{kd}_d0 to i64\n\
+                 \x20 %qv_{qm}_{kd}_i0 = add i64 %q_row_base_{qm}, %qv_{qm}_{kd}_d64\n\
+                 \x20 %qv_{qm}_{kd}_i = select i1 %qv_{qm}_{kd}_ok, i64 %qv_{qm}_{kd}_i0, i64 %q_bh_base\n\
+                 \x20 %qv_{qm}_{kd}_p = getelementptr inbounds {q_elem_ty}, ptr addrspace(1) %Q, i64 %qv_{qm}_{kd}_i\n\
+                 \x20 %qv_{qm}_{kd}_ld = load <4 x {q_elem_ty}>, ptr addrspace(1) %qv_{qm}_{kd}_p, align 8\n"
+            );
+            let dst = if is_bf16 && bf16_abi == crate::tile::Bf16OperandAbi::Bfloat {
+                format!("%qv_i_{qm}_{kd}")
+            } else {
+                format!("%qv_{qm}_{kd}")
+            };
+            let _ = writeln!(
+                out,
+                "  {dst} = select i1 %qv_{qm}_{kd}_ok, <4 x {q_elem_ty}> %qv_{qm}_{kd}_ld, <4 x {q_elem_ty}> zeroinitializer"
+            );
+            if is_bf16 && bf16_abi == crate::tile::Bf16OperandAbi::Bfloat {
+                let _ = writeln!(
+                    out,
+                    "  %qv_{qm}_{kd} = bitcast <4 x i16> %qv_i_{qm}_{kd} to <4 x bfloat>"
+                );
+            }
+        }
+    }
+    out.push_str("  br label %q_ld_mrg\n\nq_ld_scl:\n");
+    for qm in 0..qm_tiles {
+        for kd in 0..8u32 {
+            let d_sub = kd * 16;
+            for e in 0..4u32 {
+                let tag = format!("ql_{qm}_{kd}_{e}");
+                let _ = write!(
+                    out,
+                    "  %{tag}_d0 = add i32 %lk, {}\n\
+                     \x20 %{tag}_dok = icmp ult i32 %{tag}_d0, %d\n\
+                     \x20 %{tag}_ok = and i1 %q_ok_{qm}, %{tag}_dok\n\
+                     \x20 %{tag}_d64 = zext i32 %{tag}_d0 to i64\n\
+                     \x20 %{tag}_i0 = add i64 %q_row_base_{qm}, %{tag}_d64\n\
+                     \x20 %{tag}_i = select i1 %{tag}_ok, i64 %{tag}_i0, i64 %q_bh_base\n\
+                     \x20 %{tag}_p = getelementptr inbounds {q_elem_ty}, ptr addrspace(1) %Q, i64 %{tag}_i\n\
+                     \x20 %{tag}_ld = load {q_elem_ty}, ptr addrspace(1) %{tag}_p, align 2\n\
+                     \x20 %{tag}_v = select i1 %{tag}_ok, {q_elem_ty} %{tag}_ld, {q_elem_ty} {q_elem_zero}\n",
+                    d_sub + e
+                );
+                if e == 0 {
+                    let _ = writeln!(
+                        out,
+                        "  %qfv_{qm}_{kd}_0 = insertelement <4 x {q_elem_ty}> poison, {q_elem_ty} %{tag}_v, i32 0"
+                    );
+                } else {
+                    let prev = e - 1;
+                    let dst = if e == 3 {
+                        if is_bf16 && bf16_abi == crate::tile::Bf16OperandAbi::Bfloat {
+                            format!("%qs_i_{qm}_{kd}")
+                        } else {
+                            format!("%qs_{qm}_{kd}")
+                        }
+                    } else {
+                        format!("%qfv_{qm}_{kd}_{e}")
+                    };
+                    let _ = writeln!(
+                        out,
+                        "  {dst} = insertelement <4 x {q_elem_ty}> %qfv_{qm}_{kd}_{prev}, {q_elem_ty} %{tag}_v, i32 {e}"
+                    );
+                }
+            }
+            if is_bf16 && bf16_abi == crate::tile::Bf16OperandAbi::Bfloat {
+                let _ = writeln!(
+                    out,
+                    "  %qs_{qm}_{kd} = bitcast <4 x i16> %qs_i_{qm}_{kd} to <4 x bfloat>"
+                );
+            }
+        }
+    }
+    out.push_str("  br label %q_ld_mrg\n\nq_ld_mrg:\n");
+    for qm in 0..qm_tiles {
+        for kd in 0..8u32 {
+            let _ = writeln!(
+                out,
+                "  %qd_{qm}_{kd} = phi {op_vec_ty} [ %qv_{qm}_{kd}, %q_ld_vec ], [ %qs_{qm}_{kd}, %q_ld_scl ]"
+            );
+        }
+    }
+
+    // KV staging address config
+    out.push_str(
+        "  %r_chunk = lshr i32 %tid, 4\n\
+         \x20 %w2 = and i32 %tid, 15\n\
+         \x20 %dcol8 = shl i32 %w2, 3\n\
+         \x20 %dcol8_64 = zext i32 %dcol8 to i64\n\
+         \x20 %dcol_ok = icmp ult i32 %dcol8, %d\n\
+         \x20 %d_gt64 = icmp ugt i32 %d, 64\n\
+         \x20 %dm7 = and i32 %d, 7\n\
+         \x20 %d_m8 = icmp eq i32 %dm7, 0\n",
+    );
+    if is_paged {
+        out.push_str(
+            "  %k_pi = ptrtoint ptr addrspace(1) %K_cache to i64\n\
+             \x20 %v_pi = ptrtoint ptr addrspace(1) %V_cache to i64\n\
+             \x20 %kv_por = or i64 %k_pi, %v_pi\n\
+             \x20 %kv_pm16 = and i64 %kv_por, 15\n\
+             \x20 %kv_pm8 = and i64 %kv_por, 7\n\
+             \x20 %kv_pok16 = icmp eq i64 %kv_pm16, 0\n\
+             \x20 %kv_pok8 = icmp eq i64 %kv_pm8, 0\n\
+             \x20 %kv_vc0 = and i1 %kv_pok16, %d_m8\n\
+             \x20 %kv_vec16_cfg = and i1 %kv_vc0, %dcol_ok\n\
+             \x20 %kv_vf0 = and i1 %kv_pok8, %d_m8\n\
+             \x20 %kv_vec8_cfg = and i1 %kv_vf0, %dcol_ok\n",
+        );
+    } else {
+        out.push_str(
+            "  %k_pi = ptrtoint ptr addrspace(1) %K to i64\n\
+             \x20 %v_pi = ptrtoint ptr addrspace(1) %V to i64\n\
+             \x20 %kv_por = or i64 %k_pi, %v_pi\n\
+             \x20 %kv_pm = and i64 %kv_por, 15\n\
+             \x20 %kv_pok = icmp eq i64 %kv_pm, 0\n\
+             \x20 %d_ge8 = icmp uge i32 %d, 8\n\
+             \x20 %kv_vc0 = and i1 %kv_pok, %d_m8\n\
+             \x20 %kv_vec_cfg = and i1 %kv_vc0, %d_ge8\n",
+        );
+    }
+
+    if is_paged {
+        out.push_str(
+            "  br label %kv_loop\n\nkv_loop:\n  %kv0 = phi i32 [ 0, %q_ld_mrg ], [ %kv0n, %kv_end ]\n",
+        );
+        for qm in 0..qm_tiles {
+            let _ = write!(
+                out,
+                "  %m_cur_{qm} = phi float [ 0xC180000000000000, %q_ld_mrg ], [ %m_new_{qm}, %kv_end ]\n\
+                 \x20 %l_cur_{qm} = phi float [ 0.0, %q_ld_mrg ], [ %l_new_{qm}, %kv_end ]\n"
+            );
+            for dt in 0..8u32 {
+                let _ = writeln!(
+                    out,
+                    "  %oa_{qm}_{dt} = phi <4 x float> [ zeroinitializer, %q_ld_mrg ], [ %on_{qm}_{dt}, %kv_end ]"
+                );
+            }
+        }
+        out.push_str("  %kv_done = icmp uge i32 %kv0, %kv_limit_wg\n  br i1 %kv_done, label %epi_pre, label %kv_stage\n\nkv_stage:\n");
+        emit_m8_k_stage(out, name, &cfg);
+        emit_m8_v_stage(out, name, &cfg);
+        out.push_str(barrier);
+
+        emit_m8_kq_block(out, name, &cfg, op_vec_ty, mfma_intr);
+
+        out.push_str(
+            "  %kv_end_t = add i32 %kv0, 64\n\
+             \x20 %kv_max_t = add i32 %kv0, 63\n\
+             \x20 %tkv_full = icmp ule i32 %kv_end_t, %seq_kv\n\
+             \x20 %t_full = and i1 %wg_q_full, %tkv_full\n\
+             \x20 %caus_sf = icmp ule i32 %kv_max_t, %q_blk_plus_off\n\
+             \x20 %caus_ok = or i1 %not_causal, %caus_sf\n\
+             \x20 %use_fast_soft = and i1 %t_full, %caus_ok\n\
+             \x20 br i1 %use_fast_soft, label %soft_fast, label %soft_masked\n\n",
+        );
+        emit_m8_softmax_branch(out, &cfg, true);
+        emit_m8_softmax_branch(out, &cfg, false);
+        out.push_str("soft_done:\n");
+        for qm in 0..qm_tiles {
+            let _ = write!(
+                out,
+                "  %m_new_{qm} = phi float [ %sf_m_new_{qm}, %soft_fast ], [ %sm_m_new_{qm}, %soft_masked ]\n\
+                 \x20 %l_new_{qm} = phi float [ %sf_l_new_{qm}, %soft_fast ], [ %sm_l_new_{qm}, %soft_masked ]\n\
+                 \x20 %avec_{qm} = phi <4 x float> [ %sf_avec_{qm}, %soft_fast ], [ %sm_avec_{qm}, %soft_masked ]\n"
+            );
+            for kc in 0..4u32 {
+                let _ = writeln!(
+                    out,
+                    "  %pfrag_{qm}_{kc} = phi {op_vec_ty} [ %sf_pfrag_{qm}_{kc}, %soft_fast ], [ %sm_pfrag_{qm}_{kc}, %soft_masked ]"
+                );
+            }
+        }
+
+        let (pv_lo_exit, pv_hi_exit) = emit_m8_pv_block(out, name, &cfg, op_vec_ty, mfma_intr, enable_pingpong);
+        for qm in 0..qm_tiles {
+            for dt in 4..8u32 {
+                let _ = writeln!(
+                    out,
+                    "  %on_{qm}_{dt} = phi <4 x float> [ zeroinitializer, %{pv_lo_exit} ], [ %on_hi_{qm}_{dt}, %{pv_hi_exit} ]"
+                );
+            }
+        }
+        if enable_pingpong {
+            out.push_str("  call void @llvm.amdgcn.s.setprio(i16 0)\n");
+        }
+        out.push_str(barrier);
+        out.push_str("  %kv0n = add i32 %kv0, 64\n  br label %kv_loop\n\nepi_pre:\n  br label %epi\n");
+    } else {
+        // Non-paged pipelined path:
+        // * `kv_pro` loads K[0] -> `lds_k`, barriers.
+        // * When `d == 128 && wg_q_full && kv_vec_cfg && kv_fast_end >= 64`, enters branch-free
+        //   unmasked `kv_fast_loop` (bare `<8 x elem>` V/K loads without select/phi stalls, `sched.barrier`
+        //   between every `kd`/`kc` MFMA step), then drains any remaining tail in general `kv_loop`.
+        out.push_str(
+            "  %has_kv_any = icmp ugt i32 %kv_limit_wg, 0\n\
+             \x20 br i1 %has_kv_any, label %kv_pro, label %epi_zero\n\
+             epi_zero:\n  br label %epi\n\nkv_pro:\n",
+        );
+        emit_m8_k_load(out, &cfg, "k0", "0");
+        emit_m8_k_store_lds(out, name, "k0", "k0", q_elem_ty);
+        out.push_str(barrier);
+        out.push_str(
+            "  %d_is_128 = icmp eq i32 %d, 128\n\
+             \x20 %fkv_0 = and i1 %wg_q_full, %kv_vec_cfg\n\
+             \x20 %fkv_1 = and i1 %fkv_0, %d_is_128\n\
+             \x20 %kv_fast_c = add i32 %q_blk_plus_off, 1\n\
+             \x20 %kv_fast_lim = select i1 %caus_nz, i32 %kv_fast_c, i32 %seq_kv\n\
+             \x20 %kv_fast_clamped = call i32 @llvm.umin.i32(i32 %kv_fast_lim, i32 %kv_limit_wg)\n\
+             \x20 %kv_fast_end = and i32 %kv_fast_clamped, -64\n\
+             \x20 %seq_kv_m1 = sub i32 %seq_kv, 1\n\
+             \x20 %has_fast_kv = icmp uge i32 %kv_fast_end, 64\n\
+             \x20 %go_fast_kv = and i1 %fkv_1, %has_fast_kv\n\
+             \x20 br i1 %go_fast_kv, label %kv_fast_pre, label %kv_loop_pre\n\n\
+             kv_fast_pre:\n  br label %kv_fast_hdr\n\n\
+             kv_fast_hdr:\n  %kf0 = phi i32 [ 0, %kv_fast_pre ], [ %kf_next, %kv_fast_cont ]\n",
+        );
+        for qm in 0..qm_tiles {
+            let _ = write!(
+                out,
+                "  %mf_cur_{qm} = phi float [ 0xC180000000000000, %kv_fast_pre ], [ %f_m_new_{qm}, %kv_fast_cont ]\n\
+                 \x20 %lf_cur_{qm} = phi float [ 0.0, %kv_fast_pre ], [ %f_l_new_{qm}, %kv_fast_cont ]\n"
+            );
+            for dt in 0..8u32 {
+                let _ = writeln!(
+                    out,
+                    "  %oaf_{qm}_{dt} = phi <4 x float> [ zeroinitializer, %kv_fast_pre ], [ %f_on_{qm}_{dt}, %kv_fast_cont ]"
+                );
+            }
+        }
+        // Bare unbranched V[kf0] loads (ZERO select/phi -> async latency hidden under K@Q^T MFMAs)
+        out.push_str("  %fvr_base = shl i32 %r_chunk, 2\n");
+        for r in 0..4u32 {
+            let _ = write!(
+                out,
+                "  %fv_r_{r} = add i32 %fvr_base, {r}\n\
+                 \x20 %fv_g_{r} = add i32 %kf0, %fv_r_{r}\n\
+                 \x20 %fv_g64_{r} = zext i32 %fv_g_{r} to i64\n\
+                 \x20 %fv_off_{r} = shl i64 %fv_g64_{r}, 7\n\
+                 \x20 %fv_b_{r} = add i64 %v_bh_base, %fv_off_{r}\n\
+                 \x20 %fv_i_{r} = add i64 %fv_b_{r}, %dcol8_64\n\
+                 \x20 %fv_p_{r} = getelementptr inbounds {q_elem_ty}, ptr addrspace(1) %V, i64 %fv_i_{r}\n\
+                 \x20 %fv_v8_{r} = load <8 x {q_elem_ty}>, ptr addrspace(1) %fv_p_{r}, align 16\n"
+            );
+        }
+        emit_m8_kq_block_fast128(out, name, &cfg, op_vec_ty, mfma_intr, "fkq", "fst_");
+        emit_m8_v_transpose_store_lds(out, name, "fv", "fvt", q_elem_ty, "%r_chunk");
+        emit_m8_softmax_core(
+            out,
+            &cfg,
+            "fsoft",
+            "fs",
+            true,
+            "%mf_cur_",
+            "%lf_cur_",
+            "%fst_",
+            "%kf0",
+            Some("f_m_new_"),
+            Some("f_l_new_"),
+            Some("f_avec_"),
+            Some("f_pfrag_"),
+            None,
+        );
+        // Issue speculative in-bounds K[kf0+64] global loads BEFORE barrier/P@V to hide HBM latency
+        out.push_str("  %kf_next = add i32 %kf0, 64\n");
+        for c in 0..4u32 {
+            let roff = c * 16;
+            let _ = write!(
+                out,
+                "  %fkn_r_{c} = add i32 %r_chunk, {roff}\n\
+                 \x20 %fkn_g0_{c} = add i32 %kf_next, %fkn_r_{c}\n\
+                 \x20 %fkn_g_{c} = call i32 @llvm.umin.i32(i32 %fkn_g0_{c}, i32 %seq_kv_m1)\n\
+                 \x20 %fkn_g64_{c} = zext i32 %fkn_g_{c} to i64\n\
+                 \x20 %fkn_off_{c} = shl i64 %fkn_g64_{c}, 7\n\
+                 \x20 %fkn_b_{c} = add i64 %k_bh_base, %fkn_off_{c}\n\
+                 \x20 %fkn_i_{c} = add i64 %fkn_b_{c}, %dcol8_64\n\
+                 \x20 %fkn_p_{c} = getelementptr inbounds {q_elem_ty}, ptr addrspace(1) %K, i64 %fkn_i_{c}\n\
+                 \x20 %fkn_v8_{c} = load <8 x {q_elem_ty}>, ptr addrspace(1) %fkn_p_{c}, align 16\n"
+            );
+        }
+        out.push_str(barrier);
+        emit_m8_pv_block_fast128(out, name, &cfg, op_vec_ty, mfma_intr, "fpv", "%oaf_", "%f_avec_", "%f_pfrag_", "f_on_");
+        emit_m8_k_store_lds(out, name, "fkn", "fkn_st", q_elem_ty);
+        out.push_str(barrier);
+        out.push_str(
+            "  %has_more_fast = icmp ult i32 %kf_next, %kv_fast_end\n\
+             \x20 br i1 %has_more_fast, label %kv_fast_cont, label %kv_fast_exit\n\
+             kv_fast_cont:\n\
+             \x20 br label %kv_fast_hdr\n\n\
+             kv_fast_exit:\n\
+             \x20 %need_slow_tail = icmp ult i32 %kv_fast_end, %kv_limit_wg\n\
+             \x20 br i1 %need_slow_tail, label %kv_fast_to_slow, label %kv_fast_to_epi\n\
+             kv_fast_to_epi:\n  br label %epi\n\n\
+             kv_fast_to_slow:\n",
+        );
+        emit_m8_k_load(out, &cfg, "ftsk", "%kv_fast_end");
+        emit_m8_k_store_lds(out, name, "ftsk", "ftsk_st", q_elem_ty);
+        out.push_str(barrier);
+        out.push_str(
+            "  br label %kv_loop\n\n\
+             kv_loop_pre:\n  br label %kv_loop\n\n\
+             kv_loop:\n\
+             \x20 %kv0 = phi i32 [ 0, %kv_loop_pre ], [ %kv_fast_end, %ftsk_mrg ], [ %kv0n, %kv_cont ]\n",
+        );
+        for qm in 0..qm_tiles {
+            let _ = write!(
+                out,
+                "  %m_cur_{qm} = phi float [ 0xC180000000000000, %kv_loop_pre ], [ %f_m_new_{qm}, %ftsk_mrg ], [ %m_new_{qm}, %kv_cont ]\n\
+                 \x20 %l_cur_{qm} = phi float [ 0.0, %kv_loop_pre ], [ %f_l_new_{qm}, %ftsk_mrg ], [ %l_new_{qm}, %kv_cont ]\n"
+            );
+            for dt in 0..8u32 {
+                let _ = writeln!(
+                    out,
+                    "  %oa_{qm}_{dt} = phi <4 x float> [ zeroinitializer, %kv_loop_pre ], [ %f_on_{qm}_{dt}, %ftsk_mrg ], [ %on_{qm}_{dt}, %kv_cont ]"
+                );
+            }
+        }
+        // Issue V[kv0] global load BEFORE Q@K^T MFMAs
+        emit_m8_v_load(out, &cfg, "vc", "%kv0");
+
+        // Step A: S^T = K @ Q^T (hides V[kv0] global load latency)
+        emit_m8_kq_block(out, name, &cfg, op_vec_ty, mfma_intr);
+
+        // Transpose V[kv0] (in regs) -> lds_vt BEFORE softmax so %vc_v8 frees 16 VGPRs across softmax
+        emit_m8_v_transpose_store_lds(out, name, "vc", "vc", q_elem_ty, "%r_chunk");
+        out.push_str(barrier);
+
+        // Step B: Softmax
+        out.push_str(
+            "  %kv_end_t = add i32 %kv0, 64\n\
+             \x20 %kv_max_t = add i32 %kv0, 63\n\
+             \x20 %tkv_full = icmp ule i32 %kv_end_t, %seq_kv\n\
+             \x20 %t_full = and i1 %wg_q_full, %tkv_full\n\
+             \x20 %caus_sf = icmp ule i32 %kv_max_t, %q_blk_plus_off\n\
+             \x20 %caus_ok = or i1 %not_causal, %caus_sf\n\
+             \x20 %use_fast_soft = and i1 %t_full, %caus_ok\n\
+             \x20 br i1 %use_fast_soft, label %soft_fast, label %soft_masked\n\n",
+        );
+        emit_m8_softmax_branch(out, &cfg, true);
+        emit_m8_softmax_branch(out, &cfg, false);
+        out.push_str("soft_done:\n");
+        for qm in 0..qm_tiles {
+            let _ = write!(
+                out,
+                "  %m_new_{qm} = phi float [ %sf_m_new_{qm}, %soft_fast ], [ %sm_m_new_{qm}, %soft_masked ]\n\
+                 \x20 %l_new_{qm} = phi float [ %sf_l_new_{qm}, %soft_fast ], [ %sm_l_new_{qm}, %soft_masked ]\n\
+                 \x20 %avec_{qm} = phi <4 x float> [ %sf_avec_{qm}, %soft_fast ], [ %sm_avec_{qm}, %soft_masked ]\n"
+            );
+            for kc in 0..4u32 {
+                let _ = writeln!(
+                    out,
+                    "  %pfrag_{qm}_{kc} = phi {op_vec_ty} [ %sf_pfrag_{qm}_{kc}, %soft_fast ], [ %sm_pfrag_{qm}_{kc}, %soft_masked ]"
+                );
+            }
+        }
+        out.push_str(
+            "  %kv0n = add i32 %kv0, 64\n\
+             \x20 %has_next_kv = icmp ult i32 %kv0n, %kv_limit_wg\n\
+             \x20 br label %pv_pre\n\
+             pv_pre:\n\
+             \x20 br i1 %has_next_kv, label %knext_ld, label %pv_entry\n\
+             knext_ld:\n",
+        );
+        emit_m8_k_load(out, &cfg, "kn", "%kv0n");
+        out.push_str("  br label %pv_entry\n\npv_entry:\n");
+        for c in 0..4u32 {
+            let _ = writeln!(
+                out,
+                "  %knext_v8_{c} = phi <8 x {q_elem_ty}> [ %kn_v8_{c}, %kn_mrg ], [ zeroinitializer, %pv_pre ]"
+            );
+        }
+
+        // Step C: O += P @ V (hides K[kv0+64] global load latency)
+        let (pv_lo_exit, pv_hi_exit) = emit_m8_pv_block(out, name, &cfg, op_vec_ty, mfma_intr, enable_pingpong);
+        for qm in 0..qm_tiles {
+            for dt in 4..8u32 {
+                let _ = writeln!(
+                    out,
+                    "  %on_{qm}_{dt} = phi <4 x float> [ zeroinitializer, %{pv_lo_exit} ], [ %on_hi_{qm}_{dt}, %{pv_hi_exit} ]"
+                );
+            }
+        }
+        if enable_pingpong {
+            out.push_str("  call void @llvm.amdgcn.s.setprio(i16 0)\n");
+        }
+        out.push_str(
+            "  br i1 %has_next_kv, label %kv_cont, label %kv_fin\n\
+             kv_fin:\n  br label %epi\n\n\
+             kv_cont:\n",
+        );
+        emit_m8_k_store_lds(out, name, "knext", "kn_st", q_elem_ty);
+        out.push_str(barrier);
+        out.push_str("  br label %kv_loop\n");
+    }
+
+    // Shared normalized O epilogue (fast unbranched 128/64 path + boundary fallback)
+    out.push_str("\nepi:\n");
+    if is_paged {
+        for qm in 0..qm_tiles {
+            let _ = writeln!(
+                out,
+                "  %l_fin_{qm} = bitcast float %l_cur_{qm} to float"
+            );
+            for dt in 0..8u32 {
+                let _ = writeln!(
+                    out,
+                    "  %oa_fin_{qm}_{dt} = bitcast <4 x float> %oa_{qm}_{dt} to <4 x float>"
+                );
+            }
+        }
+    } else {
+        for qm in 0..qm_tiles {
+            let _ = writeln!(
+                out,
+                "  %l_fin_{qm} = phi float [ 0.0, %epi_zero ], [ %f_l_new_{qm}, %kv_fast_to_epi ], [ %l_new_{qm}, %kv_fin ]"
+            );
+            for dt in 0..8u32 {
+                let _ = writeln!(
+                    out,
+                    "  %oa_fin_{qm}_{dt} = phi <4 x float> [ zeroinitializer, %epi_zero ], [ %f_on_{qm}_{dt}, %kv_fast_to_epi ], [ %on_{qm}_{dt}, %kv_fin ]"
+                );
+            }
+        }
+    }
+
+    for qm in 0..qm_tiles {
+        let _ = write!(
+            out,
+            "  %l_pos_{qm} = fcmp ogt float %l_fin_{qm}, 0.0\n\
+             \x20 %inv_r0_{qm} = fdiv float %eff_v_scale, %l_fin_{qm}\n\
+             \x20 %inv_row_{qm} = select i1 %l_pos_{qm}, float %inv_r0_{qm}, float 0.0\n\
+             \x20 %inv_bi_{qm} = bitcast float %inv_row_{qm} to i32\n"
+        );
+    }
+
+    // Fast unbranched O store for full Q workgroups with d == 128; boundary fallback otherwise
+    out.push_str(
+        "  %o_d_128 = icmp eq i32 %d, 128\n\
+         \x20 %o_use_fast = and i1 %wg_q_full, %o_d_128\n\
+         \x20 br i1 %o_use_fast, label %epi_fast_128, label %epi_slow\n\
+         epi_fast_128:\n",
+    );
+    emit_m8_o_stores_fast(out, qm_tiles, 8, is_bf16, "of128");
+    out.push_str("  br label %exit\n\nepi_slow:\n");
+
+    let mut prev_lbl = String::new();
+    let mut first = true;
+    for qm in 0..qm_tiles {
+        for dt in 0..8u32 {
+            let d_sub = dt * 16;
+            for e in 0..4u32 {
+                let t = format!("o_{qm}_{dt}_{e}");
+                if !first {
+                    let _ = writeln!(out, "{prev_lbl}:");
+                }
+                first = false;
+                let nxt = format!("onx_{qm}_{dt}_{e}");
+                let _ = write!(
+                    out,
+                    "  %{t}_r0 = add i32 %q_row_tile_{qm}, %lk\n\
+                     \x20 %{t}_r = add i32 %{t}_r0, {e}\n\
+                     \x20 %{t}_c = add i32 %l16, {d_sub}\n\
+                     \x20 %{t}_rok = icmp ult i32 %{t}_r, %seq_q\n\
+                     \x20 %{t}_cok = icmp ult i32 %{t}_c, %d\n\
+                     \x20 %{t}_ok = and i1 %{t}_rok, %{t}_cok\n\
+                     \x20 br i1 %{t}_ok, label %ost_{t}, label %{nxt}\n\
+                     ost_{t}:\n  %{t}_oa = extractelement <4 x float> %oa_fin_{qm}_{dt}, i32 {e}\n\
+                     \x20 %{t}_ivi = call i32 @llvm.amdgcn.ds.bpermute(i32 %al_a{e}, i32 %inv_bi_{qm})\n\
+                     \x20 %{t}_ivf = bitcast i32 %{t}_ivi to float\n\
+                     \x20 %{t}_vf = fmul float %{t}_oa, %{t}_ivf\n\
+                     \x20 %{t}_r64 = zext i32 %{t}_r to i64\n\
+                     \x20 %{t}_c64 = zext i32 %{t}_c to i64\n\
+                     \x20 %{t}_rd = mul i64 %{t}_r64, %d64\n\
+                     \x20 %{t}_rd0 = add i64 %q_bh_base, %{t}_rd\n\
+                     \x20 %{t}_i = add i64 %{t}_rd0, %{t}_c64\n"
+                );
+                if is_bf16 {
+                    let _ = write!(
+                        out,
+                        "  %{t}_vb = call i16 @__amda_f32_to_bf16(float %{t}_vf)\n\
+                         \x20 %{t}_p = getelementptr inbounds i16, ptr addrspace(1) %O, i64 %{t}_i\n\
+                         \x20 store i16 %{t}_vb, ptr addrspace(1) %{t}_p, align 2\n"
+                    );
+                } else {
+                    let _ = write!(
+                        out,
+                        "  %{t}_vh = fptrunc float %{t}_vf to half\n\
+                         \x20 %{t}_p = getelementptr inbounds half, ptr addrspace(1) %O, i64 %{t}_i\n\
+                         \x20 store half %{t}_vh, ptr addrspace(1) %{t}_p, align 2\n"
+                    );
+                }
+                let _ = writeln!(out, "  br label %{nxt}");
+                prev_lbl = nxt;
+            }
+        }
+    }
+    let _ = writeln!(out, "{prev_lbl}:\n  br label %exit\nexit:\n  ret void\n}}\n");
+}
+
+fn emit_m8_o_stores_fast(
+    out: &mut String,
+    qm_tiles: u32,
+    n_dt: u32,
+    is_bf16: bool,
+    pfx: &str,
+) {
+    let _ = writeln!(out, "  %{pfx}_l16_64 = zext i32 %l16 to i64");
+    for qm in 0..qm_tiles {
+        for e in 0..4u32 {
+            let _ = write!(
+                out,
+                "  %{pfx}_{qm}_r0_{e} = add i32 %q_row_tile_{qm}, %lk\n\
+                 \x20 %{pfx}_{qm}_r_{e} = add i32 %{pfx}_{qm}_r0_{e}, {e}\n\
+                 \x20 %{pfx}_{qm}_r64_{e} = zext i32 %{pfx}_{qm}_r_{e} to i64\n\
+                 \x20 %{pfx}_{qm}_rd_{e} = mul i64 %{pfx}_{qm}_r64_{e}, %d64\n\
+                 \x20 %{pfx}_{qm}_rbase_{e} = add i64 %q_bh_base, %{pfx}_{qm}_rd_{e}\n\
+                 \x20 %{pfx}_{qm}_rc_{e} = add i64 %{pfx}_{qm}_rbase_{e}, %{pfx}_l16_64\n"
+            );
+        }
+    }
+    for qm in 0..qm_tiles {
+        for e in 0..4u32 {
+            let _ = write!(
+                out,
+                "  %{pfx}_iv_i_{qm}_{e} = call i32 @llvm.amdgcn.ds.bpermute(i32 %al_a{e}, i32 %inv_bi_{qm})\n\
+                 \x20 %{pfx}_iv_f_{qm}_{e} = bitcast i32 %{pfx}_iv_i_{qm}_{e} to float\n"
+            );
+            if e == 0 {
+                let _ = writeln!(
+                    out,
+                    "  %{pfx}_iv_v_{qm}_0 = insertelement <4 x float> poison, float %{pfx}_iv_f_{qm}_0, i32 0"
+                );
+            } else {
+                let prev = e - 1;
+                let dst = if e == 3 {
+                    format!("%{pfx}_ivec_{qm}")
+                } else {
+                    format!("%{pfx}_iv_v_{qm}_{e}")
+                };
+                let _ = writeln!(
+                    out,
+                    "  {dst} = insertelement <4 x float> %{pfx}_iv_v_{qm}_{prev}, float %{pfx}_iv_f_{qm}_{e}, i32 {e}"
+                );
+            }
+        }
+        for dt in 0..n_dt {
+            let d_sub = (dt * 16) as u64;
+            let _ = writeln!(
+                out,
+                "  %{pfx}_{qm}_ofn_{dt} = fmul fast <4 x float> %oa_fin_{qm}_{dt}, %{pfx}_ivec_{qm}"
+            );
+            if !is_bf16 {
+                let _ = writeln!(
+                    out,
+                    "  %{pfx}_{qm}_h4_{dt} = fptrunc <4 x float> %{pfx}_{qm}_ofn_{dt} to <4 x half>"
+                );
+            }
+            for e in 0..4u32 {
+                let t = format!("{pfx}_{qm}_{dt}_{e}");
+                let _ = writeln!(out, "  %{t}_i2 = add i64 %{pfx}_{qm}_rc_{e}, {d_sub}");
+                if is_bf16 {
+                    let _ = write!(
+                        out,
+                        "  %{t}_vf = extractelement <4 x float> %{pfx}_{qm}_ofn_{dt}, i32 {e}\n\
+                         \x20 %{t}_vb = call i16 @__amda_f32_to_bf16(float %{t}_vf)\n\
+                         \x20 %{t}_p = getelementptr inbounds i16, ptr addrspace(1) %O, i64 %{t}_i2\n\
+                         \x20 store i16 %{t}_vb, ptr addrspace(1) %{t}_p, align 2\n"
+                    );
+                } else {
+                    let _ = write!(
+                        out,
+                        "  %{t}_vh = extractelement <4 x half> %{pfx}_{qm}_h4_{dt}, i32 {e}\n\
+                         \x20 %{t}_p = getelementptr inbounds half, ptr addrspace(1) %O, i64 %{t}_i2\n\
+                         \x20 store half %{t}_vh, ptr addrspace(1) %{t}_p, align 2\n"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Pipelined `S^T = K @ Q^T` with `sched.barrier(0)` around every `kd` step to prevent
+/// LLVM from reordering `kd` across `kc` (eliminates 16-cycle RAW MFMA serialization stalls).
+fn emit_m8_kq_block(
+    out: &mut String,
+    name: &str,
+    cfg: &CdnaM8FaCfg,
+    op_vec_ty: &str,
+    mfma_intr: &str,
+) {
+    let qm_tiles = cfg.br / 64;
+    let use_lookahead = true;
+    let emit_k_ds_read = |out: &mut String, kd: u32, pfx: &str| {
+        let w_base = kd * 4;
+        for kc in 0..4u32 {
+            let _ = write!(
+                out,
+                "  %{pfx}_kw_{kc}_{kd} = add i32 %lg, {w_base}\n\
+                 \x20 %{pfx}_kw_swz_{kc}_{kd} = xor i32 %{pfx}_kw_{kc}_{kd}, %kq_sw\n\
+                 \x20 %{pfx}_ki_{kc}_{kd} = add i32 %{pfx}_krs_{kc}, %{pfx}_kw_swz_{kc}_{kd}\n\
+                 \x20 %{pfx}_kp_{kc}_{kd} = getelementptr inbounds i64, ptr addrspace(3) @{name}.lds_k, i32 %{pfx}_ki_{kc}_{kd}\n\
+                 \x20 %{pfx}_k64_{kc}_{kd} = load i64, ptr addrspace(3) %{pfx}_kp_{kc}_{kd}, align 8\n\
+                 \x20 %{pfx}_kf_{kc}_{kd} = bitcast i64 %{pfx}_k64_{kc}_{kd} to {op_vec_ty}\n"
+            );
+        }
+    };
+
+    out.push_str("  br label %kq_lo\n\nkq_lo:\n  %kq_sw = shl i32 %l16, 1\n");
+    for kc in 0..4u32 {
+        let kc_r = kc * 16;
+        let _ = write!(
+            out,
+            "  %kql_kr_{kc} = add i32 %l16, {kc_r}\n\
+             \x20 %kql_krs_{kc} = shl i32 %kql_kr_{kc}, 5\n"
+        );
+    }
+    let mut cur_st = vec![vec!["zeroinitializer".to_owned(); 4]; qm_tiles as usize];
+    if use_lookahead {
+        emit_k_ds_read(out, 0, "kql");
+    }
+    for kd in 0..4u32 {
+        out.push_str("  call void @llvm.amdgcn.sched.barrier(i32 0)\n");
+        if use_lookahead {
+            if kd < 3 {
+                emit_k_ds_read(out, kd + 1, "kql");
+            }
+        } else {
+            emit_k_ds_read(out, kd, "kql");
+        }
+        for kc in 0..4u32 {
+            for qm in 0..qm_tiles {
+                let dst = format!("%st_lo_{qm}_{kc}_{kd}");
+                let _ = writeln!(
+                    out,
+                    "  {dst} = call <4 x float> @{mfma_intr}({op_vec_ty} %kql_kf_{kc}_{kd}, {op_vec_ty} %qd_{qm}_{kd}, <4 x float> {}, i32 0, i32 0, i32 0)",
+                    cur_st[qm as usize][kc as usize]
+                );
+                cur_st[qm as usize][kc as usize] = dst;
+            }
+        }
+        if use_lookahead && kd < 3 {
+            let n_mfma = 4 * qm_tiles;
+            let _ = write!(
+                out,
+                "  call void @llvm.amdgcn.sched.group.barrier(i32 256, i32 4, i32 0)\n\
+                 \x20 call void @llvm.amdgcn.sched.group.barrier(i32 8, i32 {n_mfma}, i32 0)\n"
+            );
+        }
+    }
+    out.push_str("  call void @llvm.amdgcn.sched.barrier(i32 0)\n  br i1 %d_gt64, label %kq_hi, label %kq_done\n\nkq_hi:\n");
+    for kc in 0..4u32 {
+        let kc_r = kc * 16;
+        let _ = write!(
+            out,
+            "  %kqh_kr_{kc} = add i32 %l16, {kc_r}\n\
+             \x20 %kqh_krs_{kc} = shl i32 %kqh_kr_{kc}, 5\n"
+        );
+    }
+    if use_lookahead {
+        emit_k_ds_read(out, 4, "kqh");
+    }
+    for kd in 4..8u32 {
+        out.push_str("  call void @llvm.amdgcn.sched.barrier(i32 0)\n");
+        if use_lookahead {
+            if kd < 7 {
+                emit_k_ds_read(out, kd + 1, "kqh");
+            }
+        } else {
+            emit_k_ds_read(out, kd, "kqh");
+        }
+        for kc in 0..4u32 {
+            for qm in 0..qm_tiles {
+                let dst = format!("%st_hi_{qm}_{kc}_{kd}");
+                let _ = writeln!(
+                    out,
+                    "  {dst} = call <4 x float> @{mfma_intr}({op_vec_ty} %kqh_kf_{kc}_{kd}, {op_vec_ty} %qd_{qm}_{kd}, <4 x float> {}, i32 0, i32 0, i32 0)",
+                    cur_st[qm as usize][kc as usize]
+                );
+                cur_st[qm as usize][kc as usize] = dst;
+            }
+        }
+        if use_lookahead && kd < 7 {
+            let n_mfma = 4 * qm_tiles;
+            let _ = write!(
+                out,
+                "  call void @llvm.amdgcn.sched.group.barrier(i32 256, i32 4, i32 0)\n\
+                 \x20 call void @llvm.amdgcn.sched.group.barrier(i32 8, i32 {n_mfma}, i32 0)\n"
+            );
+        }
+    }
+    out.push_str("  call void @llvm.amdgcn.sched.barrier(i32 0)\n  br label %kq_done\n\nkq_done:\n");
+    for qm in 0..qm_tiles {
+        for kc in 0..4u32 {
+            let _ = writeln!(
+                out,
+                "  %st_fin_{qm}_{kc} = phi <4 x float> [ %st_lo_{qm}_{kc}_3, %kq_lo ], [ %st_hi_{qm}_{kc}_7, %kq_hi ]"
+            );
+        }
+    }
+}
+
+/// Straight-line `D == 128` `S^T = K @ Q^T` for `kv_fast_loop` (zero branches, `sched.barrier` per `kd`).
+fn emit_m8_kq_block_fast128(
+    out: &mut String,
+    name: &str,
+    cfg: &CdnaM8FaCfg,
+    op_vec_ty: &str,
+    mfma_intr: &str,
+    pfx: &str,
+    st_out_pfx: &str,
+) {
+    let qm_tiles = cfg.br / 64;
+    let use_lookahead = true;
+    out.push_str(&format!("  %{pfx}_kq_sw = shl i32 %l16, 1\n"));
+    for kc in 0..4u32 {
+        let kc_r = kc * 16;
+        let _ = write!(
+            out,
+            "  %{pfx}_kr_{kc} = add i32 %l16, {kc_r}\n\
+             \x20 %{pfx}_krs_{kc} = shl i32 %{pfx}_kr_{kc}, 5\n"
+        );
+    }
+    let emit_k_ds_read = |out: &mut String, kd: u32| {
+        let w_base = kd * 4;
+        for kc in 0..4u32 {
+            let _ = write!(
+                out,
+                "  %{pfx}_kw_{kc}_{kd} = add i32 %lg, {w_base}\n\
+                 \x20 %{pfx}_kw_swz_{kc}_{kd} = xor i32 %{pfx}_kw_{kc}_{kd}, %{pfx}_kq_sw\n\
+                 \x20 %{pfx}_ki_{kc}_{kd} = add i32 %{pfx}_krs_{kc}, %{pfx}_kw_swz_{kc}_{kd}\n\
+                 \x20 %{pfx}_kp_{kc}_{kd} = getelementptr inbounds i64, ptr addrspace(3) @{name}.lds_k, i32 %{pfx}_ki_{kc}_{kd}\n\
+                 \x20 %{pfx}_k64_{kc}_{kd} = load i64, ptr addrspace(3) %{pfx}_kp_{kc}_{kd}, align 8\n\
+                 \x20 %{pfx}_kf_{kc}_{kd} = bitcast i64 %{pfx}_k64_{kc}_{kd} to {op_vec_ty}\n"
+            );
+        }
+    };
+    let mut cur_st = vec![vec!["zeroinitializer".to_owned(); 4]; qm_tiles as usize];
+    if qm_tiles == 1 && use_lookahead {
+        // Pair two `kd` steps (`8` MFMAs = `128` cycles) per `sched.barrier` for `Br=64`.
+        emit_k_ds_read(out, 0);
+        emit_k_ds_read(out, 1);
+        for kd_pair in 0..4u32 {
+            let kd0 = kd_pair * 2;
+            let kd1 = kd0 + 1;
+            out.push_str("  call void @llvm.amdgcn.sched.barrier(i32 0)\n");
+            if kd_pair < 3 {
+                emit_k_ds_read(out, kd0 + 2);
+                emit_k_ds_read(out, kd0 + 3);
+            }
+            for kd in [kd0, kd1] {
+                for kc in 0..4u32 {
+                    let dst = if kd == 7 {
+                        format!("%{st_out_pfx}0_{kc}")
+                    } else {
+                        format!("%{pfx}_st_0_{kc}_{kd}")
+                    };
+                    let _ = writeln!(
+                        out,
+                        "  {dst} = call <4 x float> @{mfma_intr}({op_vec_ty} %{pfx}_kf_{kc}_{kd}, {op_vec_ty} %qd_0_{kd}, <4 x float> {}, i32 0, i32 0, i32 0)",
+                        cur_st[0][kc as usize]
+                    );
+                    cur_st[0][kc as usize] = dst;
+                }
+            }
+            if kd_pair < 3 {
+                out.push_str(
+                    "  call void @llvm.amdgcn.sched.group.barrier(i32 256, i32 8, i32 0)\n\
+                     \x20 call void @llvm.amdgcn.sched.group.barrier(i32 8, i32 8, i32 0)\n",
+                );
+            }
+        }
+        out.push_str("  call void @llvm.amdgcn.sched.barrier(i32 0)\n");
+        return;
+    }
+    if use_lookahead {
+        emit_k_ds_read(out, 0);
+    }
+    for kd in 0..8u32 {
+        out.push_str("  call void @llvm.amdgcn.sched.barrier(i32 0)\n");
+        if use_lookahead {
+            if kd < 7 {
+                emit_k_ds_read(out, kd + 1);
+            }
+        } else {
+            emit_k_ds_read(out, kd);
+        }
+        for kc in 0..4u32 {
+            for qm in 0..qm_tiles {
+                let dst = if kd == 7 {
+                    format!("%{st_out_pfx}{qm}_{kc}")
+                } else {
+                    format!("%{pfx}_st_{qm}_{kc}_{kd}")
+                };
+                let _ = writeln!(
+                    out,
+                    "  {dst} = call <4 x float> @{mfma_intr}({op_vec_ty} %{pfx}_kf_{kc}_{kd}, {op_vec_ty} %qd_{qm}_{kd}, <4 x float> {}, i32 0, i32 0, i32 0)",
+                    cur_st[qm as usize][kc as usize]
+                );
+                cur_st[qm as usize][kc as usize] = dst;
+            }
+        }
+        if use_lookahead && kd < 7 {
+            let n_mfma = 4 * qm_tiles;
+            let _ = write!(
+                out,
+                "  call void @llvm.amdgcn.sched.group.barrier(i32 256, i32 4, i32 0)\n\
+                 \x20 call void @llvm.amdgcn.sched.group.barrier(i32 8, i32 {n_mfma}, i32 0)\n"
+            );
+        }
+    }
+    out.push_str("  call void @llvm.amdgcn.sched.barrier(i32 0)\n");
+}
+
+/// Pipelined `O += P @ V` with `sched.barrier(0)` between every `kc` step.
+fn emit_m8_pv_block(
+    out: &mut String,
+    name: &str,
+    cfg: &CdnaM8FaCfg,
+    op_vec_ty: &str,
+    mfma_intr: &str,
+    enable_pingpong: bool,
+) -> (&'static str, &'static str) {
+    let qm_tiles = cfg.br / 64;
+    let use_lookahead = true;
+    let emit_v_ds_read = |out: &mut String, kc: u32, dt_range: std::ops::Range<u32>, pfx: &str| {
+        let kw_base = kc * 4;
+        for dt in dt_range {
+            let _ = write!(
+                out,
+                "  %{pfx}_vk_{dt}_{kc} = add i32 %lg, {kw_base}\n\
+                 \x20 %{pfx}_vsw_{dt}_{kc} = xor i32 %{pfx}_vk_{dt}_{kc}, %{pfx}_vd_sw_{dt}\n\
+                 \x20 %{pfx}_vi_{dt}_{kc} = add i32 %{pfx}_vr_{dt}, %{pfx}_vsw_{dt}_{kc}\n\
+                 \x20 %{pfx}_vp_{dt}_{kc} = getelementptr inbounds i64, ptr addrspace(3) @{name}.lds_vt, i32 %{pfx}_vi_{dt}_{kc}\n\
+                 \x20 %{pfx}_v64_{dt}_{kc} = load i64, ptr addrspace(3) %{pfx}_vp_{dt}_{kc}, align 8\n\
+                 \x20 %{pfx}_vf_{dt}_{kc} = bitcast i64 %{pfx}_v64_{dt}_{kc} to {op_vec_ty}\n"
+            );
+        }
+    };
+
+    out.push_str("  br label %pv_lo\n\npv_lo:\n");
+    if enable_pingpong {
+        out.push_str(
+            "  br i1 %is_cl1, label %pv_lo_sp0, label %pv_lo_sp1\n\
+             pv_lo_sp1:\n  call void @llvm.amdgcn.s.setprio(i16 1)\n  br label %pv_lo_body\n\
+             pv_lo_sp0:\n  call void @llvm.amdgcn.s.setprio(i16 0)\n  br label %pv_lo_body\n\
+             pv_lo_body:\n",
+        );
+    }
+    for dt in 0..4u32 {
+        let d_sub = dt * 16;
+        let _ = write!(
+            out,
+            "  %pvl_vd_{dt} = add i32 %l16, {d_sub}\n\
+             \x20 %pvl_vd_sw_{dt} = and i32 %pvl_vd_{dt}, 15\n\
+             \x20 %pvl_vr_{dt} = shl i32 %pvl_vd_{dt}, 4\n"
+        );
+    }
+    let mut o_cur = vec![vec![String::new(); 8]; qm_tiles as usize];
+    for qm in 0..qm_tiles {
+        for dt in 0..4u32 {
+            let _ = writeln!(out, "  %os_{qm}_{dt} = fmul fast <4 x float> %oa_{qm}_{dt}, %avec_{qm}");
+            o_cur[qm as usize][dt as usize] = format!("%os_{qm}_{dt}");
+        }
+    }
+    if use_lookahead {
+        emit_v_ds_read(out, 0, 0..4, "pvl");
+    }
+    for kc in 0..4u32 {
+        out.push_str("  call void @llvm.amdgcn.sched.barrier(i32 0)\n");
+        if use_lookahead {
+            if kc < 3 {
+                emit_v_ds_read(out, kc + 1, 0..4, "pvl");
+            }
+        } else {
+            emit_v_ds_read(out, kc, 0..4, "pvl");
+        }
+        for dt in 0..4u32 {
+            for qm in 0..qm_tiles {
+                let dst = if kc == 3 {
+                    format!("%on_{qm}_{dt}")
+                } else {
+                    format!("%op_{qm}_{dt}_{kc}")
+                };
+                let _ = writeln!(
+                    out,
+                    "  {dst} = call <4 x float> @{mfma_intr}({op_vec_ty} %pfrag_{qm}_{kc}, {op_vec_ty} %pvl_vf_{dt}_{kc}, <4 x float> {}, i32 0, i32 0, i32 0)",
+                    o_cur[qm as usize][dt as usize]
+                );
+                o_cur[qm as usize][dt as usize] = dst;
+            }
+        }
+        if use_lookahead && kc < 3 {
+            let n_mfma = 4 * qm_tiles;
+            let _ = write!(
+                out,
+                "  call void @llvm.amdgcn.sched.group.barrier(i32 256, i32 4, i32 0)\n\
+                 \x20 call void @llvm.amdgcn.sched.group.barrier(i32 8, i32 {n_mfma}, i32 0)\n"
+            );
+        }
+    }
+    out.push_str("  call void @llvm.amdgcn.sched.barrier(i32 0)\n  br i1 %d_gt64, label %pv_hi, label %kv_end\n\npv_hi:\n");
+    if enable_pingpong {
+        out.push_str(
+            "  br i1 %is_cl1, label %pv_hi_sp1, label %pv_hi_sp0\n\
+             pv_hi_sp1:\n  call void @llvm.amdgcn.s.setprio(i16 1)\n  br label %pv_hi_body\n\
+             pv_hi_sp0:\n  call void @llvm.amdgcn.s.setprio(i16 0)\n  br label %pv_hi_body\n\
+             pv_hi_body:\n",
+        );
+    }
+    for dt in 4..8u32 {
+        let d_sub = dt * 16;
+        let _ = write!(
+            out,
+            "  %pvh_vd_{dt} = add i32 %l16, {d_sub}\n\
+             \x20 %pvh_vd_sw_{dt} = and i32 %pvh_vd_{dt}, 15\n\
+             \x20 %pvh_vr_{dt} = shl i32 %pvh_vd_{dt}, 4\n"
+        );
+    }
+    for qm in 0..qm_tiles {
+        for dt in 4..8u32 {
+            let _ = writeln!(out, "  %os_{qm}_{dt} = fmul fast <4 x float> %oa_{qm}_{dt}, %avec_{qm}");
+            o_cur[qm as usize][dt as usize] = format!("%os_{qm}_{dt}");
+        }
+    }
+    if use_lookahead {
+        emit_v_ds_read(out, 0, 4..8, "pvh");
+    }
+    for kc in 0..4u32 {
+        out.push_str("  call void @llvm.amdgcn.sched.barrier(i32 0)\n");
+        if use_lookahead {
+            if kc < 3 {
+                emit_v_ds_read(out, kc + 1, 4..8, "pvh");
+            }
+        } else {
+            emit_v_ds_read(out, kc, 4..8, "pvh");
+        }
+        for dt in 4..8u32 {
+            for qm in 0..qm_tiles {
+                let dst = if kc == 3 {
+                    format!("%on_hi_{qm}_{dt}")
+                } else {
+                    format!("%op_{qm}_{dt}_{kc}")
+                };
+                let _ = writeln!(
+                    out,
+                    "  {dst} = call <4 x float> @{mfma_intr}({op_vec_ty} %pfrag_{qm}_{kc}, {op_vec_ty} %pvh_vf_{dt}_{kc}, <4 x float> {}, i32 0, i32 0, i32 0)",
+                    o_cur[qm as usize][dt as usize]
+                );
+                o_cur[qm as usize][dt as usize] = dst;
+            }
+        }
+        if use_lookahead && kc < 3 {
+            let n_mfma = 4 * qm_tiles;
+            let _ = write!(
+                out,
+                "  call void @llvm.amdgcn.sched.group.barrier(i32 256, i32 4, i32 0)\n\
+                 \x20 call void @llvm.amdgcn.sched.group.barrier(i32 8, i32 {n_mfma}, i32 0)\n"
+            );
+        }
+    }
+    out.push_str("  call void @llvm.amdgcn.sched.barrier(i32 0)\n  br label %kv_end\n\nkv_end:\n");
+    let pv_lo_exit = if enable_pingpong { "pv_lo_body" } else { "pv_lo" };
+    let pv_hi_exit = if enable_pingpong { "pv_hi_body" } else { "pv_hi" };
+    (pv_lo_exit, pv_hi_exit)
+}
+
+/// Straight-line `D == 128` `O += P @ V` for `kv_fast_loop` (zero branches, `sched.barrier` per `kc`).
+#[allow(clippy::too_many_arguments)]
+fn emit_m8_pv_block_fast128(
+    out: &mut String,
+    name: &str,
+    cfg: &CdnaM8FaCfg,
+    op_vec_ty: &str,
+    mfma_intr: &str,
+    pfx: &str,
+    oa_pfx: &str,
+    avec_pfx: &str,
+    pfrag_pfx: &str,
+    on_out_pfx: &str,
+) {
+    let qm_tiles = cfg.br / 64;
+    let use_lookahead = true;
+    let emit_v_ds_read = |out: &mut String, kc: u32, dt_range: std::ops::Range<u32>, tag: &str| {
+        let kw_base = kc * 4;
+        for dt in dt_range {
+            let _ = write!(
+                out,
+                "  %{tag}_vk_{dt}_{kc} = add i32 %lg, {kw_base}\n\
+                 \x20 %{tag}_vsw_{dt}_{kc} = xor i32 %{tag}_vk_{dt}_{kc}, %{pfx}_vd_sw_{dt}\n\
+                 \x20 %{tag}_vi_{dt}_{kc} = add i32 %{pfx}_vr_{dt}, %{tag}_vsw_{dt}_{kc}\n\
+                 \x20 %{tag}_vp_{dt}_{kc} = getelementptr inbounds i64, ptr addrspace(3) @{name}.lds_vt, i32 %{tag}_vi_{dt}_{kc}\n\
+                 \x20 %{tag}_v64_{dt}_{kc} = load i64, ptr addrspace(3) %{tag}_vp_{dt}_{kc}, align 8\n\
+                 \x20 %{tag}_vf_{dt}_{kc} = bitcast i64 %{tag}_v64_{dt}_{kc} to {op_vec_ty}\n"
+            );
+        }
+    };
+    let mut o_cur = vec![vec![String::new(); 8]; qm_tiles as usize];
+    if qm_tiles == 1 && use_lookahead {
+        // Unified `dt=0..8` pipeline for `Br=64`: issue `ds_read(kc=0)` before `O` rescale so latency hides behind `fmul`.
+        for dt in 0..8u32 {
+            let d_sub = dt * 16;
+            let _ = write!(
+                out,
+                "  %{pfx}_vd_{dt} = add i32 %l16, {d_sub}\n\
+                 \x20 %{pfx}_vd_sw_{dt} = and i32 %{pfx}_vd_{dt}, 15\n\
+                 \x20 %{pfx}_vr_{dt} = shl i32 %{pfx}_vd_{dt}, 4\n"
+            );
+        }
+        emit_v_ds_read(out, 0, 0..8, pfx);
+        for dt in 0..8u32 {
+            let _ = writeln!(
+                out,
+                "  %{pfx}_os_0_{dt} = fmul fast <4 x float> {oa_pfx}0_{dt}, {avec_pfx}0"
+            );
+            o_cur[0][dt as usize] = format!("%{pfx}_os_0_{dt}");
+        }
+        for kc in 0..4u32 {
+            out.push_str("  call void @llvm.amdgcn.sched.barrier(i32 0)\n");
+            if kc < 3 {
+                emit_v_ds_read(out, kc + 1, 0..8, pfx);
+            }
+            for dt in 0..8u32 {
+                let dst = if kc == 3 {
+                    format!("%{on_out_pfx}0_{dt}")
+                } else {
+                    format!("%{pfx}_op_0_{dt}_{kc}")
+                };
+                let _ = writeln!(
+                    out,
+                    "  {dst} = call <4 x float> @{mfma_intr}({op_vec_ty} {pfrag_pfx}0_{kc}, {op_vec_ty} %{pfx}_vf_{dt}_{kc}, <4 x float> {}, i32 0, i32 0, i32 0)",
+                    o_cur[0][dt as usize]
+                );
+                o_cur[0][dt as usize] = dst;
+            }
+            if kc < 3 {
+                out.push_str(
+                    "  call void @llvm.amdgcn.sched.group.barrier(i32 256, i32 8, i32 0)\n\
+                     \x20 call void @llvm.amdgcn.sched.group.barrier(i32 8, i32 8, i32 0)\n",
+                );
+            }
+        }
+        out.push_str("  call void @llvm.amdgcn.sched.barrier(i32 0)\n");
+        return;
+    }
+    for (half, dt_lo, dt_hi, tag) in [(0u32, 0u32, 4u32, format!("{pfx}l")), (1u32, 4u32, 8u32, format!("{pfx}h"))] {
+        let _ = half;
+        for dt in dt_lo..dt_hi {
+            let d_sub = dt * 16;
+            let _ = write!(
+                out,
+                "  %{pfx}_vd_{dt} = add i32 %l16, {d_sub}\n\
+                 \x20 %{pfx}_vd_sw_{dt} = and i32 %{pfx}_vd_{dt}, 15\n\
+                 \x20 %{pfx}_vr_{dt} = shl i32 %{pfx}_vd_{dt}, 4\n"
+            );
+        }
+        for qm in 0..qm_tiles {
+            for dt in dt_lo..dt_hi {
+                let _ = writeln!(
+                    out,
+                    "  %{pfx}_os_{qm}_{dt} = fmul fast <4 x float> {oa_pfx}{qm}_{dt}, {avec_pfx}{qm}"
+                );
+                o_cur[qm as usize][dt as usize] = format!("%{pfx}_os_{qm}_{dt}");
+            }
+        }
+        if use_lookahead {
+            emit_v_ds_read(out, 0, dt_lo..dt_hi, &tag);
+        }
+        for kc in 0..4u32 {
+            out.push_str("  call void @llvm.amdgcn.sched.barrier(i32 0)\n");
+            if use_lookahead {
+                if kc < 3 {
+                    emit_v_ds_read(out, kc + 1, dt_lo..dt_hi, &tag);
+                }
+            } else {
+                emit_v_ds_read(out, kc, dt_lo..dt_hi, &tag);
+            }
+            for dt in dt_lo..dt_hi {
+                for qm in 0..qm_tiles {
+                    let dst = if kc == 3 {
+                        format!("%{on_out_pfx}{qm}_{dt}")
+                    } else {
+                        format!("%{pfx}_op_{qm}_{dt}_{kc}")
+                    };
+                    let _ = writeln!(
+                        out,
+                        "  {dst} = call <4 x float> @{mfma_intr}({op_vec_ty} {pfrag_pfx}{qm}_{kc}, {op_vec_ty} %{tag}_vf_{dt}_{kc}, <4 x float> {}, i32 0, i32 0, i32 0)",
+                        o_cur[qm as usize][dt as usize]
+                    );
+                    o_cur[qm as usize][dt as usize] = dst;
+                }
+            }
+            if use_lookahead && kc < 3 {
+                let n_mfma = 4 * qm_tiles;
+                let _ = write!(
+                    out,
+                    "  call void @llvm.amdgcn.sched.group.barrier(i32 256, i32 4, i32 0)\n\
+                     \x20 call void @llvm.amdgcn.sched.group.barrier(i32 8, i32 {n_mfma}, i32 0)\n"
+                );
+            }
+        }
+        out.push_str("  call void @llvm.amdgcn.sched.barrier(i32 0)\n");
+    }
+}
+
+/// Branchless single-predicate full-tile K global load (`k0` or `kn`), producing `%<pfx>_v8_{0..3}`.
+fn emit_m8_k_load(out: &mut String, cfg: &CdnaM8FaCfg, pfx: &str, kv_base: &str) {
+    let g_ty = if cfg.is_bf16 { "i16" } else { "half" };
+    let _ = write!(
+        out,
+        "  %{pfx}_kend = add i32 {kv_base}, 64\n\
+         \x20 %{pfx}_f0 = icmp ule i32 %{pfx}_kend, %seq_kv\n\
+         \x20 %{pfx}_fast_ok = and i1 %kv_vec_cfg, %{pfx}_f0\n\
+         \x20 br i1 %{pfx}_fast_ok, label %{pfx}_fast, label %{pfx}_slow\n\
+         {pfx}_fast:\n"
+    );
+    for c in 0..4u32 {
+        let roff = c * 16;
+        let _ = write!(
+            out,
+            "  %{pfx}_fr_{c} = add i32 %r_chunk, {roff}\n\
+             \x20 %{pfx}_fg_{c} = add i32 {kv_base}, %{pfx}_fr_{c}\n\
+             \x20 %{pfx}_fg64_{c} = zext i32 %{pfx}_fg_{c} to i64\n\
+             \x20 %{pfx}_foff_{c} = mul i64 %{pfx}_fg64_{c}, %d64\n\
+             \x20 %{pfx}_fb_{c} = add i64 %k_bh_base, %{pfx}_foff_{c}\n\
+             \x20 %{pfx}_fi0_{c} = add i64 %{pfx}_fb_{c}, %dcol8_64\n\
+             \x20 %{pfx}_fi_{c} = select i1 %dcol_ok, i64 %{pfx}_fi0_{c}, i64 %k_bh_base\n\
+             \x20 %{pfx}_fp_{c} = getelementptr inbounds {g_ty}, ptr addrspace(1) %K, i64 %{pfx}_fi_{c}\n\
+             \x20 %{pfx}_fld_{c} = load <8 x {g_ty}>, ptr addrspace(1) %{pfx}_fp_{c}, align 16\n\
+             \x20 %{pfx}_fv_{c} = select i1 %dcol_ok, <8 x {g_ty}> %{pfx}_fld_{c}, <8 x {g_ty}> zeroinitializer\n"
+        );
+    }
+    let _ = writeln!(out, "  br label %{pfx}_mrg\n\n{pfx}_slow:");
+    for c in 0..4u32 {
+        let roff = c * 16;
+        let t = format!("{pfx}_sc{c}");
+        let _ = write!(
+            out,
+            "  %{t}_lr = add i32 %r_chunk, {roff}\n\
+             \x20 %{t}_gr = add i32 {kv_base}, %{t}_lr\n\
+             \x20 %{t}_rok = icmp ult i32 %{t}_gr, %seq_kv\n\
+             \x20 %{t}_gr64 = zext i32 %{t}_gr to i64\n\
+             \x20 %{t}_koff = mul i64 %{t}_gr64, %d64\n\
+             \x20 %{t}_krbase = add i64 %k_bh_base, %{t}_koff\n\
+             \x20 %{t}_need_scl = and i1 %{t}_rok, %dcol_ok\n"
+        );
+        for e in 0..8u32 {
+            let _ = write!(
+                out,
+                "  %{t}_sd{e} = add i32 %dcol8, {e}\n\
+                 \x20 %{t}_sd64_{e} = zext i32 %{t}_sd{e} to i64\n\
+                 \x20 %{t}_si0_{e} = add i64 %{t}_krbase, %{t}_sd64_{e}\n\
+                 \x20 %{t}_sdok_{e} = icmp ult i32 %{t}_sd{e}, %d\n\
+                 \x20 %{t}_eok_{e} = and i1 %{t}_need_scl, %{t}_sdok_{e}\n\
+                 \x20 %{t}_si_{e} = select i1 %{t}_eok_{e}, i64 %{t}_si0_{e}, i64 %k_bh_base\n\
+                 \x20 %{t}_sp_{e} = getelementptr inbounds {g_ty}, ptr addrspace(1) %K, i64 %{t}_si_{e}\n\
+                 \x20 %{t}_sld_{e} = load {g_ty}, ptr addrspace(1) %{t}_sp_{e}, align 2\n\
+                 \x20 %{t}_sv_{e} = select i1 %{t}_eok_{e}, {g_ty} %{t}_sld_{e}, {g_ty} {}\n",
+                if cfg.is_bf16 { "0" } else { "0xH0000" }
+            );
+        }
+        emit_pack_8_elems(out, g_ty, &format!("{t}_ssp"), |e| format!("%{t}_sv_{e}"), &format!("{t}_ss_v8"));
+    }
+    let _ = writeln!(out, "  br label %{pfx}_mrg\n\n{pfx}_mrg:");
+    for c in 0..4u32 {
+        let _ = writeln!(
+            out,
+            "  %{pfx}_v8_{c} = phi <8 x {g_ty}> [ %{pfx}_fv_{c}, %{pfx}_fast ], [ %{pfx}_sc{c}_ss_v8, %{pfx}_slow ]"
+        );
+    }
+}
+
+fn emit_m8_k_store_lds(out: &mut String, kname: &str, pfx: &str, tag: &str, g_ty: &str) {
+    for c in 0..4u32 {
+        let roff = c * 16;
+        let _ = write!(
+            out,
+            "  %{tag}_lr_{c} = add i32 %r_chunk, {roff}\n\
+             \x20 %{tag}_v64_{c} = bitcast <8 x {g_ty}> %{pfx}_v8_{c} to <2 x i64>\n\
+             \x20 %{tag}_rsh_{c} = shl i32 %{tag}_lr_{c}, 5\n\
+             \x20 %{tag}_wswz_{c} = xor i32 %w2, %r_chunk\n\
+             \x20 %{tag}_w2i_{c} = shl i32 %{tag}_wswz_{c}, 1\n\
+             \x20 %{tag}_kidx_{c} = add i32 %{tag}_rsh_{c}, %{tag}_w2i_{c}\n\
+             \x20 %{tag}_kldsp_{c} = getelementptr inbounds i64, ptr addrspace(3) @{kname}.lds_k, i32 %{tag}_kidx_{c}\n\
+             \x20 store <2 x i64> %{tag}_v64_{c}, ptr addrspace(3) %{tag}_kldsp_{c}, align 16\n"
+        );
+    }
+}
+
+/// Branchless single-predicate full-tile V global load (`vc`), producing `%<pfx>_v8_{0..3}`.
+fn emit_m8_v_load(out: &mut String, cfg: &CdnaM8FaCfg, pfx: &str, kv_base: &str) {
+    let g_ty = if cfg.is_bf16 { "i16" } else { "half" };
+    let _ = write!(
+        out,
+        "  %vl_{pfx}_kend = add i32 {kv_base}, 64\n\
+         \x20 %vl_{pfx}_f0 = icmp ule i32 %vl_{pfx}_kend, %seq_kv\n\
+         \x20 %vl_{pfx}_fast_ok = and i1 %kv_vec_cfg, %vl_{pfx}_f0\n\
+         \x20 %vl_{pfx}_rbase = shl i32 %r_chunk, 2\n\
+         \x20 br i1 %vl_{pfx}_fast_ok, label %vl_{pfx}_fast, label %vl_{pfx}_slow\n\
+         vl_{pfx}_fast:\n"
+    );
+    for r in 0..4u32 {
+        let _ = write!(
+            out,
+            "  %vl_{pfx}_fr_{r} = add i32 %vl_{pfx}_rbase, {r}\n\
+             \x20 %vl_{pfx}_fg_{r} = add i32 {kv_base}, %vl_{pfx}_fr_{r}\n\
+             \x20 %vl_{pfx}_fg64_{r} = zext i32 %vl_{pfx}_fg_{r} to i64\n\
+             \x20 %vl_{pfx}_foff_{r} = mul i64 %vl_{pfx}_fg64_{r}, %d64\n\
+             \x20 %vl_{pfx}_fb_{r} = add i64 %v_bh_base, %vl_{pfx}_foff_{r}\n\
+             \x20 %vl_{pfx}_fi0_{r} = add i64 %vl_{pfx}_fb_{r}, %dcol8_64\n\
+             \x20 %vl_{pfx}_fi_{r} = select i1 %dcol_ok, i64 %vl_{pfx}_fi0_{r}, i64 %v_bh_base\n\
+             \x20 %vl_{pfx}_vp_{r} = getelementptr inbounds {g_ty}, ptr addrspace(1) %V, i64 %vl_{pfx}_fi_{r}\n\
+             \x20 %vl_{pfx}_fld_{r} = load <8 x {g_ty}>, ptr addrspace(1) %vl_{pfx}_vp_{r}, align 16\n\
+             \x20 %vl_{pfx}_fv_{r} = select i1 %dcol_ok, <8 x {g_ty}> %vl_{pfx}_fld_{r}, <8 x {g_ty}> zeroinitializer\n"
+        );
+    }
+    let _ = writeln!(out, "  br label %vl_{pfx}_mrg\n\nvl_{pfx}_slow:");
+    for r in 0..4u32 {
+        let t = format!("vl_{pfx}_sr{r}");
+        let _ = write!(
+            out,
+            "  %{t}_lr = add i32 %vl_{pfx}_rbase, {r}\n\
+             \x20 %{t}_gr = add i32 {kv_base}, %{t}_lr\n\
+             \x20 %{t}_rok = icmp ult i32 %{t}_gr, %seq_kv\n\
+             \x20 %{t}_gr64 = zext i32 %{t}_gr to i64\n\
+             \x20 %{t}_voff = mul i64 %{t}_gr64, %d64\n\
+             \x20 %{t}_vrbase = add i64 %v_bh_base, %{t}_voff\n\
+             \x20 %{t}_need_scl = and i1 %{t}_rok, %dcol_ok\n"
+        );
+        for e in 0..8u32 {
+            let _ = write!(
+                out,
+                "  %{t}_sd{e} = add i32 %dcol8, {e}\n\
+                 \x20 %{t}_sd64_{e} = zext i32 %{t}_sd{e} to i64\n\
+                 \x20 %{t}_si0_{e} = add i64 %{t}_vrbase, %{t}_sd64_{e}\n\
+                 \x20 %{t}_sdok_{e} = icmp ult i32 %{t}_sd{e}, %d\n\
+                 \x20 %{t}_eok_{e} = and i1 %{t}_need_scl, %{t}_sdok_{e}\n\
+                 \x20 %{t}_si_{e} = select i1 %{t}_eok_{e}, i64 %{t}_si0_{e}, i64 %v_bh_base\n\
+                 \x20 %{t}_sp_{e} = getelementptr inbounds {g_ty}, ptr addrspace(1) %V, i64 %{t}_si_{e}\n\
+                 \x20 %{t}_sld_{e} = load {g_ty}, ptr addrspace(1) %{t}_sp_{e}, align 2\n\
+                 \x20 %{t}_sv_{e} = select i1 %{t}_eok_{e}, {g_ty} %{t}_sld_{e}, {g_ty} {}\n",
+                if cfg.is_bf16 { "0" } else { "0xH0000" }
+            );
+        }
+        emit_pack_8_elems(out, g_ty, &format!("{t}_ssp"), |e| format!("%{t}_sv_{e}"), &format!("{t}_ss_v8"));
+    }
+    let _ = writeln!(out, "  br label %vl_{pfx}_mrg\n\nvl_{pfx}_mrg:");
+    for r in 0..4u32 {
+        let _ = writeln!(
+            out,
+            "  %{pfx}_v8_{r} = phi <8 x {g_ty}> [ %vl_{pfx}_fv_{r}, %vl_{pfx}_fast ], [ %vl_{pfx}_sr{r}_ss_v8, %vl_{pfx}_slow ]"
+        );
+    }
+}
+
+fn emit_m8_v_transpose_store_lds(
+    out: &mut String,
+    kname: &str,
+    pfx: &str,
+    tag: &str,
+    g_ty: &str,
+    rchunk_sym: &str,
+) {
+    // Hardware `v_perm_b32` 4x8 transpose (8 i64 stores -> XOR-swizzled `lds_vt`, hoisted base exprs)
+    let _ = write!(
+        out,
+        "  %{tag}_vt_d8 = and i32 %dcol8, 8\n\
+         \x20 %{tag}_vt_sw0 = xor i32 {rchunk_sym}, %{tag}_vt_d8\n\
+         \x20 %{tag}_vt_row0 = shl i32 %dcol8, 4\n"
+    );
+    for r in 0..4u32 {
+        let _ = writeln!(out, "  %{tag}_vw_{r} = bitcast <8 x {g_ty}> %{pfx}_v8_{r} to <4 x i32>");
+    }
+    for pair in 0..4u32 {
+        for r in 0..4u32 {
+            let _ = writeln!(
+                out,
+                "  %{tag}_w_{pair}_{r} = extractelement <4 x i32> %{tag}_vw_{r}, i32 {pair}"
+            );
+        }
+        let e0 = pair * 2;
+        let e1 = e0 + 1;
+        let _ = write!(
+            out,
+            "  %{tag}_lo01_{pair} = call i32 @llvm.amdgcn.perm(i32 %{tag}_w_{pair}_1, i32 %{tag}_w_{pair}_0, i32 84148480)\n\
+             \x20 %{tag}_lo23_{pair} = call i32 @llvm.amdgcn.perm(i32 %{tag}_w_{pair}_3, i32 %{tag}_w_{pair}_2, i32 84148480)\n\
+             \x20 %{tag}_p0_{pair} = insertelement <2 x i32> poison, i32 %{tag}_lo01_{pair}, i32 0\n\
+             \x20 %{tag}_v0_{pair} = insertelement <2 x i32> %{tag}_p0_{pair}, i32 %{tag}_lo23_{pair}, i32 1\n\
+             \x20 %{tag}_vt_w64_{e0} = bitcast <2 x i32> %{tag}_v0_{pair} to i64\n\
+             \x20 %{tag}_hi01_{pair} = call i32 @llvm.amdgcn.perm(i32 %{tag}_w_{pair}_1, i32 %{tag}_w_{pair}_0, i32 117834498)\n\
+             \x20 %{tag}_hi23_{pair} = call i32 @llvm.amdgcn.perm(i32 %{tag}_w_{pair}_3, i32 %{tag}_w_{pair}_2, i32 117834498)\n\
+             \x20 %{tag}_p1_{pair} = insertelement <2 x i32> poison, i32 %{tag}_hi01_{pair}, i32 0\n\
+             \x20 %{tag}_v1_{pair} = insertelement <2 x i32> %{tag}_p1_{pair}, i32 %{tag}_hi23_{pair}, i32 1\n\
+             \x20 %{tag}_vt_w64_{e1} = bitcast <2 x i32> %{tag}_v1_{pair} to i64\n"
+        );
+        for e in [e0, e1] {
+            let e_off = e * 16;
+            let _ = write!(
+                out,
+                "  %{tag}_vt_sw_{e} = xor i32 %{tag}_vt_sw0, {e}\n\
+                 \x20 %{tag}_vt_i0_{e} = add i32 %{tag}_vt_row0, %{tag}_vt_sw_{e}\n\
+                 \x20 %{tag}_vt_idx_{e} = add i32 %{tag}_vt_i0_{e}, {e_off}\n\
+                 \x20 %{tag}_vt_lp_{e} = getelementptr inbounds i64, ptr addrspace(3) @{kname}.lds_vt, i32 %{tag}_vt_idx_{e}\n\
+                 \x20 store i64 %{tag}_vt_w64_{e}, ptr addrspace(3) %{tag}_vt_lp_{e}, align 8\n"
+            );
+        }
+    }
+}
+
+fn emit_m8_k_stage(out: &mut String, kname: &str, cfg: &CdnaM8FaCfg) {
+    let g_ty = if cfg.is_bf16 { "i16" } else { "half" };
+    for c in 0..4u32 {
+        let roff = c * 16;
+        let t = format!("ks{c}");
+        let _ = write!(
+            out,
+            "  %{t}_lr = add i32 %r_chunk, {roff}\n\
+             \x20 %{t}_gr = add i32 %kv0, %{t}_lr\n\
+             \x20 %{t}_rok = icmp ult i32 %{t}_gr, %seq_kv\n"
+        );
+        if cfg.is_paged {
+            let _ = write!(
+                out,
+                "  br i1 %{t}_rok, label %{t}_pg, label %{t}_zpad\n\
+                 {t}_pg:\n\
+                 \x20 %{t}_lb = udiv i32 %{t}_gr, %block_size\n\
+                 \x20 %{t}_ib = urem i32 %{t}_gr, %block_size\n\
+                 \x20 %{t}_lb64 = zext i32 %{t}_lb to i64\n\
+                 \x20 %{t}_btp = getelementptr inbounds i32, ptr addrspace(1) %block_tables, i64 (%{t}_bti)\n"
+            );
+            // Fix invalid inline expression above with proper SSA op
+            out.truncate(out.len() - format!("  %{t}_btp = getelementptr inbounds i32, ptr addrspace(1) %block_tables, i64 (%{t}_bti)\n").len());
+            let _ = write!(
+                out,
+                "  %{t}_bti = add i64 %bt_bbase, %{t}_lb64\n\
+                 \x20 %{t}_btp = getelementptr inbounds i32, ptr addrspace(1) %block_tables, i64 %{t}_bti\n\
+                 \x20 %{t}_pb = load i32, ptr addrspace(1) %{t}_btp, align 4\n\
+                 \x20 %{t}_pb64 = zext i32 %{t}_pb to i64\n\
+                 \x20 %{t}_bh = mul i64 %{t}_pb64, %nhkv64\n\
+                 \x20 %{t}_bh1 = add i64 %{t}_bh, %hkv64\n\
+                 \x20 %{t}_bs0 = mul i64 %{t}_bh1, %bs64\n\
+                 \x20 %{t}_ib64 = zext i32 %{t}_ib to i64\n\
+                 \x20 %{t}_r0 = add i64 %{t}_bs0, %{t}_ib64\n\
+                 \x20 %{t}_krbase = mul i64 %{t}_r0, %d64\n\
+                 \x20 br i1 %fp8_kv, label %{t}_fp8_chk, label %{t}_f16_chk\n\
+                 {t}_fp8_chk:\n\
+                 \x20 br i1 %kv_vec8_cfg, label %{t}_fp8_vec, label %{t}_fp8_scl_chk\n\
+                 {t}_fp8_vec:\n\
+                 \x20 %{t}_ki8 = add i64 %{t}_krbase, %dcol8_64\n\
+                 \x20 %{t}_kp8 = getelementptr inbounds i8, ptr addrspace(1) %K_cache, i64 %{t}_ki8\n\
+                 \x20 %{t}_f8v = load <8 x i8>, ptr addrspace(1) %{t}_kp8, align 8\n"
+            );
+            emit_fp8_v8_to_f16_v8(out, &format!("{t}_fv"), &format!("%{t}_f8v"));
+            let _ = write!(
+                out,
+                "  br label %{t}_mrg\n\
+                 {t}_fp8_scl_chk:\n\
+                 \x20 br i1 %dcol_ok, label %{t}_fp8_scl, label %{t}_zpad\n\
+                 {t}_fp8_scl:\n"
+            );
+            for e in 0..8u32 {
+                let _ = write!(
+                    out,
+                    "  %{t}_fd{e} = add i32 %dcol8, {e}\n\
+                     \x20 %{t}_fd64_{e} = zext i32 %{t}_fd{e} to i64\n\
+                     \x20 %{t}_fi_{e} = add i64 %{t}_krbase, %{t}_fd64_{e}\n\
+                     \x20 %{t}_fp_{e} = getelementptr inbounds i8, ptr addrspace(1) %K_cache, i64 %{t}_fi_{e}\n\
+                     \x20 %{t}_fb_{e} = load i8, ptr addrspace(1) %{t}_fp_{e}, align 1\n\
+                     \x20 %{t}_fh_{e} = call half @__amda_e4m3_to_f16(i8 %{t}_fb_{e})\n"
+                );
+            }
+            emit_pack_8_elems(out, "half", &format!("{t}_fsp"), |e| format!("%{t}_fh_{e}"), &format!("{t}_fs_v8"));
+            let _ = write!(
+                out,
+                "  br label %{t}_mrg\n\
+                 {t}_f16_chk:\n\
+                 \x20 br i1 %kv_vec16_cfg, label %{t}_vec, label %{t}_scl_chk\n\
+                 {t}_vec:\n\
+                 \x20 %{t}_ki = add i64 %{t}_krbase, %dcol8_64\n\
+                 \x20 %{t}_kp = getelementptr inbounds half, ptr addrspace(1) %K_cache, i64 %{t}_ki\n\
+                 \x20 %{t}_kv8 = load <8 x half>, ptr addrspace(1) %{t}_kp, align 16\n\
+                 \x20 br label %{t}_mrg\n\
+                 {t}_scl_chk:\n\
+                 \x20 br i1 %dcol_ok, label %{t}_scl, label %{t}_zpad\n\
+                 {t}_scl:\n"
+            );
+            for e in 0..8u32 {
+                let _ = write!(
+                    out,
+                    "  %{t}_sd{e} = add i32 %dcol8, {e}\n\
+                     \x20 %{t}_sd64_{e} = zext i32 %{t}_sd{e} to i64\n\
+                     \x20 %{t}_si_{e} = add i64 %{t}_krbase, %{t}_sd64_{e}\n\
+                     \x20 %{t}_sp_{e} = getelementptr inbounds half, ptr addrspace(1) %K_cache, i64 %{t}_si_{e}\n\
+                     \x20 %{t}_sv_{e} = load half, ptr addrspace(1) %{t}_sp_{e}, align 2\n"
+                );
+            }
+            emit_pack_8_elems(out, "half", &format!("{t}_ssp"), |e| format!("%{t}_sv_{e}"), &format!("{t}_ss_v8"));
+            let _ = write!(
+                out,
+                "  br label %{t}_mrg\n\
+                 {t}_zpad:\n  br label %{t}_mrg\n\
+                 {t}_mrg:\n\
+                 \x20 %{t}_v8 = phi <8 x half> [ %{t}_fv_v8, %{t}_fp8_vec ], [ %{t}_fs_v8, %{t}_fp8_scl ], \
+                   [ %{t}_kv8, %{t}_vec ], [ %{t}_ss_v8, %{t}_scl ], [ zeroinitializer, %{t}_zpad ]\n"
+            );
+        } else {
+            let _ = write!(
+                out,
+                "  %{t}_gr64 = zext i32 %{t}_gr to i64\n\
+                 \x20 %{t}_koff = mul i64 %{t}_gr64, %d64\n\
+                 \x20 %{t}_krbase = add i64 %k_bh_base, %{t}_koff\n\
+                 \x20 %{t}_vok = and i1 %kv_vec_cfg, %{t}_rok\n\
+                 \x20 br i1 %{t}_vok, label %{t}_vec, label %{t}_scl_chk\n\
+                 {t}_vec:\n\
+                 \x20 %{t}_ki = add i64 %{t}_krbase, %dcol8_64\n\
+                 \x20 %{t}_kp = getelementptr inbounds {g_ty}, ptr addrspace(1) %K, i64 %{t}_ki\n\
+                 \x20 %{t}_kv8 = load <8 x {g_ty}>, ptr addrspace(1) %{t}_kp, align 16\n\
+                 \x20 br label %{t}_mrg\n\
+                 {t}_scl_chk:\n\
+                 \x20 %{t}_need_scl = and i1 %{t}_rok, %dcol_ok\n\
+                 \x20 br i1 %{t}_need_scl, label %{t}_scl, label %{t}_zpad\n\
+                 {t}_scl:\n"
+            );
+            for e in 0..8u32 {
+                let _ = write!(
+                    out,
+                    "  %{t}_sd{e} = add i32 %dcol8, {e}\n\
+                     \x20 %{t}_sd64_{e} = zext i32 %{t}_sd{e} to i64\n\
+                     \x20 %{t}_si_{e} = add i64 %{t}_krbase, %{t}_sd64_{e}\n\
+                     \x20 %{t}_sp_{e} = getelementptr inbounds {g_ty}, ptr addrspace(1) %K, i64 %{t}_si_{e}\n\
+                     \x20 %{t}_sv_{e} = load {g_ty}, ptr addrspace(1) %{t}_sp_{e}, align 2\n"
+                );
+            }
+            emit_pack_8_elems(out, g_ty, &format!("{t}_ssp"), |e| format!("%{t}_sv_{e}"), &format!("{t}_ss_v8"));
+            let _ = write!(
+                out,
+                "  br label %{t}_mrg\n\
+                 {t}_zpad:\n  br label %{t}_mrg\n\
+                 {t}_mrg:\n\
+                 \x20 %{t}_v8 = phi <8 x {g_ty}> [ %{t}_kv8, %{t}_vec ], [ %{t}_ss_v8, %{t}_scl ], [ zeroinitializer, %{t}_zpad ]\n"
+            );
+        }
+        // Store `<8 x {g_ty}> %{t}_v8` as `<2 x i64>` to swizzled `lds_k[(row << 5) + ((w2 ^ r_chunk) << 1)]`
+        let _ = write!(
+            out,
+            "  %{t}_v64 = bitcast <8 x {g_ty}> %{t}_v8 to <2 x i64>\n\
+             \x20 %{t}_rsh = shl i32 %{t}_lr, 5\n\
+             \x20 %{t}_wswz = xor i32 %w2, %r_chunk\n\
+             \x20 %{t}_w2i = shl i32 %{t}_wswz, 1\n\
+             \x20 %{t}_kidx = add i32 %{t}_rsh, %{t}_w2i\n\
+             \x20 %{t}_kldsp = getelementptr inbounds i64, ptr addrspace(3) @{kname}.lds_k, i32 %{t}_kidx\n\
+             \x20 store <2 x i64> %{t}_v64, ptr addrspace(3) %{t}_kldsp, align 16\n"
+        );
+    }
+}
+
+fn emit_m8_v_stage(out: &mut String, kname: &str, cfg: &CdnaM8FaCfg) {
+    let g_ty = if cfg.is_bf16 { "i16" } else { "half" };
+    // Thread `tid` (`r_chunk = tid >> 4`, `w2 = tid & 15`, `dcol8 = w2 * 8`) loads 4 rows `r_chunk*4 + r`
+    out.push_str("  %vs_rbase = shl i32 %r_chunk, 2\n");
+    for r in 0..4u32 {
+        let t = format!("vr{r}");
+        let _ = write!(
+            out,
+            "  %{t}_lr = add i32 %vs_rbase, {r}\n\
+             \x20 %{t}_gr = add i32 %kv0, %{t}_lr\n\
+             \x20 %{t}_rok = icmp ult i32 %{t}_gr, %seq_kv\n"
+        );
+        if cfg.is_paged {
+            let _ = write!(
+                out,
+                "  br i1 %{t}_rok, label %{t}_pg, label %{t}_zpad\n\
+                 {t}_pg:\n\
+                 \x20 %{t}_lb = udiv i32 %{t}_gr, %block_size\n\
+                 \x20 %{t}_ib = urem i32 %{t}_gr, %block_size\n\
+                 \x20 %{t}_lb64 = zext i32 %{t}_lb to i64\n\
+                 \x20 %{t}_bti = add i64 %bt_bbase, %{t}_lb64\n\
+                 \x20 %{t}_btp = getelementptr inbounds i32, ptr addrspace(1) %block_tables, i64 %{t}_bti\n\
+                 \x20 %{t}_pb = load i32, ptr addrspace(1) %{t}_btp, align 4\n\
+                 \x20 %{t}_pb64 = zext i32 %{t}_pb to i64\n\
+                 \x20 %{t}_bh = mul i64 %{t}_pb64, %nhkv64\n\
+                 \x20 %{t}_bh1 = add i64 %{t}_bh, %hkv64\n\
+                 \x20 %{t}_bs0 = mul i64 %{t}_bh1, %bs64\n\
+                 \x20 %{t}_ib64 = zext i32 %{t}_ib to i64\n\
+                 \x20 %{t}_r0 = add i64 %{t}_bs0, %{t}_ib64\n\
+                 \x20 %{t}_vrbase = mul i64 %{t}_r0, %d64\n\
+                 \x20 br i1 %fp8_kv, label %{t}_fp8_chk, label %{t}_f16_chk\n\
+                 {t}_fp8_chk:\n\
+                 \x20 br i1 %kv_vec8_cfg, label %{t}_fp8_vec, label %{t}_fp8_scl_chk\n\
+                 {t}_fp8_vec:\n\
+                 \x20 %{t}_vi8 = add i64 %{t}_vrbase, %dcol8_64\n\
+                 \x20 %{t}_vp8 = getelementptr inbounds i8, ptr addrspace(1) %V_cache, i64 %{t}_vi8\n\
+                 \x20 %{t}_f8v = load <8 x i8>, ptr addrspace(1) %{t}_vp8, align 8\n"
+            );
+            emit_fp8_v8_to_f16_v8(out, &format!("{t}_fv"), &format!("%{t}_f8v"));
+            let _ = write!(
+                out,
+                "  br label %{t}_mrg\n\
+                 {t}_fp8_scl_chk:\n\
+                 \x20 br i1 %dcol_ok, label %{t}_fp8_scl, label %{t}_zpad\n\
+                 {t}_fp8_scl:\n"
+            );
+            for e in 0..8u32 {
+                let _ = write!(
+                    out,
+                    "  %{t}_fd{e} = add i32 %dcol8, {e}\n\
+                     \x20 %{t}_fd64_{e} = zext i32 %{t}_fd{e} to i64\n\
+                     \x20 %{t}_fi_{e} = add i64 %{t}_vrbase, %{t}_fd64_{e}\n\
+                     \x20 %{t}_fp_{e} = getelementptr inbounds i8, ptr addrspace(1) %V_cache, i64 %{t}_fi_{e}\n\
+                     \x20 %{t}_fb_{e} = load i8, ptr addrspace(1) %{t}_fp_{e}, align 1\n\
+                     \x20 %{t}_fh_{e} = call half @__amda_e4m3_to_f16(i8 %{t}_fb_{e})\n"
+                );
+            }
+            emit_pack_8_elems(out, "half", &format!("{t}_fsp"), |e| format!("%{t}_fh_{e}"), &format!("{t}_fs_v8"));
+            let _ = write!(
+                out,
+                "  br label %{t}_mrg\n\
+                 {t}_f16_chk:\n\
+                 \x20 br i1 %kv_vec16_cfg, label %{t}_vec, label %{t}_scl_chk\n\
+                 {t}_vec:\n\
+                 \x20 %{t}_vi = add i64 %{t}_vrbase, %dcol8_64\n\
+                 \x20 %{t}_vp = getelementptr inbounds half, ptr addrspace(1) %V_cache, i64 %{t}_vi\n\
+                 \x20 %{t}_vv8 = load <8 x half>, ptr addrspace(1) %{t}_vp, align 16\n\
+                 \x20 br label %{t}_mrg\n\
+                 {t}_scl_chk:\n\
+                 \x20 br i1 %dcol_ok, label %{t}_scl, label %{t}_zpad\n\
+                 {t}_scl:\n"
+            );
+            for e in 0..8u32 {
+                let _ = write!(
+                    out,
+                    "  %{t}_sd{e} = add i32 %dcol8, {e}\n\
+                     \x20 %{t}_sd64_{e} = zext i32 %{t}_sd{e} to i64\n\
+                     \x20 %{t}_si_{e} = add i64 %{t}_vrbase, %{t}_sd64_{e}\n\
+                     \x20 %{t}_sp_{e} = getelementptr inbounds half, ptr addrspace(1) %V_cache, i64 %{t}_si_{e}\n\
+                     \x20 %{t}_sv_{e} = load half, ptr addrspace(1) %{t}_sp_{e}, align 2\n"
+                );
+            }
+            emit_pack_8_elems(out, "half", &format!("{t}_ssp"), |e| format!("%{t}_sv_{e}"), &format!("{t}_ss_v8"));
+            let _ = write!(
+                out,
+                "  br label %{t}_mrg\n\
+                 {t}_zpad:\n  br label %{t}_mrg\n\
+                 {t}_mrg:\n\
+                 \x20 %{t}_v8 = phi <8 x half> [ %{t}_fv_v8, %{t}_fp8_vec ], [ %{t}_fs_v8, %{t}_fp8_scl ], \
+                   [ %{t}_vv8, %{t}_vec ], [ %{t}_ss_v8, %{t}_scl ], [ zeroinitializer, %{t}_zpad ]\n"
+            );
+        } else {
+            let _ = write!(
+                out,
+                "  %{t}_gr64 = zext i32 %{t}_gr to i64\n\
+                 \x20 %{t}_voff = mul i64 %{t}_gr64, %d64\n\
+                 \x20 %{t}_vrbase = add i64 %v_bh_base, %{t}_voff\n\
+                 \x20 %{t}_vok = and i1 %kv_vec_cfg, %{t}_rok\n\
+                 \x20 br i1 %{t}_vok, label %{t}_vec, label %{t}_scl_chk\n\
+                 {t}_vec:\n\
+                 \x20 %{t}_vi = add i64 %{t}_vrbase, %dcol8_64\n\
+                 \x20 %{t}_vp = getelementptr inbounds {g_ty}, ptr addrspace(1) %V, i64 %{t}_vi\n\
+                 \x20 %{t}_vv8 = load <8 x {g_ty}>, ptr addrspace(1) %{t}_vp, align 16\n\
+                 \x20 br label %{t}_mrg\n\
+                 {t}_scl_chk:\n\
+                 \x20 %{t}_need_scl = and i1 %{t}_rok, %dcol_ok\n\
+                 \x20 br i1 %{t}_need_scl, label %{t}_scl, label %{t}_zpad\n\
+                 {t}_scl:\n"
+            );
+            for e in 0..8u32 {
+                let _ = write!(
+                    out,
+                    "  %{t}_sd{e} = add i32 %dcol8, {e}\n\
+                     \x20 %{t}_sd64_{e} = zext i32 %{t}_sd{e} to i64\n\
+                     \x20 %{t}_si_{e} = add i64 %{t}_vrbase, %{t}_sd64_{e}\n\
+                     \x20 %{t}_sp_{e} = getelementptr inbounds {g_ty}, ptr addrspace(1) %V, i64 %{t}_si_{e}\n\
+                     \x20 %{t}_sv_{e} = load {g_ty}, ptr addrspace(1) %{t}_sp_{e}, align 2\n"
+                );
+            }
+            emit_pack_8_elems(out, g_ty, &format!("{t}_ssp"), |e| format!("%{t}_sv_{e}"), &format!("{t}_ss_v8"));
+            let _ = write!(
+                out,
+                "  br label %{t}_mrg\n\
+                 {t}_zpad:\n  br label %{t}_mrg\n\
+                 {t}_mrg:\n\
+                 \x20 %{t}_v8 = phi <8 x {g_ty}> [ %{t}_vv8, %{t}_vec ], [ %{t}_ss_v8, %{t}_scl ], [ zeroinitializer, %{t}_zpad ]\n"
+            );
+        }
+    }
+    // 4x8 in-register transpose (constant indices) -> 8 i64 stores into XOR-swizzled `lds_vt`
+    for e in 0..8u32 {
+        for r in 0..4u32 {
+            let _ = writeln!(out, "  %vt_c_{e}_{r} = extractelement <8 x {g_ty}> %vr{r}_v8, i32 {e}");
+            if r == 0 {
+                let _ = writeln!(out, "  %vt_p_{e}_0 = insertelement <4 x {g_ty}> poison, {g_ty} %vt_c_{e}_0, i32 0");
+            } else {
+                let prev = r - 1;
+                let dst = if r == 3 { format!("%vt_vec_{e}") } else { format!("%vt_p_{e}_{r}") };
+                let _ = writeln!(out, "  {dst} = insertelement <4 x {g_ty}> %vt_p_{e}_{prev}, {g_ty} %vt_c_{e}_{r}, i32 {r}");
+            }
+        }
+        let _ = write!(
+            out,
+            "  %vt_w64_{e} = bitcast <4 x {g_ty}> %vt_vec_{e} to i64\n\
+             \x20 %vt_d_{e} = add i32 %dcol8, {e}\n\
+             \x20 %vt_dm_{e} = and i32 %vt_d_{e}, 15\n\
+             \x20 %vt_sw_{e} = xor i32 %r_chunk, %vt_dm_{e}\n\
+             \x20 %vt_sh_{e} = shl i32 %vt_d_{e}, 4\n\
+             \x20 %vt_idx_{e} = add i32 %vt_sh_{e}, %vt_sw_{e}\n\
+             \x20 %vt_lp_{e} = getelementptr inbounds i64, ptr addrspace(3) @{kname}.lds_vt, i32 %vt_idx_{e}\n\
+             \x20 store i64 %vt_w64_{e}, ptr addrspace(3) %vt_lp_{e}, align 8\n"
+        );
+    }
+}
+
+fn emit_pack_8_elems<F: Fn(u32) -> String>(
+    out: &mut String,
+    elem_ty: &str,
+    tmp_pfx: &str,
+    get_elem: F,
+    dst_name: &str,
+) {
+    let e0 = get_elem(0);
+    let _ = writeln!(out, "  %{tmp_pfx}_0 = insertelement <8 x {elem_ty}> poison, {elem_ty} {e0}, i32 0");
+    for e in 1..8u32 {
+        let prev = e - 1;
+        let el = get_elem(e);
+        let dst = if e == 7 {
+            format!("%{dst_name}")
+        } else {
+            format!("%{tmp_pfx}_{e}")
+        };
+        let _ = writeln!(out, "  {dst} = insertelement <8 x {elem_ty}> %{tmp_pfx}_{prev}, {elem_ty} {el}, i32 {e}");
+    }
+}
+
+fn emit_fp8_v8_to_f16_v8(out: &mut String, pfx: &str, src_v8i8: &str) {
+    for e in 0..8u32 {
+        let _ = write!(
+            out,
+            "  %{pfx}_b{e} = extractelement <8 x i8> {src_v8i8}, i32 {e}\n\
+             \x20 %{pfx}_h{e} = call half @__amda_e4m3_to_f16(i8 %{pfx}_b{e})\n"
+        );
+    }
+    emit_pack_8_elems(out, "half", &format!("{pfx}_pk"), |e| format!("%{pfx}_h{e}"), &format!("{pfx}_v8"));
+}
+
+fn emit_m8_softmax_branch(out: &mut String, cfg: &CdnaM8FaCfg, is_fast: bool) {
+    let (lbl, pfx) = if is_fast { ("soft_fast", "sf") } else { ("soft_masked", "sm") };
+    emit_m8_softmax_core(
+        out,
+        cfg,
+        lbl,
+        pfx,
+        is_fast,
+        "%m_cur_",
+        "%l_cur_",
+        "%st_fin_",
+        "%kv0",
+        None,
+        None,
+        None,
+        None,
+        Some("soft_done"),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_m8_softmax_core(
+    out: &mut String,
+    cfg: &CdnaM8FaCfg,
+    lbl: &str,
+    pfx: &str,
+    is_fast: bool,
+    m_cur_pfx: &str,
+    l_cur_pfx: &str,
+    st_pfx: &str,
+    kv0_sym: &str,
+    out_m_pfx: Option<&str>,
+    out_l_pfx: Option<&str>,
+    out_avec_pfx: Option<&str>,
+    out_pfrag_pfx: Option<&str>,
+    next_lbl: Option<&str>,
+) {
+    let qm_tiles = cfg.br / 64;
+    let op_vec_ty = if cfg.is_bf16 {
+        match cfg.bf16_abi {
+            crate::tile::Bf16OperandAbi::I16 => "<4 x i16>",
+            crate::tile::Bf16OperandAbi::Bfloat => "<4 x bfloat>",
+        }
+    } else {
+        "<4 x half>"
+    };
+    if next_lbl.is_some() {
+        let _ = writeln!(out, "{lbl}:");
+    }
+    if !is_fast {
+        for kc in 0..4u32 {
+            let kcr = kc * 16;
+            for e in 0..4u32 {
+                let _ = write!(
+                    out,
+                    "  %{pfx}_kvp_{kc}_{e}a = add i32 {kv0_sym}, {kcr}\n\
+                     \x20 %{pfx}_kvp_{kc}_{e}b = add i32 %{pfx}_kvp_{kc}_{e}a, %lk\n\
+                     \x20 %{pfx}_kvp_{kc}_{e} = add i32 %{pfx}_kvp_{kc}_{e}b, {e}\n\
+                     \x20 %{pfx}_kvok_{kc}_{e} = icmp ult i32 %{pfx}_kvp_{kc}_{e}, %seq_kv\n"
+                );
+            }
+        }
+    }
+    if is_fast {
+        let _ = write!(
+            out,
+            "  %{pfx}_slog_v0 = insertelement <4 x float> poison, float %scale_log2, i32 0\n\
+             \x20 %{pfx}_slog_vec = shufflevector <4 x float> %{pfx}_slog_v0, <4 x float> poison, <4 x i32> zeroinitializer\n",
+        );
+    }
+    for qm in 0..qm_tiles {
+        let m_new_dst = out_m_pfx.map_or_else(|| format!("%{pfx}_m_new_{qm}"), |p| format!("%{p}{qm}"));
+        let l_new_dst = out_l_pfx.map_or_else(|| format!("%{pfx}_l_new_{qm}"), |p| format!("%{p}{qm}"));
+        let avec_dst = out_avec_pfx.map_or_else(|| format!("%{pfx}_avec_{qm}"), |p| format!("%{p}{qm}"));
+        let mut kc_max = Vec::with_capacity(4);
+        for kc in 0..4u32 {
+            if is_fast {
+                let _ = writeln!(
+                    out,
+                    "  %{pfx}_ssv_{qm}_{kc} = fmul fast <4 x float> {st_pfx}{qm}_{kc}, %{pfx}_slog_vec"
+                );
+            }
+            for e in 0..4u32 {
+                if is_fast {
+                    let _ = writeln!(
+                        out,
+                        "  %{pfx}_ss_{qm}_{kc}_{e} = extractelement <4 x float> %{pfx}_ssv_{qm}_{kc}, i32 {e}"
+                    );
+                } else {
+                    let _ = write!(
+                        out,
+                        "  %{pfx}_sr_{qm}_{kc}_{e} = extractelement <4 x float> {st_pfx}{qm}_{kc}, i32 {e}\n\
+                         \x20 %{pfx}_ss_{qm}_{kc}_{e} = fmul fast float %{pfx}_sr_{qm}_{kc}_{e}, %scale_log2\n\
+                         \x20 %{pfx}_cok_{qm}_{kc}_{e} = icmp ule i32 %{pfx}_kvp_{kc}_{e}, %q_caus_lim_{qm}\n\
+                         \x20 %{pfx}_cgd_{qm}_{kc}_{e} = or i1 %not_causal, %{pfx}_cok_{qm}_{kc}_{e}\n\
+                         \x20 %{pfx}_qk_{qm}_{kc}_{e} = and i1 %q_ok_{qm}, %{pfx}_kvok_{kc}_{e}\n\
+                         \x20 %{pfx}_vok_{qm}_{kc}_{e} = and i1 %{pfx}_qk_{qm}_{kc}_{e}, %{pfx}_cgd_{qm}_{kc}_{e}\n\
+                         \x20 %{pfx}_s_{qm}_{kc}_{e} = select i1 %{pfx}_vok_{qm}_{kc}_{e}, float %{pfx}_ss_{qm}_{kc}_{e}, float 0xC180000000000000\n"
+                    );
+                }
+            }
+            let s_name = |e: u32| -> String {
+                if is_fast {
+                    format!("%{pfx}_ss_{qm}_{kc}_{e}")
+                } else {
+                    format!("%{pfx}_s_{qm}_{kc}_{e}")
+                }
+            };
+            let _ = write!(
+                out,
+                "  %{pfx}_m01_{qm}_{kc} = call fast float @llvm.maxnum.f32(float {}, float {})\n\
+                 \x20 %{pfx}_m23_{qm}_{kc} = call fast float @llvm.maxnum.f32(float {}, float {})\n\
+                 \x20 %{pfx}_mk_{qm}_{kc} = call fast float @llvm.maxnum.f32(float %{pfx}_m01_{qm}_{kc}, float %{pfx}_m23_{qm}_{kc})\n",
+                s_name(0),
+                s_name(1),
+                s_name(2),
+                s_name(3)
+            );
+            kc_max.push(format!("%{pfx}_mk_{qm}_{kc}"));
+        }
+        let _ = write!(
+            out,
+            "  %{pfx}_mx01_{qm} = call fast float @llvm.maxnum.f32(float {}, float {})\n\
+             \x20 %{pfx}_mx23_{qm} = call fast float @llvm.maxnum.f32(float {}, float {})\n\
+             \x20 %{pfx}_mloc_{qm} = call fast float @llvm.maxnum.f32(float %{pfx}_mx01_{qm}, float %{pfx}_mx23_{qm})\n\
+             \x20 %{pfx}_ml_i_{qm} = bitcast float %{pfx}_mloc_{qm} to i32\n\
+             \x20 %{pfx}_mp16_i_{qm} = call i32 @llvm.amdgcn.ds.bpermute(i32 %lg_a16, i32 %{pfx}_ml_i_{qm})\n\
+             \x20 %{pfx}_mp16_{qm} = bitcast i32 %{pfx}_mp16_i_{qm} to float\n\
+             \x20 %{pfx}_mh1_{qm} = call fast float @llvm.maxnum.f32(float %{pfx}_mloc_{qm}, float %{pfx}_mp16_{qm})\n\
+             \x20 %{pfx}_mh1_i_{qm} = bitcast float %{pfx}_mh1_{qm} to i32\n\
+             \x20 %{pfx}_mp32_i_{qm} = call i32 @llvm.amdgcn.ds.bpermute(i32 %lg_a32, i32 %{pfx}_mh1_i_{qm})\n\
+             \x20 %{pfx}_mp32_{qm} = bitcast i32 %{pfx}_mp32_i_{qm} to float\n\
+             \x20 %{pfx}_mtile_{qm} = call fast float @llvm.maxnum.f32(float %{pfx}_mh1_{qm}, float %{pfx}_mp32_{qm})\n\
+             \x20 {m_new_dst} = call fast float @llvm.maxnum.f32(float {m_cur_pfx}{qm}, float %{pfx}_mtile_{qm})\n\
+             \x20 %{pfx}_mdiff_{qm} = fsub fast float {m_cur_pfx}{qm}, {m_new_dst}\n\
+             \x20 %{pfx}_alpha_{qm} = call fast float @llvm.exp2.f32(float %{pfx}_mdiff_{qm})\n",
+            kc_max[0], kc_max[1], kc_max[2], kc_max[3]
+        );
+        if is_fast {
+            let _ = write!(
+                out,
+                "  %{pfx}_mn_v0_{qm} = insertelement <4 x float> poison, float {m_new_dst}, i32 0\n\
+                 \x20 %{pfx}_mn_vec_{qm} = shufflevector <4 x float> %{pfx}_mn_v0_{qm}, <4 x float> poison, <4 x i32> zeroinitializer\n"
+            );
+        }
+        let mut kc_sum = Vec::with_capacity(4);
+        for kc in 0..4u32 {
+            let pfrag_dst = out_pfrag_pfx.map_or_else(|| format!("%{pfx}_pfrag_{qm}_{kc}"), |p| format!("%{p}{qm}_{kc}"));
+            if is_fast && !cfg.is_bf16 {
+                let _ = writeln!(
+                    out,
+                    "  %{pfx}_sdv_{qm}_{kc} = fsub fast <4 x float> %{pfx}_ssv_{qm}_{kc}, %{pfx}_mn_vec_{qm}"
+                );
+                for e in 0..4u32 {
+                    let _ = write!(
+                        out,
+                        "  %{pfx}_sd_{qm}_{kc}_{e} = extractelement <4 x float> %{pfx}_sdv_{qm}_{kc}, i32 {e}\n\
+                         \x20 %{pfx}_p_{qm}_{kc}_{e} = call fast float @llvm.exp2.f32(float %{pfx}_sd_{qm}_{kc}_{e})\n"
+                    );
+                }
+                let _ = write!(
+                    out,
+                    "  %{pfx}_pk0_{qm}_{kc} = call <2 x half> @llvm.amdgcn.cvt.pkrtz(float %{pfx}_p_{qm}_{kc}_0, float %{pfx}_p_{qm}_{kc}_1)\n\
+                     \x20 %{pfx}_pk1_{qm}_{kc} = call <2 x half> @llvm.amdgcn.cvt.pkrtz(float %{pfx}_p_{qm}_{kc}_2, float %{pfx}_p_{qm}_{kc}_3)\n\
+                     \x20 {pfrag_dst} = shufflevector <2 x half> %{pfx}_pk0_{qm}_{kc}, <2 x half> %{pfx}_pk1_{qm}_{kc}, <4 x i32> <i32 0, i32 1, i32 2, i32 3>\n"
+                );
+            } else {
+                for e in 0..4u32 {
+                    let s_src = if is_fast {
+                        format!("%{pfx}_ss_{qm}_{kc}_{e}")
+                    } else {
+                        format!("%{pfx}_s_{qm}_{kc}_{e}")
+                    };
+                    let _ = write!(
+                        out,
+                        "  %{pfx}_sd_{qm}_{kc}_{e} = fsub fast float {s_src}, {m_new_dst}\n\
+                         \x20 %{pfx}_pe_{qm}_{kc}_{e} = call fast float @llvm.exp2.f32(float %{pfx}_sd_{qm}_{kc}_{e})\n"
+                    );
+                    if is_fast {
+                        let _ = writeln!(out, "  %{pfx}_p_{qm}_{kc}_{e} = fadd fast float %{pfx}_pe_{qm}_{kc}_{e}, 0.0");
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "  %{pfx}_p_{qm}_{kc}_{e} = select i1 %{pfx}_vok_{qm}_{kc}_{e}, float %{pfx}_pe_{qm}_{kc}_{e}, float 0.0"
+                        );
+                    }
+                    if cfg.is_bf16 {
+                        let _ = writeln!(
+                            out,
+                            "  %{pfx}_ph_{qm}_{kc}_{e} = call i16 @__amda_f32_to_bf16(float %{pfx}_p_{qm}_{kc}_{e})"
+                        );
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "  %{pfx}_ph_{qm}_{kc}_{e} = fptrunc float %{pfx}_p_{qm}_{kc}_{e} to half"
+                        );
+                    }
+                    let p_el_ty = if cfg.is_bf16 { "i16" } else { "half" };
+                    if e == 0 {
+                        let _ = writeln!(
+                            out,
+                            "  %{pfx}_pv_{qm}_{kc}_0 = insertelement <4 x {p_el_ty}> poison, {p_el_ty} %{pfx}_ph_{qm}_{kc}_0, i32 0"
+                        );
+                    } else {
+                        let prev = e - 1;
+                        let dst = if e == 3 {
+                            if cfg.is_bf16 && cfg.bf16_abi == crate::tile::Bf16OperandAbi::Bfloat {
+                                format!("%{pfx}_pf_i_{qm}_{kc}")
+                            } else {
+                                pfrag_dst.clone()
+                            }
+                        } else {
+                            format!("%{pfx}_pv_{qm}_{kc}_{e}")
+                        };
+                        let _ = writeln!(
+                            out,
+                            "  {dst} = insertelement <4 x {p_el_ty}> %{pfx}_pv_{qm}_{kc}_{prev}, {p_el_ty} %{pfx}_ph_{qm}_{kc}_{e}, i32 {e}"
+                        );
+                    }
+                }
+                if cfg.is_bf16 && cfg.bf16_abi == crate::tile::Bf16OperandAbi::Bfloat {
+                    let _ = writeln!(
+                        out,
+                        "  {pfrag_dst} = bitcast <4 x i16> %{pfx}_pf_i_{qm}_{kc} to {op_vec_ty}"
+                    );
+                }
+            }
+            let _ = write!(
+                out,
+                "  %{pfx}_l01_{qm}_{kc} = fadd fast float %{pfx}_p_{qm}_{kc}_0, %{pfx}_p_{qm}_{kc}_1\n\
+                 \x20 %{pfx}_l23_{qm}_{kc} = fadd fast float %{pfx}_p_{qm}_{kc}_2, %{pfx}_p_{qm}_{kc}_3\n\
+                 \x20 %{pfx}_lk_{qm}_{kc} = fadd fast float %{pfx}_l01_{qm}_{kc}, %{pfx}_l23_{qm}_{kc}\n"
+            );
+            kc_sum.push(format!("%{pfx}_lk_{qm}_{kc}"));
+        }
+        let _ = write!(
+            out,
+            "  %{pfx}_lx01_{qm} = fadd fast float {}, {}\n\
+             \x20 %{pfx}_lx23_{qm} = fadd fast float {}, {}\n\
+             \x20 %{pfx}_lloc_{qm} = fadd fast float %{pfx}_lx01_{qm}, %{pfx}_lx23_{qm}\n\
+             \x20 %{pfx}_ll_i_{qm} = bitcast float %{pfx}_lloc_{qm} to i32\n\
+             \x20 %{pfx}_lp16_i_{qm} = call i32 @llvm.amdgcn.ds.bpermute(i32 %lg_a16, i32 %{pfx}_ll_i_{qm})\n\
+             \x20 %{pfx}_lp16_{qm} = bitcast i32 %{pfx}_lp16_i_{qm} to float\n\
+             \x20 %{pfx}_lh1_{qm} = fadd fast float %{pfx}_lloc_{qm}, %{pfx}_lp16_{qm}\n\
+             \x20 %{pfx}_lh1_i_{qm} = bitcast float %{pfx}_lh1_{qm} to i32\n\
+             \x20 %{pfx}_lp32_i_{qm} = call i32 @llvm.amdgcn.ds.bpermute(i32 %lg_a32, i32 %{pfx}_lh1_i_{qm})\n\
+             \x20 %{pfx}_lp32_{qm} = bitcast i32 %{pfx}_lp32_i_{qm} to float\n\
+             \x20 %{pfx}_ltile_{qm} = fadd fast float %{pfx}_lh1_{qm}, %{pfx}_lp32_{qm}\n\
+             \x20 {l_new_dst} = call fast float @llvm.fma.f32(float {l_cur_pfx}{qm}, float %{pfx}_alpha_{qm}, float %{pfx}_ltile_{qm})\n\
+             \x20 %{pfx}_ar_i_{qm} = bitcast float %{pfx}_alpha_{qm} to i32\n",
+            kc_sum[0], kc_sum[1], kc_sum[2], kc_sum[3]
+        );
+        for e in 0..4u32 {
+            let _ = write!(
+                out,
+                "  %{pfx}_av_i_{qm}_{e} = call i32 @llvm.amdgcn.ds.bpermute(i32 %al_a{e}, i32 %{pfx}_ar_i_{qm})\n\
+                 \x20 %{pfx}_av_f_{qm}_{e} = bitcast i32 %{pfx}_av_i_{qm}_{e} to float\n"
+            );
+            if e == 0 {
+                let _ = writeln!(out, "  %{pfx}_av_v_{qm}_0 = insertelement <4 x float> poison, float %{pfx}_av_f_{qm}_0, i32 0");
+            } else {
+                let prev = e - 1;
+                let dst = if e == 3 {
+                    avec_dst.clone()
+                } else {
+                    format!("%{pfx}_av_v_{qm}_{e}")
+                };
+                let _ = writeln!(out, "  {dst} = insertelement <4 x float> %{pfx}_av_v_{qm}_{prev}, float %{pfx}_av_f_{qm}_{e}, i32 {e}");
+            }
+        }
+    }
+    if let Some(nxt) = next_lbl {
+        let _ = writeln!(out, "  br label %{nxt}\n");
+    }
+}
+
 fn emit_ggml_fattn_mfma_kernel(out: &mut String) {
     let name = GGML_FATTN_MFMA_F16;
+    let cfg = CdnaM8FaCfg {
+        br: GGML_FATTN_MFMA_BR,
+        is_bf16: false,
+        bf16_abi: crate::tile::Bf16OperandAbi::I16,
+        is_paged: false,
+    };
+    let op_vec_ty = "<4 x half>";
+    let mfma_intr = "llvm.amdgcn.mfma.f32.16x16x16f16";
     let barrier = "  fence syncscope(\"workgroup\") release\n  call void @llvm.amdgcn.s.barrier()\n  \
                    fence syncscope(\"workgroup\") acquire\n";
     let _ = writeln!(
         out,
-        "@{name}.lds_k = internal addrspace(3) global [2112 x half] undef, align 16\n\
-         @{name}.lds_vt = internal addrspace(3) global [2560 x half] undef, align 16\n\
-         @{name}.lds_red_m = internal addrspace(3) global [64 x float] undef, align 16\n\
-         @{name}.lds_red_l = internal addrspace(3) global [64 x float] undef, align 16\n\
-         @{name}.lds_alpha = internal addrspace(3) global [32 x float] undef, align 16\n\n\
+        "@{name}.lds_k = internal addrspace(3) global [2048 x i64] undef, align 16\n\
+         @{name}.lds_vt = internal addrspace(3) global [2048 x i64] undef, align 16\n\n\
          define amdgpu_kernel void @{name}(ptr addrspace(1) noalias readonly %Q, ptr addrspace(1) noalias readonly %K, \
          ptr addrspace(1) noalias readonly %V, ptr addrspace(1) noalias readonly %mask, ptr addrspace(1) noalias writeonly %O, \
          i64 %k_s3, i64 %v_s3, i64 %m_s2, i64 %m_s3, \
          i32 %nh_q, i32 %nh_kv, i32 %seq_q, i32 %seq_kv, i32 %d, float %scale, \
          i32 %q_s1, i32 %q_s2, i32 %q_s3, i32 %k_s1, i32 %k_s2, i32 %v_s1, i32 %v_s2, \
-         i32 %m_ne2, i32 %m_ne3, i32 %m_s1) #0 {{"
+         i32 %m_ne2, i32 %m_ne3, i32 %m_s1) #6 {{"
     );
     out.push_str(
         "entry:\n\
@@ -938,18 +4316,29 @@ fn emit_ggml_fattn_mfma_kernel(out: &mut String) {
          \x20 %hq = call i32 @llvm.amdgcn.workgroup.id.y()\n\
          \x20 %bz = call i32 @llvm.amdgcn.workgroup.id.z()\n\
          \x20 %sq_zero = icmp eq i32 %seq_q, 0\n\
-         \x20 br i1 %sq_zero, label %exit, label %init\n\ninit:\n\
+         \x20 %d_zero = icmp eq i32 %d, 0\n\
+         \x20 %any_zero = or i1 %sq_zero, %d_zero\n\
+         \x20 br i1 %any_zero, label %exit, label %chk_bx\n\n\
+         chk_bx:\n\
+         \x20 %qb_blk = shl i32 %bx, 6\n\
+         \x20 %blk_oob = icmp uge i32 %qb_blk, %seq_q\n\
+         \x20 br i1 %blk_oob, label %exit, label %init\n\ninit:\n\
          \x20 %wave = lshr i32 %tid, 6\n\
          \x20 %lane = and i32 %tid, 63\n\
          \x20 %l16 = and i32 %lane, 15\n\
          \x20 %lg = lshr i32 %lane, 4\n\
          \x20 %lk = shl i32 %lg, 2\n\
-         \x20 %qb_blk = shl i32 %bx, 5\n\
          \x20 %w16 = shl i32 %wave, 4\n\
-         \x20 %qb_wave = add i32 %qb_blk, %w16\n\
-         \x20 %q_pos = add i32 %qb_wave, %l16\n\
+         \x20 %q_wave_base = add i32 %qb_blk, %w16\n\
+         \x20 %q_pos = add i32 %q_wave_base, %l16\n\
          \x20 %q_valid = icmp ult i32 %q_pos, %seq_q\n\
+         \x20 %q_end0 = add i32 %qb_blk, 64\n\
+         \x20 %wg_q_full = icmp ule i32 %q_end0, %seq_q\n\
          \x20 %d_gt64 = icmp ugt i32 %d, 64\n\
+         \x20 %d_eq64 = icmp eq i32 %d, 64\n\
+         \x20 %d_eq128 = icmp eq i32 %d, 128\n\
+         \x20 %d_fast_sz = or i1 %d_eq64, %d_eq128\n\
+         \x20 %o_fast_ok = and i1 %wg_q_full, %d_fast_sz\n\
          \x20 %gqa_grp = udiv i32 %nh_q, %nh_kv\n\
          \x20 %hkv = udiv i32 %hq, %gqa_grp\n\
          \x20 %bz64 = zext i32 %bz to i64\n\
@@ -992,26 +4381,64 @@ fn emit_ggml_fattn_mfma_kernel(out: &mut String) {
          \x20 %ms1_64 = sext i32 %m_s1 to i64\n\
          \x20 %m_qoff = mul i64 %q_pos64, %ms1_64\n\
          \x20 %m_row_base = add i64 %m_bh_base, %m_qoff\n\
-         \x20 %o_b0 = mul i64 %bz64, %sq64\n",
+         \x20 %q_max_raw = add i32 %qb_blk, 63\n\
+         \x20 %seq_q_m1 = sub i32 %seq_q, 1\n\
+         \x20 %q_max = call i32 @llvm.umin.i32(i32 %q_max_raw, i32 %seq_q_m1)\n\
+         \x20 %q_max64 = zext i32 %q_max to i64\n\
+         \x20 %m_qmax_off = mul i64 %q_max64, %ms1_64\n\
+         \x20 %m_qmax_row = add i64 %m_bh_base, %m_qmax_off\n\
+         \x20 %o_b0 = mul i64 %bz64, %sq64\n\
+         \x20 %q_pi = ptrtoint ptr addrspace(1) %Q to i64\n\
+         \x20 %q_pm = and i64 %q_pi, 15\n\
+         \x20 %q_pok = icmp eq i64 %q_pm, 0\n\
+         \x20 %qs_or0 = or i32 %q_s1, %q_s2\n\
+         \x20 %qs_or1 = or i32 %qs_or0, %q_s3\n\
+         \x20 %qs_or2 = or i32 %qs_or1, %d\n\
+         \x20 %qs_m4 = and i32 %qs_or2, 3\n\
+         \x20 %qs_ok = icmp eq i32 %qs_m4, 0\n\
+         \x20 %d_ge4 = icmp uge i32 %d, 4\n\
+         \x20 %q_vc0 = and i1 %q_pok, %qs_ok\n\
+         \x20 %q_vec_cfg = and i1 %q_vc0, %d_ge4\n\
+         \x20 br i1 %q_vec_cfg, label %gq_vec, label %gq_scl\n\n\
+         gq_vec:\n\
+         \x20 %gqv_sc0 = insertelement <4 x float> poison, float %scale, i32 0\n\
+         \x20 %gqv_sc = shufflevector <4 x float> %gqv_sc0, <4 x float> poison, <4 x i32> zeroinitializer\n",
     );
-    // Load Q (F32), pre-multiply by scale, and fptrunc -> half into %qf0..%qf7.
+    for dt in 0..8u32 {
+        let d_sub = dt * 16;
+        let _ = write!(
+            out,
+            "  %gqv_{dt}_d0 = add i32 %lk, {d_sub}\n\
+             \x20 %gqv_{dt}_dok = icmp ult i32 %gqv_{dt}_d0, %d\n\
+             \x20 %gqv_{dt}_ok = and i1 %q_valid, %gqv_{dt}_dok\n\
+             \x20 %gqv_{dt}_d64 = zext i32 %gqv_{dt}_d0 to i64\n\
+             \x20 %gqv_{dt}_i0 = add i64 %q_row_base, %gqv_{dt}_d64\n\
+             \x20 %gqv_{dt}_i = select i1 %gqv_{dt}_ok, i64 %gqv_{dt}_i0, i64 %q_bh_base\n\
+             \x20 %gqv_{dt}_p = getelementptr inbounds float, ptr addrspace(1) %Q, i64 %gqv_{dt}_i\n\
+             \x20 %gqv_{dt}_ld = load <4 x float>, ptr addrspace(1) %gqv_{dt}_p, align 16\n\
+             \x20 %gqv_{dt}_sm = fmul fast <4 x float> %gqv_{dt}_ld, %gqv_sc\n\
+             \x20 %gqv_{dt}_h = fptrunc <4 x float> %gqv_{dt}_sm to <4 x half>\n\
+             \x20 %gqv_{dt}_v = select i1 %gqv_{dt}_ok, <4 x half> %gqv_{dt}_h, <4 x half> zeroinitializer\n"
+        );
+    }
+    out.push_str("  br label %gq_mrg\n\ngq_scl:\n");
     for dt in 0..8u32 {
         let d_sub = dt * 16;
         for e in 0..4u32 {
             let tag = format!("gql{dt}_{e}");
             let _ = write!(
                 out,
-                "  %{tag}_d0 = add i32 %lk, {}\n  \
-                 %{tag}_dok = icmp ult i32 %{tag}_d0, %d\n  \
-                 %{tag}_ok = and i1 %q_valid, %{tag}_dok\n  \
-                 %{tag}_d64 = zext i32 %{tag}_d0 to i64\n  \
-                 %{tag}_i0 = add i64 %q_row_base, %{tag}_d64\n  \
-                 %{tag}_i = select i1 %{tag}_ok, i64 %{tag}_i0, i64 %q_bh_base\n  \
-                 %{tag}_p = getelementptr inbounds float, ptr addrspace(1) %Q, i64 %{tag}_i\n  \
-                 %{tag}_ld = load float, ptr addrspace(1) %{tag}_p, align 4\n  \
-                 %{tag}_sc = fmul float %{tag}_ld, %scale\n  \
-                 %{tag}_h = fptrunc float %{tag}_sc to half\n  \
-                 %{tag}_v = select i1 %{tag}_ok, half %{tag}_h, half 0xH0000\n",
+                "  %{tag}_d0 = add i32 %lk, {}\n\
+                 \x20 %{tag}_dok = icmp ult i32 %{tag}_d0, %d\n\
+                 \x20 %{tag}_ok = and i1 %q_valid, %{tag}_dok\n\
+                 \x20 %{tag}_d64 = zext i32 %{tag}_d0 to i64\n\
+                 \x20 %{tag}_i0 = add i64 %q_row_base, %{tag}_d64\n\
+                 \x20 %{tag}_i = select i1 %{tag}_ok, i64 %{tag}_i0, i64 %q_bh_base\n\
+                 \x20 %{tag}_p = getelementptr inbounds float, ptr addrspace(1) %Q, i64 %{tag}_i\n\
+                 \x20 %{tag}_ld = load float, ptr addrspace(1) %{tag}_p, align 4\n\
+                 \x20 %{tag}_sc = fmul float %{tag}_ld, %scale\n\
+                 \x20 %{tag}_h = fptrunc float %{tag}_sc to half\n\
+                 \x20 %{tag}_v = select i1 %{tag}_ok, half %{tag}_h, half 0xH0000\n",
                 d_sub + e
             );
             if e == 0 {
@@ -1019,7 +4446,7 @@ fn emit_ggml_fattn_mfma_kernel(out: &mut String) {
             } else {
                 let prev = e - 1;
                 let dst = if e == 3 {
-                    format!("%qf{dt}")
+                    format!("%gqs_{dt}_v")
                 } else {
                     format!("%gqfv{dt}_{e}")
                 };
@@ -1030,351 +4457,469 @@ fn emit_ggml_fattn_mfma_kernel(out: &mut String) {
             }
         }
     }
+    out.push_str("  br label %gq_mrg\n\ngq_mrg:\n");
+    for dt in 0..8u32 {
+        let _ = writeln!(
+            out,
+            "  %qd_0_{dt} = phi <4 x half> [ %gqv_{dt}_v, %gq_vec ], [ %gqs_{dt}_v, %gq_scl ]"
+        );
+    }
 
     out.push_str(
-        "  %kvr0 = lshr i32 %tid, 4\n\
-         \x20 %tid_m16 = and i32 %tid, 15\n\
-         \x20 %dcol8 = shl i32 %tid_m16, 3\n\
+        "  %r_chunk = lshr i32 %tid, 4\n\
+         \x20 %w2 = and i32 %tid, 15\n\
+         \x20 %dcol8 = shl i32 %w2, 3\n\
          \x20 %dcol8_64 = zext i32 %dcol8 to i64\n\
          \x20 %dcol_ok = icmp ult i32 %dcol8, %d\n\
          \x20 %k_pi = ptrtoint ptr addrspace(1) %K to i64\n\
          \x20 %v_pi = ptrtoint ptr addrspace(1) %V to i64\n\
          \x20 %kv_por = or i64 %k_pi, %v_pi\n\
-         \x20 %kv_pm = and i64 %kv_por, 15\n\
+         \x20 %kv_por1 = or i64 %kv_por, %k_s3\n\
+         \x20 %kv_por2 = or i64 %kv_por1, %v_s3\n\
+         \x20 %kv_pm = and i64 %kv_por2, 15\n\
          \x20 %kv_pok = icmp eq i64 %kv_pm, 0\n\
          \x20 %ks1_m = and i32 %k_s1, 7\n\
+         \x20 %ks2_m = and i32 %k_s2, 7\n\
          \x20 %vs1_m = and i32 %v_s1, 7\n\
-         \x20 %ks1_al = icmp eq i32 %ks1_m, 0\n\
-         \x20 %vs1_al = icmp eq i32 %vs1_m, 0\n\
-         \x20 %kv_sal = and i1 %ks1_al, %vs1_al\n\
+         \x20 %vs2_m = and i32 %v_s2, 7\n\
+         \x20 %dm7 = and i32 %d, 7\n\
+         \x20 %kv_sm0 = or i32 %ks1_m, %ks2_m\n\
+         \x20 %kv_sm1 = or i32 %vs1_m, %vs2_m\n\
+         \x20 %kv_sm2 = or i32 %kv_sm0, %kv_sm1\n\
+         \x20 %kv_sm3 = or i32 %kv_sm2, %dm7\n\
+         \x20 %kv_sal = icmp eq i32 %kv_sm3, 0\n\
+         \x20 %d_ge8 = icmp uge i32 %d, 8\n\
          \x20 %kv_p_sal = and i1 %kv_pok, %kv_sal\n\
-         \x20 %kv_vec_cfg = and i1 %kv_p_sal, %dcol_ok\n\
-         \x20 %w32 = shl i32 %wave, 5\n\
-         \x20 %lg_lt2 = icmp ult i32 %lg, 2\n\
-         \x20 %lg_eq0 = icmp eq i32 %lg, 0\n\
-         \x20 %lg_eq2 = icmp eq i32 %lg, 2\n\
-         \x20 %rm_w0 = add i32 %w32, %l16\n\
-         \x20 %rm_w2 = add i32 %rm_w0, 16\n\
-         \x20 %rm_oth_off = select i1 %lg_lt2, i32 16, i32 0\n\
-         \x20 %rm_rd_idx = add i32 %rm_w0, %rm_oth_off\n\
-         \x20 %al_wr_idx = add i32 %w16, %l16\n\
-         \x20 %al_rd_idx = add i32 %w16, %lk\n\
+         \x20 %kv_vec_cfg = and i1 %kv_p_sal, %d_ge8\n\
+         \x20 %m_pi = ptrtoint ptr addrspace(1) %mask to i64\n\
+         \x20 %m_ms_or = or i64 %m_s2, %m_s3\n\
+         \x20 %m_p_or = or i64 %m_pi, %m_ms_or\n\
+         \x20 %m_pm = and i64 %m_p_or, 3\n\
+         \x20 %m_pi_m8 = and i64 %m_pi, 7\n\
+         \x20 %m_pok = icmp eq i64 %m_pi_m8, 0\n\
+         \x20 %ms1_m4 = and i32 %m_s1, 3\n\
+         \x20 %m_sok = icmp eq i32 %ms1_m4, 0\n\
+         \x20 %m_sok2 = icmp eq i64 %m_pm, 0\n\
+         \x20 %m_vc0 = and i1 %m_pok, %m_sok\n\
+         \x20 %m_vec_cfg = and i1 %m_vc0, %m_sok2\n\
+         \x20 %vr_base = shl i32 %r_chunk, 2\n\
+         \x20 %lgx16 = xor i32 %lane, 16\n\
+         \x20 %lg_a16 = shl i32 %lgx16, 2\n\
+         \x20 %lgx32 = xor i32 %lane, 32\n\
+         \x20 %lg_a32 = shl i32 %lgx32, 2\n\
+         \x20 %al_a0 = shl i32 %lk, 2\n\
+         \x20 %al_a1 = add i32 %al_a0, 4\n\
+         \x20 %al_a2 = add i32 %al_a0, 8\n\
+         \x20 %al_a3 = add i32 %al_a0, 12\n\
          \x20 br label %kv_loop\n\nkv_loop:\n\
-         \x20 %kv0 = phi i32 [ 0, %init ], [ %kv0n, %kv_end ]\n\
-         \x20 %m_cur = phi float [ 0xC620000000000000, %init ], [ %m_new, %kv_end ]\n\
-         \x20 %l_cur = phi float [ 0.0, %init ], [ %l_new, %kv_end ]\n",
+         \x20 %kv0 = phi i32 [ 0, %gq_mrg ], [ %kv0n, %kv_loop_end ]\n\
+         \x20 %m_cur_0 = phi float [ 0xC620000000000000, %gq_mrg ], [ %m_end, %kv_loop_end ]\n\
+         \x20 %l_cur_0 = phi float [ 0.0, %gq_mrg ], [ %l_end, %kv_loop_end ]\n",
     );
     for dt in 0..8u32 {
         let _ = writeln!(
             out,
-            "  %oa{dt} = phi <4 x float> [ zeroinitializer, %init ], [ %on{dt}, %kv_end ]"
+            "  %oa_0_{dt} = phi <4 x float> [ zeroinitializer, %gq_mrg ], [ %on_end_{dt}, %kv_loop_end ]"
         );
     }
     out.push_str(
         "  %kv_done = icmp uge i32 %kv0, %seq_kv\n\
-         \x20 br i1 %kv_done, label %epi, label %kv_stage\n\nkv_stage:\n",
+         \x20 br i1 %kv_done, label %epi, label %kv_skip_chk\n\n\
+         kv_skip_chk:\n\
+         \x20 %kv_past_q = icmp ugt i32 %kv0, %q_max\n\
+         \x20 %kv_chk_m = and i1 %has_mask, %kv_past_q\n\
+         \x20 br i1 %kv_chk_m, label %kv_mask_probe, label %kv_stage\n\n\
+         kv_mask_probe:\n\
+         \x20 %kv0_64 = zext i32 %kv0 to i64\n\
+         \x20 %mp_i = add i64 %m_qmax_row, %kv0_64\n\
+         \x20 %mp_p = getelementptr inbounds half, ptr addrspace(1) %mask, i64 %mp_i\n\
+         \x20 %mp_h = load half, ptr addrspace(1) %mp_p, align 2\n\
+         \x20 %mp_f = fpext half %mp_h to float\n\
+         \x20 %mp_neg = fcmp olt float %mp_f, -1.0e4\n\
+         \x20 br i1 %mp_neg, label %kv_skip, label %kv_stage\n\n\
+         kv_skip:\n\
+         \x20 br label %kv_loop_end\n\nkv_stage:\n\
+         \x20 %kv_end_t = add i32 %kv0, 64\n\
+         \x20 %kv_full_64 = icmp ule i32 %kv_end_t, %seq_kv\n\
+         \x20 %kv_tile_fast = and i1 %kv_vec_cfg, %kv_full_64\n\
+         \x20 br i1 %kv_tile_fast, label %kv_fast_ld, label %kv_slow_ld\n\n\
+         kv_fast_ld:\n",
     );
-
-    // Stage 16 KV rows (2 chunks `c = 0, 1` of 8 rows) into `@lds_k` and transposed `@lds_vt`.
-    for c in 0..2u32 {
-        let roff = c * 8;
-        let tag = format!("gst{c}");
+    for c in 0..4u32 {
+        let roff = c * 16;
         let _ = write!(
             out,
-            "  %{tag}_lr = add i32 %kvr0, {roff}\n  \
-             %{tag}_gr = add i32 %kv0, %{tag}_lr\n  \
-             %{tag}_rok = icmp ult i32 %{tag}_gr, %seq_kv\n  \
-             %{tag}_gr64 = zext i32 %{tag}_gr to i64\n  \
-             %{tag}_koff = mul i64 %{tag}_gr64, %ks1_64\n  \
-             %{tag}_krbase = add i64 %k_bh_base, %{tag}_koff\n  \
-             %{tag}_voff = mul i64 %{tag}_gr64, %vs1_64\n  \
-             %{tag}_vrbase = add i64 %v_bh_base, %{tag}_voff\n  \
-             %{tag}_vok = and i1 %kv_vec_cfg, %{tag}_rok\n  \
-             br i1 %{tag}_vok, label %{tag}_vec, label %{tag}_scl_chk\n\
-             {tag}_vec:\n  %{tag}_ki = add i64 %{tag}_krbase, %dcol8_64\n  \
-             %{tag}_vi = add i64 %{tag}_vrbase, %dcol8_64\n  \
-             %{tag}_kp = getelementptr inbounds half, ptr addrspace(1) %K, i64 %{tag}_ki\n  \
-             %{tag}_vp = getelementptr inbounds half, ptr addrspace(1) %V, i64 %{tag}_vi\n  \
-             %{tag}_kv8 = load <8 x half>, ptr addrspace(1) %{tag}_kp, align 16\n  \
-             %{tag}_vv8 = load <8 x half>, ptr addrspace(1) %{tag}_vp, align 16\n  \
-             %{tag}_kvh0 = shufflevector <8 x half> %{tag}_kv8, <8 x half> poison, <4 x i32> <i32 0, i32 1, i32 2, i32 3>\n  \
-             %{tag}_kvh1 = shufflevector <8 x half> %{tag}_kv8, <8 x half> poison, <4 x i32> <i32 4, i32 5, i32 6, i32 7>\n  \
-             br label %{tag}_mrg\n\
-             {tag}_scl_chk:\n  %{tag}_need_scl = and i1 %{tag}_rok, %dcol_ok\n  \
-             br i1 %{tag}_need_scl, label %{tag}_scl, label %{tag}_zpad\n\
-             {tag}_scl:\n"
+            "  %gkf_lr_{c} = add i32 %r_chunk, {roff}\n\
+             \x20 %gkf_gr_{c} = add i32 %kv0, %gkf_lr_{c}\n\
+             \x20 %gkf_gr64_{c} = zext i32 %gkf_gr_{c} to i64\n\
+             \x20 %gkf_off_{c} = mul i64 %gkf_gr64_{c}, %ks1_64\n\
+             \x20 %gkf_rb_{c} = add i64 %k_bh_base, %gkf_off_{c}\n\
+             \x20 %gkf_i0_{c} = add i64 %gkf_rb_{c}, %dcol8_64\n\
+             \x20 %gkf_i_{c} = select i1 %dcol_ok, i64 %gkf_i0_{c}, i64 %k_bh_base\n\
+             \x20 %gkf_p_{c} = getelementptr inbounds half, ptr addrspace(1) %K, i64 %gkf_i_{c}\n\
+             \x20 %gkf_ld_{c} = load <8 x half>, ptr addrspace(1) %gkf_p_{c}, align 16\n\
+             \x20 %gkf_v8_{c} = select i1 %dcol_ok, <8 x half> %gkf_ld_{c}, <8 x half> zeroinitializer\n"
+        );
+    }
+    for r in 0..4u32 {
+        let _ = write!(
+            out,
+            "  %gvf_lr_{r} = add i32 %vr_base, {r}\n\
+             \x20 %gvf_gr_{r} = add i32 %kv0, %gvf_lr_{r}\n\
+             \x20 %gvf_gr64_{r} = zext i32 %gvf_gr_{r} to i64\n\
+             \x20 %gvf_off_{r} = mul i64 %gvf_gr64_{r}, %vs1_64\n\
+             \x20 %gvf_rb_{r} = add i64 %v_bh_base, %gvf_off_{r}\n\
+             \x20 %gvf_i0_{r} = add i64 %gvf_rb_{r}, %dcol8_64\n\
+             \x20 %gvf_i_{r} = select i1 %dcol_ok, i64 %gvf_i0_{r}, i64 %v_bh_base\n\
+             \x20 %gvf_p_{r} = getelementptr inbounds half, ptr addrspace(1) %V, i64 %gvf_i_{r}\n\
+             \x20 %gvf_ld_{r} = load <8 x half>, ptr addrspace(1) %gvf_p_{r}, align 16\n\
+             \x20 %gvf_v8_{r} = select i1 %dcol_ok, <8 x half> %gvf_ld_{r}, <8 x half> zeroinitializer\n"
+        );
+    }
+    out.push_str("  br label %kv_ld_mrg\n\nkv_slow_ld:\n");
+    for c in 0..4u32 {
+        let roff = c * 16;
+        let t = format!("gks_c{c}");
+        let _ = write!(
+            out,
+            "  %{t}_lr = add i32 %r_chunk, {roff}\n\
+             \x20 %{t}_gr = add i32 %kv0, %{t}_lr\n\
+             \x20 %{t}_rok = icmp ult i32 %{t}_gr, %seq_kv\n\
+             \x20 %{t}_gr64 = zext i32 %{t}_gr to i64\n\
+             \x20 %{t}_koff = mul i64 %{t}_gr64, %ks1_64\n\
+             \x20 %{t}_krbase = add i64 %k_bh_base, %{t}_koff\n\
+             \x20 %{t}_need_scl = and i1 %{t}_rok, %dcol_ok\n"
         );
         for e in 0..8u32 {
-            let et = format!("{tag}_e{e}");
             let _ = write!(
                 out,
-                "  %{et}_d = add i32 %dcol8, {e}\n  \
-                 %{et}_d64 = zext i32 %{et}_d to i64\n  \
-                 %{et}_ki = add i64 %{tag}_krbase, %{et}_d64\n  \
-                 %{et}_vi = add i64 %{tag}_vrbase, %{et}_d64\n  \
-                 %{et}_kp = getelementptr inbounds half, ptr addrspace(1) %K, i64 %{et}_ki\n  \
-                 %{et}_vp = getelementptr inbounds half, ptr addrspace(1) %V, i64 %{et}_vi\n  \
-                 %{et}_kv = load half, ptr addrspace(1) %{et}_kp, align 2\n  \
-                 %{et}_vv = load half, ptr addrspace(1) %{et}_vp, align 2\n"
+                "  %{t}_sd{e} = add i32 %dcol8, {e}\n\
+                 \x20 %{t}_sd64_{e} = zext i32 %{t}_sd{e} to i64\n\
+                 \x20 %{t}_si0_{e} = add i64 %{t}_krbase, %{t}_sd64_{e}\n\
+                 \x20 %{t}_sdok_{e} = icmp ult i32 %{t}_sd{e}, %d\n\
+                 \x20 %{t}_eok_{e} = and i1 %{t}_need_scl, %{t}_sdok_{e}\n\
+                 \x20 %{t}_si_{e} = select i1 %{t}_eok_{e}, i64 %{t}_si0_{e}, i64 %k_bh_base\n\
+                 \x20 %{t}_sp_{e} = getelementptr inbounds half, ptr addrspace(1) %K, i64 %{t}_si_{e}\n\
+                 \x20 %{t}_sld_{e} = load half, ptr addrspace(1) %{t}_sp_{e}, align 2\n\
+                 \x20 %{t}_sv_{e} = select i1 %{t}_eok_{e}, half %{t}_sld_{e}, half 0xH0000\n"
             );
         }
-        for half in 0..2u32 {
-            let _ = writeln!(
+        emit_pack_8_elems(out, "half", &format!("{t}_pk"), |e| format!("%{t}_sv_{e}"), &format!("{t}_v8"));
+    }
+    for r in 0..4u32 {
+        let t = format!("gvs_r{r}");
+        let _ = write!(
+            out,
+            "  %{t}_lr = add i32 %vr_base, {r}\n\
+             \x20 %{t}_gr = add i32 %kv0, %{t}_lr\n\
+             \x20 %{t}_rok = icmp ult i32 %{t}_gr, %seq_kv\n\
+             \x20 %{t}_gr64 = zext i32 %{t}_gr to i64\n\
+             \x20 %{t}_voff = mul i64 %{t}_gr64, %vs1_64\n\
+             \x20 %{t}_vrbase = add i64 %v_bh_base, %{t}_voff\n\
+             \x20 %{t}_need_scl = and i1 %{t}_rok, %dcol_ok\n"
+        );
+        for e in 0..8u32 {
+            let _ = write!(
                 out,
-                "  %{tag}_sk{half}_0 = insertelement <4 x half> poison, half %{tag}_e{}_kv, i32 0",
-                4 * half
+                "  %{t}_sd{e} = add i32 %dcol8, {e}\n\
+                 \x20 %{t}_sd64_{e} = zext i32 %{t}_sd{e} to i64\n\
+                 \x20 %{t}_si0_{e} = add i64 %{t}_vrbase, %{t}_sd64_{e}\n\
+                 \x20 %{t}_sdok_{e} = icmp ult i32 %{t}_sd{e}, %d\n\
+                 \x20 %{t}_eok_{e} = and i1 %{t}_need_scl, %{t}_sdok_{e}\n\
+                 \x20 %{t}_si_{e} = select i1 %{t}_eok_{e}, i64 %{t}_si0_{e}, i64 %v_bh_base\n\
+                 \x20 %{t}_sp_{e} = getelementptr inbounds half, ptr addrspace(1) %V, i64 %{t}_si_{e}\n\
+                 \x20 %{t}_sld_{e} = load half, ptr addrspace(1) %{t}_sp_{e}, align 2\n\
+                 \x20 %{t}_sv_{e} = select i1 %{t}_eok_{e}, half %{t}_sld_{e}, half 0xH0000\n"
             );
-            for lane in 1..4u32 {
-                let prev_l = lane - 1;
-                let dst = if lane == 3 {
-                    format!("%{tag}_ksh{half}")
+        }
+        emit_pack_8_elems(out, "half", &format!("{t}_pk"), |e| format!("%{t}_sv_{e}"), &format!("{t}_v8"));
+    }
+    out.push_str("  br label %kv_ld_mrg\n\nkv_ld_mrg:\n");
+    for c in 0..4u32 {
+        let _ = writeln!(
+            out,
+            "  %gk_v8_{c} = phi <8 x half> [ %gkf_v8_{c}, %kv_fast_ld ], [ %gks_c{c}_v8, %kv_slow_ld ]"
+        );
+    }
+    for r in 0..4u32 {
+        let _ = writeln!(
+            out,
+            "  %gv_v8_{r} = phi <8 x half> [ %gvf_v8_{r}, %kv_fast_ld ], [ %gvs_r{r}_v8, %kv_slow_ld ]"
+        );
+    }
+    emit_m8_k_store_lds(out, name, "gk", "gks", "half");
+    emit_m8_v_transpose_store_lds(out, name, "gv", "gvs", "half", "%r_chunk");
+    out.push_str(barrier);
+
+    // Step A: S^T = K @ (scale * Q)^T via `emit_m8_kq_block` (`64 x 64` scores across 4 Wave64s).
+    emit_m8_kq_block(out, name, &cfg, op_vec_ty, mfma_intr);
+
+    // Step B: Vectorized mask load + online softmax (`16` scores/lane across `kc = 0..3`).
+    out.push_str(
+        "  %gm_fc0 = and i1 %wg_q_full, %kv_full_64\n\
+         \x20 %gm_fc1 = and i1 %gm_fc0, %m_vec_cfg\n\
+         \x20 %gm_fast = and i1 %has_mask, %gm_fc1\n\
+         \x20 br i1 %has_mask, label %gm_mask_disp, label %gm_none\n\n\
+         gm_none:\n  br label %gm_mrg\n\n\
+         gm_mask_disp:\n\
+         \x20 br i1 %gm_fast, label %gm_vec, label %gm_scl\n\n\
+         gm_vec:\n",
+    );
+    for kc in 0..4u32 {
+        let kcr = kc * 16;
+        let _ = write!(
+            out,
+            "  %gmv_k0_{kc} = add i32 %kv0, {kcr}\n\
+             \x20 %gmv_kc_{kc} = add i32 %gmv_k0_{kc}, %lk\n\
+             \x20 %gmv_kc64_{kc} = zext i32 %gmv_kc_{kc} to i64\n\
+             \x20 %gmv_mi_{kc} = add i64 %m_row_base, %gmv_kc64_{kc}\n\
+             \x20 %gmv_mp_{kc} = getelementptr inbounds half, ptr addrspace(1) %mask, i64 %gmv_mi_{kc}\n\
+             \x20 %gmv_mh4_{kc} = load <4 x half>, ptr addrspace(1) %gmv_mp_{kc}, align 8\n\
+             \x20 %gmv_mf4_{kc} = fpext <4 x half> %gmv_mh4_{kc} to <4 x float>\n"
+        );
+    }
+    out.push_str("  br label %gm_mrg\n\ngm_scl:\n");
+    for kc in 0..4u32 {
+        let kcr = kc * 16;
+        for e in 0..4u32 {
+            let t = format!("gms_{kc}_{e}");
+            let koff = kcr + e;
+            let _ = write!(
+                out,
+                "  %{t}_k0 = add i32 %kv0, {koff}\n\
+                 \x20 %{t}_kp = add i32 %{t}_k0, %lk\n\
+                 \x20 %{t}_ki = icmp ult i32 %{t}_kp, %seq_kv\n\
+                 \x20 %{t}_vb = and i1 %q_valid, %{t}_ki\n\
+                 \x20 %{t}_kp64 = zext i32 %{t}_kp to i64\n\
+                 \x20 %{t}_mi0 = add i64 %m_row_base, %{t}_kp64\n\
+                 \x20 %{t}_mi = select i1 %{t}_vb, i64 %{t}_mi0, i64 %m_bh_base\n\
+                 \x20 %{t}_mp = getelementptr inbounds half, ptr addrspace(1) %mask, i64 %{t}_mi\n\
+                 \x20 %{t}_mh = load half, ptr addrspace(1) %{t}_mp, align 2\n\
+                 \x20 %{t}_mf_ld = fpext half %{t}_mh to float\n\
+                 \x20 %{t}_mf = select i1 %{t}_vb, float %{t}_mf_ld, float 0.0\n"
+            );
+            if e == 0 {
+                let _ = writeln!(out, "  %gms_v_{kc}_0 = insertelement <4 x float> poison, float %{t}_mf, i32 0");
+            } else {
+                let prev = e - 1;
+                let dst = if e == 3 {
+                    format!("%gms_mf4_{kc}")
                 } else {
-                    format!("%{tag}_sk{half}_{lane}")
+                    format!("%gms_v_{kc}_{e}")
                 };
                 let _ = writeln!(
                     out,
-                    "  {dst} = insertelement <4 x half> %{tag}_sk{half}_{prev_l}, half %{tag}_e{}_kv, i32 {lane}",
-                    4 * half + lane
+                    "  {dst} = insertelement <4 x float> %gms_v_{kc}_{prev}, float %{t}_mf, i32 {e}"
                 );
             }
         }
-        out.push_str(&format!("  %{tag}_sv0 = insertelement <8 x half> poison, half %{tag}_e0_vv, i32 0\n"));
-        for e in 1..8u32 {
-            let prev_e = e - 1;
-            let dst = if e == 7 {
-                format!("%{tag}_sv8")
-            } else {
-                format!("%{tag}_sv{e}")
-            };
-            let _ = writeln!(
-                out,
-                "  {dst} = insertelement <8 x half> %{tag}_sv{prev_e}, half %{tag}_e{e}_vv, i32 {e}"
-            );
-        }
-        let _ = write!(
+    }
+    out.push_str("  br label %gm_mrg\n\ngm_mrg:\n");
+    for kc in 0..4u32 {
+        let _ = writeln!(
             out,
-            "  br label %{tag}_mrg\n\
-             {tag}_zpad:\n  br label %{tag}_mrg\n\
-             {tag}_mrg:\n  %{tag}_kh0 = phi <4 x half> [ %{tag}_kvh0, %{tag}_vec ], [ %{tag}_ksh0, %{tag}_scl ], [ zeroinitializer, %{tag}_zpad ]\n  \
-             %{tag}_kh1 = phi <4 x half> [ %{tag}_kvh1, %{tag}_vec ], [ %{tag}_ksh1, %{tag}_scl ], [ zeroinitializer, %{tag}_zpad ]\n  \
-             %{tag}_v8 = phi <8 x half> [ %{tag}_vv8, %{tag}_vec ], [ %{tag}_sv8, %{tag}_scl ], [ zeroinitializer, %{tag}_zpad ]\n  \
-             %{tag}_ksr = mul i32 %{tag}_lr, 132\n  \
-             %{tag}_ksi0 = add i32 %{tag}_ksr, %dcol8\n  \
-             %{tag}_ksi1 = add i32 %{tag}_ksi0, 4\n  \
-             %{tag}_ksp0 = getelementptr inbounds half, ptr addrspace(3) @{name}.lds_k, i32 %{tag}_ksi0\n  \
-             %{tag}_ksp1 = getelementptr inbounds half, ptr addrspace(3) @{name}.lds_k, i32 %{tag}_ksi1\n  \
-             store <4 x half> %{tag}_kh0, ptr addrspace(3) %{tag}_ksp0, align 8\n  \
-             store <4 x half> %{tag}_kh1, ptr addrspace(3) %{tag}_ksp1, align 8\n"
+            "  %mfv_{kc} = phi <4 x float> [ zeroinitializer, %gm_none ], [ %gmv_mf4_{kc}, %gm_vec ], [ %gms_mf4_{kc}, %gm_scl ]"
         );
-        for e in 0..8u32 {
+    }
+
+    let mut kc_max = Vec::with_capacity(4);
+    for kc in 0..4u32 {
+        let kcr = kc * 16;
+        let _ = writeln!(out, "  %smv_{kc} = fadd fast <4 x float> %st_fin_0_{kc}, %mfv_{kc}");
+        for e in 0..4u32 {
+            let koff = kcr + e;
             let _ = write!(
                 out,
-                "  %{tag}_ve{e} = extractelement <8 x half> %{tag}_v8, i32 {e}\n  \
-                 %{tag}_vd{e} = add i32 %dcol8, {e}\n  \
-                 %{tag}_vdr{e} = mul i32 %{tag}_vd{e}, 20\n  \
-                 %{tag}_vti{e} = add i32 %{tag}_vdr{e}, %{tag}_lr\n  \
-                 %{tag}_vtp{e} = getelementptr inbounds half, ptr addrspace(3) @{name}.lds_vt, i32 %{tag}_vti{e}\n  \
-                 store half %{tag}_ve{e}, ptr addrspace(3) %{tag}_vtp{e}, align 2\n"
+                "  %skv0_{kc}_{e} = add i32 %kv0, {koff}\n\
+                 \x20 %skvp_{kc}_{e} = add i32 %skv0_{kc}_{e}, %lk\n\
+                 \x20 %skvi_{kc}_{e} = icmp ult i32 %skvp_{kc}_{e}, %seq_kv\n\
+                 \x20 %svb_{kc}_{e} = and i1 %q_valid, %skvi_{kc}_{e}\n\
+                 \x20 %smf_{kc}_{e} = extractelement <4 x float> %mfv_{kc}, i32 {e}\n\
+                 \x20 %smneg_{kc}_{e} = fcmp olt float %smf_{kc}_{e}, -1.0e4\n\
+                 \x20 %small_{kc}_{e} = xor i1 %smneg_{kc}_{e}, true\n\
+                 \x20 %sval_{kc}_{e} = select i1 %has_mask, i1 %small_{kc}_{e}, i1 true\n\
+                 \x20 %svok_{kc}_{e} = and i1 %svb_{kc}_{e}, %sval_{kc}_{e}\n\
+                 \x20 %ssm_{kc}_{e} = extractelement <4 x float> %smv_{kc}, i32 {e}\n\
+                 \x20 %s_{kc}_{e} = select i1 %svok_{kc}_{e}, float %ssm_{kc}_{e}, float 0xC620000000000000\n"
             );
         }
-    }
-    out.push_str(barrier);
-
-    // Step A: S^T = K @ (scale * Q)^T via 4 MFMAs (`D <= 64`) + optional 4 MFMAs (`D = 128`).
-    out.push_str("  br label %kq_lo\n\nkq_lo:\n  %kr_base = mul i32 %l16, 132\n  %kr_idx0 = add i32 %kr_base, %lk\n");
-    let mut st_cur = "zeroinitializer".to_owned();
-    for dt in 0..4u32 {
-        let d_sub = dt * 16;
         let _ = write!(
             out,
-            "  %ki{dt} = add i32 %kr_idx0, {d_sub}\n  \
-             %kp{dt} = getelementptr inbounds half, ptr addrspace(3) @{name}.lds_k, i32 %ki{dt}\n  \
-             %kf{dt} = load <4 x half>, ptr addrspace(3) %kp{dt}, align 8\n  \
-             %st{dt} = call <4 x float> @llvm.amdgcn.mfma.f32.16x16x16f16(<4 x half> %kf{dt}, <4 x half> %qf{dt}, <4 x float> {st_cur}, i32 0, i32 0, i32 0)\n"
+            "  %sm01_{kc} = call fast float @llvm.maxnum.f32(float %s_{kc}_0, float %s_{kc}_1)\n\
+             \x20 %sm23_{kc} = call fast float @llvm.maxnum.f32(float %s_{kc}_2, float %s_{kc}_3)\n\
+             \x20 %smk_{kc} = call fast float @llvm.maxnum.f32(float %sm01_{kc}, float %sm23_{kc})\n"
         );
-        st_cur = format!("%st{dt}");
-    }
-    out.push_str("  br i1 %d_gt64, label %kq_hi, label %kq_done\n\nkq_hi:\n");
-    for dt in 4..8u32 {
-        let d_sub = dt * 16;
-        let _ = write!(
-            out,
-            "  %ki{dt} = add i32 %kr_idx0, {d_sub}\n  \
-             %kp{dt} = getelementptr inbounds half, ptr addrspace(3) @{name}.lds_k, i32 %ki{dt}\n  \
-             %kf{dt} = load <4 x half>, ptr addrspace(3) %kp{dt}, align 8\n  \
-             %st{dt} = call <4 x float> @llvm.amdgcn.mfma.f32.16x16x16f16(<4 x half> %kf{dt}, <4 x half> %qf{dt}, <4 x float> {st_cur}, i32 0, i32 0, i32 0)\n"
-        );
-        st_cur = format!("%st{dt}");
-    }
-    out.push_str(
-        "  br label %kq_done\n\nkq_done:\n  \
-         %st_fin = phi <4 x float> [ %st3, %kq_lo ], [ %st7, %kq_hi ]\n",
-    );
-
-    // Step B: Scale (`already in Q`), apply F16 mask if present, and online softmax.
-    let mut cur_m_pred = "kq_done".to_owned();
-    for e in 0..4u32 {
-        let _ = write!(
-            out,
-            "  %kvp{e}_0 = add i32 %kv0, %lk\n  \
-             %kvp{e} = add i32 %kvp{e}_0, {e}\n  \
-             %kvi{e} = icmp ult i32 %kvp{e}, %seq_kv\n  \
-             %vb{e} = and i1 %q_valid, %kvi{e}\n  \
-             %mk_ok{e} = and i1 %has_mask, %vb{e}\n  \
-             br i1 %mk_ok{e}, label %gm_ld{e}, label %gm_mrg{e}\n\
-             gm_ld{e}:\n  %kvp{e}_64 = zext i32 %kvp{e} to i64\n  \
-             %mi{e} = add i64 %m_row_base, %kvp{e}_64\n  \
-             %mp{e} = getelementptr inbounds half, ptr addrspace(1) %mask, i64 %mi{e}\n  \
-             %mh{e} = load half, ptr addrspace(1) %mp{e}, align 2\n  \
-             %mf_ld{e} = fpext half %mh{e} to float\n  \
-             br label %gm_mrg{e}\n\
-             gm_mrg{e}:\n  %mf{e} = phi float [ %mf_ld{e}, %gm_ld{e} ], [ 0.0, %{cur_m_pred} ]\n  \
-             %mneg{e} = fcmp olt float %mf{e}, -1.0e4\n  \
-             %mall{e} = xor i1 %mneg{e}, true\n  \
-             %val{e} = select i1 %has_mask, i1 %mall{e}, i1 true\n  \
-             %vok{e} = and i1 %vb{e}, %val{e}\n  \
-             %sr{e} = extractelement <4 x float> %st_fin, i32 {e}\n  \
-             %sm{e} = fadd float %sr{e}, %mf{e}\n  \
-             %s{e} = select i1 %vok{e}, float %sm{e}, float 0xC620000000000000\n"
-        );
-        cur_m_pred = format!("gm_mrg{e}");
+        kc_max.push(format!("%smk_{kc}"));
     }
     let _ = write!(
         out,
-        "  %m01 = call float @llvm.maxnum.f32(float %s0, float %s1)\n  \
-         %m23 = call float @llvm.maxnum.f32(float %s2, float %s3)\n  \
-         %mloc = call float @llvm.maxnum.f32(float %m01, float %m23)\n  \
-         %mloc_i = bitcast float %mloc to i32\n  \
-         %msw_i = call i32 @llvm.amdgcn.ds.swizzle(i32 %mloc_i, i32 16415)\n  \
-         %msw = bitcast i32 %msw_i to float\n  \
-         %mhalf = call float @llvm.maxnum.f32(float %mloc, float %msw)\n  \
-         br i1 %lg_eq0, label %mw0, label %mw_chk2\n\
-         mw0:\n  %mwp0 = getelementptr inbounds float, ptr addrspace(3) @{name}.lds_red_m, i32 %rm_w0\n  \
-         store float %mhalf, ptr addrspace(3) %mwp0, align 4\n  br label %mw_sync\n\
-         mw_chk2:\n  br i1 %lg_eq2, label %mw2, label %mw_sync\n\
-         mw2:\n  %mwp2 = getelementptr inbounds float, ptr addrspace(3) @{name}.lds_red_m, i32 %rm_w2\n  \
-         store float %mhalf, ptr addrspace(3) %mwp2, align 4\n  br label %mw_sync\n\
-         mw_sync:\n"
+        "  %smx01 = call fast float @llvm.maxnum.f32(float {}, float {})\n\
+         \x20 %smx23 = call fast float @llvm.maxnum.f32(float {}, float {})\n\
+         \x20 %smloc = call fast float @llvm.maxnum.f32(float %smx01, float %smx23)\n\
+         \x20 %smloc_i = bitcast float %smloc to i32\n\
+         \x20 %smp16_i = call i32 @llvm.amdgcn.ds.bpermute(i32 %lg_a16, i32 %smloc_i)\n\
+         \x20 %smp16 = bitcast i32 %smp16_i to float\n\
+         \x20 %smh1 = call fast float @llvm.maxnum.f32(float %smloc, float %smp16)\n\
+         \x20 %smh1_i = bitcast float %smh1 to i32\n\
+         \x20 %smp32_i = call i32 @llvm.amdgcn.ds.bpermute(i32 %lg_a32, i32 %smh1_i)\n\
+         \x20 %smp32 = bitcast i32 %smp32_i to float\n\
+         \x20 %smtile = call fast float @llvm.maxnum.f32(float %smh1, float %smp32)\n\
+         \x20 %m_new_0 = call fast float @llvm.maxnum.f32(float %m_cur_0, float %smtile)\n\
+         \x20 %mdiff = fsub fast float %m_cur_0, %m_new_0\n\
+         \x20 %mdiff2 = fmul fast float %mdiff, 0x3FF7154760000000\n\
+         \x20 %alpha_row = call fast float @llvm.exp2.f32(float %mdiff2)\n",
+        kc_max[0], kc_max[1], kc_max[2], kc_max[3]
     );
-    out.push_str(barrier);
+    let mut kc_sum = Vec::with_capacity(4);
+    for kc in 0..4u32 {
+        for e in 0..4u32 {
+            let _ = write!(
+                out,
+                "  %ssd_{kc}_{e} = fsub fast float %s_{kc}_{e}, %m_new_0\n\
+                 \x20 %ssd2_{kc}_{e} = fmul fast float %ssd_{kc}_{e}, 0x3FF7154760000000\n\
+                 \x20 %spe_{kc}_{e} = call fast float @llvm.exp2.f32(float %ssd2_{kc}_{e})\n\
+                 \x20 %sp_{kc}_{e} = select i1 %svok_{kc}_{e}, float %spe_{kc}_{e}, float 0.0\n"
+            );
+        }
+        let _ = write!(
+            out,
+            "  %spk0_{kc} = call <2 x half> @llvm.amdgcn.cvt.pkrtz(float %sp_{kc}_0, float %sp_{kc}_1)\n\
+             \x20 %spk1_{kc} = call <2 x half> @llvm.amdgcn.cvt.pkrtz(float %sp_{kc}_2, float %sp_{kc}_3)\n\
+             \x20 %pfrag_0_{kc} = shufflevector <2 x half> %spk0_{kc}, <2 x half> %spk1_{kc}, <4 x i32> <i32 0, i32 1, i32 2, i32 3>\n\
+             \x20 %sl01_{kc} = fadd fast float %sp_{kc}_0, %sp_{kc}_1\n\
+             \x20 %sl23_{kc} = fadd fast float %sp_{kc}_2, %sp_{kc}_3\n\
+             \x20 %slk_{kc} = fadd fast float %sl01_{kc}, %sl23_{kc}\n"
+        );
+        kc_sum.push(format!("%slk_{kc}"));
+    }
     let _ = write!(
         out,
-        "  %mrp = getelementptr inbounds float, ptr addrspace(3) @{name}.lds_red_m, i32 %rm_rd_idx\n  \
-         %moth = load float, ptr addrspace(3) %mrp, align 4\n  \
-         %mtile = call float @llvm.maxnum.f32(float %mhalf, float %moth)\n  \
-         %m_new = call float @llvm.maxnum.f32(float %m_cur, float %mtile)\n  \
-         %mdiff = fsub float %m_cur, %m_new\n  \
-         %mdiff2 = fmul float %mdiff, 0x3FF7154760000000\n  \
-         %alpha_row = call float @llvm.exp2.f32(float %mdiff2)\n"
+        "  %slx01 = fadd fast float {}, {}\n\
+         \x20 %slx23 = fadd fast float {}, {}\n\
+         \x20 %slloc = fadd fast float %slx01, %slx23\n\
+         \x20 %sll_i = bitcast float %slloc to i32\n\
+         \x20 %slp16_i = call i32 @llvm.amdgcn.ds.bpermute(i32 %lg_a16, i32 %sll_i)\n\
+         \x20 %slp16 = bitcast i32 %slp16_i to float\n\
+         \x20 %slh1 = fadd fast float %slloc, %slp16\n\
+         \x20 %slh1_i = bitcast float %slh1 to i32\n\
+         \x20 %slp32_i = call i32 @llvm.amdgcn.ds.bpermute(i32 %lg_a32, i32 %slh1_i)\n\
+         \x20 %slp32 = bitcast i32 %slp32_i to float\n\
+         \x20 %sltile = fadd fast float %slh1, %slp32\n\
+         \x20 %l_new_0 = call fast float @llvm.fma.f32(float %l_cur_0, float %alpha_row, float %sltile)\n\
+         \x20 %sar_i = bitcast float %alpha_row to i32\n",
+        kc_sum[0], kc_sum[1], kc_sum[2], kc_sum[3]
     );
     for e in 0..4u32 {
         let _ = write!(
             out,
-            "  %sd{e} = fsub float %s{e}, %m_new\n  \
-             %sd2_{e} = fmul float %sd{e}, 0x3FF7154760000000\n  \
-             %pe_r{e} = call float @llvm.exp2.f32(float %sd2_{e})\n  \
-             %p{e} = select i1 %vok{e}, float %pe_r{e}, float 0.0\n  \
-             %ph{e} = fptrunc float %p{e} to half\n"
+            "  %sav_i_{e} = call i32 @llvm.amdgcn.ds.bpermute(i32 %al_a{e}, i32 %sar_i)\n\
+             \x20 %sav_f_{e} = bitcast i32 %sav_i_{e} to float\n"
         );
         if e == 0 {
-            out.push_str("  %pfv0 = insertelement <4 x half> poison, half %ph0, i32 0\n");
+            out.push_str("  %sav_v_0 = insertelement <4 x float> poison, float %sav_f_0, i32 0\n");
         } else {
             let prev = e - 1;
             let dst = if e == 3 {
-                "%pfrag".to_owned()
+                "%avec_0".to_owned()
             } else {
-                format!("%pfv{e}")
+                format!("%sav_v_{e}")
             };
-            let _ = writeln!(out, "  {dst} = insertelement <4 x half> %pfv{prev}, half %ph{e}, i32 {e}");
+            let _ = writeln!(
+                out,
+                "  {dst} = insertelement <4 x float> %sav_v_{prev}, float %sav_f_{e}, i32 {e}"
+            );
         }
     }
-    let _ = write!(
-        out,
-        "  %l01 = fadd float %p0, %p1\n  \
-         %l23 = fadd float %p2, %p3\n  \
-         %lloc = fadd float %l01, %l23\n  \
-         %lloc_i = bitcast float %lloc to i32\n  \
-         %lsw_i = call i32 @llvm.amdgcn.ds.swizzle(i32 %lloc_i, i32 16415)\n  \
-         %lsw = bitcast i32 %lsw_i to float\n  \
-         %lhalf = fadd float %lloc, %lsw\n  \
-         br i1 %lg_eq0, label %lw0, label %lw_chk2\n\
-         lw0:\n  %lwp0 = getelementptr inbounds float, ptr addrspace(3) @{name}.lds_red_l, i32 %rm_w0\n  \
-         store float %lhalf, ptr addrspace(3) %lwp0, align 4\n  \
-         %awp = getelementptr inbounds float, ptr addrspace(3) @{name}.lds_alpha, i32 %al_wr_idx\n  \
-         store float %alpha_row, ptr addrspace(3) %awp, align 4\n  br label %lw_sync\n\
-         lw_chk2:\n  br i1 %lg_eq2, label %lw2, label %lw_sync\n\
-         lw2:\n  %lwp2 = getelementptr inbounds float, ptr addrspace(3) @{name}.lds_red_l, i32 %rm_w2\n  \
-         store float %lhalf, ptr addrspace(3) %lwp2, align 4\n  br label %lw_sync\n\
-         lw_sync:\n"
-    );
-    out.push_str(barrier);
-    let _ = write!(
-        out,
-        "  %lrp = getelementptr inbounds float, ptr addrspace(3) @{name}.lds_red_l, i32 %rm_rd_idx\n  \
-         %loth = load float, ptr addrspace(3) %lrp, align 4\n  \
-         %ltile = fadd float %lhalf, %loth\n  \
-         %l_new = call float @llvm.fma.f32(float %l_cur, float %alpha_row, float %ltile)\n  \
-         %arp = getelementptr inbounds float, ptr addrspace(3) @{name}.lds_alpha, i32 %al_rd_idx\n  \
-         %avec = load <4 x float>, ptr addrspace(3) %arp, align 16\n  \
-         br label %pv_lo\n\npv_lo:\n"
-    );
 
-    // Step C: Rescale O accumulators by `%avec` and accumulate `P @ V`.
-    for dt in 0..4u32 {
-        let d_sub = dt * 16;
-        let _ = write!(
-            out,
-            "  %os{dt} = fmul <4 x float> %oa{dt}, %avec\n  \
-             %vd{dt} = add i32 %l16, {d_sub}\n  \
-             %vr{dt} = mul i32 %vd{dt}, 20\n  \
-             %vi{dt} = add i32 %vr{dt}, %lk\n  \
-             %vp{dt} = getelementptr inbounds half, ptr addrspace(3) @{name}.lds_vt, i32 %vi{dt}\n  \
-             %vf{dt} = load <4 x half>, ptr addrspace(3) %vp{dt}, align 8\n  \
-             %on{dt} = call <4 x float> @llvm.amdgcn.mfma.f32.16x16x16f16(<4 x half> %pfrag, <4 x half> %vf{dt}, <4 x float> %os{dt}, i32 0, i32 0, i32 0)\n"
-        );
-    }
-    out.push_str("  br i1 %d_gt64, label %pv_hi, label %kv_end\n\npv_hi:\n");
-    for dt in 4..8u32 {
-        let d_sub = dt * 16;
-        let _ = write!(
-            out,
-            "  %os{dt} = fmul <4 x float> %oa{dt}, %avec\n  \
-             %vd{dt} = add i32 %l16, {d_sub}\n  \
-             %vr{dt} = mul i32 %vd{dt}, 20\n  \
-             %vi{dt} = add i32 %vr{dt}, %lk\n  \
-             %vp{dt} = getelementptr inbounds half, ptr addrspace(3) @{name}.lds_vt, i32 %vi{dt}\n  \
-             %vf{dt} = load <4 x half>, ptr addrspace(3) %vp{dt}, align 8\n  \
-             %on_hi{dt} = call <4 x float> @llvm.amdgcn.mfma.f32.16x16x16f16(<4 x half> %pfrag, <4 x half> %vf{dt}, <4 x float> %os{dt}, i32 0, i32 0, i32 0)\n"
-        );
-    }
-    out.push_str("  br label %kv_end\n\nkv_end:\n");
+    // Step C: O += P @ V via `emit_m8_pv_block`, finishing inside `kv_end:`.
+    let (pv_lo_exit, pv_hi_exit) = emit_m8_pv_block(out, name, &cfg, op_vec_ty, mfma_intr, false);
     for dt in 4..8u32 {
         let _ = writeln!(
             out,
-            "  %on{dt} = phi <4 x float> [ zeroinitializer, %pv_lo ], [ %on_hi{dt}, %pv_hi ]"
+            "  %on_0_{dt} = phi <4 x float> [ zeroinitializer, %{pv_lo_exit} ], [ %on_hi_0_{dt}, %{pv_hi_exit} ]"
         );
     }
     out.push_str(barrier);
-    out.push_str("  %kv0n = add i32 %kv0, 16\n  br label %kv_loop\n\nepi:\n");
-    let _ = write!(
-        out,
-        "  %l_pos = fcmp ogt float %l_cur, 0.0\n  \
-         %inv_r = fdiv float 1.0, %l_cur\n  \
-         %inv_row = select i1 %l_pos, float %inv_r, float 0.0\n  \
-         br i1 %lg_eq0, label %iw0, label %iw_sync\n\
-         iw0:\n  %iwp = getelementptr inbounds float, ptr addrspace(3) @{name}.lds_alpha, i32 %al_wr_idx\n  \
-         store float %inv_row, ptr addrspace(3) %iwp, align 4\n  br label %iw_sync\n\
-         iw_sync:\n"
-    );
-    out.push_str(barrier);
-    let _ = write!(
-        out,
-        "  %irp = getelementptr inbounds float, ptr addrspace(3) @{name}.lds_alpha, i32 %al_rd_idx\n  \
-         %ivec = load <4 x float>, ptr addrspace(3) %irp, align 16\n"
+    out.push_str(
+        "  br label %kv_loop_end\n\n\
+         kv_loop_end:\n\
+         \x20 %m_end = phi float [ %m_new_0, %kv_end ], [ %m_cur_0, %kv_skip ]\n\
+         \x20 %l_end = phi float [ %l_new_0, %kv_end ], [ %l_cur_0, %kv_skip ]\n",
     );
     for dt in 0..8u32 {
-        let _ = writeln!(out, "  %ofn{dt} = fmul <4 x float> %oa{dt}, %ivec");
+        let _ = writeln!(
+            out,
+            "  %on_end_{dt} = phi <4 x float> [ %on_0_{dt}, %kv_end ], [ %oa_0_{dt}, %kv_skip ]"
+        );
     }
+    out.push_str("  %kv0n = add i32 %kv0, 64\n  br label %kv_loop\n\nepi:\n");
+    let _ = write!(
+        out,
+        "  %l_pos = fcmp ogt float %l_cur_0, 0.0\n\
+         \x20 %inv_r = fdiv float 1.0, %l_cur_0\n\
+         \x20 %inv_row = select i1 %l_pos, float %inv_r, float 0.0\n\
+         \x20 %inv_i = bitcast float %inv_row to i32\n\
+         \x20 %iv_i0 = call i32 @llvm.amdgcn.ds.bpermute(i32 %al_a0, i32 %inv_i)\n\
+         \x20 %iv_i1 = call i32 @llvm.amdgcn.ds.bpermute(i32 %al_a1, i32 %inv_i)\n\
+         \x20 %iv_i2 = call i32 @llvm.amdgcn.ds.bpermute(i32 %al_a2, i32 %inv_i)\n\
+         \x20 %iv_i3 = call i32 @llvm.amdgcn.ds.bpermute(i32 %al_a3, i32 %inv_i)\n\
+         \x20 %iv_f0 = bitcast i32 %iv_i0 to float\n\
+         \x20 %iv_f1 = bitcast i32 %iv_i1 to float\n\
+         \x20 %iv_f2 = bitcast i32 %iv_i2 to float\n\
+         \x20 %iv_f3 = bitcast i32 %iv_i3 to float\n\
+         \x20 %iv_v0 = insertelement <4 x float> poison, float %iv_f0, i32 0\n\
+         \x20 %iv_v1 = insertelement <4 x float> %iv_v0, float %iv_f1, i32 1\n\
+         \x20 %iv_v2 = insertelement <4 x float> %iv_v1, float %iv_f2, i32 2\n\
+         \x20 %ivec = insertelement <4 x float> %iv_v2, float %iv_f3, i32 3\n"
+    );
+    for dt in 0..8u32 {
+        let _ = writeln!(out, "  %ofn{dt} = fmul fast <4 x float> %oa_0_{dt}, %ivec");
+    }
+    // ggml permuted layout [D, nh_q, seq_q, batch]: O[((bz*seq_q + r)*nh_q + hq)*d + c]
+    out.push_str(
+        "  %l16_64 = zext i32 %l16 to i64\n\
+         \x20 %qwb_lk = add i32 %q_wave_base, %lk\n\
+         \x20 br i1 %o_fast_ok, label %epi_fast, label %epi_slow\n\n\
+         epi_fast:\n",
+    );
+    for e in 0..4u32 {
+        let _ = write!(
+            out,
+            "  %ef_r_{e} = add i32 %qwb_lk, {e}\n\
+             \x20 %ef_r64_{e} = zext i32 %ef_r_{e} to i64\n\
+             \x20 %ef_sq_{e} = add i64 %o_b0, %ef_r64_{e}\n\
+             \x20 %ef_qh0_{e} = mul i64 %ef_sq_{e}, %nhq64\n\
+             \x20 %ef_qh1_{e} = add i64 %ef_qh0_{e}, %hq64\n\
+             \x20 %ef_d0_{e} = mul i64 %ef_qh1_{e}, %d64\n\
+             \x20 %ef_rc_{e} = add i64 %ef_d0_{e}, %l16_64\n"
+        );
+    }
+    for dt in 0..4u32 {
+        let d_sub = (dt * 16) as u64;
+        for e in 0..4u32 {
+            let _ = write!(
+                out,
+                "  %ef_vf_{dt}_{e} = extractelement <4 x float> %ofn{dt}, i32 {e}\n\
+                 \x20 %ef_i_{dt}_{e} = add i64 %ef_rc_{e}, {d_sub}\n\
+                 \x20 %ef_p_{dt}_{e} = getelementptr inbounds float, ptr addrspace(1) %O, i64 %ef_i_{dt}_{e}\n\
+                 \x20 store float %ef_vf_{dt}_{e}, ptr addrspace(1) %ef_p_{dt}_{e}, align 4\n"
+            );
+        }
+    }
+    out.push_str("  br i1 %d_gt64, label %epi_fast_hi, label %exit\n\nepi_fast_hi:\n");
+    for dt in 4..8u32 {
+        let d_sub = (dt * 16) as u64;
+        for e in 0..4u32 {
+            let _ = write!(
+                out,
+                "  %ef_vf_{dt}_{e} = extractelement <4 x float> %ofn{dt}, i32 {e}\n\
+                 \x20 %ef_i_{dt}_{e} = add i64 %ef_rc_{e}, {d_sub}\n\
+                 \x20 %ef_p_{dt}_{e} = getelementptr inbounds float, ptr addrspace(1) %O, i64 %ef_i_{dt}_{e}\n\
+                 \x20 store float %ef_vf_{dt}_{e}, ptr addrspace(1) %ef_p_{dt}_{e}, align 4\n"
+            );
+        }
+    }
+    out.push_str("  br label %exit\n\nepi_slow:\n");
     let mut prev_lbl = String::new();
     let mut first = true;
     for dt in 0..8u32 {
@@ -1386,27 +4931,25 @@ fn emit_ggml_fattn_mfma_kernel(out: &mut String) {
             }
             first = false;
             let nxt = format!("gonx{dt}_{e}");
-            // ggml permuted layout [D, nh_q, seq_q, batch]: O[((bz*seq_q + r)*nh_q + hq)*d + c]
             let _ = write!(
                 out,
-                "  %{t}_r0 = add i32 %qb_wave, %lk\n  \
-                 %{t}_r = add i32 %{t}_r0, {e}\n  \
-                 %{t}_c = add i32 %l16, {d_sub}\n  \
-                 %{t}_rok = icmp ult i32 %{t}_r, %seq_q\n  \
-                 %{t}_cok = icmp ult i32 %{t}_c, %d\n  \
-                 %{t}_ok = and i1 %{t}_rok, %{t}_cok\n  \
-                 br i1 %{t}_ok, label %gost{t}, label %{nxt}\n\
-                 gost{t}:\n  %{t}_vf = extractelement <4 x float> %ofn{dt}, i32 {e}\n  \
-                 %{t}_r64 = zext i32 %{t}_r to i64\n  \
-                 %{t}_c64 = zext i32 %{t}_c to i64\n  \
-                 %{t}_sq0 = add i64 %o_b0, %{t}_r64\n  \
-                 %{t}_qh0 = mul i64 %{t}_sq0, %nhq64\n  \
-                 %{t}_qh1 = add i64 %{t}_qh0, %hq64\n  \
-                 %{t}_d0 = mul i64 %{t}_qh1, %d64\n  \
-                 %{t}_i = add i64 %{t}_d0, %{t}_c64\n  \
-                 %{t}_p = getelementptr inbounds float, ptr addrspace(1) %O, i64 %{t}_i\n  \
-                 store float %{t}_vf, ptr addrspace(1) %{t}_p, align 4\n  \
-                 br label %{nxt}\n"
+                "  %{t}_r = add i32 %qwb_lk, {e}\n\
+                 \x20 %{t}_c = add i32 %l16, {d_sub}\n\
+                 \x20 %{t}_rok = icmp ult i32 %{t}_r, %seq_q\n\
+                 \x20 %{t}_cok = icmp ult i32 %{t}_c, %d\n\
+                 \x20 %{t}_ok = and i1 %{t}_rok, %{t}_cok\n\
+                 \x20 br i1 %{t}_ok, label %gost{t}, label %{nxt}\n\
+                 gost{t}:\n  %{t}_vf = extractelement <4 x float> %ofn{dt}, i32 {e}\n\
+                 \x20 %{t}_r64 = zext i32 %{t}_r to i64\n\
+                 \x20 %{t}_c64 = zext i32 %{t}_c to i64\n\
+                 \x20 %{t}_sq0 = add i64 %o_b0, %{t}_r64\n\
+                 \x20 %{t}_qh0 = mul i64 %{t}_sq0, %nhq64\n\
+                 \x20 %{t}_qh1 = add i64 %{t}_qh0, %hq64\n\
+                 \x20 %{t}_d0 = mul i64 %{t}_qh1, %d64\n\
+                 \x20 %{t}_i = add i64 %{t}_d0, %{t}_c64\n\
+                 \x20 %{t}_p = getelementptr inbounds float, ptr addrspace(1) %O, i64 %{t}_i\n\
+                 \x20 store float %{t}_vf, ptr addrspace(1) %{t}_p, align 4\n\
+                 \x20 br label %{nxt}\n"
             );
             prev_lbl = nxt;
         }
@@ -2177,19 +5720,29 @@ mod tests {
         assert!(emit_flash_attn_module_llvm_ir(IsaTarget::Gfx1030).is_none());
         let ir = emit_flash_attn_module_llvm_ir(IsaTarget::Gfx942).expect("gfx942 flash attn");
         assert!(ir.contains(&format!("define amdgpu_kernel void @{FLASH_ATTN_MFMA_F16}(")));
+        assert!(ir.contains(&format!("define amdgpu_kernel void @{FLASH_ATTN_MFMA_F16_BR64}(")));
+        assert!(ir.contains(&format!("define amdgpu_kernel void @{FLASH_ATTN_MFMA_BF16}(")));
+        assert!(ir.contains(&format!("define amdgpu_kernel void @{FLASH_ATTN_PAGED_F16}(")));
         assert!(ir.contains(&format!("define amdgpu_kernel void @{GGML_FATTN_MFMA_F16}(")));
         assert!(ir.contains(&format!("define amdgpu_kernel void @{FLASH_ATTN_DECODE_F16}(")));
         assert!(ir.contains("@llvm.amdgcn.mfma.f32.16x16x16f16"));
+        assert!(ir.contains("@llvm.amdgcn.mfma.f32.16x16x16bf16.1k"));
+        assert!(ir.contains("@llvm.amdgcn.ds.bpermute"));
         validate_llvm_ir(&ir).expect("flash attn LLVM IR validates");
 
         let metas = flash_attn_module_kernel_metadata_list();
-        assert_eq!(metas.len(), 3);
-        assert_eq!(metas[0].kernarg_segment_size, 64);
-        assert_eq!(metas[0].group_segment_fixed_size, FLASH_ATTN_MFMA_LDS_BYTES);
+        assert_eq!(metas.len(), 6);
+        assert_eq!(metas[0].kernarg_segment_size, FLASH_ATTN_KERNARG_BYTES);
+        assert_eq!(metas[0].group_segment_fixed_size, FLASH_ATTN_M8_LDS_BYTES);
+        assert_eq!(metas[0].max_flat_workgroup_size, FLASH_ATTN_M8_THREADS);
         assert_eq!(metas[1].group_segment_fixed_size, FLASH_ATTN_DECODE_LDS_BYTES);
         assert_eq!(metas[2].name, GGML_FATTN_MFMA_F16);
         assert_eq!(metas[2].kernarg_segment_size, GGML_FATTN_KERNARG_BYTES);
-        assert_eq!(metas[2].group_segment_fixed_size, FLASH_ATTN_MFMA_LDS_BYTES);
+        assert_eq!(metas[2].group_segment_fixed_size, GGML_FATTN_MFMA_LDS_BYTES);
+        assert_eq!(metas[3].name, FLASH_ATTN_MFMA_F16_BR64);
+        assert_eq!(metas[4].name, FLASH_ATTN_MFMA_BF16);
+        assert_eq!(metas[5].name, FLASH_ATTN_PAGED_F16);
+        assert_eq!(metas[5].kernarg_segment_size, FLASH_ATTN_PAGED_KERNARG_BYTES);
 
         for target in [IsaTarget::Gfx1100, IsaTarget::Gfx1151, IsaTarget::Gfx1201] {
             let w_ir = emit_flash_attn_module_llvm_ir(target).expect("rdna flash attn");
@@ -2289,8 +5842,8 @@ mod tests {
         wr_u32(&mut ka, 35, 512);
 
         let mut dec = decode_ggml_fattn_tile_launch(parsed, &meta, &ka).expect("decode fattn");
-        assert_eq!(dec.grid_dim, [16, 28, 1]);
-        assert_eq!(dec.block_dim, [128, 1, 1]);
+        assert_eq!(dec.grid_dim, [8, 28, 1]);
+        assert_eq!(dec.block_dim, [256, 1, 1]);
         assert_eq!(dec.dst_ptr, 0x5000_0000);
         assert_eq!(dec.dst_meta_ptr, 0x6000_0000);
         patch_ggml_fattn_dst_ptr(&mut dec.kernarg, 0x7000_0000);
