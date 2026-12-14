@@ -426,6 +426,40 @@ Measured with [`examples/c_m8_bench.c`](../examples/c_m8_bench.c) and unmodified
 
 ---
 
+### 13. M8.5 Same-Droplet Single-GPU Head-to-Head vs. Stock ROCm 10.2 (`MI325X`, `gfx942`)
+
+Measured on an identical **MI325X (`gfx942`, `255.69 GiB` HBM3E, 304 CUs)** DigitalOcean droplet running **Stock ROCm 10.2.0 (`HIP 7.17.26434`, `hipBLASLt`)** alongside AMDA's updated **`9.51 MiB` Core Runtime** (`42` embedded HSACOs merging M9 xGMI4 entries while preserving the LLVM `18.1.3` `gfx942` tile bundle, `BAD_LDD=0`, `amda doctor` **HEALTHY**, `DMESG_BEFORE=0` / `DMESG_AFTER=0`); see [`docs/hardware_reports/gfx942-20261214-m85.md`](hardware_reports/gfx942-20261214-m85.md).
+
+#### 13.1 Dense Math & Attention (`c_m8_bench` vs. Stock ROCm 10.2 `hipBLASLt`)
+
+| Operation | Shape | AMDA Clean-Room | Stock ROCm 10.2 (`hipBLASLt`) | AMDA / ROCm 10.2 |
+| --- | --- | ---: | ---: | ---: |
+| **FP16 GEMM (`tile256`)** | `4096×4096×4096` | `663.26 TFLOP/s` (`0.207 ms`) | **`828.52 TFLOP/s`** (`0.1659 ms`) | `0.80×` (`err=0.00000`) |
+| **BF16 GEMM (`tile256`)** | `4096×4096×4096` | `637.67 TFLOP/s` (`0.216 ms`) | **`830.35 TFLOP/s`** (`0.1655 ms`) | `0.77×` (`err=0.00000`) |
+| **FP8 `E4M3×E4M3` (`tile256`)** | `4096×4096×4096` | `1,090.70 TFLOP/s` (`0.126 ms`) | **`1,512.05 TFLOP/s`** (`0.0909 ms`) | `0.72×` (`err=0.00037`) |
+| **FP8 `E4M3×E5M2` (`tile256`)** | `4096×4096×4096` | `1,039.02 TFLOP/s` (`0.132 ms`) | **`1,506.62 TFLOP/s`** (`0.0912 ms`) | `0.69×` (`err=0.00049`) |
+| **Non-Square FP16 (`Stream-K`)** | `3584×512×3584` | `168.49 TFLOP/s` (`1.99×` DP) | **`513.67 TFLOP/s`** (`0.0256 ms`) | `0.33×` |
+| **Non-Square FP16 (`Stream-K`)** | `18944×512×3584` | `468.80 TFLOP/s` (`1.17×` DP) | **`816.13 TFLOP/s`** (`0.0852 ms`) | `0.57×` |
+| **Non-Square FP16 (`Stream-K`)** | `4096×256×4096` | `137.72 TFLOP/s` (`2.75×` DP) | **`403.31 TFLOP/s`** (`0.0213 ms`) | `0.34×` |
+| **GQA FA2 (`F16` / `BF16`)** | `28Q/4KV S=2048 D=128` | **`259.75`** (`Br=64`) / **`237.70 TFLOP/s`** | `N/A` (`torch` absent) | `err=0.00000` / `0.00002` |
+
+#### 13.2 Matched-Commit Upstream `llama-bench` (`e1d0e16`, `-p 128,512 -n 64,128 -r 5 -ngl 99`)
+
+| Model (`Q4_0`, `-ngl 99`) | Test | **AMDA Clean-Room** | Stock ROCm 10.2 (`build-hip`) | AMDA / ROCm 10.2 |
+| --- | --- | ---: | ---: | ---: |
+| **`Qwen2.5-0.5B-Instruct`** | **`pp128`** | **`17,321.75 ± 3,061.23`** | `16,074.21 ± 6,293.96` | **`1.08×`** |
+| `Qwen2.5-0.5B-Instruct` | `pp512` | `52,392.00 ± 3,208.77` | **`63,773.36 ± 5,798.62`** | `0.82×` |
+| `Qwen2.5-0.5B-Instruct` | `tg64` | `303.98 ± 0.93` | **`786.07 ± 5.80`** | `0.39×` (PTX fallback on `e1d0e16`) |
+| `Qwen2.5-0.5B-Instruct` | `tg128` | `304.36 ± 0.63` | **`778.32 ± 2.77`** | `0.39×` (PTX fallback on `e1d0e16`) |
+| `Qwen2.5-7B-Instruct` | `pp128` | `6,736.09 ± 657.72` | **`7,535.87 ± 3,051.68`** | `0.89×` |
+| **`Qwen2.5-7B-Instruct`** | **`pp512`** | **`17,472.92 ± 520.24`** | `14,472.48 ± 450.56` | **`1.21×`** |
+| `Qwen2.5-7B-Instruct` | `tg64` | `160.38 ± 0.31` | **`347.28 ± 1.13`** | `0.46×` (PTX fallback on `e1d0e16`) |
+| `Qwen2.5-7B-Instruct` | `tg128` | `160.38 ± 0.23` | **`348.12 ± 0.66`** | `0.46×` (PTX fallback on `e1d0e16`) |
+
+- **Findings & Gap**: On dense GEMMs (`4096³` FP16/BF16/FP8 and non-square `N=256..512`), Stock ROCm 10.2 `hipBLASLt` leads (`1.25×`–`3.05×`). On `llama.cpp` `e1d0e16` (with identical greedy `"The capital of France is Paris."` parity on both stacks), AMDA leads `7B pp512` (**`1.21×`**) and `0.5B pp128` (**`1.08×`**), while `e1d0e16` decode fell back to generic `sm_61` PTX (`304.36` / `160.38 tok/s`) because `ggml-cuda` changed `mul_mat_vec_q` / `rms_norm_f32` template signatures relative to the `1e9833634` matcher in [`q4_gemv.rs`](../crates/amda-compiler/src/q4_gemv.rs). Multi-GPU `8× MI325X` M9 collective validation remains pending `8×` DO GPU quota.
+
+---
+
 ## Analysis of Each Benchmark Section
 
 ### [1] Tiered JIT Compile Latency
