@@ -234,6 +234,7 @@ impl Runtime {
             memory,
             vmm: VmmRegistry::new(),
             default_queue,
+            free_queues: Mutex::new(Vec::new()),
             dirty_queues: Arc::new(Mutex::new(HashSet::new())),
             signal_pool: Arc::new(Mutex::new(initial_signals)),
             retired_signals: Mutex::new(Vec::new()),
@@ -270,6 +271,7 @@ unsafe impl Send for DtohStagingBuf {}
 
 const DTOH_COMPUTE_MIN_BYTES: usize = 64 * 1024;
 const DTOH_STAGING_BYTES: usize = 8 << 20;
+const MAX_POOLED_QUEUES: usize = 8;
 
 /// Device-bound GPU execution context (analogous to `CUcontext`).
 pub struct Context {
@@ -280,6 +282,8 @@ pub struct Context {
     memory: Arc<MemoryPool>,
     vmm: VmmRegistry,
     default_queue: QueueId,
+    /// Recycled non-default hardware queues kept alive across transient `create_stream`/`destroy_stream`.
+    free_queues: Mutex<Vec<QueueId>>,
     dirty_queues: Arc<Mutex<HashSet<QueueId>>>,
     signal_pool: Arc<Mutex<Vec<SignalId>>>,
     retired_signals: Mutex<Vec<SignalId>>,
@@ -1353,20 +1357,31 @@ impl Context {
         Ok(())
     }
 
-    /// Creates a new stream backed by an independent AQL queue.
+    /// Creates a new stream backed by a pooled or freshly created AQL queue.
     pub fn create_stream(&self, flags: u32) -> Result<Stream, RuntimeError> {
         if self.device_info.backend_name == "kfd" {
             self.flush_dirty_queues()?;
         }
-        let queue_id = self.backend.create_queue(self.device_index, 4096)?;
+        let recycled = self.free_queues.lock().expect("free_queues lock").pop();
+        let queue_id = match recycled {
+            Some(qid) => qid,
+            None => self.backend.create_queue(self.device_index, 4096)?,
+        };
         Ok(Stream { queue_id, flags })
     }
 
-    /// Destroys a stream after synchronizing any dirty queues.
+    /// Destroys a stream after synchronizing any dirty queues, recycling up to `MAX_POOLED_QUEUES`
+    /// hardware queues to avoid KFD queue create/destroy thrashing on transient streams.
     pub fn destroy_stream(&self, stream: Stream) -> Result<(), RuntimeError> {
         self.flush_dirty_queues()?;
         if stream.queue_id != self.default_queue {
-            self.backend.destroy_queue(stream.queue_id)?;
+            let mut fq = self.free_queues.lock().expect("free_queues lock");
+            if fq.len() < MAX_POOLED_QUEUES {
+                fq.push(stream.queue_id);
+            } else {
+                drop(fq);
+                self.backend.destroy_queue(stream.queue_id)?;
+            }
         }
         Ok(())
     }
@@ -2286,6 +2301,11 @@ impl Drop for Context {
                 if self.backend.signal_load(sig).is_ok_and(|v| v <= 0) {
                     let _ = self.backend.destroy_signal(sig);
                 }
+            }
+        }
+        if let Ok(mut fq) = self.free_queues.lock() {
+            for qid in fq.drain(..) {
+                let _ = self.backend.destroy_queue(qid);
             }
         }
         let _ = self.backend.destroy_queue(self.default_queue);

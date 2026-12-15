@@ -88,6 +88,9 @@ pub const AMD_QUEUE_PROPERTIES_ENABLE_PROFILING: u32 = 1 << 3;
 // Default hardware scratch wave slots per XCC (`32` covers two full 1024-thread workgroups per XCC)
 pub const KFD_DEFAULT_SCRATCH_WAVES_PER_XCC: usize = 32;
 pub const KFD_SCRATCH_ALIGNMENT: usize = 65_536;
+// 2 MiB GPUVM L0 PDE size so queue control pointers occupy their own isolated page table.
+#[cfg(target_os = "linux")]
+const GPUVM_PDE_SIZE: usize = 2 * 1024 * 1024;
 
 // KFD user-mode SDMA queue pointer offsets inside the coherent 4 KiB pointers page
 pub const KFD_SDMA_RING_WPTR_OFFSET: usize = 0;
@@ -1551,12 +1554,19 @@ pub mod linux {
         mapped_gpu_ids: Vec<u32>,
     }
 
+    #[derive(Clone, Copy)]
+    struct KfdDeviceScratch {
+        gpu_va: u64,
+        bytes: usize,
+        per_lane_bytes: usize,
+        waves_per_xcc: usize,
+    }
+
     struct KfdQueue {
         gpu_va_ring: u64,
         gpu_va_ptrs: u64,
         gpu_va_eop: u64,
         gpu_va_ctx: u64,
-        gpu_va_scratch: u64,
         kfd_queue_id: u32,
         ring_cap: usize,
         ring_host: usize,
@@ -1645,6 +1655,7 @@ pub mod linux {
         shared_va_alloc: Option<Mutex<KfdGpuVaAllocator>>,
         va_allocs: Vec<Mutex<KfdGpuVaAllocator>>,
         sdma_queues: Vec<Mutex<KfdSdmaInitState>>,
+        device_scratch: Vec<Mutex<Option<KfdDeviceScratch>>>,
         event_page: Mutex<Option<KfdEventPageState>>,
         allocations: RwLock<BTreeMap<u64, KfdAllocation>>,
         queues: RwLock<HashMap<u64, KfdQueue>>,
@@ -1864,6 +1875,9 @@ pub mod linux {
             let sdma_queues: Vec<Mutex<KfdSdmaInitState>> = (0..dev_rt.len())
                 .map(|_| Mutex::new(KfdSdmaInitState::Uninitialized))
                 .collect();
+            let device_scratch: Vec<Mutex<Option<KfdDeviceScratch>>> = (0..dev_rt.len())
+                .map(|_| Mutex::new(None))
+                .collect();
 
             let interconnects: Vec<(usize, usize, &'static str, u32)> = discover_kfd_gpu_io_links()
                 .into_iter()
@@ -1877,6 +1891,7 @@ pub mod linux {
                 shared_va_alloc,
                 va_allocs,
                 sdma_queues,
+                device_scratch,
                 event_page: Mutex::new(None),
                 allocations: RwLock::new(BTreeMap::new()),
                 queues: RwLock::new(HashMap::new()),
@@ -1979,6 +1994,25 @@ pub mod linux {
             aql_queue_mem: bool,
             map_all_gpus: bool,
         ) -> Result<KfdAllocation, HalError> {
+            self.alloc_coherent_control_buffer_with_exec(
+                device,
+                size,
+                align,
+                aql_queue_mem,
+                aql_queue_mem,
+                map_all_gpus,
+            )
+        }
+
+        fn alloc_coherent_control_buffer_with_exec(
+            &self,
+            device: usize,
+            size: usize,
+            align: usize,
+            aql_queue_mem: bool,
+            executable: bool,
+            map_all_gpus: bool,
+        ) -> Result<KfdAllocation, HalError> {
             if aql_queue_mem {
                 // On CDNA3 (`gfx942`), the Command Processor Fetcher (`CPF`) fetches AQL ring
                 // packets through `UTCL2` with instruction/execute permission checks (`PTE.X = 1`),
@@ -2034,7 +2068,7 @@ pub mod linux {
                     device,
                     size,
                     align,
-                    false,
+                    executable,
                     true,
                     KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED,
                     1,
@@ -2045,7 +2079,7 @@ pub mod linux {
                         device,
                         size,
                         align,
-                        false,
+                        executable,
                         true,
                         0,
                         1,
@@ -2272,6 +2306,13 @@ pub mod linux {
                 )));
             }
 
+            static TRACE_KFD_VA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *TRACE_KFD_VA.get_or_init(|| std::env::var("AMDA_TRACE_KFD_VA").as_deref() == Ok("1")) {
+                eprintln!(
+                    "[amda-kfd-va] alloc dev={device} gpu_va=0x{gpu_va:016x} map_len=0x{map_len:x} va_len=0x{va_reserve_len:x} flags=0x{flags:08x}"
+                );
+            }
+
             let rec = KfdAllocation {
                 device,
                 gpu_va,
@@ -2432,6 +2473,13 @@ pub mod linux {
                 )));
             }
 
+            static TRACE_KFD_VA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *TRACE_KFD_VA.get_or_init(|| std::env::var("AMDA_TRACE_KFD_VA").as_deref() == Ok("1")) {
+                eprintln!(
+                    "[amda-kfd-va] userptr dev={device} gpu_va=0x{gpu_page_va:016x} map_len=0x{map_len:x}"
+                );
+            }
+
             let rec = KfdAllocation {
                 device,
                 gpu_va: gpu_page_va,
@@ -2473,6 +2521,14 @@ pub mod linux {
                 .expect("allocations lock")
                 .remove(&gpu_va)
                 .ok_or(HalError::InvalidHandle("KFD allocation"))?;
+
+            static TRACE_KFD_VA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *TRACE_KFD_VA.get_or_init(|| std::env::var("AMDA_TRACE_KFD_VA").as_deref() == Ok("1")) {
+                eprintln!(
+                    "[amda-kfd-va] free dev={} gpu_va=0x{:016x} va_len=0x{:x}",
+                    rec.device, rec.gpu_va, rec.va_reserve_len
+                );
+            }
 
             if !rec.mapped_gpu_ids.is_empty() {
                 let mut unmap_args = KfdIoctlUnmapMemoryFromGpuArgs {
@@ -3152,6 +3208,97 @@ pub mod linux {
 
             self.wait_sdma_internal_fence(sdma_q, seq)
         }
+
+        /// Ensures one persistent scratch backing allocation per device so destroying transient
+        /// queues never frees the process-wide `AMDKFD_IOC_SET_SCRATCH_BACKING_VA` region.
+        fn ensure_device_scratch(
+            &self,
+            device: usize,
+            rt: &KfdDeviceRuntime,
+        ) -> Result<KfdDeviceScratch, HalError> {
+            let slot = self
+                .device_scratch
+                .get(device)
+                .ok_or(HalError::DeviceNotFound(device))?;
+            let mut guard = slot.lock().expect("device_scratch lock");
+            if let Some(existing) = *guard {
+                return Ok(existing);
+            }
+            let default_lane_bytes = if !rt.is_apu && rt.vram_bytes >= 32 * 1024 * 1024 * 1024 {
+                32_768usize
+            } else if !rt.is_apu {
+                16_384usize
+            } else {
+                8_192usize
+            };
+            let per_lane_bytes = std::env::var("AMDA_SCRATCH_LANE_BYTES")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|&v| v >= 256)
+                .unwrap_or(default_lane_bytes)
+                .div_ceil(16)
+                * 16;
+            let waves_per_xcc = KFD_DEFAULT_SCRATCH_WAVES_PER_XCC;
+            let per_wave64_bytes = per_lane_bytes * 64;
+            let scratch_bytes = rt
+                .num_xcc
+                .max(1)
+                .saturating_mul(waves_per_xcc)
+                .saturating_mul(per_wave64_bytes);
+            let scratch_alloc = self
+                .alloc_kfd_buffer(device, scratch_bytes, KFD_SCRATCH_ALIGNMENT, false, false)
+                .or_else(|_| {
+                    self.alloc_kfd_buffer(device, scratch_bytes, KFD_SCRATCH_ALIGNMENT, false, true)
+                })?;
+            let mut scratch_va_args = KfdIoctlSetScratchBackingVaArgs {
+                va_addr: scratch_alloc.gpu_va,
+                gpu_id: rt.gpu_id,
+                pad: 0,
+            };
+            unsafe {
+                let _ = ioctl(
+                    self.kfd_fd,
+                    c_ulong::from(AMDKFD_IOC_SET_SCRATCH_BACKING_VA),
+                    &mut scratch_va_args as *mut KfdIoctlSetScratchBackingVaArgs as *mut c_void,
+                );
+            }
+            let scratch = KfdDeviceScratch {
+                gpu_va: scratch_alloc.gpu_va,
+                bytes: scratch_bytes,
+                per_lane_bytes,
+                waves_per_xcc,
+            };
+            *guard = Some(scratch);
+            Ok(scratch)
+        }
+
+        /// Allocates queue control pointers (`4 KiB`) inside their own dedicated `2 MiB` GPUVM PDE
+        /// so neighboring queue/module churn never invalidates or shares `amd_queue_t`'s L0 PDE.
+        fn alloc_isolated_queue_ptrs(&self, device: usize) -> Result<KfdAllocation, HalError> {
+            let pde_pages = GPUVM_PDE_SIZE / PAGE_SIZE;
+            self.alloc_kfd_buffer_with_flags(
+                device,
+                PAGE_SIZE,
+                GPUVM_PDE_SIZE,
+                true,
+                true,
+                KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED,
+                pde_pages,
+                false,
+            )
+            .or_else(|_| {
+                self.alloc_kfd_buffer_with_flags(
+                    device,
+                    PAGE_SIZE,
+                    GPUVM_PDE_SIZE,
+                    true,
+                    true,
+                    0,
+                    pde_pages,
+                    false,
+                )
+            })
+        }
     }
 
     impl Drop for KfdBackend {
@@ -3175,6 +3322,12 @@ pub mod linux {
                 .collect();
             for qid in queue_ids {
                 let _ = self.destroy_queue(QueueId(qid));
+            }
+
+            for slot in &self.device_scratch {
+                if let Some(scratch) = slot.lock().expect("device_scratch lock").take() {
+                    let _ = self.free_kfd_buffer(scratch.gpu_va);
+                }
             }
 
             let sig_ids: Vec<u64> = self
@@ -3619,16 +3772,19 @@ pub mod linux {
             let ring_bytes = (ring_cap * 64).max(PAGE_SIZE);
             let q_sizes = rt.q_sizes;
 
-            let ring_alloc =
-                self.alloc_coherent_control_buffer(device, ring_bytes, PAGE_SIZE, true)?;
-            let ptrs_alloc =
-                match self.alloc_coherent_control_buffer(device, PAGE_SIZE, PAGE_SIZE, false) {
-                    Ok(a) => a,
-                    Err(e) => {
-                        let _ = self.free_kfd_buffer(ring_alloc.gpu_va);
-                        return Err(e);
-                    }
-                };
+            let ring_alloc = self.alloc_coherent_control_buffer(
+                device,
+                ring_bytes,
+                GPUVM_PDE_SIZE.max(ring_bytes * 2),
+                true,
+            )?;
+            let ptrs_alloc = match self.alloc_isolated_queue_ptrs(device) {
+                Ok(a) => a,
+                Err(e) => {
+                    let _ = self.free_kfd_buffer(ring_alloc.gpu_va);
+                    return Err(e);
+                }
+            };
             let mut eop_alloc =
                 match self.alloc_kfd_buffer(device, q_sizes.eop_bytes, PAGE_SIZE, false, false) {
                     Ok(a) => a,
@@ -3654,35 +3810,8 @@ pub mod linux {
                 }
             };
 
-            let default_lane_bytes = if !rt.is_apu && rt.vram_bytes >= 32 * 1024 * 1024 * 1024 {
-                32_768usize
-            } else if !rt.is_apu {
-                16_384usize
-            } else {
-                8_192usize
-            };
-            let per_lane_bytes = std::env::var("AMDA_SCRATCH_LANE_BYTES")
-                .ok()
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .filter(|&v| v >= 256)
-                .unwrap_or(default_lane_bytes)
-                .div_ceil(16)
-                * 16;
-            let waves_per_xcc = KFD_DEFAULT_SCRATCH_WAVES_PER_XCC;
-            let per_wave64_bytes = per_lane_bytes * 64;
-            let scratch_bytes = rt
-                .num_xcc
-                .max(1)
-                .saturating_mul(waves_per_xcc)
-                .saturating_mul(per_wave64_bytes);
-
-            let scratch_alloc = self
-                .alloc_kfd_buffer(device, scratch_bytes, KFD_SCRATCH_ALIGNMENT, false, false)
-                .or_else(|_| {
-                    self.alloc_kfd_buffer(device, scratch_bytes, KFD_SCRATCH_ALIGNMENT, false, true)
-                });
-            let scratch_alloc = match scratch_alloc {
-                Ok(a) => a,
+            let scratch = match self.ensure_device_scratch(device, &rt) {
+                Ok(s) => s,
                 Err(e) => {
                     let _ = self.free_kfd_buffer(ring_alloc.gpu_va);
                     let _ = self.free_kfd_buffer(ptrs_alloc.gpu_va);
@@ -3697,29 +3826,18 @@ pub mod linux {
                 let _ = self.free_kfd_buffer(ptrs_alloc.gpu_va);
                 let _ = self.free_kfd_buffer(eop_alloc.gpu_va);
                 let _ = self.free_kfd_buffer(ctx_alloc.gpu_va);
-                let _ = self.free_kfd_buffer(scratch_alloc.gpu_va);
                 return Err(HalError::KfdError(
                     "failed to host-map KFD AQL queue ring or pointers".to_owned(),
                 ));
             }
 
-            let mut scratch_va_args = KfdIoctlSetScratchBackingVaArgs {
-                va_addr: scratch_alloc.gpu_va,
-                gpu_id: rt.gpu_id,
-                pad: 0,
-            };
-            unsafe {
-                let _ = ioctl(
-                    self.kfd_fd,
-                    c_ulong::from(AMDKFD_IOC_SET_SCRATCH_BACKING_VA),
-                    &mut scratch_va_args as *mut KfdIoctlSetScratchBackingVaArgs as *mut c_void,
-                );
-            }
-
-            let tmpring_size =
-                compute_amd_queue_tmpring_size(rt.isa, waves_per_xcc as u32, per_wave64_bytes);
-            let scratch_rsrc =
-                build_scratch_resource_descriptor(scratch_alloc.gpu_va, scratch_bytes);
+            let per_wave64_bytes = scratch.per_lane_bytes * 64;
+            let tmpring_size = compute_amd_queue_tmpring_size(
+                rt.isa,
+                scratch.waves_per_xcc as u32,
+                per_wave64_bytes,
+            );
+            let scratch_rsrc = build_scratch_resource_descriptor(scratch.gpu_va, scratch.bytes);
 
             unsafe {
                 core::ptr::write_bytes(ring_alloc.host_addr as *mut u8, 0, ring_bytes);
@@ -3772,17 +3890,17 @@ pub mod linux {
                 core::ptr::write_volatile(
                     (ptrs_alloc.host_addr + AMD_QUEUE_SCRATCH_BACKING_MEMORY_LOCATION_OFFSET)
                         as *mut u64,
-                    scratch_alloc.gpu_va,
+                    scratch.gpu_va,
                 );
                 core::ptr::write_volatile(
                     (ptrs_alloc.host_addr + AMD_QUEUE_SCRATCH_BACKING_MEMORY_BYTE_SIZE_OFFSET)
                         as *mut u64,
-                    scratch_bytes as u64,
+                    scratch.bytes as u64,
                 );
                 core::ptr::write_volatile(
                     (ptrs_alloc.host_addr + AMD_QUEUE_SCRATCH_WAVE64_LANE_BYTE_SIZE_OFFSET)
                         as *mut u32,
-                    per_lane_bytes as u32,
+                    scratch.per_lane_bytes as u32,
                 );
                 let q_props_ptr =
                     (ptrs_alloc.host_addr + AMD_QUEUE_PROPERTIES_OFFSET) as *mut u32;
@@ -3794,6 +3912,7 @@ pub mod linux {
                     AMD_QUEUE_PROPERTIES_IS_PTR64
                 };
                 core::ptr::write_volatile(q_props_ptr, q_props);
+                fence(Ordering::SeqCst);
             }
 
             let wptr_va = ptrs_alloc.gpu_va + AMD_QUEUE_WRITE_DISPATCH_ID_OFFSET as u64;
@@ -3854,7 +3973,6 @@ pub mod linux {
                 let _ = self.free_kfd_buffer(ptrs_alloc.gpu_va);
                 let _ = self.free_kfd_buffer(eop_alloc.gpu_va);
                 let _ = self.free_kfd_buffer(ctx_alloc.gpu_va);
-                let _ = self.free_kfd_buffer(scratch_alloc.gpu_va);
                 return Err(HalError::KfdError(format!(
                     "AMDKFD_IOC_CREATE_QUEUE failed ({err})"
                 )));
@@ -3907,7 +4025,6 @@ pub mod linux {
                 let _ = self.free_kfd_buffer(ptrs_alloc.gpu_va);
                 let _ = self.free_kfd_buffer(eop_alloc.gpu_va);
                 let _ = self.free_kfd_buffer(ctx_alloc.gpu_va);
-                let _ = self.free_kfd_buffer(scratch_alloc.gpu_va);
                 return Err(HalError::KfdError(format!(
                     "mmap for KFD doorbell failed ({err})"
                 )));
@@ -3921,7 +4038,6 @@ pub mod linux {
                     gpu_va_ptrs: ptrs_alloc.gpu_va,
                     gpu_va_eop: eop_alloc.gpu_va,
                     gpu_va_ctx: ctx_alloc.gpu_va,
-                    gpu_va_scratch: scratch_alloc.gpu_va,
                     kfd_queue_id: create_args.queue_id,
                     ring_cap,
                     ring_host: ring_alloc.host_addr,
@@ -3962,7 +4078,6 @@ pub mod linux {
             let _ = self.free_kfd_buffer(q.gpu_va_ptrs);
             let _ = self.free_kfd_buffer(q.gpu_va_eop);
             let _ = self.free_kfd_buffer(q.gpu_va_ctx);
-            let _ = self.free_kfd_buffer(q.gpu_va_scratch);
             Ok(())
         }
 
@@ -4204,8 +4319,12 @@ pub mod linux {
             let rodata_bytes = rodata_sec.map(|s| s.data.as_slice()).unwrap_or(&[]);
             let text_bytes = text_sec.map(|s| s.data.as_slice()).unwrap_or(&[]);
 
-            let alloc =
-                self.alloc_dgpu_vram_with_host_fallback(device, layout.total_size, PAGE_SIZE, true)?;
+            let alloc = self.alloc_dgpu_vram_with_host_fallback(
+                device,
+                layout.total_size.saturating_add(PAGE_SIZE),
+                PAGE_SIZE,
+                true,
+            )?;
             if alloc.host_addr == 0 {
                 let _ = self.free_kfd_buffer(alloc.gpu_va);
                 return Err(HalError::KfdError(

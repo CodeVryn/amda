@@ -710,7 +710,9 @@ fn tile_gemm_module_compiles_to_mfma_hsaco_with_ptx_compatible_metadata() {
     assert!(names.contains(&"amda_tile_gemm_lt_e4m3_e4m3"), "kernels: {names:?}");
     assert!(names.contains(&"amda_tile128_gemm_lt_e4m3_e4m3"), "kernels: {names:?}");
     for meta in &image.kernels {
-        let expected_lds = if meta.name.starts_with("amda_asm_gemm_256x224_") {
+        let expected_lds = if meta.name.starts_with("amda_asm_gemm_256x256_")
+            || meta.name.starts_with("amda_asm_gemm_256x224_")
+        {
             65_536
         } else if meta.name.starts_with("amda_asm_gemm_256x128_")
             || meta.name.starts_with("amda_asm_gemm_128x64_")
@@ -778,7 +780,7 @@ fn tile_gemm_module_compiles_to_mfma_hsaco_with_ptx_compatible_metadata() {
             assert!(meta.kernarg_segment_size >= amda_compiler::AMDA_ASM_GEMM_KERNARG_BYTES);
             assert_eq!(
                 offsets,
-                vec![0, 8, 16, 24, 32, 40, 48, 52, 56, 60, 64, 68, 72, 76, 80, 84, 88, 96, 104]
+                vec![0, 8, 16, 24, 32, 40, 48, 52, 56, 60, 64, 68, 72, 76, 80, 84, 88, 96, 104, 112]
             );
         } else if meta.name == amda_compiler::TILE_SPLITK_REDUCE {
             assert!(meta.kernarg_segment_size >= 56);

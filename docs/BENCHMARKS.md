@@ -528,6 +528,45 @@ Measured on live **MI325X (`gfx942`, `255.69 GiB` HBM3E, 304 CUs)** DigitalOcean
 
 ---
 
+### 16. M8.8 DevCloud MI300X (`gfx942`) 6-Shape `.s` GEMMs, KFD Queue Isolation, & Stress Validation vs. Stock ROCm
+
+Measured on a fresh **AMD Developer Cloud `gpu-mi300x1-192gb-devcloud` (`gfx942`, PCI DID `0x74b5`, `191.69 GiB` HBM3, 304 CUs, `Linux 6.8.0-151-generic`, `amdgpu 3.65.0`)** instance running **Stock ROCm `HIP 7.17.26434` (`hipBLASLt`, `ggml-hip`)** alongside AMDA's **`10.04 MiB` Core Runtime** (`42` embedded HSACOs = `4,179.8 KiB` LZ4 with LLVM `22.1.8`, `BAD_LDD=0`, `amda doctor` **HEALTHY**, **`STRESS_PASS=5/5`**, `DMESG_BEFORE=1004 DMESG_AFTER=1004`, **`0` new `amdgpu`/`kfd` GPU faults**); see [`docs/hardware_reports/gfx942-20261215-m88.md`](hardware_reports/gfx942-20261215-m88.md).
+
+#### 16.1 Extended Two-Phase GEMMs (`m88_ext_bench`, `AMDA_DISABLE_EXTERNAL_LLVM=1`) vs. Stock ROCm `hipBLASLt`
+
+| Operation | Shape | AMDA M8.8 Default | AMDA Best (`FP8_FNUZ_FAST=1` / `AUTOTUNE=1`) | Stock ROCm (`hipBLASLt`) | M8.8 Best / ROCm |
+| --- | --- | ---: | ---: | ---: | ---: |
+| **FP16 GEMM (`Asm64x64`)** | `1024×1024×1024` | `231.75 TFLOP/s` | **`248.18 TFLOP/s`** (`autotune`) | `243.59 TFLOP/s` (`0.0088 ms`) | **`1.02×` (AMDA win)** |
+| **FP16 GEMM (`Asm128x64`)** | `2048×2048×2048` | **`369.64 TFLOP/s`** | `367.19 TFLOP/s` | `528.03 TFLOP/s` (`0.0325 ms`) | `0.70×` (`err=0.00000`) |
+| **FP16 GEMM (`Asm256x224`)** | `4096×4096×4096` | `747.46 TFLOP/s` | **`747.49 TFLOP/s`** (`autotune`) | `762.35 TFLOP/s` (`0.1803 ms`) | **`0.98×`** (`err=0.00000`) |
+| **BF16 GEMM (`Asm256x224`)** | `4096×4096×4096` | **`742.72 TFLOP/s`** | `716.08 TFLOP/s` (`autotune`) | `754.29 TFLOP/s` (`0.1822 ms`) | **`0.98×`** (`err=0.00000`) |
+| **FP8 `E4M3×E4M3`** | `4096×4096×4096` | `1227.46 TFLOP/s` | **`1339.31 TFLOP/s`** (`FNUZ_FAST=1`) | `1391.14 TFLOP/s` (`0.0988 ms`) | **`0.96×`** (`err=0.00073`) |
+| **FP8 `E4M3×E5M2`** | `4096×4096×4096` | `1245.05 TFLOP/s` | **`1365.62 TFLOP/s`** (`FNUZ_FAST=1`) | `1397.32 TFLOP/s` (`0.0984 ms`) | **`0.98×`** (`err=0.00183`) |
+| **FP16 GEMM (`Asm256x224`)** | `8192×8192×4096` | `773.69 TFLOP/s` | **`780.88 TFLOP/s`** (`FNUZ_FAST=1`) | — *(ROCm ran `8192³`)* | `err=0.00000` |
+| **FP16 GEMM (`Asm256x224`)** | `8192×8192×8192` | **`751.26 TFLOP/s`** | `748.93 TFLOP/s` (`FNUZ_FAST=1`) | `825.27 TFLOP/s` (`1.3323 ms`) | `0.91×` (`err=0.00000`) |
+| **FP16 GEMM (`Asm256x256`)** | `4096×14336×4096` | **`798.63 TFLOP/s`** | `793.84 TFLOP/s` (`FNUZ_FAST=1`) | `849.45 TFLOP/s` (`0.5663 ms`) | `0.94×` (`err=0.00000`) |
+| **Skinny FP16 (`Asm256x128`)** | `18944×512×3584` | `647.32 TFLOP/s` | **`648.50 TFLOP/s`** (`FNUZ_FAST=1`) | `714.71 TFLOP/s` (`0.0973 ms`) | `0.91×` (`err=0.00000`) |
+| **Skinny FP16 (`Asm128x64 SK=1`)** | `3584×512×3584` | **`346.61 TFLOP/s`** | `344.82 TFLOP/s` (`FNUZ_FAST=1`) | `472.67 TFLOP/s` (`0.0278 ms`) | `0.73×` (`err=0.00000`) |
+| **Skinny FP16 (`Asm128x64 SK=2`)** | `4096×256×4096` | `313.65 TFLOP/s` | **`315.21 TFLOP/s`** (`FNUZ_FAST=1`) | `380.79 TFLOP/s` (`0.0226 ms`) | `0.83×` (`err=0.00000`) |
+| **GQA FA2 (`F16` / `BF16`, `c_m8_bench`)** | `28Q/4KV S=2048 D=128` | **`254.35`** (`Br=64`) / **`243.12`** | **`254.54`** (`autotune`) / **`243.94`** (`BF16`) | `N/A` (`torch` absent) | `Accuracy failures : 0` |
+
+#### 16.2 Matched-Commit Upstream `llama-bench` (`e1d0e16f7`, `-p 128,512 -n 64,128 -r 5 -ngl 99`)
+
+| Model (`Q4_0`, `-ngl 99`) | Test | **AMDA M8.8 (`build-cuda61-cublas`)** | Stock ROCm (`build-hip`) | M8.8 / ROCm |
+| --- | --- | ---: | ---: | ---: |
+| **`Qwen2.5-0.5B-Instruct`** | **`pp128`** | **`20,214.45 ± 4,246.30 tok/s`** | `16,111.40 ± 5,383.38 tok/s` | **`1.25×` (AMDA win)** |
+| `Qwen2.5-0.5B-Instruct` | `pp512` | `54,708.38 ± 7,309.14 tok/s` | **`57,232.32 ± 6,235.75 tok/s`** | `0.96×` |
+| **`Qwen2.5-0.5B-Instruct`** | **`tg64`** | **`999.84 ± 16.34 tok/s`** | `789.32 ± 5.57 tok/s` | **`1.27×` (AMDA win)** |
+| **`Qwen2.5-0.5B-Instruct`** | **`tg128`** | **`1,007.30 ± 7.07 tok/s`** | `788.25 ± 2.53 tok/s` | **`1.28×` (AMDA win)** |
+| `Qwen2.5-7B-Instruct` | `pp128` | `6,841.96 ± 904.99 tok/s` | **`7,545.25 ± 1,710.90 tok/s`** | `0.91×` |
+| **`Qwen2.5-7B-Instruct`** | **`pp512`** | **`14,970.49 ± 542.58 tok/s`** | `12,586.00 ± 238.29 tok/s` | **`1.19×` (AMDA win)** |
+| **`Qwen2.5-7B-Instruct`** | **`tg64`** | **`337.33 ± 1.06 tok/s`** | `302.31 ± 0.63 tok/s` | **`1.12×` (AMDA win)** |
+| **`Qwen2.5-7B-Instruct`** | **`tg128`** | **`335.37 ± 1.25 tok/s`** | `302.13 ± 0.31 tok/s` | **`1.11×` (AMDA win)** |
+
+- **M8.8 Summary**: Expanding `cdna3_asm_gemm.rs` to 6 unified 8-wave `SIA3` shapes (`24` kernels including `Tile256x256` + 4-op branchless OCP→FNUZ SWAR + 4-quad single-pass `sc0 sc1` self-cleaning Split-K), isolating queue `ptrs_alloc` (`amd_queue_t`) into dedicated `2 MiB` GPUVM PDEs with shared per-device KFD scratch and `Context` queue pooling (`5/5` `llama` stress pass, `0` new `dmesg` faults), and tuning `amda-cublas` routing lifts MI300X `1024³` to **`248.18 TFLOP/s` (`1.02×` ROCm)**, `4096×14336×4096` to **`798.63 TFLOP/s`**, `8192³` to **`751.26 TFLOP/s`**, skinny shapes to **`648.50` / `346.61` / `315.21 TFLOP/s`**, `4096³` to **`747.49` FP16 / `742.72` BF16 / `1,365.62` FP8 (`0.98×` ROCm)**, and drives `0.5B` / `7B` `llama.cpp` up to **`1,007.30` / `337.33 tok/s` (`1.28×` / `1.12×` ROCm)** with 100% greedy parity.
+
+---
+
 ## Analysis of Each Benchmark Section
 
 ### [1] Tiered JIT Compile Latency
