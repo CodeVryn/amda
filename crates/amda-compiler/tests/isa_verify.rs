@@ -710,7 +710,17 @@ fn tile_gemm_module_compiles_to_mfma_hsaco_with_ptx_compatible_metadata() {
     assert!(names.contains(&"amda_tile_gemm_lt_e4m3_e4m3"), "kernels: {names:?}");
     assert!(names.contains(&"amda_tile128_gemm_lt_e4m3_e4m3"), "kernels: {names:?}");
     for meta in &image.kernels {
-        let expected_lds = if meta.name.starts_with("amda_tile256_") {
+        let expected_lds = if meta.name.starts_with("amda_asm_gemm_256x224_") {
+            65_536
+        } else if meta.name.starts_with("amda_asm_gemm_256x128_")
+            || meta.name.starts_with("amda_asm_gemm_128x64_")
+        {
+            49_152
+        } else if meta.name.starts_with("amda_asm_gemm_128x128_")
+            || meta.name.starts_with("amda_asm_gemm_64x64_")
+        {
+            32_768
+        } else if meta.name.starts_with("amda_tile256_") {
             amda_compiler::TILE256_GEMM_LDS_BYTES
         } else if meta.name.starts_with("amda_tile_skinny_128x64_")
             || meta.name.starts_with("amda_tile_persist_sk_128x64_")
@@ -761,6 +771,15 @@ fn tile_gemm_module_compiles_to_mfma_hsaco_with_ptx_compatible_metadata() {
         {
             assert!(meta.kernarg_segment_size >= amda_compiler::TILE_Q4_0_MFMA_KERNARG_BYTES);
             assert_eq!(offsets, vec![0, 8, 16, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64, 72]);
+        } else if meta.name == amda_compiler::TILE_SPLITK_REDUCE_FLAT {
+            assert!(meta.kernarg_segment_size >= 56);
+            assert_eq!(offsets, vec![0, 8, 16, 24, 32, 36, 40, 44, 48, 52]);
+        } else if meta.name.starts_with("amda_asm_gemm_") {
+            assert!(meta.kernarg_segment_size >= amda_compiler::AMDA_ASM_GEMM_KERNARG_BYTES);
+            assert_eq!(
+                offsets,
+                vec![0, 8, 16, 24, 32, 40, 48, 52, 56, 60, 64, 68, 72, 76, 80, 84, 88, 96, 104]
+            );
         } else if meta.name == amda_compiler::TILE_SPLITK_REDUCE {
             assert!(meta.kernarg_segment_size >= 56);
             assert_eq!(offsets, vec![0, 8, 16, 20, 24, 28, 32, 40, 44, 48, 52]);
@@ -962,13 +981,19 @@ fn m3b_flash_attention_module_compiles_with_zero_spilling() {
             .compile_module_artifact(b"; AMDA_FLASH_ATTN_MODULE v5\0", IsaTarget::Gfx942)
             .expect("flash attn hsaco");
         let image = amda_elf::parse_hsaco(&art.hsaco).expect("parse flash attn hsaco");
-        assert_eq!(image.kernels.len(), 6);
+        assert_eq!(image.kernels.len(), 9);
         for meta in &image.kernels {
             assert_eq!(meta.private_segment_fixed_size, 0, "FA kernel {} spilled on gfx942", meta.name);
             let expected_ka = if meta.name == amda_compiler::GGML_FATTN_MFMA_F16 {
                 amda_compiler::GGML_FATTN_KERNARG_BYTES
             } else if meta.name == amda_compiler::FLASH_ATTN_PAGED_F16 {
                 amda_compiler::FLASH_ATTN_PAGED_KERNARG_BYTES
+            } else if meta.name == amda_compiler::FLASH_ATTN_MFMA_F16_SPLITKV
+                || meta.name == amda_compiler::FLASH_ATTN_MFMA_BF16_SPLITKV
+            {
+                amda_compiler::FLASH_ATTN_SPLITKV_KERNARG_BYTES
+            } else if meta.name == amda_compiler::FLASH_ATTN_SPLITKV_REDUCE {
+                amda_compiler::FLASH_ATTN_SPLITKV_REDUCE_KERNARG_BYTES
             } else {
                 amda_compiler::FLASH_ATTN_KERNARG_BYTES
             };
@@ -1000,7 +1025,7 @@ fn m4_rdna3_strix_halo_and_rdna4_wmma_tile_and_flash_attn_compile_zero_spill() {
         let tile_img = amda_elf::parse_hsaco(&tile_art.hsaco).expect("parse tile hsaco");
         assert_eq!(tile_img.isa, target);
         let expected_tile_kernels = if amda_compiler::tile_pingpong_supported(target) {
-            64
+            65
         } else {
             18
         };
@@ -1050,7 +1075,7 @@ fn m4_rdna3_strix_halo_and_rdna4_wmma_tile_and_flash_attn_compile_zero_spill() {
             .unwrap_or_else(|e| panic!("flash attn module failed on {target}: {e}"));
         let fa_img = amda_elf::parse_hsaco(&fa_art.hsaco).expect("parse flash attn hsaco");
         assert_eq!(fa_img.isa, target);
-        let expected_fa_kernels = if target == IsaTarget::Gfx950 { 6 } else { 2 };
+        let expected_fa_kernels = if target == IsaTarget::Gfx950 { 9 } else { 2 };
         assert_eq!(fa_img.kernels.len(), expected_fa_kernels);
         for meta in &fa_img.kernels {
             assert_eq!(

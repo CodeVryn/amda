@@ -6009,83 +6009,22 @@ struct DecodedRmsNormF32 {
 fn decode_ggml_rms_norm_f32_params(
     kernel_handle: KernelHandle,
     metadata: &KernelMetadata,
+    ir_kernel: Option<&IrKernel>,
     grid_dim: [u32; 3],
     kernarg_bytes: &[u8],
 ) -> Option<DecodedRmsNormF32MultiRow> {
-    if grid_dim[0] == 0 || grid_dim[1] != 1 || grid_dim[2] != 1 || metadata.args.len() < 26 {
+    if grid_dim[0] == 0 || grid_dim[1] != 1 || grid_dim[2] != 1 {
         return None;
     }
-    let rest = metadata.name.strip_prefix("_Z12rms_norm_f32IfLi")?;
-    let bs_digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-    if bs_digits == 0 {
-        return None;
-    }
-    let rest = rest.get(bs_digits..)?.strip_prefix("ELi")?;
-    let vpt_digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-    if vpt_digits == 0 {
-        return None;
-    }
-    let rest = rest.get(vpt_digits..)?.strip_prefix("ELb")?;
-    if !matches!(rest.as_bytes().first().copied(), Some(b'0' | b'1')) {
-        return None;
-    }
-    let rest = rest.get(1..)?.strip_prefix("ELb")?;
-    let do_mul = match rest.as_bytes().first().copied() {
-        Some(b'0') => false,
-        Some(b'1') => true,
-        _ => return None,
-    };
-    let rest = rest.get(1..)?.strip_prefix("ELb")?;
-    let do_add = match rest.as_bytes().first().copied() {
-        Some(b'0') => false,
-        Some(b'1') => true,
-        _ => return None,
-    };
-    let rest = rest.get(1..)?.strip_prefix("ELb")?;
-    let do_scale = match rest.as_bytes().first().copied() {
-        Some(b'0') => false,
-        Some(b'1') => true,
-        _ => return None,
-    };
-    let tail = rest.get(1..)?;
-    let has_convert_q8_1 = if tail.starts_with("EfEv") && metadata.args.len() == 26 {
-        false
-    } else if tail.starts_with("Ef10block_q8_1Ev")
-        && metadata.args.len() == 27
-        && metadata.args[26].size >= 32
-    {
-        true
-    } else {
-        return None;
-    };
-
+    let map = amda_compiler::fingerprint_ggml_rms_norm_f32(&metadata.name, metadata, ir_kernel)?;
     let a = &metadata.args;
-    if a[0].size != 8
-        || a[1].size != 8
-        || a[2].size != 4
-        || a[3].size != 4
-        || a[4].size != 4
-        || a[5].size != 8
-        || a[8].size != 4
-        || a[9].size != 8
-        || a[10].size != 8
-        || a[13].size != 12
-        || a[14].size != 12
-        || a[17].size != 8
-        || a[18].size != 8
-        || a[21].size != 12
-        || a[22].size != 12
-        || a[25].size != 4
-    {
-        return None;
-    }
-    let x_ptr = read_ka_u64(kernarg_bytes, a[0].offset as usize)?;
-    let dst_ptr = read_ka_u64(kernarg_bytes, a[1].offset as usize)?;
-    let ncols = read_ka_u32(kernarg_bytes, a[2].offset as usize)?;
-    let nchannels = read_ka_u32(kernarg_bytes, a[3].offset as usize)?;
-    let nsamples = read_ka_u32(kernarg_bytes, a[4].offset as usize)?;
-    let stride_row = read_ka_u64(kernarg_bytes, a[5].offset as usize)? as i64;
-    let eps = f32::from_bits(read_ka_u32(kernarg_bytes, a[8].offset as usize)?);
+    let x_ptr = read_ka_u64(kernarg_bytes, a[map.x_idx].offset as usize)?;
+    let dst_ptr = read_ka_u64(kernarg_bytes, a[map.dst_idx].offset as usize)?;
+    let ncols = read_ka_u32(kernarg_bytes, a[map.ncols_idx].offset as usize)?;
+    let nchannels = read_ka_u32(kernarg_bytes, a[map.nchannels_idx].offset as usize)?;
+    let nsamples = read_ka_u32(kernarg_bytes, a[map.nsamples_idx].offset as usize)?;
+    let stride_row = read_ka_u64(kernarg_bytes, a[map.stride_row_idx].offset as usize)? as i64;
+    let eps = f32::from_bits(read_ka_u32(kernarg_bytes, a[map.eps_idx].offset as usize)?);
     let nrows = grid_dim[0];
     if x_ptr == 0
         || dst_ptr == 0
@@ -6098,11 +6037,12 @@ fn decode_ggml_rms_norm_f32_params(
     {
         return None;
     }
-    let (mul_ptr, mul_bytes) = if do_mul {
-        let p = read_ka_u64(kernarg_bytes, a[9].offset as usize)?;
-        let mul_stride_row = read_ka_u64(kernarg_bytes, a[10].offset as usize)? as i64;
-        let mul_ncols = read_ka_u32(kernarg_bytes, a[13].offset as usize + 8)?;
-        let mul_nrows = read_ka_u32(kernarg_bytes, a[14].offset as usize + 8)?;
+    let (mul_ptr, mul_bytes) = if map.do_mul {
+        let p = read_ka_u64(kernarg_bytes, a[map.mul_ptr_idx].offset as usize)?;
+        let mul_stride_row =
+            read_ka_u64(kernarg_bytes, a[map.mul_stride_row_idx].offset as usize)? as i64;
+        let mul_ncols = read_ka_u32(kernarg_bytes, a[map.mul_ncols_u3_idx].offset as usize + 8)?;
+        let mul_nrows = read_ka_u32(kernarg_bytes, a[map.mul_nrows_u3_idx].offset as usize + 8)?;
         if p == 0 || mul_ncols < ncols || mul_nrows == 0 || mul_stride_row < 0 {
             return None;
         }
@@ -6114,11 +6054,12 @@ fn decode_ggml_rms_norm_f32_params(
     } else {
         (0, 0)
     };
-    let (add_ptr, add_bytes) = if do_add {
-        let p = read_ka_u64(kernarg_bytes, a[17].offset as usize)?;
-        let add_stride_row = read_ka_u64(kernarg_bytes, a[18].offset as usize)? as i64;
-        let add_ncols = read_ka_u32(kernarg_bytes, a[21].offset as usize + 8)?;
-        let add_nrows = read_ka_u32(kernarg_bytes, a[22].offset as usize + 8)?;
+    let (add_ptr, add_bytes) = if map.do_add {
+        let p = read_ka_u64(kernarg_bytes, a[map.add_ptr_idx].offset as usize)?;
+        let add_stride_row =
+            read_ka_u64(kernarg_bytes, a[map.add_stride_row_idx].offset as usize)? as i64;
+        let add_ncols = read_ka_u32(kernarg_bytes, a[map.add_ncols_u3_idx].offset as usize + 8)?;
+        let add_nrows = read_ka_u32(kernarg_bytes, a[map.add_nrows_u3_idx].offset as usize + 8)?;
         if p == 0 || add_ncols < ncols || add_nrows == 0 || add_stride_row < 0 {
             return None;
         }
@@ -6130,8 +6071,8 @@ fn decode_ggml_rms_norm_f32_params(
     } else {
         (0, 0)
     };
-    let scale_out = if do_scale {
-        f32::from_bits(read_ka_u32(kernarg_bytes, a[25].offset as usize)?)
+    let scale_out = if map.do_scale {
+        f32::from_bits(read_ka_u32(kernarg_bytes, a[map.scale_out_idx].offset as usize)?)
     } else {
         1.0
     };
@@ -6142,9 +6083,9 @@ fn decode_ggml_rms_norm_f32_params(
     let dst_bytes = u64::from(nrows)
         .saturating_mul(u64::from(ncols))
         .saturating_mul(4);
-    let (convert_q8_1_ptr, convert_q8_1_bytes) = if has_convert_q8_1 {
-        let c_ptr = read_ka_u64(kernarg_bytes, a[26].offset as usize)?;
-        let c_stride_row = read_ka_u64(kernarg_bytes, a[26].offset as usize + 8)? as i64;
+    let (convert_q8_1_ptr, convert_q8_1_bytes) = if let Some(c_idx) = map.convert_dst_idx {
+        let c_ptr = read_ka_u64(kernarg_bytes, a[c_idx].offset as usize)?;
+        let c_stride_row = read_ka_u64(kernarg_bytes, a[c_idx].offset as usize + 8)? as i64;
         if c_ptr == 0
             || c_stride_row < 0
             || (nrows > 1 && c_stride_row < i64::from(ncols / 32))
@@ -6182,6 +6123,7 @@ fn decode_ggml_rms_norm_f32_multi_node(node: &GraphNode) -> Option<DecodedRmsNor
     let GraphNode::KernelLaunch {
         kernel_handle,
         metadata,
+        ir_kernel,
         grid_dim,
         kernarg_bytes,
         ..
@@ -6189,7 +6131,13 @@ fn decode_ggml_rms_norm_f32_multi_node(node: &GraphNode) -> Option<DecodedRmsNor
     else {
         return None;
     };
-    decode_ggml_rms_norm_f32_params(*kernel_handle, metadata, *grid_dim, kernarg_bytes)
+    decode_ggml_rms_norm_f32_params(
+        *kernel_handle,
+        metadata,
+        ir_kernel.as_deref(),
+        *grid_dim,
+        kernarg_bytes,
+    )
 }
 
 fn decode_ggml_rms_norm_f32_node(node: &GraphNode) -> Option<DecodedRmsNormF32> {
@@ -6682,6 +6630,7 @@ fn decode_ggml_quantize_q8_1_node(node: &GraphNode) -> Option<DecodedQuantizeQ8_
     let GraphNode::KernelLaunch {
         kernel_handle,
         metadata,
+        ir_kernel,
         grid_dim,
         block_dim,
         kernarg_bytes,
@@ -6690,31 +6639,21 @@ fn decode_ggml_quantize_q8_1_node(node: &GraphNode) -> Option<DecodedQuantizeQ8_
     else {
         return None;
     };
-    if metadata.name != "_Z13quantize_q8_1IfEvPKT_Pvlllllj5uint3" || metadata.args.len() != 9 {
-        return None;
-    }
     if grid_dim[1] != 1 || grid_dim[2] != 1 || *block_dim != [256, 1, 1] {
         return None;
     }
+    let map = amda_compiler::fingerprint_ggml_quantize_q8_1(
+        &metadata.name,
+        metadata,
+        ir_kernel.as_deref(),
+    )?;
     let a = &metadata.args;
-    if a[0].size != 8
-        || a[1].size != 8
-        || a[2].size != 8
-        || a[3].size != 8
-        || a[4].size != 8
-        || a[5].size != 8
-        || a[6].size != 8
-        || a[7].size != 4
-        || a[8].size != 12
-    {
-        return None;
-    }
-    let x_ptr = read_ka_u64(kernarg_bytes, a[0].offset as usize)?;
-    let vy_ptr = read_ka_u64(kernarg_bytes, a[1].offset as usize)?;
-    let ne00_i64 = read_ka_u64(kernarg_bytes, a[2].offset as usize)? as i64;
-    let ne0_i64 = read_ka_u64(kernarg_bytes, a[6].offset as usize)? as i64;
-    let ne1 = read_ka_u32(kernarg_bytes, a[7].offset as usize)?;
-    let ne2_z = read_ka_u32(kernarg_bytes, a[8].offset as usize + 8)?;
+    let x_ptr = read_ka_u64(kernarg_bytes, a[map.x_idx].offset as usize)?;
+    let vy_ptr = read_ka_u64(kernarg_bytes, a[map.vy_idx].offset as usize)?;
+    let ne00_i64 = read_ka_u64(kernarg_bytes, a[map.ne00_idx].offset as usize)? as i64;
+    let ne0_i64 = read_ka_u64(kernarg_bytes, a[map.ne0_idx].offset as usize)? as i64;
+    let ne1 = read_ka_u32(kernarg_bytes, a[map.ne1_idx].offset as usize)?;
+    let ne2_z = read_ka_u32(kernarg_bytes, a[map.ne2_u3_idx].offset as usize + 8)?;
     if x_ptr == 0
         || vy_ptr == 0
         || x_ptr == vy_ptr
@@ -8171,9 +8110,13 @@ fn compute_node_kernel_access(
     if let Some(bb) = decode_ggml_bin_bcast_f32_params(meta, kernarg_bytes) {
         return bb.access_profile();
     }
-    if let Some(rms) =
-        decode_ggml_rms_norm_f32_params(KernelHandle(0), meta, grid_dim, kernarg_bytes)
-    {
+    if let Some(rms) = decode_ggml_rms_norm_f32_params(
+        KernelHandle(0),
+        meta,
+        ir_kernel,
+        grid_dim,
+        kernarg_bytes,
+    ) {
         return rms.access_profile();
     }
     if let Some(qm) =

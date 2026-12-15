@@ -494,6 +494,40 @@ Measured on live **MI325X (`gfx942`, `255.69 GiB` HBM3E, 304 CUs)** DigitalOcean
 
 ---
 
+### 15. M8.7 Phase 2+3 CDNA3 `.s` Microkernels vs. Stock ROCm 10.2 (`MI325X`, `gfx942`)
+
+Measured on live **MI325X (`gfx942`, `255.69 GiB` HBM3E, 304 CUs)** DigitalOcean droplet running **Stock ROCm 10.2.0 (`HIP 7.17.26434`, `hipBLASLt`, `ggml-hip`)** alongside AMDA's **`10.01 MiB` Core Runtime** (`42` embedded HSACOs, `4,158.9 KiB` LZ4 with LLVM `22.1.8` zero-spill `gfx942` bundle, `BAD_LDD=0`, `amda doctor` **HEALTHY**, `DMESG` zero new `amdgpu`/`kfd` GPU faults); see [`docs/hardware_reports/gfx942-20261215-m87.md`](hardware_reports/gfx942-20261215-m87.md).
+
+#### 15.1 Dense Math, Extended Steady-State GEMMs, & Attention (`c_m8_bench` + `amda_ext_bench` vs. Stock ROCm 10.2 `hipBLASLt`)
+
+| Operation | Shape | AMDA M8.7 (`c_m8_bench` best) | AMDA M8.7 (`amda_ext_bench` 100-iter) | Stock ROCm 10.2 (`hipBLASLt`) | M8.7 Best / ROCm 10.2 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| **FP16 GEMM (`Asm256x224`)** | `4096×4096×4096` | `721.69 TFLOP/s` (`0.190 ms`) | `817.95 TFLOP/s` (`0.1680 ms`) | `823.02 TFLOP/s` (`0.1670 ms`) | **`0.99×`** (`err=0.00000`) |
+| **BF16 GEMM (`Asm256x224`)** | `4096×4096×4096` | `706.93 TFLOP/s` (`0.194 ms`) | **`834.11 TFLOP/s`** (`0.1648 ms`) | `828.83 TFLOP/s` (`0.1658 ms`) | **`1.01×` (AMDA win)** |
+| **FP8 `E4M3×E4M3`** | `4096×4096×4096` | `1217.28 TFLOP/s` (`FNUZ_FAST=1`) | `1356.60 TFLOP/s` (`FNUZ_FAST=1`, `0.1013 ms`) | **`1491.41 TFLOP/s`** (`0.0922 ms`) | `0.91×` (`err=0.00073`) |
+| **FP8 `E4M3×E5M2`** | `4096×4096×4096` | `1197.78 TFLOP/s` (`FNUZ_FAST=1`) | `1488.50 TFLOP/s` (`FNUZ_FAST=1`, `0.0923 ms`) | `1499.10 TFLOP/s` (`0.0917 ms`) | **`0.99×`** (`err=0.00183`) |
+| **Non-Square FP16 (`Stream-K` / Skinny)** | `3584×512×3584` | `300.33 TFLOP/s` (`autotune`) | `363.53 TFLOP/s` (`0.0362 ms`) | **`513.36 TFLOP/s`** (`0.0256 ms`) | `0.71×` (`err=0.00000`) |
+| **Non-Square FP16 (`Stream-K` / Skinny)** | `18944×512×3584` | `614.25 TFLOP/s` (`autotune`, `1.07×` DP) | `602.68 TFLOP/s` (`0.1154 ms`) | **`820.79 TFLOP/s`** (`0.0847 ms`) | `0.75×` (`err=0.00000`) |
+| **Non-Square FP16 (`Stream-K` / Skinny)** | `4096×256×4096` | `243.88 TFLOP/s` (`autotune`) | `277.33 TFLOP/s` (`0.0310 ms`) | **`402.29 TFLOP/s`** (`0.0214 ms`) | `0.69×` (`err=0.00000`) |
+| **GQA FA2 (`F16` / `BF16`)** | `28Q/4KV S=2048 D=128` | **`264.87`** (`Br=64`) / **`255.13`** (`BF16 Br=128`) | — | `N/A` (`torch` absent) | `err=0.00000` / `0.00002` |
+
+#### 15.2 Matched-Commit Upstream `llama-bench` (`e1d0e16f7`, `-p 128,512 -n 64,128 -r 5 -ngl 99`)
+
+| Model (`Q4_0`, `-ngl 99`) | Test | **AMDA M8.7 (`build-cuda61-cublas`)** | Stock ROCm 10.2 (`build-hip`) | M8.7 / ROCm 10.2 |
+| --- | --- | ---: | ---: | ---: |
+| **`Qwen2.5-0.5B-Instruct`** | **`pp128`** | **`17,800.89 ± 2,343.66 tok/s`** | `13,066.42 ± 5,831.42 tok/s` | **`1.36×` (AMDA win)** |
+| `Qwen2.5-0.5B-Instruct` | `pp512` | `46,164.91 ± 11,709.28 tok/s` | **`57,702.09 ± 15,120.41 tok/s`** | `0.80×` |
+| **`Qwen2.5-0.5B-Instruct`** | **`tg64`** | **`990.63 ± 9.47 tok/s`** | `660.14 ± 284.77 tok/s` | **`1.50×` (AMDA win)** |
+| **`Qwen2.5-0.5B-Instruct`** | **`tg128`** | **`992.77 ± 3.68 tok/s`** | `783.77 ± 2.83 tok/s` | **`1.27×` (AMDA win)** |
+| `Qwen2.5-7B-Instruct` | `pp128` | `7,052.42 ± 598.24 tok/s` | `7,295.08 ± 3,328.28 tok/s` | `0.97×` |
+| **`Qwen2.5-7B-Instruct`** | **`pp512`** | **`17,593.99 ± 528.65 tok/s`** | `13,722.56 ± 1,755.23 tok/s` | **`1.28×` (AMDA win)** |
+| **`Qwen2.5-7B-Instruct`** | **`tg64`** | **`362.23 ± 4.22 tok/s`** | `346.42 ± 1.00 tok/s` | **`1.05×` (AMDA win)** |
+| **`Qwen2.5-7B-Instruct`** | **`tg128`** | **`356.51 ± 4.61 tok/s`** | `346.05 ± 0.51 tok/s` | **`1.03×` (AMDA win)** |
+
+- **M8.7 Summary**: Rebuilding AMDA's `gfx942` `.s` GEMM microkernels with unified 8-wave `16×16` split-pair-1 `SIA3` + `s_setprio` loops, padded LDS tail elimination (`256x224` `65,536 B`), and coalesced LDS epilogues lifts steady-state `4096³` throughput to **`834.11 TFLOP/s` BF16** (`1.01×` Stock ROCm 10.2), **`817.95 TFLOP/s` FP16** (`0.99×`), **`1,488.50 TFLOP/s` FP8 `E4M3×E5M2`** (`0.99×`), and **`614.25` / `363.53` / `277.33 TFLOP/s`** across skinny shapes, while preserving **`0` accuracy failures**, **`BAD_LDD=0`**, and `llama.cpp` greedy parity + wins across `0.5B` (`pp128`, `tg64/128`) and `7B` (`pp512`, `tg64/128`).
+
+---
+
 ## Analysis of Each Benchmark Section
 
 ### [1] Tiered JIT Compile Latency

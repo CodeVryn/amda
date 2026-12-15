@@ -6,11 +6,13 @@ pub mod aot;
 pub mod attention;
 pub mod backend;
 pub mod cache;
+pub mod cdna3_asm_gemm;
 pub mod clang;
 pub mod deflate;
 pub mod error;
 pub mod fatbin;
 pub mod fusion;
+pub mod ggml_fingerprint;
 pub mod ir;
 pub mod llvm_toolchain;
 pub mod mmq;
@@ -34,15 +36,19 @@ pub use attention::{
     decode_ggml_fattn_combine_ptrs, decode_ggml_fattn_tile_launch, emit_flash_attn_module_llvm_ir,
     emit_flash_attn_module_llvm_ir_for_abi, flash_attn_kernel_args,
     flash_attn_module_kernel_metadata_list, flash_attn_module_kernel_metadata_list_for_target,
-    flash_attn_paged_kernel_args, ggml_fattn_kernel_args, is_flash_attn_module_request,
+    flash_attn_paged_kernel_args, flash_attn_splitkv_kernel_args,
+    flash_attn_splitkv_reduce_kernel_args, ggml_fattn_kernel_args, is_flash_attn_module_request,
     is_ggml_fattn_combine_symbol, parse_ggml_fattn_tile_symbol, patch_ggml_fattn_dst_ptr,
     DecodedGgmlFattnLaunch, ParsedGgmlFattnTileSymbol, FLASH_ATTN_AOT_TAG, FLASH_ATTN_DECODE_F16,
     FLASH_ATTN_DECODE_LDS_BYTES, FLASH_ATTN_DECODE_THREADS, FLASH_ATTN_KERNARG_BYTES,
-    FLASH_ATTN_M8_LDS_BYTES, FLASH_ATTN_M8_THREADS, FLASH_ATTN_MFMA_BR, FLASH_ATTN_MFMA_BR128,
-    FLASH_ATTN_MFMA_BR64, FLASH_ATTN_MFMA_F16, FLASH_ATTN_MFMA_F16_BR64, FLASH_ATTN_MFMA_BF16,
-    FLASH_ATTN_MFMA_LDS_BYTES, FLASH_ATTN_MFMA_THREADS, FLASH_ATTN_MODULE_SENTINEL,
-    FLASH_ATTN_PAGED_F16, FLASH_ATTN_PAGED_KERNARG_BYTES, FLASH_ATTN_WMMA_LDS_BYTES,
-    GGML_FATTN_KERNARG_BYTES, GGML_FATTN_MFMA_F16, GGML_FATTN_MFMA_LDS_BYTES,
+    FLASH_ATTN_M8_BR128_LDS_BYTES, FLASH_ATTN_M8_BR128_THREADS, FLASH_ATTN_M8_LDS_BYTES,
+    FLASH_ATTN_M8_THREADS, FLASH_ATTN_MFMA_BF16, FLASH_ATTN_MFMA_BF16_SPLITKV,
+    FLASH_ATTN_MFMA_BR, FLASH_ATTN_MFMA_BR128, FLASH_ATTN_MFMA_BR64, FLASH_ATTN_MFMA_F16,
+    FLASH_ATTN_MFMA_F16_BR64, FLASH_ATTN_MFMA_F16_SPLITKV, FLASH_ATTN_MFMA_LDS_BYTES,
+    FLASH_ATTN_MFMA_THREADS, FLASH_ATTN_MODULE_SENTINEL, FLASH_ATTN_PAGED_F16,
+    FLASH_ATTN_PAGED_KERNARG_BYTES, FLASH_ATTN_SPLITKV_KERNARG_BYTES, FLASH_ATTN_SPLITKV_REDUCE,
+    FLASH_ATTN_SPLITKV_REDUCE_KERNARG_BYTES, FLASH_ATTN_WMMA_LDS_BYTES, GGML_FATTN_KERNARG_BYTES,
+    GGML_FATTN_MFMA_F16, GGML_FATTN_MFMA_LDS_BYTES,
 };
 pub use backend::{
     allocate_registers, analyze_divergence, compile_tier0_native, verify_encoded_machine_code,
@@ -50,6 +56,11 @@ pub use backend::{
     RegAllocSummary,
 };
 pub use cache::{sha256, to_hex, ArtifactCache, CacheStats, COMPILER_CACHE_EPOCH};
+pub use cdna3_asm_gemm::{
+    amda_asm_gemm_kernel_args, cdna3_asm_gemm_kernel_metadata_list, cdna3_asm_gemm_kernel_name,
+    emit_cdna3_asm_gemm_module, AsmGemmDtype, AsmGemmShape, AMDA_ASM_GEMM_KERNARG_BYTES,
+    CDNA3_ASM_GEMM_VARIANTS,
+};
 pub use error::CompileError;
 pub use fatbin::{
     build_compressed_ptx_fatbin_from_payload, build_hybrid_fatbin, build_lz4_ptx_fatbin,
@@ -61,6 +72,11 @@ pub use fusion::{
     emit_portable_gemm_lt_ptx, find_fusible_buffer_params, fuse_elementwise_kernels,
     match_gemm_epilogue_consumer, pack_fused_kernargs, FusedKernelPlan, FusedParamSource,
     GemmEpilogueMatch,
+};
+pub use ggml_fingerprint::{
+    fingerprint_ggml_fattn_tile, fingerprint_ggml_mmq, fingerprint_ggml_mmvq,
+    fingerprint_ggml_quantize_q8_1, fingerprint_ggml_rms_norm_f32, parse_itanium_template,
+    ItaniumTemplateArg, ItaniumTemplateInfo, QuantizeQ8ArgMap, RmsNormArgMap,
 };
 pub use ir::{
     analyze_kernel_fusion, detect_readonly_global_ptr_params, emit_llvm_ir,
@@ -87,7 +103,8 @@ pub use q4_gemv::{
     Q4_GEMV_ROWS_PER_BLOCK,
 };
 pub use llvm_toolchain::{
-    compile_llvm_ir_to_hsaco, disassemble_hsaco_with_objdump, LlvmToolchain,
+    assemble_amdgpu_asm_to_obj, compile_llvm_ir_and_asm_to_hsaco, compile_llvm_ir_to_hsaco,
+    disassemble_hsaco_with_objdump, LlvmToolchain,
 };
 pub use mmq::{
     decode_ggml_mmq_fixup_ptrs, decode_ggml_mmq_launch, decode_ggml_mmq_launch_for_target,
@@ -122,19 +139,19 @@ pub use tile_m8::{
     tile256_lt_kernel_name, tile_fp8_mfma_supported, tile_fp8_native_supported,
     tile_fp8_wmma_supported, tile_persist_sk_128x64_lt_kernel_name, tile_pingpong_supported,
     tile_q4_0_mfma_kernel_args, tile_skinny_128x64_lt_kernel_name,
-    tile_skinny_64x64_lt_kernel_name, tile_splitk_reduce_kernel_args,
-    tile_splitk_reduce_lt_kernel_args, tile_streamk_gemm_kernel_args,
-    tile_streamk_lt_gemm_kernel_args, tile_streamk_lt_kernel_name, TILE256_GEMM_BF16,
-    TILE256_GEMM_F16, TILE256_GEMM_LDS_BYTES, TILE_PERSIST_SK_128X64_BF16,
+    tile_skinny_64x64_lt_kernel_name, tile_splitk_reduce_flat_kernel_args,
+    tile_splitk_reduce_kernel_args, tile_splitk_reduce_lt_kernel_args,
+    tile_streamk_gemm_kernel_args, tile_streamk_lt_gemm_kernel_args, tile_streamk_lt_kernel_name,
+    TILE256_GEMM_BF16, TILE256_GEMM_F16, TILE256_GEMM_LDS_BYTES, TILE_PERSIST_SK_128X64_BF16,
     TILE_PERSIST_SK_128X64_F16, TILE_Q4_0_128_MFMA_GEMM, TILE_Q4_0_128_MFMA_LDS_BYTES,
     TILE_Q4_0_256_MFMA_GEMM, TILE_Q4_0_256_MFMA_LDS_BYTES, TILE_Q4_0_F32_MFMA_GEMM,
     TILE_Q4_0_MFMA_KERNARG_BYTES, TILE_Q4_0_MFMA_LDS_BYTES, TILE_Q4_0_SPLITK_REDUCE,
     TILE_SKINNY_128X64_BF16, TILE_SKINNY_128X64_F16, TILE_SKINNY_128X64_LDS_BYTES,
-    TILE_SKINNY_64X64_BF16, TILE_SKINNY_64X64_F16, TILE_SKINNY_64X64_LDS_BYTES,
-    TILE_SPLITK_REDUCE, TILE_SPLITK_REDUCE_LT, TILE_SPLITK_REDUCE_KERNARG_BYTES,
-    TILE_SPLITK_REDUCE_LT_KERNARG_BYTES, TILE_STREAMK_GEMM_BF16, TILE_STREAMK_GEMM_F16,
-    TILE_STREAMK_GEMM_LDS_BYTES, TILE_STREAMK_KERNARG_BYTES, TILE_STREAMK_LT_KERNARG_BYTES,
-    TILE_STREAMK_PARTIAL_ELEMS,
+    TILE_SKINNY_64X64_BF16, TILE_SKINNY_64X64_F16, TILE_SKINNY_64X64_LDS_BYTES, TILE_SPLITK_REDUCE,
+    TILE_SPLITK_REDUCE_FLAT, TILE_SPLITK_REDUCE_FLAT_KERNARG_BYTES, TILE_SPLITK_REDUCE_KERNARG_BYTES,
+    TILE_SPLITK_REDUCE_LT, TILE_SPLITK_REDUCE_LT_KERNARG_BYTES, TILE_STREAMK_GEMM_BF16,
+    TILE_STREAMK_GEMM_F16, TILE_STREAMK_GEMM_LDS_BYTES, TILE_STREAMK_KERNARG_BYTES,
+    TILE_STREAMK_LT_KERNARG_BYTES, TILE_STREAMK_PARTIAL_ELEMS,
 };
 
 use amda_elf::{
@@ -1273,11 +1290,18 @@ impl Compiler {
             &[None]
         };
         let mut last_err = None;
+        let use_cdna3_asm = target == IsaTarget::Gfx942 && LlvmToolchain::discover().has_asm_tools();
         for &bf16 in variants {
             let Some(llvm) = emit_tile_gemm_module_llvm_ir(target, bf16) else {
                 continue;
             };
-            let llvm_hsaco = match compile_llvm_ir_to_hsaco(&llvm, target) {
+            let hsaco_res = if use_cdna3_asm {
+                let asm = emit_cdna3_asm_gemm_module();
+                compile_llvm_ir_and_asm_to_hsaco(&llvm, &[("cdna3_asm_gemm", &asm)], target)
+            } else {
+                compile_llvm_ir_to_hsaco(&llvm, target)
+            };
+            let llvm_hsaco = match hsaco_res {
                 Ok(h) => h,
                 Err(e) => {
                     last_err = Some(e);
@@ -1285,6 +1309,9 @@ impl Compiler {
                 }
             };
             let mut metas = tile_module_kernel_metadata_list_for_target(target, bf16);
+            if use_cdna3_asm {
+                metas.extend(cdna3_asm_gemm_kernel_metadata_list());
+            }
             let descriptors = patch_metadata_from_linked_descriptors(&llvm_hsaco, &mut metas);
             let hsaco = amda_elf::append_amda_sections_to_hsaco(&llvm_hsaco, &metas, None)
                 .unwrap_or(llvm_hsaco);

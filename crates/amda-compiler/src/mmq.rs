@@ -259,73 +259,18 @@ pub struct DecodedGgmlMmqLaunch {
 }
 
 /// Verifies whether `(name, meta)` is an interceptable upstream `llama.cpp` `mul_mat_q` kernel
-/// with the exact `30`-parameter `mmq.cuh` ABI.
+/// with a `30`-parameter `mmq.cuh` ABI (tolerating extended trailing template parameters).
 pub fn parse_ggml_mmq_symbol(name: &str, meta: &KernelMetadata) -> Option<ParsedGgmlMmqSymbol> {
-    let rest = name.strip_prefix("_Z9mul_mat_qIL9ggml_type")?;
-    let t_len = rest.bytes().take_while(u8::is_ascii_digit).count();
-    if t_len == 0 {
-        return None;
-    }
-    let qtype_id: u32 = rest[..t_len].parse().ok()?;
-    let qtype = GgmlMmQuantType::from_ggml_type_id(qtype_id)?;
+    crate::ggml_fingerprint::fingerprint_ggml_mmq(name, meta, None)
+}
 
-    let after_t = rest.get(t_len..)?.strip_prefix("ELi")?;
-    let j_len = after_t.bytes().take_while(u8::is_ascii_digit).count();
-    if j_len == 0 {
-        return None;
-    }
-    let upstream_j: u32 = after_t[..j_len].parse().ok()?;
-
-    let after_j = after_t.get(j_len..)?.strip_prefix("ELb")?;
-    let fb_digit = after_j.as_bytes().first().copied()?;
-    if fb_digit != b'0' && fb_digit != b'1' {
-        return None;
-    }
-    let after_fb = after_j.get(1..)?.strip_prefix("EL9ggml_prec")?;
-    let p_len = after_fb.bytes().take_while(u8::is_ascii_digit).count();
-    if p_len == 0 {
-        return None;
-    }
-    let after_p = after_fb.get(p_len..)?.strip_prefix("ELb")?;
-    let fus_digit = after_p.as_bytes().first().copied()?;
-    if fus_digit != b'0' && fus_digit != b'1' {
-        return None;
-    }
-    let has_fusion = fus_digit == b'1';
-
-    let a = &meta.args;
-    if a.len() != 30 {
-        return None;
-    }
-    for arg in &a[0..8] {
-        if arg.size != 8 {
-            return None;
-        }
-    }
-    if a[8].size != 4
-        || a[9].size != 4
-        || a[10].size != 8
-        || a[11].size != 8
-        || a[12].size != 12
-        || a[18].size != 12
-        || a[19].size != 12
-        || a[23].size != 12
-        || a[24].size != 12
-        || a[28].size != 12
-        || a[29].size != 12
-    {
-        return None;
-    }
-    for idx in [13, 14, 15, 16, 17, 20, 21, 22, 25, 26, 27] {
-        if a[idx].size != 4 {
-            return None;
-        }
-    }
-    Some(ParsedGgmlMmqSymbol {
-        qtype,
-        upstream_j,
-        has_fusion,
-    })
+/// Structural + Itanium fingerprinter for `mul_mat_q` accepting an optional [`crate::IrKernel`].
+pub fn parse_ggml_mmq_structural(
+    name: &str,
+    meta: &KernelMetadata,
+    ir: Option<&crate::IrKernel>,
+) -> Option<ParsedGgmlMmqSymbol> {
+    crate::ggml_fingerprint::fingerprint_ggml_mmq(name, meta, ir)
 }
 
 /// Returns `true` if `(name, meta)` is upstream `llama.cpp` `mul_mat_q_stream_k_fixup` (`14` args).
@@ -435,7 +380,7 @@ pub fn decode_ggml_mmq_launch_for_target(
     } else if is_cdna {
         if ncols_dst >= 256 && nrows_x >= 8192 {
             MmqTileVariant::T128x64
-        } else if ncols_dst >= 128 && nrows_x >= 1024 {
+        } else if (ncols_dst >= 256 && nrows_x >= 512) || (ncols_dst >= 128 && nrows_x >= 1024) {
             MmqTileVariant::T64x64
         } else {
             MmqTileVariant::T64x32

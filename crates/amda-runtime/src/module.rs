@@ -2,9 +2,9 @@
 
 use crate::error::RuntimeError;
 use amda_compiler::{
+    fingerprint_ggml_fattn_tile, fingerprint_ggml_mmq, fingerprint_ggml_mmvq,
     ggml_mmq_kernel_name, ggml_mmvq_kernel_name, ggml_mmvq_qkv3_kernel_name,
     inspect_module_bytes_for_target, is_ggml_fattn_combine_symbol, is_ggml_mmq_fixup_symbol,
-    parse_ggml_fattn_tile_symbol, parse_ggml_mmq_symbol, parse_ggml_mmvq_symbol,
     scan_ptx_entries_fast, sha256, CompileTier, Compiler, ExtractedInput, GgmlMmQuantType,
     IrKernel, IrModule, MmqTileVariant, MmvqWaveWidth, ParsedGgmlFattnTileSymbol,
     ParsedGgmlMmqSymbol, ParsedGgmlMmvqSymbol, PtxModule, RegAllocSummary, TierPolicy,
@@ -334,10 +334,22 @@ impl LoadedModule {
                 .iter()
                 .find(|r| r.kernel_name == resolved_meta.name)
                 .cloned();
-            let mmvq_symbol = parse_ggml_mmvq_symbol(&resolved_meta.name, &resolved_meta);
-            let mmq_symbol = parse_ggml_mmq_symbol(&resolved_meta.name, &resolved_meta);
+            let mmvq_symbol = fingerprint_ggml_mmvq(
+                &resolved_meta.name,
+                &resolved_meta,
+                ir_kernel.as_deref(),
+            );
+            let mmq_symbol = fingerprint_ggml_mmq(
+                &resolved_meta.name,
+                &resolved_meta,
+                ir_kernel.as_deref(),
+            );
             let is_mmq_fixup = is_ggml_mmq_fixup_symbol(&resolved_meta.name, &resolved_meta);
-            let fattn_tile_symbol = parse_ggml_fattn_tile_symbol(&resolved_meta.name, &resolved_meta);
+            let fattn_tile_symbol = fingerprint_ggml_fattn_tile(
+                &resolved_meta.name,
+                &resolved_meta,
+                ir_kernel.as_deref(),
+            );
             let is_fattn_combine = is_ggml_fattn_combine_symbol(&resolved_meta.name, &resolved_meta);
             kernels.insert(
                 resolved_meta.name.clone(),
@@ -438,10 +450,22 @@ impl LoadedModule {
             Ok((h, wp_meta)) => (Some(h), wp_meta.group_segment_fixed_size),
             Err(_) => (None, 0),
         };
-        let mmvq_symbol = parse_ggml_mmvq_symbol(&resolved_meta.name, &resolved_meta);
-        let mmq_symbol = parse_ggml_mmq_symbol(&resolved_meta.name, &resolved_meta);
+        let mmvq_symbol = fingerprint_ggml_mmvq(
+            &resolved_meta.name,
+            &resolved_meta,
+            ir_kernel.as_deref(),
+        );
+        let mmq_symbol = fingerprint_ggml_mmq(
+            &resolved_meta.name,
+            &resolved_meta,
+            ir_kernel.as_deref(),
+        );
         let is_mmq_fixup = is_ggml_mmq_fixup_symbol(&resolved_meta.name, &resolved_meta);
-        let fattn_tile_symbol = parse_ggml_fattn_tile_symbol(&resolved_meta.name, &resolved_meta);
+        let fattn_tile_symbol = fingerprint_ggml_fattn_tile(
+            &resolved_meta.name,
+            &resolved_meta,
+            ir_kernel.as_deref(),
+        );
         let is_fattn_combine = is_ggml_fattn_combine_symbol(&resolved_meta.name, &resolved_meta);
         let kf = KernelFunction {
             name: resolved_meta.name.clone(),

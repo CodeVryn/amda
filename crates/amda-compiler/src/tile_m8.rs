@@ -39,6 +39,10 @@ pub const TILE_STREAMK_GEMM_BF16: &str = "amda_tile_streamk_gemm_bf16";
 pub const TILE_SPLITK_REDUCE: &str = "amda_tile_splitk_reduce";
 /// Pass-2 Split-K reduction kernel name (`cublasLtMatmul` bias/relu/gelu).
 pub const TILE_SPLITK_REDUCE_LT: &str = "amda_tile_splitk_reduce_lt";
+/// Flat Pass-2 Split-K reduction kernel name (`amda_asm_gemm_*` `[split_k, N, M]` FP32 partials).
+pub const TILE_SPLITK_REDUCE_FLAT: &str = "amda_tile_splitk_reduce_flat";
+/// Kernarg bytes for 10-arg flat Pass-2 Split-K reduce kernel (`56 B`).
+pub const TILE_SPLITK_REDUCE_FLAT_KERNARG_BYTES: u32 = 56;
 /// Fused `64x64x64` direct `Q4_0 x F32/F16 -> F32/F16` MFMA GEMM kernel name.
 pub const TILE_Q4_0_F32_MFMA_GEMM: &str = "amda_q4_0_f32_mfma_gemm";
 /// Fused `128x128x64` direct `Q4_0 x F32/F16 -> F32/F16` MFMA GEMM kernel name.
@@ -215,6 +219,22 @@ pub fn tile_splitk_reduce_lt_kernel_args() -> Vec<KernelArgMetadata> {
     ]
 }
 
+/// Kernel argument layout for 10-arg flat Pass-2 Split-K reduction kernel (`56 B`).
+pub fn tile_splitk_reduce_flat_kernel_args() -> Vec<KernelArgMetadata> {
+    vec![
+        buf_arg("ws_partials", 0),
+        buf_arg("C", 8),
+        buf_arg("a_scale_ptr", 16),
+        buf_arg("b_scale_ptr", 24),
+        byval_arg("m", 32, 4),
+        byval_arg("n", 36, 4),
+        byval_arg("ldc", 40, 4),
+        byval_arg("split_k", 44, 4),
+        byval_arg("alpha", 48, 4),
+        byval_arg("out_kind", 52, 4),
+    ]
+}
+
 /// Kernel argument layout for 15-arg fused Q4_0 MFMA GEMM kernels (`80 B`).
 pub fn tile_q4_0_mfma_kernel_args() -> Vec<KernelArgMetadata> {
     vec![
@@ -368,6 +388,13 @@ pub fn append_m8_tile_kernel_metadata(
         tile_splitk_reduce_lt_kernel_args(),
     ));
     out.push(make_m8_meta(
+        TILE_SPLITK_REDUCE_FLAT,
+        TILE_SPLITK_REDUCE_FLAT_KERNARG_BYTES,
+        0,
+        256,
+        tile_splitk_reduce_flat_kernel_args(),
+    ));
+    out.push(make_m8_meta(
         TILE_Q4_0_F32_MFMA_GEMM,
         TILE_Q4_0_MFMA_KERNARG_BYTES,
         TILE_Q4_0_MFMA_LDS_BYTES,
@@ -454,6 +481,7 @@ pub fn emit_m8_cdna_kernels(
 
     emit_splitk_reduce_kernel(out, TILE_SPLITK_REDUCE, false);
     emit_splitk_reduce_kernel(out, TILE_SPLITK_REDUCE_LT, true);
+    emit_splitk_reduce_flat_kernel(out, TILE_SPLITK_REDUCE_FLAT);
     emit_q4_0_f32_mfma_kernel(out, TILE_Q4_0_F32_MFMA_GEMM);
     emit_q4_0_wide_mfma_kernel(out, TILE_Q4_0_128_MFMA_GEMM, false);
     emit_q4_0_wide_mfma_kernel(out, TILE_Q4_0_256_MFMA_GEMM, true);
@@ -2875,6 +2903,106 @@ fn emit_splitk_reduce_kernel(out: &mut String, name: &str, is_lt: bool) {
     }
 
     out.push_str("epi_exit:\n  ret void\n}\n\n");
+}
+
+/// Flat Pass-2 Split-K reduction kernel (`0 B` LDS, `256` threads/WG):
+/// Reduces `[split_k, n, m]` FP32 partials from `ws_partials` into coalesced `<4 x T>` stores to `C`.
+fn emit_splitk_reduce_flat_kernel(out: &mut String, name: &str) {
+    let _ = write!(
+        out,
+        "define amdgpu_kernel void @{name}(ptr addrspace(1) noalias readonly %ws_partials, \
+         ptr addrspace(1) noalias writeonly %C, ptr addrspace(1) readonly %a_scale_ptr, \
+         ptr addrspace(1) readonly %b_scale_ptr, i32 %m, i32 %n, i32 %ldc, i32 %split_k, \
+         float %alpha_in, i32 %out_kind) #0 {{\n\
+         entry:\n\
+         \x20 %tid = call i32 @llvm.amdgcn.workitem.id.x()\n\
+         \x20 %bx = call i32 @llvm.amdgcn.workgroup.id.x()\n\
+         \x20 %m4 = lshr i32 %m, 2\n\
+         \x20 %tot_q = mul i32 %m4, %n\n\
+         \x20 %bx256 = shl i32 %bx, 8\n\
+         \x20 %gid = add i32 %bx256, %tid\n\
+         \x20 %in_bnd = icmp ult i32 %gid, %tot_q\n\
+         \x20 %sk_ok = icmp ugt i32 %split_k, 0\n\
+         \x20 %ok = and i1 %in_bnd, %sk_ok\n\
+         \x20 br i1 %ok, label %work, label %exit\n\
+         work:\n\
+         \x20 %has_as = icmp ne ptr addrspace(1) %a_scale_ptr, null\n\
+         \x20 br i1 %has_as, label %ld_as, label %chk_bs\n\
+         ld_as:\n\
+         \x20 %as_v = load volatile float, ptr addrspace(1) %a_scale_ptr, align 4\n\
+         \x20 %a1 = fmul float %alpha_in, %as_v\n\
+         \x20 br label %chk_bs\n\
+         chk_bs:\n\
+         \x20 %alpha_a = phi float [ %alpha_in, %work ], [ %a1, %ld_as ]\n\
+         \x20 %has_bs = icmp ne ptr addrspace(1) %b_scale_ptr, null\n\
+         \x20 br i1 %has_bs, label %ld_bs, label %sc_done\n\
+         ld_bs:\n\
+         \x20 %bs_v = load volatile float, ptr addrspace(1) %b_scale_ptr, align 4\n\
+         \x20 %a2 = fmul float %alpha_a, %bs_v\n\
+         \x20 br label %sc_done\n\
+         sc_done:\n\
+         \x20 %alpha = phi float [ %alpha_a, %chk_bs ], [ %a2, %ld_bs ]\n\
+         \x20 %col = udiv i32 %gid, %m4\n\
+         \x20 %row4 = urem i32 %gid, %m4\n\
+         \x20 %row = shl i32 %row4, 2\n\
+         \x20 %m64 = zext i32 %m to i64\n\
+         \x20 %n64 = zext i32 %n to i64\n\
+         \x20 %col64 = zext i32 %col to i64\n\
+         \x20 %row64 = zext i32 %row to i64\n\
+         \x20 %ldc64 = zext i32 %ldc to i64\n\
+         \x20 %mn64 = mul i64 %m64, %n64\n\
+         \x20 %cm64 = mul i64 %col64, %m64\n\
+         \x20 %base_ws = add i64 %cm64, %row64\n\
+         \x20 br label %loop\n\
+         loop:\n\
+         \x20 %s = phi i32 [ 0, %sc_done ], [ %sn, %loop ]\n\
+         \x20 %acc = phi <4 x float> [ zeroinitializer, %sc_done ], [ %acc_n, %loop ]\n\
+         \x20 %s64 = zext i32 %s to i64\n\
+         \x20 %soff = mul i64 %s64, %mn64\n\
+         \x20 %widx = add i64 %soff, %base_ws\n\
+         \x20 %wp = getelementptr inbounds float, ptr addrspace(1) %ws_partials, i64 %widx\n\
+         \x20 %v = load <4 x float>, ptr addrspace(1) %wp, align 16\n\
+         \x20 %acc_n = fadd <4 x float> %acc, %v\n\
+         \x20 %sn = add i32 %s, 1\n\
+         \x20 %more = icmp ult i32 %sn, %split_k\n\
+         \x20 br i1 %more, label %loop, label %store\n\
+         store:\n\
+         \x20 %av0 = insertelement <4 x float> poison, float %alpha, i32 0\n\
+         \x20 %avec = shufflevector <4 x float> %av0, <4 x float> poison, <4 x i32> zeroinitializer\n\
+         \x20 %scaled = fmul <4 x float> %acc_n, %avec\n\
+         \x20 %cldc = mul i64 %col64, %ldc64\n\
+         \x20 %cidx = add i64 %cldc, %row64\n\
+         \x20 %is_f32 = icmp eq i32 %out_kind, 1\n\
+         \x20 br i1 %is_f32, label %st_f32, label %chk16\n\
+         st_f32:\n\
+         \x20 %pf = getelementptr inbounds float, ptr addrspace(1) %C, i64 %cidx\n\
+         \x20 store <4 x float> %scaled, ptr addrspace(1) %pf, align 8\n\
+         \x20 br label %exit\n\
+         chk16:\n\
+         \x20 %is_bf16 = icmp eq i32 %out_kind, 2\n\
+         \x20 br i1 %is_bf16, label %st_bf16, label %st_f16\n\
+         st_f16:\n\
+         \x20 %h4 = fptrunc <4 x float> %scaled to <4 x half>\n\
+         \x20 %ph = getelementptr inbounds half, ptr addrspace(1) %C, i64 %cidx\n\
+         \x20 store <4 x half> %h4, ptr addrspace(1) %ph, align 8\n\
+         \x20 br label %exit\n\
+         st_bf16:\n\
+         \x20 %bi = bitcast <4 x float> %scaled to <4 x i32>\n\
+         \x20 %la = lshr <4 x i32> %bi, <i32 16, i32 16, i32 16, i32 16>\n\
+         \x20 %lsb = and <4 x i32> %la, <i32 1, i32 1, i32 1, i32 1>\n\
+         \x20 %ra = add <4 x i32> %bi, <i32 32767, i32 32767, i32 32767, i32 32767>\n\
+         \x20 %r = add <4 x i32> %ra, %lsb\n\
+         \x20 %nan = fcmp uno <4 x float> %scaled, zeroinitializer\n\
+         \x20 %q = select <4 x i1> %nan, <4 x i32> <i32 2143289344, i32 2143289344, i32 2143289344, i32 2143289344>, <4 x i32> %r\n\
+         \x20 %s16 = lshr <4 x i32> %q, <i32 16, i32 16, i32 16, i32 16>\n\
+         \x20 %b4 = trunc <4 x i32> %s16 to <4 x i16>\n\
+         \x20 %pb = getelementptr inbounds i16, ptr addrspace(1) %C, i64 %cidx\n\
+         \x20 store <4 x i16> %b4, ptr addrspace(1) %pb, align 8\n\
+         \x20 br label %exit\n\
+         exit:\n\
+         \x20 ret void\n\
+         }}\n\n"
+    );
 }
 
 /// Emits branchless IEEE-754 packed FP16 (`0x6400_6400 | nibble` + `-1032.0`) unpack for 4 `Q4_0` bytes

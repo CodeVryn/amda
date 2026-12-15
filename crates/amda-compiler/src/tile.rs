@@ -30,7 +30,7 @@ use std::fmt::Write as _;
 /// Text sentinel passed to `cuModuleLoadData` to request the Tile GEMM module.
 pub const TILE_GEMM_MODULE_SENTINEL: &str = "; AMDA_TILE_GEMM_MODULE";
 /// Shared AOT cache tag for compiled Tile GEMM modules.
-pub const TILE_GEMM_AOT_TAG: &[u8] = b"; AMDA_TILE_GEMM_MODULE v23";
+pub const TILE_GEMM_AOT_TAG: &[u8] = b"; AMDA_TILE_GEMM_MODULE v24";
 /// 64x64 FP16 MFMA tile GEMM kernel name.
 pub const TILE_GEMM_F16: &str = "amda_tile_gemm_f16";
 /// 64x64 BF16 MFMA tile GEMM kernel name (gfx90a / gfx942).

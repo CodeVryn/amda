@@ -338,105 +338,18 @@ pub struct DecodedGgmlMmvqLaunch {
 }
 
 /// Verifies whether `(name, meta)` is an interceptable `ncols_dst == 1` `llama.cpp` `mul_mat_vec_q`
-/// kernel with an exact known parameter signature (`7`-arg `b5062` or `19`-arg `master`).
+/// kernel using generic Itanium template tokenization (tolerating trailing template params).
 pub fn parse_ggml_mmvq_symbol(name: &str, meta: &KernelMetadata) -> Option<ParsedGgmlMmvqSymbol> {
-    const PREFIX: &str = "_Z13mul_mat_vec_qIL9ggml_type";
-    let rest = name.strip_prefix(PREFIX)?;
-    let digits_len = rest.bytes().take_while(u8::is_ascii_digit).count();
-    if digits_len == 0 {
-        return None;
-    }
-    let type_id: u32 = rest[..digits_len].parse().ok()?;
-    let qtype = GgmlMmQuantType::from_ggml_type_id(type_id)?;
-    let after_type = &rest[digits_len..];
-    // Only intercept single-column (`ncols_dst == 1`, mangled `ELi1E`) decode GEMV instantiations.
-    let after_ncols = after_type.strip_prefix("ELi1E")?;
+    crate::ggml_fingerprint::fingerprint_ggml_mmvq(name, meta, None)
+}
 
-    if after_ncols.starts_with('E') && meta.args.len() == 7 {
-        let sizes_ok = meta.args[0].size == 8
-            && meta.args[1].size == 8
-            && meta.args[2].size == 8
-            && meta.args[3].size == 4
-            && meta.args[4].size == 4
-            && meta.args[5].size == 4
-            && meta.args[6].size == 4;
-        if sizes_ok {
-            return Some(ParsedGgmlMmvqSymbol {
-                qtype,
-                abi: GgmlMmvqAbi::V1B5062,
-            });
-        }
-        return None;
-    }
-
-    // `llama.cpp` master: `template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k, bool halve_iters, ...>`
-    // Mangled suffix after `ELi1`: `ELb<0|1>ELb<0|1>...EE...`.
-    if after_ncols.starts_with("Lb") {
-        let mut cursor = after_ncols;
-        let mut bools = [false; 4];
-        let mut n_bools = 0usize;
-        while let Some(after_b) = cursor.strip_prefix("Lb") {
-            let val = match after_b.as_bytes().first().copied() {
-                Some(b'0') => false,
-                Some(b'1') => true,
-                _ => return None,
-            };
-            if n_bools < bools.len() {
-                bools[n_bools] = val;
-            }
-            n_bools += 1;
-            cursor = after_b.get(1..)?.strip_prefix('E')?;
-        }
-        if !cursor.starts_with('E') || n_bools == 0 {
-            return None;
-        }
-        let has_fusion = bools[0];
-        let small_k = bools[1];
-        let a = &meta.args;
-        let check_tail = |base: usize| -> bool {
-            a.len() >= base + 14
-                && a[base].size == 4
-                && a[base + 1].size == 12
-                && a[base + 2].size == 4
-                && a[base + 3].size == 4
-                && a[base + 4].size == 4
-                && a[base + 5].size == 12
-                && a[base + 6].size == 4
-                && a[base + 7].size == 4
-                && a[base + 8].size == 4
-                && a[base + 9].size == 12
-                && a[base + 10].size == 4
-                && a[base + 11].size == 4
-                && a[base + 12].size == 4
-                && a[base + 13].size == 4
-        };
-        let common_head_ok = a.len() >= 19
-            && a[0].size == 8
-            && a[1].size == 8
-            && a[2].size == 8
-            && a[3].size >= 76
-            && a[4].size == 8;
-        if common_head_ok && a.len() == 19 && check_tail(5) {
-            return Some(ParsedGgmlMmvqSymbol {
-                qtype,
-                abi: GgmlMmvqAbi::V2Master {
-                    has_fusion,
-                    small_k,
-                },
-            });
-        }
-        if common_head_ok && a.len() == 20 && a[5].size == 4 && check_tail(6) {
-            return Some(ParsedGgmlMmvqSymbol {
-                qtype,
-                abi: GgmlMmvqAbi::V3Master {
-                    has_fusion,
-                    small_k,
-                },
-            });
-        }
-    }
-
-    None
+/// Structural + Itanium fingerprinter accepting an optional lowered [`crate::IrKernel`].
+pub fn parse_ggml_mmvq_structural(
+    name: &str,
+    meta: &KernelMetadata,
+    ir: Option<&crate::IrKernel>,
+) -> Option<ParsedGgmlMmvqSymbol> {
+    crate::ggml_fingerprint::fingerprint_ggml_mmvq(name, meta, ir)
 }
 
 fn read_le_u32(buf: &[u8], off: usize) -> Option<u32> {

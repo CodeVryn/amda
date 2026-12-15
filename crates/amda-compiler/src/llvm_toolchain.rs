@@ -89,6 +89,11 @@ impl LlvmToolchain {
     pub fn has_clang_cu_frontend(&self) -> bool {
         self.clang_cxx.is_some() && self.llc.is_some() && self.lld.is_some()
     }
+
+    /// Returns `true` when both `llvm-mc` and `ld.lld` are available to assemble `.s` microkernels.
+    pub fn has_asm_tools(&self) -> bool {
+        self.llvm_mc.is_some() && self.lld.is_some()
+    }
 }
 
 struct TempDirGuard {
@@ -113,6 +118,147 @@ impl Drop for TempDirGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
     }
+}
+
+/// Assembles AMDGPU assembly (`asm_src`) to an ELF64 relocatable object (`out_obj`) via `llvm-mc`.
+pub fn assemble_amdgpu_asm_to_obj(
+    asm_src: &str,
+    target: IsaTarget,
+    out_obj: &Path,
+) -> Result<(), CompileError> {
+    let tools = LlvmToolchain::discover();
+    let llvm_mc = tools.llvm_mc.ok_or_else(|| {
+        CompileError::LoweringError("llvm-mc not found in AMDA_LLVM_MC or PATH".to_owned())
+    })?;
+    assemble_amdgpu_asm_with_tool(&llvm_mc, asm_src, target, out_obj)
+}
+
+fn assemble_amdgpu_asm_with_tool(
+    llvm_mc: &Path,
+    asm_src: &str,
+    target: IsaTarget,
+    out_obj: &Path,
+) -> Result<(), CompileError> {
+    let tmp = TempDirGuard::create("llvmmc")?;
+    let asm_path = tmp.path().join("kernel.s");
+    fs::write(&asm_path, asm_src)
+        .map_err(|e| CompileError::CacheIo(format!("write temp AMDGPU asm: {e}")))?;
+
+    let mcpu = format!("-mcpu={}", target.as_str());
+    let out = Command::new(llvm_mc)
+        .args(["-triple=amdgcn-amd-amdhsa", &mcpu, "-filetype=obj"])
+        .arg(&asm_path)
+        .arg("-o")
+        .arg(out_obj)
+        .output()
+        .map_err(|e| CompileError::LoweringError(format!("failed to execute llvm-mc: {e}")))?;
+    if !out.status.success() {
+        return Err(CompileError::LoweringError(format!(
+            "llvm-mc failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        )));
+    }
+    Ok(())
+}
+
+/// Compiles `llvm_ir` together with zero or more `(tag, asm_src)` `.s` microkernels into one
+/// linked AMDGPU HSACO ELF64 shared object via `opt` + `llc` + `llvm-mc` + `ld.lld`.
+pub fn compile_llvm_ir_and_asm_to_hsaco(
+    llvm_ir: &str,
+    asm_sources: &[(&str, &str)],
+    target: IsaTarget,
+) -> Result<Vec<u8>, CompileError> {
+    if asm_sources.is_empty() {
+        return compile_llvm_ir_to_hsaco(llvm_ir, target);
+    }
+    let tools = LlvmToolchain::discover();
+    let llc = tools.llc.ok_or_else(|| {
+        CompileError::LoweringError("llc not found in AMDA_LLC or PATH".to_owned())
+    })?;
+    let lld = tools.lld.ok_or_else(|| {
+        CompileError::LoweringError("ld.lld not found in AMDA_LLD or PATH".to_owned())
+    })?;
+    let llvm_mc = tools.llvm_mc.ok_or_else(|| {
+        CompileError::LoweringError("llvm-mc not found in AMDA_LLVM_MC or PATH".to_owned())
+    })?;
+
+    let tmp = TempDirGuard::create("llclink")?;
+    let ll_path = tmp.path().join("kernel.ll");
+    let opt_bc_path = tmp.path().join("kernel.opt.bc");
+    let ir_obj_path = tmp.path().join("kernel_ir.o");
+    let hsaco_path = tmp.path().join("kernel.hsaco");
+
+    fs::write(&ll_path, llvm_ir)
+        .map_err(|e| CompileError::CacheIo(format!("write temp LLVM IR: {e}")))?;
+
+    let llc_input = if let Some(opt) = tools.opt {
+        let opt_out = Command::new(&opt)
+            .args(["-O2"])
+            .arg(&ll_path)
+            .arg("-o")
+            .arg(&opt_bc_path)
+            .output()
+            .map_err(|e| CompileError::LoweringError(format!("failed to execute opt: {e}")))?;
+        if !opt_out.status.success() {
+            return Err(CompileError::LoweringError(format!(
+                "opt failed ({}): {}",
+                opt_out.status,
+                String::from_utf8_lossy(&opt_out.stderr)
+            )));
+        }
+        opt_bc_path
+    } else {
+        ll_path
+    };
+
+    let mcpu = format!("-mcpu={}", target.as_str());
+    let llc_out = Command::new(&llc)
+        .args(["-march=amdgcn", &mcpu, "-filetype=obj", "-O2"])
+        .arg(&llc_input)
+        .arg("-o")
+        .arg(&ir_obj_path)
+        .output()
+        .map_err(|e| CompileError::LoweringError(format!("failed to execute llc: {e}")))?;
+    if !llc_out.status.success() {
+        return Err(CompileError::LoweringError(format!(
+            "llc failed ({}): {}",
+            llc_out.status,
+            String::from_utf8_lossy(&llc_out.stderr)
+        )));
+    }
+
+    let mut link_objs = Vec::with_capacity(1 + asm_sources.len());
+    link_objs.push(ir_obj_path);
+    for (idx, (tag, asm_src)) in asm_sources.iter().enumerate() {
+        let sanitized: String = tag
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+            .collect();
+        let obj_path = tmp.path().join(format!("{idx}_{sanitized}.o"));
+        assemble_amdgpu_asm_with_tool(&llvm_mc, asm_src, target, &obj_path)?;
+        link_objs.push(obj_path);
+    }
+
+    let mut lld_cmd = Command::new(&lld);
+    lld_cmd.arg("-shared");
+    for obj in &link_objs {
+        lld_cmd.arg(obj);
+    }
+    lld_cmd.arg("-o").arg(&hsaco_path);
+    let lld_out = lld_cmd
+        .output()
+        .map_err(|e| CompileError::LoweringError(format!("failed to execute ld.lld: {e}")))?;
+    if !lld_out.status.success() {
+        return Err(CompileError::LoweringError(format!(
+            "ld.lld failed ({}): {}",
+            lld_out.status,
+            String::from_utf8_lossy(&lld_out.stderr)
+        )));
+    }
+
+    fs::read(&hsaco_path)
+        .map_err(|e| CompileError::CacheIo(format!("read linked HSACO: {e}")))
 }
 
 /// Compiles `llvm_ir` to an AMDGPU HSACO ELF64 shared object via `llc` + `ld.lld`.
@@ -440,4 +586,105 @@ fn find_rustup_lld() -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn links_llvm_ir_and_amdgpu_asm_into_single_hsaco() {
+        let tc = LlvmToolchain::discover();
+        if std::env::var("AMDA_DISABLE_EXTERNAL_LLVM").as_deref() == Ok("1")
+            || !tc.has_codegen_tools()
+            || !tc.has_asm_tools()
+        {
+            return;
+        }
+        let ir = "\
+target triple = \"amdgcn-amd-amdhsa\"
+define amdgpu_kernel void @ir_noop(ptr addrspace(1) %out) {
+  store float 1.0, ptr addrspace(1) %out, align 4
+  ret void
+}
+";
+        let asm = "\
+.amdgcn_target \"amdgcn-amd-amdhsa--gfx942\"
+.text
+.globl asm_noop
+.p2align 8
+.type asm_noop,@function
+asm_noop:
+  s_endpgm
+.Lfunc_end0:
+  .size asm_noop, .Lfunc_end0-asm_noop
+
+.rodata
+.p2align 6
+.amdhsa_kernel asm_noop
+  .amdhsa_group_segment_fixed_size 0
+  .amdhsa_private_segment_fixed_size 0
+  .amdhsa_kernarg_size 8
+  .amdhsa_user_sgpr_count 2
+  .amdhsa_user_sgpr_kernarg_segment_ptr 1
+  .amdhsa_system_sgpr_workgroup_id_x 1
+  .amdhsa_system_sgpr_workgroup_id_y 1
+  .amdhsa_system_sgpr_workgroup_id_z 1
+  .amdhsa_system_vgpr_workitem_id 0
+  .amdhsa_next_free_vgpr 8
+  .amdhsa_accum_offset 8
+  .amdhsa_next_free_sgpr 16
+  .amdhsa_reserve_vcc 1
+  .amdhsa_ieee_mode 1
+  .amdhsa_dx10_clamp 1
+.end_amdhsa_kernel
+";
+        let raw_hsaco = compile_llvm_ir_and_asm_to_hsaco(ir, &[("asm_noop", asm)], IsaTarget::Gfx942)
+            .expect("compile_llvm_ir_and_asm_to_hsaco must succeed");
+        let metas = vec![
+            amda_elf::KernelMetadata {
+                name: "ir_noop".to_owned(),
+                symbol: "ir_noop.kd".to_owned(),
+                kernarg_segment_size: 8,
+                group_segment_fixed_size: 0,
+                private_segment_fixed_size: 0,
+                wavefront_size: 64,
+                max_flat_workgroup_size: 256,
+                args: vec![amda_elf::KernelArgMetadata {
+                    name: "out".to_owned(),
+                    offset: 0,
+                    size: 8,
+                    value_kind: amda_elf::ValueKind::GlobalBuffer,
+                }],
+            },
+            amda_elf::KernelMetadata {
+                name: "asm_noop".to_owned(),
+                symbol: "asm_noop.kd".to_owned(),
+                kernarg_segment_size: 8,
+                group_segment_fixed_size: 0,
+                private_segment_fixed_size: 0,
+                wavefront_size: 64,
+                max_flat_workgroup_size: 256,
+                args: vec![amda_elf::KernelArgMetadata {
+                    name: "out".to_owned(),
+                    offset: 0,
+                    size: 8,
+                    value_kind: amda_elf::ValueKind::GlobalBuffer,
+                }],
+            },
+        ];
+        let hsaco = amda_elf::append_amda_sections_to_hsaco(&raw_hsaco, &metas, None)
+            .expect("append_amda_sections_to_hsaco must succeed");
+        let parsed = amda_elf::parse_hsaco(&hsaco).expect("HSACO must parse");
+        assert_eq!(parsed.isa, IsaTarget::Gfx942);
+        assert!(parsed.kernels.iter().any(|k| k.name == "ir_noop"));
+        assert!(parsed.kernels.iter().any(|k| k.name == "asm_noop"));
+        assert_eq!(parsed.kernel_descriptors.len(), 2);
+        for k in &parsed.kernels {
+            assert_eq!(k.private_segment_fixed_size, 0);
+        }
+        let dis = disassemble_hsaco_with_objdump(&hsaco, IsaTarget::Gfx942)
+            .expect("objdump must succeed");
+        assert!(dis.is_some());
+    }
 }
