@@ -31,7 +31,7 @@ M0 (Done) ──► M1 (Done: Live MI325X) ──► M2 (Done: Live llama.cpp 7B
 M5 (Done: Zero-nvcc Clang .cu + 1.22 TB/s Wave64 Q4 + xGMI NCCL) ◄── M4 (Done: 5.8 MiB All-SKU AOT + USERPTR) ◄── M3b (Done: 197 TF MFMA + 3.1 TB/s GEMV + FA2 + Graph Fusion)
  │
  ▼  Phase II: Beat Stock ROCm 10.2 & CUDA 13.5 (TCO / Performance Regime)
-M6 (Done: 967/365 tok/s decode vs. ROCm 10.2) ──► M7 (Done: +13.3%/+14.7% 7B Prefill & +13.0%/+39.5% Decode vs. ROCm 10.2) ──► M8 (Done: 644 TF FP16 / 1,057 TF FP8 / 252 TF FA2 / 1.12x–1.16x pp512) ──► M9 (Next: <=10 µs 1-Shot xGMI4 AllReduce)
+M6 (Done: 967/365 tok/s decode vs. ROCm 10.2) ──► M7 (Done: +13.3%/+14.7% 7B Prefill & +13.0%/+39.5% Decode vs. ROCm 10.2) ──► M8–M8.8 (Done: 834 TF MI325X / 799 TF MI300X / 1,489 TF FP8 / 1,007 tok/s 0.5B / 0 dmesg faults) ──► M9 (In Progress: xGMI4 Code & AOT Complete, Pending 8× MI300X Stock)
 ```
 
 ---
@@ -138,7 +138,7 @@ M6 (Done: 967/365 tok/s decode vs. ROCm 10.2) ──► M7 (Done: +13.3%/+14.7% 
 
 ## 4. Phase II — Beat Stock ROCm 10.2 & NVIDIA CUDA 13.5 (`M6`–`M9`)
 
-With `M0`–`M6` complete, AMDA already beats **Stock ROCm 10.2** on quantized GGUF decode (`+35.8%` on `0.5B` and `+10.1%` on `7B`), short-prompt `hipBLAS` prefill, cold-start footprint (`7.72 MiB` vs. `10–25 GB`), cold JIT speed (`250×+`), host AQL dispatch latency (`2.69–4.40 µs/node`), and consumer/APU SKU coverage. **Phase II (`M7`–`M9`)** closes prefill, dense Matrix-Core FLOPs, and multi-GPU collectives to beat **Stock ROCm 10.2** (`GGML_HIP`, `hipBLASLt`/`Tensile`, `Composable Kernel`, `RCCL`) by `1.10×–1.45×` and beat **NVIDIA CUDA 13.5** on TCO & `$/token` while preserving `< 10 MiB` zero-ROCm packaging.
+With `M0`–`M8.8` complete, AMDA already beats **Stock ROCm 10.2** on quantized GGUF decode (`1,007.30 tok/s` `+28%` on `0.5B`, `337.33 tok/s` `+12%` on `7B` MI300X; up to `+36%–50%` on MI325X), `pp512`/`0.5B pp128` prefill (`1.19×–1.36×`), `4096³` BF16 (`834.11 TFLOP/s`, `1.01×` MI325X), `1024³` FP16 (`248.18 TFLOP/s`, `1.02×` MI300X), cold-start footprint (`10.04 MiB` vs. `10–25 GB`), cold JIT speed (`250×+`), host AQL dispatch latency (`2.69–4.40 µs/node`), zero `dmesg` faults (`5/5` stress runs), and consumer/APU SKU coverage. **`M9`** implements direct xGMI4 collectives & TP fusion locally (`2e26da9`) and awaits `8× MI300X` cloud capacity to close multi-GPU collectives against **Stock ROCm 10.2** `RCCL` and **NVIDIA CUDA 13.5** `NCCL` while preserving `< 20 MiB` zero-ROCm packaging.
 
 ### Unified Drop-In-First + `amda-nvcc` Strategy
 - **Priority #1 — Zero-Recompile Binary Drop-In (`LD_LIBRARY_PATH` on unmodified `nvcc` builds)**: Prebuilt wheels/containers (`llama.cpp`, `vLLM`, `PyTorch`) are AMDA's primary adoption wedge—requiring users to recompile from source forfeits our UX advantage over `hipcc`. Every `M6`–`M9` optimization therefore lands first in (a) **universal PTX-to-Wave64 lowering**, (b) **ABI-verified symbol/PTX kernel interception** in `LoadedModule`, and (c) **cross-boundary `ExecutionGraph` fusion** (an optimization `HIP → ROCr` fundamentally cannot perform on opaque HSACO blobs), alongside CUDA 12/13.5 ABI parity.
@@ -189,14 +189,28 @@ With `M0`–`M6` complete, AMDA already beats **Stock ROCm 10.2** on quantized G
 
 ---
 
-### M9 — Direct xGMI4 One-Shot / Two-Shot `amda-nccl` & Fused TP Collectives *(Planned)*
+### M8.5–M8.8 — 6-Shape `.s` CDNA3 GEMMs, Structural GGML Matcher, & KFD Queue Isolation *(Complete on Live MI325X & DevCloud MI300X)*
+**Goal**: Close remaining dense `hipBLASLt` GEMM gaps (`4096³` FP16/BF16/FP8 and skinny shapes), permanently end `llama.cpp` symbol whack-a-mole via structural IR fingerprinting, and eliminate transient `/dev/kfd` queue page faults.
+
+- **Completed in M8.5–M8.8 ([BENCHMARKS.md](BENCHMARKS.md), [gfx942-20261214-m85.md](hardware_reports/gfx942-20261214-m85.md), [gfx942-20261214-m86.md](hardware_reports/gfx942-20261214-m86.md), [gfx942-20261215-m87.md](hardware_reports/gfx942-20261215-m87.md), [gfx942-20261215-m88.md](hardware_reports/gfx942-20261215-m88.md))**:
+  - **Unified 6-Shape (`24`-Kernel) 8-Wave `SIA3` `.s` GEMM Engine ([cdna3_asm_gemm.rs](../crates/amda-compiler/src/cdna3_asm_gemm.rs), [lib.rs](../crates/amda-cublas/src/lib.rs))**: Added `Tile256x256`, `Tile256x224`, `Tile256x128`, `Tile128x128`, `Tile128x64`, and `Tile64x64` unified `SIA3` + `s_setprio` microkernels with full-grid XCD L2 remap, 4-op branchless OCP→FNUZ FP8 SWAR, single-pass self-cleaning `sc0 sc1` Split-K epilogue, double-buffered `mmq.rs` + `Skinny128x64`/`PersistSk128x64` ([tile_m8.rs](../crates/amda-compiler/src/tile_m8.rs)), and `s_setprio` FA2.
+  - **Structural GGML IR Fingerprinter & `V3Master` Decoder ([ggml_fingerprint.rs](../crates/amda-compiler/src/ggml_fingerprint.rs), [q4_gemv.rs](../crates/amda-compiler/src/q4_gemv.rs))**: Structural `ArgBindingMap` fingerprinting resilient to upstream `llama.cpp` symbol renaming plus `e1d0e16` `mmvq`/`rms_norm` parity.
+  - **2 MiB PDE Queue Isolation & Shared Per-Device KFD Scratch ([kfd.rs](../crates/amda-hal/src/kfd.rs), [context.rs](../crates/amda-runtime/src/context.rs))**: Allocated persistent per-device scratch (`AMDKFD_IOC_SET_SCRATCH_BACKING_VA`), isolated each queue's `amd_queue_t` `ptrs_alloc` in a dedicated `2 MiB` GPUVM L0 PDE, and added `Context::free_queues` pooling (`5/5` stress pass, `0` new `dmesg` faults).
+- **Verified Live Silicon Results**:
+  - **MI325X (`M8.7`)**: **`834.11 TFLOP/s`** `4096³` BF16 (**`1.01×` Stock ROCm 10.2**), **`817.95 TFLOP/s`** `4096³` FP16 (`0.99×`), **`1,488.50 TFLOP/s`** FP8 `E4M3×E5M2` (`0.99×`), **`264.87 TFLOP/s`** GQA FA2 (`Br=64`), **`992.77 tok/s`** `0.5B tg128` (`1.27×`), and **`17,593.99 tok/s`** `7B pp512` (`1.28×`).
+  - **DevCloud MI300X (`M8.8`, `gpu-mi300x1-192gb-devcloud`)**: **`10.04 MiB` Core Runtime** (`42` AOT HSACOs, `BAD_LDD=0`, `amda doctor` HEALTHY, `STRESS_PASS=5/5`, `0` new `dmesg` faults), **`248.18 TFLOP/s`** `1024³` FP16 (**`1.02×` ROCm**), **`747.49` / `742.72` / `1,365.62 TFLOP/s`** `4096³` FP16/BF16/FP8 (`0.98×`), **`798.63 TFLOP/s`** `4096×14336×4096`, **`648.50` / `346.61` / `315.21 TFLOP/s`** skinny FP16, **`1,007.30 tok/s`** `0.5B tg128` (**`1.28×`**), and **`337.33 tok/s`** `7B tg64` (**`1.12×`**) with 100% greedy parity.
+
+---
+
+### M9 — Direct xGMI4 One-Shot / Two-Shot `amda-nccl` & Fused TP Collectives *(Code & AOT Complete; Pending Live 8× MI300X Cloud Availability)*
 **Goal**: Beat **Stock ROCm 10.2** `RCCL` and match/beat **NVIDIA CUDA 13.5 `NCCL`** single-node NVLink/xGMI scaling on `8× MI300X/MI325X` tensor-parallel LLM inference latency (`<= 10 µs` small/medium `AllReduce`) and bus bandwidth (`>= 360 GB/s` large `AllReduce`).
 
-- **Deliverables**:
-  - **Coherent SVM One-Shot (`<= 2 MiB`) & Two-Shot Multimem (`> 2 MiB`) xGMI4 Kernels ([kernels.rs](../crates/amda-nccl/src/kernels.rs), [lib.rs](../crates/amda-nccl/src/lib.rs))**: Single-kernel concurrent 7-peer `global_load_dwordx4` over mapped `AMDKFD_IOC_MAP_MEMORY_TO_GPU` xGMI4 VAs with VRAM hardware atomic epoch barriers (`0` host round-trips, `1–2` xGMI hops vs. `14` ring steps).
-  - **In-Graph Fused `GEMM/GEMV + AllReduce + ResidualAdd + RMSNorm` ([graph.rs](../crates/amda-runtime/src/graph.rs))**: Fuse stream-captured TP=2/4/8 projection + `ncclAllReduce` + residual norm sequences into a single dispatch per GPU.
-- **Exit Gate (`8× MI300X` `1.536 TiB` xGMI4)**:
-  - `256 KiB` 8-GPU `ncclAllReduce` **`<= 10 µs`** (`~2×` faster than `RCCL`) and `128 MiB` `ncclAllReduce` **`>= 360 GB/s` busbw**.
+- **Completed Locally (`1cb3699` + `2e26da9`)**:
+  - **Direct xGMI4 Collectives & 8-Rank Parallel Burst / Reduction Tree ([nccl_xgmi.rs](../crates/amda-compiler/src/nccl_xgmi.rs), [lib.rs](../crates/amda-nccl/src/lib.rs))**: Added 21 zero-spill `amdgpu_kernel` entrypoints (`<= 2 MiB` One-Shot `amda_nccl_xgmi_oneshot_*`, `> 2 MiB` Two-Shot Mode 0/1 `amda_nccl_xgmi_twoshot_*`, `AllGather`, `ReduceScatter`) with `nranks == 8` pre-rotated peer pointers, back-to-back `global_load_dwordx4` burst loads, 3-level balanced binary reduction tree, `buffer_wbl2`/`buffer_inv` coherence, and coherent peer VRAM allocation/mapping (`AMDKFD_IOC_MAP_MEMORY_TO_GPU`).
+  - **In-Graph Fused `GEMV + AllReduce + ResidualAdd + RMSNorm` ([graph.rs](../crates/amda-runtime/src/graph.rs), [nccl_xgmi.rs](../crates/amda-compiler/src/nccl_xgmi.rs))**: Fuses stream-captured 4→1 TP decode projection + `ncclAllReduce` + residual norm sequences into a single dispatch per GPU using the 8-rank parallel burst reduction tree.
+  - **Local Verification (`2e26da9`)**: Rebuilt multi-SKU [`core_builtin.amda-aot`](../crates/amda-compiler/assets/core_builtin.amda-aot) (`42` HSACOs, `4,286.7 KiB` LZ4); passed `nccl_xgmi` `llvm-objdump` `gfx942` ISA check, `clippy`, Linux cross-check, workspace tests (`amda-nccl` 8-GPU suite & `amda-runtime` TP fusion test), release `isa_verify`, and clean-room C smoke compile of [`examples/c_m9_nccl_bench.c`](../examples/c_m9_nccl_bench.c).
+- **Pending Live Exit Gate (`8× MI300X` `gpu-mi300x8-1536gb-devcloud` on AMD Developer Cloud — currently out of stock)**:
+  - `256 KiB` 8-GPU `ncclAllReduce` **`<= 10 µs`** (`~2×` faster than `RCCL`), `128 MiB` `ncclAllReduce` **`>= 360 GB/s` busbw**, fused TP decode speedup vs. `AMDA_DISABLE_TP_FUSION=1` and Stock ROCm `hipBLASLt + RCCL`, `failures=0`, and `0` new `dmesg` faults.
 
 ---
 

@@ -567,6 +567,20 @@ Measured on a fresh **AMD Developer Cloud `gpu-mi300x1-192gb-devcloud` (`gfx942`
 
 ---
 
+### 17. M9 Phase 1 (Commit `2e26da9`): Direct xGMI4 One-Shot/Two-Shot Collectives & Fused TP Graph Local Verification
+
+M9 Phase 1 implements and locally verifies AMDA's direct xGMI4 collective engine ([`nccl_xgmi.rs`](../crates/amda-compiler/src/nccl_xgmi.rs), [`amda-nccl`](../crates/amda-nccl/src/lib.rs)) and in-graph 4→1 tensor-parallel decode fusion ([`graph.rs`](../crates/amda-runtime/src/graph.rs)); live 8-GPU silicon benchmarking against Stock ROCm `RCCL` awaits `gpu-mi300x8-1536gb-devcloud` availability on AMD Developer Cloud (`api.devcloud.amd.com`).
+
+| M9 Phase 1 Artifact / Verification Gate | Verified Status |
+| --- | --- |
+| **21 Zero-Spill xGMI4 Kernels (`nccl_xgmi.rs`, `gfx942`)** | **PASS**: One-Shot (`<= 2 MiB`), Two-Shot Mode 0/1 (`> 2 MiB`), `AllGather`, `ReduceScatter`, & fused TP collectives; `nranks == 8` fast paths emit back-to-back `global_load_dwordx4` burst loads, 3-level binary reduction tree, & `buffer_wbl2`/`buffer_inv` confirmed via `llvm-objdump -d --mcpu=gfx942` (`private_segment_fixed_size = 0`) |
+| **Embedded Multi-SKU AOT Bundle (`core_builtin.amda-aot`)** | **PASS**: Rebuilt via LLVM 22 (`42` HSACOs across `gfx942,gfx1100,gfx1103,gfx1151,gfx1200,gfx1201`, **`4,286.7 KiB` LZ4** from `14,359.2 KiB` raw, `3.35×` ratio) |
+| **Workspace Gates & Multi-GPU Mock Validation** | **PASS**: `cargo clippy --workspace --all-targets -- -D warnings`, `RUSTFLAGS="-D warnings" cargo check --workspace --target x86_64-unknown-linux-gnu`, `cargo test --workspace` (including `amda-nccl` 8-GPU collective suite & `amda-runtime` 4→1 TP fusion test), and release `isa_verify` (`12 passed`) |
+| **Clean-Room Benchmark Compile (`examples/c_m9_nccl_bench.c`)** | **PASS**: Compiles and links cleanly against drop-in AMDA headers/shims (`-lcuda -lcudart -lcublas -lcublasLt -lnccl`, `C_SMOKE_BUILD_OK`) |
+| **Live `8× MI300X` Hardware Validation (`<= 10 µs` @ `256 KiB`, `>= 360 GB/s` @ `128 MiB`)** | **Pending**: Awaiting `gpu-mi300x8-1536gb-devcloud` stock on AMD Developer Cloud (`regions=[]`) |
+
+---
+
 ## Analysis of Each Benchmark Section
 
 ### [1] Tiered JIT Compile Latency
