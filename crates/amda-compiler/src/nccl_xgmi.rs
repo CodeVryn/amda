@@ -570,6 +570,100 @@ const fn acc_vec_ty(dt: ElemDtype) -> &'static str {
     }
 }
 
+/// Emits 8 rank-rotated pointer SSA values (`%{out_pfx}_0`..`%{out_pfx}_7`) for `nranks == 8`
+/// using `(rank + k) & 7`, with optional `i8` byte offset added once outside the hot loop.
+fn emit_rotated_ptr8(
+    out: &mut String,
+    pfx: &str,
+    out_pfx: &str,
+    arg_prefix: &str,
+    byte_off: Option<&str>,
+) {
+    let args = format!(
+        "ptr addrspace(1) %{arg_prefix}0, ptr addrspace(1) %{arg_prefix}1, ptr addrspace(1) %{arg_prefix}2, ptr addrspace(1) %{arg_prefix}3, \
+         ptr addrspace(1) %{arg_prefix}4, ptr addrspace(1) %{arg_prefix}5, ptr addrspace(1) %{arg_prefix}6, ptr addrspace(1) %{arg_prefix}7"
+    );
+    for k in 0..8 {
+        let sum = format!("%{pfx}_rot_sum_{out_pfx}_{k}");
+        let idx = format!("%{pfx}_rot_idx_{out_pfx}_{k}");
+        let raw = format!("%{pfx}_rot_raw_{out_pfx}_{k}");
+        let dst = format!("%{out_pfx}_{k}");
+        let _ = writeln!(
+            out,
+            "  {sum} = add i32 %rank, {k}\n\
+             \x20 {idx} = and i32 {sum}, 7"
+        );
+        if let Some(off) = byte_off {
+            let _ = writeln!(
+                out,
+                "  {raw} = call ptr addrspace(1) @__amda_sel8(i32 {idx}, {args})\n\
+                 \x20 {dst} = getelementptr inbounds i8, ptr addrspace(1) {raw}, i64 {off}"
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "  {dst} = call ptr addrspace(1) @__amda_sel8(i32 {idx}, {args})"
+            );
+        }
+    }
+}
+
+/// Emits a 3-level balanced binary reduction across 8 already-loaded `<4 x i32>` vectors.
+fn emit_tree_sum8_vec16(
+    out: &mut String,
+    pfx: &str,
+    dt: ElemDtype,
+    vals: [&str; 8],
+) -> String {
+    let mut unpacked = [
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+    ];
+    for (k, v) in vals.iter().enumerate() {
+        let uk = format!("%{pfx}_u{k}");
+        match dt {
+            ElemDtype::F32 => {
+                let _ = writeln!(out, "  {uk} = bitcast <4 x i32> {v} to <4 x float>");
+            }
+            ElemDtype::F16 | ElemDtype::Bf16 => {
+                let fn_name = if dt == ElemDtype::F16 {
+                    "@__amda_unpack_vec16_f16"
+                } else {
+                    "@__amda_unpack_vec16_bf16"
+                };
+                let _ = writeln!(out, "  {uk} = call <8 x float> {fn_name}(<4 x i32> {v})");
+            }
+        }
+        unpacked[k] = uk;
+    }
+    let vty = acc_vec_ty(dt);
+    let _ = writeln!(
+        out,
+        "  %{pfx}_s01 = fadd {vty} {}, {}\n\
+         \x20 %{pfx}_s23 = fadd {vty} {}, {}\n\
+         \x20 %{pfx}_s45 = fadd {vty} {}, {}\n\
+         \x20 %{pfx}_s67 = fadd {vty} {}, {}\n\
+         \x20 %{pfx}_s03 = fadd {vty} %{pfx}_s01, %{pfx}_s23\n\
+         \x20 %{pfx}_s47 = fadd {vty} %{pfx}_s45, %{pfx}_s67\n\
+         \x20 %{pfx}_sum8 = fadd {vty} %{pfx}_s03, %{pfx}_s47",
+        unpacked[0],
+        unpacked[1],
+        unpacked[2],
+        unpacked[3],
+        unpacked[4],
+        unpacked[5],
+        unpacked[6],
+        unpacked[7]
+    );
+    format!("%{pfx}_sum8")
+}
+
 fn emit_oneshot_kernel(out: &mut String, dt: ElemDtype) {
     let kname = format!("amda_nccl_xgmi_oneshot_{}", dt.suffix());
     let sym_sig = emit_peer_args_sig("sym");
@@ -629,7 +723,49 @@ fn emit_oneshot_kernel(out: &mut String, dt: ElemDtype) {
          \x20 %os_is_avg = icmp ne i32 %os_avg_bit, 0\n\
          \x20 %os_nr_f = uitofp i32 %nranks to float\n\
          \x20 %os_inv_n = fdiv float 1.000000e+00, %os_nr_f\n\
-         \x20 br label %os_red_loop\n\
+         \x20 %os_is8 = icmp eq i32 %nranks, 8\n\
+         \x20 br i1 %os_is8, label %os_rot8, label %os_red_loop\n\
+         os_rot8:"
+    );
+    emit_rotated_ptr8(out, "os", "os_sym8", "sym", Some("%os_slot_off"));
+    let _ = writeln!(
+        out,
+        "  br label %os_red8_loop\n\
+         os_red8_loop:\n\
+         \x20 %os8_rv = phi i64 [ %os_idx0, %os_rot8 ], [ %os8_rv_next, %os_red8_body ]\n\
+         \x20 %os8_rok = icmp ult i64 %os8_rv, %nvec16\n\
+         \x20 br i1 %os8_rok, label %os_red8_body, label %os_exit\n\
+         os_red8_body:"
+    );
+    for k in 0..8 {
+        let _ = writeln!(
+            out,
+            "  %os8_pp{k} = getelementptr inbounds <4 x i32>, ptr addrspace(1) %os_sym8_{k}, i64 %os8_rv\n\
+             \x20 %os8_pval{k} = load <4 x i32>, ptr addrspace(1) %os8_pp{k}, align 16"
+        );
+    }
+    let os_sum8 = emit_tree_sum8_vec16(
+        out,
+        "os8",
+        dt,
+        [
+            "%os8_pval0",
+            "%os8_pval1",
+            "%os8_pval2",
+            "%os8_pval3",
+            "%os8_pval4",
+            "%os8_pval5",
+            "%os8_pval6",
+            "%os8_pval7",
+        ],
+    );
+    let os_packed8 = emit_vec16_scale_and_pack(out, "os8_w", dt, &os_sum8, "%os_is_avg", "%os_inv_n");
+    let _ = writeln!(
+        out,
+        "  %os8_outp = getelementptr inbounds <4 x i32>, ptr addrspace(1) %recv_ptr, i64 %os8_rv\n\
+         \x20 store <4 x i32> {os_packed8}, ptr addrspace(1) %os8_outp, align 16\n\
+         \x20 %os8_rv_next = add i64 %os8_rv, %os_stride64\n\
+         \x20 br label %os_red8_loop\n\
          os_red_loop:\n\
          \x20 %os_rv = phi i64 [ %os_idx0, %os_b1_join ], [ %os_rv_next, %os_red_store ]\n\
          \x20 %os_rok = icmp ult i64 %os_rv, %nvec16\n\
@@ -706,11 +842,61 @@ fn emit_twoshot_kernel(out: &mut String, dt: ElemDtype) {
          \x20 %ts_is_avg = icmp ne i32 %ts_avg_bit, 0\n\
          \x20 %ts_m1_bit = and i32 %op_flags, 2\n\
          \x20 %ts_is_mode1 = icmp ne i32 %ts_m1_bit, 0\n\
+         \x20 %ts_is8 = icmp eq i32 %nranks, 8\n\
          \x20 %ts_nr_f = uitofp i32 %nranks to float\n\
          \x20 %ts_inv_n = fdiv float 1.000000e+00, %ts_nr_f\n\
-         \x20 br i1 %ts_is_mode1, label %ts_m1_p1, label %ts_m0_loop\n\
+         \x20 br i1 %ts_is_mode1, label %ts_m1_p1, label %ts_m0_chk\n\
+         ts_m0_chk:\n\
+         \x20 br i1 %ts_is8, label %ts_m0_8setup, label %ts_m0_loop\n\
+         ts_m0_8setup:"
+    );
+    emit_rotated_ptr8(out, "ts0_s", "ts0_s8", "send", None);
+    emit_rotated_ptr8(out, "ts0_r", "ts0_r8", "recv", None);
+    let _ = writeln!(
+        out,
+        "  br label %ts_m0_8loop\n\
+         ts_m0_8loop:\n\
+         \x20 %ts0_8v = phi i64 [ %ts_v0, %ts_m0_8setup ], [ %ts0_8v_next, %ts_m0_8body ]\n\
+         \x20 %ts0_8ok = icmp ult i64 %ts0_8v, %ts_end\n\
+         \x20 br i1 %ts0_8ok, label %ts_m0_8body, label %ts_exit\n\
+         ts_m0_8body:"
+    );
+    for k in 0..8 {
+        let _ = writeln!(
+            out,
+            "  %ts0_8sp{k} = getelementptr inbounds <4 x i32>, ptr addrspace(1) %ts0_s8_{k}, i64 %ts0_8v\n\
+             \x20 %ts0_8sv{k} = load <4 x i32>, ptr addrspace(1) %ts0_8sp{k}, align 16, !nontemporal !0"
+        );
+    }
+    let ts0_sum8 = emit_tree_sum8_vec16(
+        out,
+        "ts0_8",
+        dt,
+        [
+            "%ts0_8sv0",
+            "%ts0_8sv1",
+            "%ts0_8sv2",
+            "%ts0_8sv3",
+            "%ts0_8sv4",
+            "%ts0_8sv5",
+            "%ts0_8sv6",
+            "%ts0_8sv7",
+        ],
+    );
+    let ts0_packed8 = emit_vec16_scale_and_pack(out, "ts0_8p", dt, &ts0_sum8, "%ts_is_avg", "%ts_inv_n");
+    for k in 0..8 {
+        let _ = writeln!(
+            out,
+            "  %ts0_8rp{k} = getelementptr inbounds <4 x i32>, ptr addrspace(1) %ts0_r8_{k}, i64 %ts0_8v\n\
+             \x20 store <4 x i32> {ts0_packed8}, ptr addrspace(1) %ts0_8rp{k}, align 16, !nontemporal !0"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "  %ts0_8v_next = add i64 %ts0_8v, %ts_stride64\n\
+         \x20 br label %ts_m0_8loop\n\
          ts_m0_loop:\n\
-         \x20 %ts0_v = phi i64 [ %ts_v0, %ts_b1_join ], [ %ts0_v_next, %ts0_w_done ]\n\
+         \x20 %ts0_v = phi i64 [ %ts_v0, %ts_m0_chk ], [ %ts0_v_next, %ts0_w_done ]\n\
          \x20 %ts0_ok = icmp ult i64 %ts0_v, %ts_end\n\
          \x20 br i1 %ts0_ok, label %ts0_red, label %ts_exit\n\
          ts0_red:\n\
@@ -768,7 +954,48 @@ fn emit_twoshot_kernel(out: &mut String, dt: ElemDtype) {
          \x20 br label %ts_m0_loop\n\
          ts_m1_p1:\n\
          \x20 %ts1_myr = call ptr addrspace(1) @__amda_sel8(i32 %rank, ptr addrspace(1) %recv0, ptr addrspace(1) %recv1, ptr addrspace(1) %recv2, ptr addrspace(1) %recv3, ptr addrspace(1) %recv4, ptr addrspace(1) %recv5, ptr addrspace(1) %recv6, ptr addrspace(1) %recv7)\n\
-         \x20 br label %ts1_rs_loop\n\
+         \x20 br i1 %ts_is8, label %ts1_rs8_setup, label %ts1_rs_loop\n\
+         ts1_rs8_setup:"
+    );
+    emit_rotated_ptr8(out, "ts1_s", "ts1_s8", "send", None);
+    let _ = writeln!(
+        out,
+        "  br label %ts1_rs8_loop\n\
+         ts1_rs8_loop:\n\
+         \x20 %ts1_8v = phi i64 [ %ts_v0, %ts1_rs8_setup ], [ %ts1_8v_next, %ts1_rs8_body ]\n\
+         \x20 %ts1_8ok = icmp ult i64 %ts1_8v, %ts_end\n\
+         \x20 br i1 %ts1_8ok, label %ts1_rs8_body, label %ts1_mid\n\
+         ts1_rs8_body:"
+    );
+    for k in 0..8 {
+        let _ = writeln!(
+            out,
+            "  %ts1_8sp{k} = getelementptr inbounds <4 x i32>, ptr addrspace(1) %ts1_s8_{k}, i64 %ts1_8v\n\
+             \x20 %ts1_8sv{k} = load <4 x i32>, ptr addrspace(1) %ts1_8sp{k}, align 16, !nontemporal !0"
+        );
+    }
+    let ts1_sum8 = emit_tree_sum8_vec16(
+        out,
+        "ts1_8",
+        dt,
+        [
+            "%ts1_8sv0",
+            "%ts1_8sv1",
+            "%ts1_8sv2",
+            "%ts1_8sv3",
+            "%ts1_8sv4",
+            "%ts1_8sv5",
+            "%ts1_8sv6",
+            "%ts1_8sv7",
+        ],
+    );
+    let ts1_packed8 = emit_vec16_scale_and_pack(out, "ts1_8p", dt, &ts1_sum8, "%ts_is_avg", "%ts_inv_n");
+    let _ = writeln!(
+        out,
+        "  %ts1_8rp = getelementptr inbounds <4 x i32>, ptr addrspace(1) %ts1_myr, i64 %ts1_8v\n\
+         \x20 store <4 x i32> {ts1_packed8}, ptr addrspace(1) %ts1_8rp, align 16\n\
+         \x20 %ts1_8v_next = add i64 %ts1_8v, %ts_stride64\n\
+         \x20 br label %ts1_rs8_loop\n\
          ts1_rs_loop:\n\
          \x20 %ts1_v = phi i64 [ %ts_v0, %ts_m1_p1 ], [ %ts1_v_next, %ts1_rs_store ]\n\
          \x20 %ts1_ok = icmp ult i64 %ts1_v, %ts_end\n\
@@ -934,7 +1161,50 @@ fn emit_reducescatter_kernel(out: &mut String, dt: ElemDtype) {
          \x20 %rs_is_avg = icmp ne i32 %rs_avg_bit, 0\n\
          \x20 %rs_nr_f = uitofp i32 %nranks to float\n\
          \x20 %rs_inv_n = fdiv float 1.000000e+00, %rs_nr_f\n\
-         \x20 br label %rs_vloop\n\
+         \x20 %rs_is8 = icmp eq i32 %nranks, 8\n\
+         \x20 br i1 %rs_is8, label %rs_rot8, label %rs_vloop\n\
+         rs_rot8:\n\
+         \x20 %rs_soff_bytes = shl i64 %rs_soff, 4"
+    );
+    emit_rotated_ptr8(out, "rs", "rs_s8", "send", Some("%rs_soff_bytes"));
+    let _ = writeln!(
+        out,
+        "  br label %rs_8loop\n\
+         rs_8loop:\n\
+         \x20 %rs8_v = phi i64 [ %rs_v0, %rs_rot8 ], [ %rs8_v_next, %rs_8body ]\n\
+         \x20 %rs8_ok = icmp ult i64 %rs8_v, %slice_vec16\n\
+         \x20 br i1 %rs8_ok, label %rs_8body, label %rs_exit\n\
+         rs_8body:"
+    );
+    for k in 0..8 {
+        let _ = writeln!(
+            out,
+            "  %rs8_sp{k} = getelementptr inbounds <4 x i32>, ptr addrspace(1) %rs_s8_{k}, i64 %rs8_v\n\
+             \x20 %rs8_sv{k} = load <4 x i32>, ptr addrspace(1) %rs8_sp{k}, align 16, !nontemporal !0"
+        );
+    }
+    let rs_sum8 = emit_tree_sum8_vec16(
+        out,
+        "rs8",
+        dt,
+        [
+            "%rs8_sv0",
+            "%rs8_sv1",
+            "%rs8_sv2",
+            "%rs8_sv3",
+            "%rs8_sv4",
+            "%rs8_sv5",
+            "%rs8_sv6",
+            "%rs8_sv7",
+        ],
+    );
+    let rs_packed8 = emit_vec16_scale_and_pack(out, "rs8_p", dt, &rs_sum8, "%rs_is_avg", "%rs_inv_n");
+    let _ = writeln!(
+        out,
+        "  %rs8_rp = getelementptr inbounds <4 x i32>, ptr addrspace(1) %rs_myr, i64 %rs8_v\n\
+         \x20 store <4 x i32> {rs_packed8}, ptr addrspace(1) %rs8_rp, align 16\n\
+         \x20 %rs8_v_next = add i64 %rs8_v, %rs_stride64\n\
+         \x20 br label %rs_8loop\n\
          rs_vloop:\n\
          \x20 %rs_v = phi i64 [ %rs_v0, %rs_b1_join ], [ %rs_v_next, %rs_store ]\n\
          \x20 %rs_vok = icmp ult i64 %rs_v, %slice_vec16\n\
@@ -1180,7 +1450,66 @@ fn emit_tp_stage2_and_3(
          \x20 %{pfx}_nr_f = uitofp i32 %nranks to float\n\
          \x20 %{pfx}_inv_n = fdiv float 1.000000e+00, %{pfx}_nr_f\n\
          \x20 %{pfx}_has_ar_out = icmp ne ptr addrspace(1) %ar_out_ptr, null\n\
-         \x20 br label %{pfx}_s2_loop\n\
+         \x20 %{pfx}_is8 = icmp eq i32 %nranks, 8\n\
+         \x20 br i1 %{pfx}_is8, label %{pfx}_s2_8setup, label %{pfx}_s2_loop\n\
+         {pfx}_s2_8setup:"
+    );
+    let slot_off_var = format!("%{pfx}_slot_off");
+    let sym8_pfx = format!("{pfx}_s8");
+    emit_rotated_ptr8(out, pfx, &sym8_pfx, "sym", Some(&slot_off_var));
+    let _ = writeln!(
+        out,
+        "  br label %{pfx}_s2_8loop\n\
+         {pfx}_s2_8loop:\n\
+         \x20 %{pfx}_8i = phi i64 [ %{pfx}_i0, %{pfx}_s2_8setup ], [ %{pfx}_8i_next, %{pfx}_s2_8st ]\n\
+         \x20 %{pfx}_8ss_acc = phi float [ 0.000000e+00, %{pfx}_s2_8setup ], [ %{pfx}_8ss_next, %{pfx}_s2_8st ]\n\
+         \x20 %{pfx}_8ok = icmp ult i64 %{pfx}_8i, {wg_r1_i64}\n\
+         \x20 br i1 %{pfx}_8ok, label %{pfx}_s2_8body, label %{pfx}_s2_done\n\
+         {pfx}_s2_8body:"
+    );
+    for k in 0..8 {
+        let _ = writeln!(
+            out,
+            "  %{pfx}_8pp{k} = getelementptr inbounds {ty}, ptr addrspace(1) %{sym8_pfx}_{k}, i64 %{pfx}_8i"
+        );
+        emit_scalar_load_f32(out, &format!("%{pfx}_8pv{k}"), &format!("%{pfx}_8pp{k}"), dt);
+    }
+    let _ = writeln!(
+        out,
+        "  %{pfx}_8s01 = fadd float %{pfx}_8pv0, %{pfx}_8pv1\n\
+         \x20 %{pfx}_8s23 = fadd float %{pfx}_8pv2, %{pfx}_8pv3\n\
+         \x20 %{pfx}_8s45 = fadd float %{pfx}_8pv4, %{pfx}_8pv5\n\
+         \x20 %{pfx}_8s67 = fadd float %{pfx}_8pv6, %{pfx}_8pv7\n\
+         \x20 %{pfx}_8s03 = fadd float %{pfx}_8s01, %{pfx}_8s23\n\
+         \x20 %{pfx}_8s47 = fadd float %{pfx}_8s45, %{pfx}_8s67\n\
+         \x20 %{pfx}_8sum = fadd float %{pfx}_8s03, %{pfx}_8s47\n\
+         \x20 %{pfx}_8ar_avg = fmul float %{pfx}_8sum, %{pfx}_inv_n\n\
+         \x20 %{pfx}_8ar_fin = select i1 %{pfx}_is_avg, float %{pfx}_8ar_avg, float %{pfx}_8sum\n\
+         \x20 br i1 %{pfx}_has_ar_out, label %{pfx}_8write_ar, label %{pfx}_8add_res\n\
+         {pfx}_8write_ar:\n\
+         \x20 %{pfx}_8arp = getelementptr inbounds {ty}, ptr addrspace(1) %ar_out_ptr, i64 %{pfx}_8i"
+    );
+    emit_scalar_store_f32(out, &format!("%{pfx}_8ar_fin"), &format!("%{pfx}_8arp"), &format!("{pfx}_8war"), dt);
+    let _ = writeln!(
+        out,
+        "  br label %{pfx}_8add_res\n\
+         {pfx}_8add_res:\n\
+         \x20 %{pfx}_8resp = getelementptr inbounds {ty}, ptr addrspace(1) %residual_ptr, i64 %{pfx}_8i"
+    );
+    emit_scalar_load_f32(out, &format!("%{pfx}_8rv"), &format!("%{pfx}_8resp"), dt);
+    let _ = writeln!(
+        out,
+        "  %{pfx}_8h = fadd float %{pfx}_8ar_fin, %{pfx}_8rv\n\
+         \x20 %{pfx}_8hp = getelementptr inbounds {ty}, ptr addrspace(1) %hidden_out_ptr, i64 %{pfx}_8i"
+    );
+    emit_scalar_store_f32(out, &format!("%{pfx}_8h"), &format!("%{pfx}_8hp"), &format!("{pfx}_8wh"), dt);
+    let _ = writeln!(
+        out,
+        "  %{pfx}_8ss_next = call float @llvm.fma.f32(float %{pfx}_8h, float %{pfx}_8h, float %{pfx}_8ss_acc)\n\
+         \x20 br label %{pfx}_s2_8st\n\
+         {pfx}_s2_8st:\n\
+         \x20 %{pfx}_8i_next = add i64 %{pfx}_8i, 256\n\
+         \x20 br label %{pfx}_s2_8loop\n\
          {pfx}_s2_loop:\n\
          \x20 %{pfx}_i = phi i64 [ %{pfx}_i0, %{pfx}_s2_entry ], [ %{pfx}_i_next, %{pfx}_s2_st ]\n\
          \x20 %{pfx}_ss_acc = phi float [ 0.000000e+00, %{pfx}_s2_entry ], [ %{pfx}_ss_next, %{pfx}_s2_st ]\n\
@@ -1234,9 +1563,10 @@ fn emit_tp_stage2_and_3(
          {pfx}_s2_st:\n\
          \x20 %{pfx}_i_next = add i64 %{pfx}_i, 256\n\
          \x20 br label %{pfx}_s2_loop\n\
-         {pfx}_s2_done:"
+         {pfx}_s2_done:\n\
+         \x20 %{pfx}_final_ss_acc = phi float [ %{pfx}_ss_acc, %{pfx}_s2_loop ], [ %{pfx}_8ss_acc, %{pfx}_s2_8loop ]"
     );
-    let wg_ss = emit_lds_256_sum_reduce(out, &format!("{pfx}_wgs"), &format!("%{pfx}_tid"), &format!("%{pfx}_ss_acc"));
+    let wg_ss = emit_lds_256_sum_reduce(out, &format!("{pfx}_wgs"), &format!("%{pfx}_tid"), &format!("%{pfx}_final_ss_acc"));
     let _ = eb;
     let _ = writeln!(
         out,
@@ -1619,6 +1949,43 @@ mod tests {
                 "kernel {} has scratch_bytes={}",
                 k.name, k.private_segment_fixed_size
             );
+        }
+        let mut disasm_cmd = std::process::Command::new("llvm-objdump");
+        disasm_cmd
+            .arg("-d")
+            .arg("--mcpu=gfx942")
+            .arg("-");
+        disasm_cmd
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        if let Ok(mut child) = disasm_cmd.spawn() {
+            use std::io::Write;
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(&art.hsaco);
+            }
+            if let Ok(out) = child.wait_with_output() {
+                if out.status.success() {
+                    let disasm = String::from_utf8_lossy(&out.stdout);
+                    for sym in ["amda_nccl_xgmi_oneshot_f16", "amda_nccl_xgmi_twoshot_f16"] {
+                        let start = disasm
+                            .find(&format!("<{sym}>:"))
+                            .unwrap_or_else(|| panic!("missing disassembly symbol {sym}"));
+                        let tail = &disasm[start..];
+                        let body = tail
+                            .find("\n\n")
+                            .map_or(tail, |end| &tail[..end]);
+                        assert!(
+                            body.contains("global_load_dwordx4"),
+                            "{sym} missing global_load_dwordx4 in gfx942 ISA"
+                        );
+                        assert!(
+                            body.contains("buffer_wbl2") || body.contains("buffer_inv"),
+                            "{sym} missing system cache fence (buffer_wbl2/buffer_inv) in gfx942 ISA"
+                        );
+                    }
+                }
+            }
         }
     }
 }
