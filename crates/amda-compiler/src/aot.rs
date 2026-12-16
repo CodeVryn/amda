@@ -600,7 +600,7 @@ mod tests {
             assert!(fa_art.cache_hit);
             let parsed_fa = amda_elf::parse_hsaco(&fa_art.hsaco).expect("parse FA HSACO");
             assert_eq!(parsed_fa.isa, target);
-            let expected_fa_kernels = if target == IsaTarget::Gfx942 { 9 } else { 2 };
+            let expected_fa_kernels = if target == IsaTarget::Gfx942 { 10 } else { 2 };
             assert_eq!(parsed_fa.kernels.len(), expected_fa_kernels);
 
             let q4_art = compiler
