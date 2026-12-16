@@ -46,6 +46,17 @@ pub fn ggml_mmvq_glu_q8_1_kernel_name(qtype: GgmlMmQuantType) -> String {
 }
 /// Workgroup thread count for [`GGML_MMVQ_GLU_Q8_1_KERNEL_NAME`].
 pub const GGML_MMVQ_GLU_Q8_1_THREADS: u32 = 512;
+
+/// Returns the workgroup thread count for `amda_ggml_mmvq_glu_q8_1_<qtype>` (`256` for 256-weight
+/// K-quants to maximize CU occupancy; `512` for 32-weight types).
+#[must_use]
+pub const fn ggml_mmvq_glu_q8_1_threads(qtype: GgmlMmQuantType) -> u32 {
+    if qtype.qk() == 256 {
+        256
+    } else {
+        GGML_MMVQ_GLU_Q8_1_THREADS
+    }
+}
 /// Static LDS bytes on Wave64 for [`GGML_MMVQ_GLU_Q8_1_KERNEL_NAME`] (`[32 x float]` = `128` B).
 pub const GGML_MMVQ_GLU_Q8_1_LDS_BYTES: u32 = 128;
 /// Kernarg segment byte size for [`GGML_MMVQ_GLU_Q8_1_KERNEL_NAME`] (`5` pointers + `6` scalars = `64` B).
@@ -701,7 +712,14 @@ pub fn decode_ggml_mmvq_launch(
             }
 
             let width = if is_moe {
-                MmvqWaveWidth::W64
+                if nrows_dst >= 512
+                    && nrows_dst.is_multiple_of(4)
+                    && (shared_up_ptr == 0 || shared_stride_col_dst.is_multiple_of(4))
+                {
+                    MmvqWaveWidth::W256
+                } else {
+                    MmvqWaveWidth::W64
+                }
             } else {
                 MmvqWaveWidth::select_for_launch(parsed.qtype, ncols_x, nrows_dst, gate_ptr != 0)
             };
@@ -1172,7 +1190,7 @@ fn ggml_mmvq_glu_q8_1_kernel_metadata(target: IsaTarget, qtype: GgmlMmQuantType)
         group_segment_fixed_size: lds,
         private_segment_fixed_size: 0,
         wavefront_size: target.native_wave_size(),
-        max_flat_workgroup_size: GGML_MMVQ_GLU_Q8_1_THREADS,
+        max_flat_workgroup_size: ggml_mmvq_glu_q8_1_threads(qtype),
         args: vec![
             ptr_arg("vx_up_ptr", 0),
             ptr_arg("vy_in_ptr", 8),
@@ -1794,11 +1812,11 @@ fn emit_quant_block_dot_multi(
             let qs_base = if is_q5k { 48 } else { 16 };
             let _ = write!(
                 out,
-                "  %{pfx}_lsb = and i32 {tid}, 31\n\
-                 \x20 %{pfx}_sblk = lshr i32 %{pfx}_lsb, 2\n\
-                 \x20 %{pfx}_sub = and i32 %{pfx}_lsb, 3\n\
-                 \x20 %{pfx}_is_sub0 = icmp eq i32 %{pfx}_sub, 0\n\
-                 \x20 %{pfx}_sub8 = shl i32 %{pfx}_sub, 3\n\
+                "  %{pfx}_lsb = and i32 {tid}, 15\n\
+                 \x20 %{pfx}_sblk = lshr i32 %{pfx}_lsb, 1\n\
+                 \x20 %{pfx}_half = and i32 %{pfx}_lsb, 1\n\
+                 \x20 %{pfx}_is_sub0 = icmp eq i32 %{pfx}_half, 0\n\
+                 \x20 %{pfx}_sub16 = shl i32 %{pfx}_half, 4\n\
                  \x20 %{pfx}_pair = lshr i32 %{pfx}_sblk, 1\n\
                  \x20 %{pfx}_hinib = and i32 %{pfx}_sblk, 1\n\
                  \x20 %{pfx}_nsh = shl i32 %{pfx}_hinib, 2\n\
@@ -1817,18 +1835,20 @@ fn emit_quant_block_dot_multi(
                  \x20 %{pfx}_ys16 = trunc i32 %{pfx}_yshi to i16\n\
                  \x20 %{pfx}_sy_h = bitcast i16 %{pfx}_ys16 to half\n\
                  \x20 %{pfx}_sy = fpext half %{pfx}_sy_h to float\n\
-                 \x20 %{pfx}_y0_off32 = add i32 %{pfx}_sub8, 4\n"
+                 \x20 %{pfx}_y0_off32 = add i32 %{pfx}_sub16, 4\n"
             );
             emit_vy_gep(out, &format!("%{pfx}_y0_ptr"), "i8", vy_ptr_ty, &format!("%{pfx}_y_bptr"), &format!("%{pfx}_y0_off32"));
             let _ = write!(
                 out,
-                "  %{pfx}_yv = load <2 x i32>, {vy_ptr_ty} %{pfx}_y0_ptr, align 4\n\
-                 \x20 %{pfx}_y0 = extractelement <2 x i32> %{pfx}_yv, i32 0\n\
-                 \x20 %{pfx}_y1 = extractelement <2 x i32> %{pfx}_yv, i32 1\n\
+                "  %{pfx}_yv = load <4 x i32>, {vy_ptr_ty} %{pfx}_y0_ptr, align 4\n\
+                 \x20 %{pfx}_y0 = extractelement <4 x i32> %{pfx}_yv, i32 0\n\
+                 \x20 %{pfx}_y1 = extractelement <4 x i32> %{pfx}_yv, i32 1\n\
+                 \x20 %{pfx}_y2 = extractelement <4 x i32> %{pfx}_yv, i32 2\n\
+                 \x20 %{pfx}_y3 = extractelement <4 x i32> %{pfx}_yv, i32 3\n\
                  \x20 %{pfx}_kbx64 = zext i32 {kbx} to i64\n\
                  \x20 %{pfx}_pair32 = shl i32 %{pfx}_pair, 5\n\
                  \x20 %{pfx}_qbase32 = add i32 %{pfx}_pair32, {qs_base}\n\
-                 \x20 %{pfx}_q0_off32 = add i32 %{pfx}_qbase32, %{pfx}_sub8\n\
+                 \x20 %{pfx}_q0_off32 = add i32 %{pfx}_qbase32, %{pfx}_sub16\n\
                  \x20 %{pfx}_q0_off = zext i32 %{pfx}_q0_off32 to i64\n\
                  \x20 %{pfx}_lt4 = icmp ult i32 %{pfx}_sblk, 4\n\
                  \x20 %{pfx}_lane_sub = and i32 %{pfx}_sblk, 3\n\
@@ -1837,7 +1857,7 @@ fn emit_quant_block_dot_multi(
             if is_q5k {
                 let _ = write!(
                     out,
-                    "  %{pfx}_qh_off32 = add i32 %{pfx}_sub8, 16\n\
+                    "  %{pfx}_qh_off32 = add i32 %{pfx}_sub16, 16\n\
                      \x20 %{pfx}_qh_off = zext i32 %{pfx}_qh_off32 to i64\n"
                 );
             }
@@ -1887,39 +1907,67 @@ fn emit_quant_block_dot_multi(
                          \x20 %{tag}_sc_f = uitofp i32 %{tag}_sc_i to float\n\
                          \x20 %{tag}_mn_f = uitofp i32 %{tag}_mn_i to float\n\
                          \x20 %{tag}_q0ptr = getelementptr inbounds i8, ptr addrspace(1) %{tag}_bptr, i64 %{pfx}_q0_off\n\
-                         \x20 %{tag}_qwv = load <2 x i32>, ptr addrspace(1) %{tag}_q0ptr, align 4\n\
-                         \x20 %{tag}_qw0 = extractelement <2 x i32> %{tag}_qwv, i32 0\n\
-                         \x20 %{tag}_qw1 = extractelement <2 x i32> %{tag}_qwv, i32 1\n\
+                         \x20 %{tag}_qwv = load <4 x i32>, ptr addrspace(1) %{tag}_q0ptr, align 4\n\
+                         \x20 %{tag}_qw0 = extractelement <4 x i32> %{tag}_qwv, i32 0\n\
+                         \x20 %{tag}_qw1 = extractelement <4 x i32> %{tag}_qwv, i32 1\n\
+                         \x20 %{tag}_qw2 = extractelement <4 x i32> %{tag}_qwv, i32 2\n\
+                         \x20 %{tag}_qw3 = extractelement <4 x i32> %{tag}_qwv, i32 3\n\
                          \x20 %{tag}_q0s = lshr i32 %{tag}_qw0, %{pfx}_nsh\n\
                          \x20 %{tag}_q1s = lshr i32 %{tag}_qw1, %{pfx}_nsh\n\
+                         \x20 %{tag}_q2s = lshr i32 %{tag}_qw2, %{pfx}_nsh\n\
+                         \x20 %{tag}_q3s = lshr i32 %{tag}_qw3, %{pfx}_nsh\n\
                          \x20 %{tag}_u0 = and i32 %{tag}_q0s, 252645135\n\
-                         \x20 %{tag}_u1 = and i32 %{tag}_q1s, 252645135\n"
+                         \x20 %{tag}_u1 = and i32 %{tag}_q1s, 252645135\n\
+                         \x20 %{tag}_u2 = and i32 %{tag}_q2s, 252645135\n\
+                         \x20 %{tag}_u3 = and i32 %{tag}_q3s, 252645135\n"
                     );
-                    let (q0_val, q1_val) = if is_q5k {
+                    let (q0_val, q1_val, q2_val, q3_val) = if is_q5k {
                         let _ = write!(
                             out,
                             "  %{tag}_qhptr = getelementptr inbounds i8, ptr addrspace(1) %{tag}_bptr, i64 %{pfx}_qh_off\n\
-                             \x20 %{tag}_qhv = load <2 x i32>, ptr addrspace(1) %{tag}_qhptr, align 4\n\
-                             \x20 %{tag}_qh0 = extractelement <2 x i32> %{tag}_qhv, i32 0\n\
-                             \x20 %{tag}_qh1 = extractelement <2 x i32> %{tag}_qhv, i32 1\n\
+                             \x20 %{tag}_qhv = load <4 x i32>, ptr addrspace(1) %{tag}_qhptr, align 4\n\
+                             \x20 %{tag}_qh0 = extractelement <4 x i32> %{tag}_qhv, i32 0\n\
+                             \x20 %{tag}_qh1 = extractelement <4 x i32> %{tag}_qhv, i32 1\n\
+                             \x20 %{tag}_qh2 = extractelement <4 x i32> %{tag}_qhv, i32 2\n\
+                             \x20 %{tag}_qh3 = extractelement <4 x i32> %{tag}_qhv, i32 3\n\
                              \x20 %{tag}_h0s = lshr i32 %{tag}_qh0, %{pfx}_sblk\n\
                              \x20 %{tag}_h1s = lshr i32 %{tag}_qh1, %{pfx}_sblk\n\
+                             \x20 %{tag}_h2s = lshr i32 %{tag}_qh2, %{pfx}_sblk\n\
+                             \x20 %{tag}_h3s = lshr i32 %{tag}_qh3, %{pfx}_sblk\n\
                              \x20 %{tag}_h0m = and i32 %{tag}_h0s, 16843009\n\
                              \x20 %{tag}_h1m = and i32 %{tag}_h1s, 16843009\n\
+                             \x20 %{tag}_h2m = and i32 %{tag}_h2s, 16843009\n\
+                             \x20 %{tag}_h3m = and i32 %{tag}_h3s, 16843009\n\
                              \x20 %{tag}_h0b4 = shl i32 %{tag}_h0m, 4\n\
                              \x20 %{tag}_h1b4 = shl i32 %{tag}_h1m, 4\n\
+                             \x20 %{tag}_h2b4 = shl i32 %{tag}_h2m, 4\n\
+                             \x20 %{tag}_h3b4 = shl i32 %{tag}_h3m, 4\n\
                              \x20 %{tag}_q5_0 = or i32 %{tag}_u0, %{tag}_h0b4\n\
-                             \x20 %{tag}_q5_1 = or i32 %{tag}_u1, %{tag}_h1b4\n"
+                             \x20 %{tag}_q5_1 = or i32 %{tag}_u1, %{tag}_h1b4\n\
+                             \x20 %{tag}_q5_2 = or i32 %{tag}_u2, %{tag}_h2b4\n\
+                             \x20 %{tag}_q5_3 = or i32 %{tag}_u3, %{tag}_h3b4\n"
                         );
-                        (format!("%{tag}_q5_0"), format!("%{tag}_q5_1"))
+                        (
+                            format!("%{tag}_q5_0"),
+                            format!("%{tag}_q5_1"),
+                            format!("%{tag}_q5_2"),
+                            format!("%{tag}_q5_3"),
+                        )
                     } else {
-                        (format!("%{tag}_u0"), format!("%{tag}_u1"))
+                        (
+                            format!("%{tag}_u0"),
+                            format!("%{tag}_u1"),
+                            format!("%{tag}_u2"),
+                            format!("%{tag}_u3"),
+                        )
                     };
                     emit_sdot4_call(out, target, &format!("%{tag}_d1"), &q0_val, &format!("%{pfx}_y0"), "0");
                     emit_sdot4_call(out, target, &format!("%{tag}_d2"), &q1_val, &format!("%{pfx}_y1"), &format!("%{tag}_d1"));
+                    emit_sdot4_call(out, target, &format!("%{tag}_d3"), &q2_val, &format!("%{pfx}_y2"), &format!("%{tag}_d2"));
+                    emit_sdot4_call(out, target, &format!("%{tag}_d4"), &q3_val, &format!("%{pfx}_y3"), &format!("%{tag}_d3"));
                     let _ = write!(
                         out,
-                        "  %{tag}_dotf = sitofp i32 %{tag}_d2 to float\n\
+                        "  %{tag}_dotf = sitofp i32 %{tag}_d4 to float\n\
                          \x20 %{tag}_dsc = fmul float %{tag}_df, %{tag}_sc_f\n\
                          \x20 %{tag}_dscy = fmul float %{tag}_dsc, %{pfx}_dy\n\
                          \x20 %{tag}_dmn = fmul float %{tag}_dmf, %{tag}_mn_f\n\
@@ -2076,10 +2124,10 @@ fn emit_quant_block_dot_multi(
             let t3 = i32::from_le_bytes([53u8, 69, 89, 113]);
             let _ = write!(
                 out,
-                "  %{pfx}_lsb = and i32 {tid}, 31\n\
-                 \x20 %{pfx}_sblk = lshr i32 %{pfx}_lsb, 2\n\
-                 \x20 %{pfx}_sub = and i32 %{pfx}_lsb, 3\n\
-                 \x20 %{pfx}_sub4 = shl i32 %{pfx}_sub, 2\n\
+                "  %{pfx}_lsb = and i32 {tid}, 15\n\
+                 \x20 %{pfx}_sblk = lshr i32 %{pfx}_lsb, 1\n\
+                 \x20 %{pfx}_half = and i32 %{pfx}_lsb, 1\n\
+                 \x20 %{pfx}_sub8 = shl i32 %{pfx}_half, 3\n\
                  \x20 %{pfx}_kbx8 = shl i32 {kbx}, 3\n\
                  \x20 %{pfx}_kby = add i32 %{pfx}_kbx8, %{pfx}_sblk\n\
                  \x20 %{pfx}_y_bbyte = mul i32 %{pfx}_kby, 36\n"
@@ -2098,8 +2146,8 @@ fn emit_quant_block_dot_multi(
                  \x20 %{pfx}_yd16 = trunc i32 %{pfx}_yds to i16\n\
                  \x20 %{pfx}_dy_h = bitcast i16 %{pfx}_yd16 to half\n\
                  \x20 %{pfx}_dy = fpext half %{pfx}_dy_h to float\n\
-                 \x20 %{pfx}_y0_off = add i32 %{pfx}_sub4, 4\n\
-                 \x20 %{pfx}_y1_off = add i32 %{pfx}_sub4, 20\n"
+                 \x20 %{pfx}_y0_off = add i32 %{pfx}_sub8, 4\n\
+                 \x20 %{pfx}_y1_off = add i32 %{pfx}_sub8, 20\n"
             );
             emit_vy_gep(
                 out,
@@ -2119,13 +2167,17 @@ fn emit_quant_block_dot_multi(
             );
             let _ = write!(
                 out,
-                "  %{pfx}_y0 = load i32, {vy_ptr_ty} %{pfx}_y0_ptr, align 4\n\
-                 \x20 %{pfx}_y1 = load i32, {vy_ptr_ty} %{pfx}_y1_ptr, align 4\n\
+                "  %{pfx}_yv_lo = load <2 x i32>, {vy_ptr_ty} %{pfx}_y0_ptr, align 4\n\
+                 \x20 %{pfx}_y0 = extractelement <2 x i32> %{pfx}_yv_lo, i32 0\n\
+                 \x20 %{pfx}_y1 = extractelement <2 x i32> %{pfx}_yv_lo, i32 1\n\
+                 \x20 %{pfx}_yv_hi = load <2 x i32>, {vy_ptr_ty} %{pfx}_y1_ptr, align 4\n\
+                 \x20 %{pfx}_y2 = extractelement <2 x i32> %{pfx}_yv_hi, i32 0\n\
+                 \x20 %{pfx}_y3 = extractelement <2 x i32> %{pfx}_yv_hi, i32 1\n\
                  \x20 %{pfx}_kbx64 = zext i32 {kbx} to i64\n\
                  \x20 %{pfx}_sblk4 = shl i32 %{pfx}_sblk, 2\n\
                  \x20 %{pfx}_sh_sh = shl i32 %{pfx}_sblk, 1\n\
                  \x20 %{pfx}_sblk16 = shl i32 %{pfx}_sblk, 4\n\
-                 \x20 %{pfx}_q_off0 = add i32 %{pfx}_sblk16, %{pfx}_sub4\n\
+                 \x20 %{pfx}_q_off0 = add i32 %{pfx}_sblk16, %{pfx}_sub8\n\
                  \x20 %{pfx}_q_off32 = add i32 %{pfx}_q_off0, 8\n\
                  \x20 %{pfx}_q_off = zext i32 %{pfx}_q_off32 to i64\n"
             );
@@ -2157,8 +2209,11 @@ fn emit_quant_block_dot_multi(
                          \x20 %{tag}_lsu = or i32 %{tag}_lslo, %{tag}_lshi\n\
                          \x20 %{tag}_lss = sub i32 %{tag}_lsu, 32\n\
                          \x20 %{tag}_qptr = getelementptr inbounds i8, ptr addrspace(1) %{tag}_bptr, i64 %{pfx}_q_off\n\
-                         \x20 %{tag}_q4 = load i32, ptr addrspace(1) %{tag}_qptr, align 4\n\
-                         \x20 %{tag}_q4_hi = lshr i32 %{tag}_q4, 4\n"
+                         \x20 %{tag}_qv2 = load <2 x i32>, ptr addrspace(1) %{tag}_qptr, align 4\n\
+                         \x20 %{tag}_qw0 = extractelement <2 x i32> %{tag}_qv2, i32 0\n\
+                         \x20 %{tag}_qw1 = extractelement <2 x i32> %{tag}_qv2, i32 1\n\
+                         \x20 %{tag}_qw0_hi = lshr i32 %{tag}_qw0, 4\n\
+                         \x20 %{tag}_qw1_hi = lshr i32 %{tag}_qw1, 4\n"
                     );
                     let mut emit_perm_lut = |htag: &str, q_in: &str| -> String {
                         let _ = write!(
@@ -2173,13 +2228,17 @@ fn emit_quant_block_dot_multi(
                         );
                         format!("%{tag}_{htag}_out")
                     };
-                    let vx = emit_perm_lut("lx", &format!("%{tag}_q4"));
-                    let vy = emit_perm_lut("hx", &format!("%{tag}_q4_hi"));
-                    emit_sdot4_call(out, target, &format!("%{tag}_d1"), &vx, &format!("%{pfx}_y0"), "0");
-                    emit_sdot4_call(out, target, &format!("%{tag}_d2"), &vy, &format!("%{pfx}_y1"), &format!("%{tag}_d1"));
+                    let lx0 = emit_perm_lut("lx0", &format!("%{tag}_qw0"));
+                    let hx0 = emit_perm_lut("hx0", &format!("%{tag}_qw0_hi"));
+                    let lx1 = emit_perm_lut("lx1", &format!("%{tag}_qw1"));
+                    let hx1 = emit_perm_lut("hx1", &format!("%{tag}_qw1_hi"));
+                    emit_sdot4_call(out, target, &format!("%{tag}_d1"), &lx0, &format!("%{pfx}_y0"), "0");
+                    emit_sdot4_call(out, target, &format!("%{tag}_d2"), &hx0, &format!("%{pfx}_y2"), &format!("%{tag}_d1"));
+                    emit_sdot4_call(out, target, &format!("%{tag}_d3"), &lx1, &format!("%{pfx}_y1"), &format!("%{tag}_d2"));
+                    emit_sdot4_call(out, target, &format!("%{tag}_d4"), &hx1, &format!("%{pfx}_y3"), &format!("%{tag}_d3"));
                     let _ = write!(
                         out,
-                        "  %{tag}_sci = mul i32 %{tag}_d2, %{tag}_lss\n\
+                        "  %{tag}_sci = mul i32 %{tag}_d4, %{tag}_lss\n\
                          \x20 %{tag}_dotf = sitofp i32 %{tag}_sci to float\n\
                          \x20 %{tag}_sc_f = fmul float %{tag}_df, %{pfx}_dy\n\
                          \x20 %{tag}_nout = call float @llvm.fma.f32(float %{tag}_sc_f, float %{tag}_dotf, float {cur_acc})\n"
@@ -2670,14 +2729,16 @@ fn emit_compact_lds_dot_subgraph(
 const fn lanes_per_block(qtype: GgmlMmQuantType) -> u32 {
     match qtype {
         GgmlMmQuantType::Q4_0 | GgmlMmQuantType::Q4_1 | GgmlMmQuantType::Q8_0 | GgmlMmQuantType::Iq4Nl => 2,
-        GgmlMmQuantType::Q4K | GgmlMmQuantType::Q5K | GgmlMmQuantType::Q6K | GgmlMmQuantType::Iq4Xs => 32,
+        GgmlMmQuantType::Q4K | GgmlMmQuantType::Q5K | GgmlMmQuantType::Iq4Xs => 16,
+        GgmlMmQuantType::Q6K => 32,
     }
 }
 
 const fn lanes_per_block_shift(qtype: GgmlMmQuantType) -> u32 {
     match qtype {
         GgmlMmQuantType::Q4_0 | GgmlMmQuantType::Q4_1 | GgmlMmQuantType::Q8_0 | GgmlMmQuantType::Iq4Nl => 1,
-        GgmlMmQuantType::Q4K | GgmlMmQuantType::Q5K | GgmlMmQuantType::Q6K | GgmlMmQuantType::Iq4Xs => 5,
+        GgmlMmQuantType::Q4K | GgmlMmQuantType::Q5K | GgmlMmQuantType::Iq4Xs => 4,
+        GgmlMmQuantType::Q6K => 5,
     }
 }
 
@@ -2885,11 +2946,7 @@ fn emit_mmvq_single_kernel(
         out.push('\n');
     }
 
-    let (p_vx, p_dst, p_gate) = if width == MmvqWaveWidth::W64 {
-        ("%in_vx_ptr", "%in_dst_ptr", "%in_gate_ptr")
-    } else {
-        ("%vx_ptr", "%dst_ptr", "%gate_ptr")
-    };
+    let (p_vx, p_dst, p_gate) = ("%in_vx_ptr", "%in_dst_ptr", "%in_gate_ptr");
     let _ = writeln!(
         out,
         "define amdgpu_kernel void @{kname}(\
@@ -3172,7 +3229,7 @@ fn emit_mmvq_single_kernel(
     }
 
     // W256: 128 threads = 2 independent 64-lane waves × 2 output rows/wave = 4 rows/WG,
-    // 0 LDS & 0 barriers on Wave64, sharing `vy` in VGPRs across both rows (`4` matrices in GLU)!
+    // 0 LDS & 0 barriers on Wave64, sharing `vy` in VGPRs across both rows (and MoE routed/shared!).
     let _ = write!(
         out,
         "entry:\n\
@@ -3184,14 +3241,68 @@ fn emit_mmvq_single_kernel(
          \x20 %w2 = shl i32 %wave_id, 1\n\
          \x20 %row0 = add i32 %wg4, %w2\n\
          \x20 %row1 = add i32 %row0, 1\n\
-         \x20 %row0_ok = icmp ult i32 %row0, %nrows_dst\n\
-         \x20 %row1_ok = icmp ult i32 %row1, %nrows_dst\n\
-         \x20 %row1_safe = select i1 %row1_ok, i32 %row1, i32 %row0\n\
-         \x20 %ch_dst = call i32 @llvm.amdgcn.workgroup.id.y()\n\
+         \x20 %wg_y = call i32 @llvm.amdgcn.workgroup.id.y()\n\
          \x20 %sp_dst = call i32 @llvm.amdgcn.workgroup.id.z()\n\
+         \x20 %has_shared = icmp ne ptr addrspace(1) %shared_up_ptr, null\n\
+         \x20 %is_last_y = icmp eq i32 %wg_y, %n_routed_experts\n\
+         \x20 %is_shared = and i1 %has_shared, %is_last_y\n\
+         \x20 %vx_ptr = select i1 %is_shared, ptr addrspace(1) %shared_up_ptr, ptr addrspace(1) %in_vx_ptr\n\
+         \x20 %gate_ptr = select i1 %is_shared, ptr addrspace(1) %shared_gate_ptr, ptr addrspace(1) %in_gate_ptr\n\
+         \x20 %dst_ptr = select i1 %is_shared, ptr addrspace(1) %shared_dst_ptr, ptr addrspace(1) %in_dst_ptr\n\
+         \x20 %ch_dst = select i1 %is_shared, i32 0, i32 %wg_y\n\
+         \x20 %sh_sc_pos = icmp ugt i32 %shared_stride_col_dst, 0\n\
+         \x20 %use_sh_rows = and i1 %is_shared, %sh_sc_pos\n\
+         \x20 %eff_nrows_dst = select i1 %use_sh_rows, i32 %shared_stride_col_dst, i32 %nrows_dst\n\
+         \x20 %row0_ok = icmp ult i32 %row0, %eff_nrows_dst\n\
+         \x20 %row1_ok = icmp ult i32 %row1, %eff_nrows_dst\n\
+         \x20 %row1_safe = select i1 %row1_ok, i32 %row1, i32 %row0\n\
+         \x20 %has_ids_ptr = icmp ne ptr addrspace(1) %ids_ptr, null\n\
+         \x20 %not_shared = xor i1 %is_shared, true\n\
+         \x20 %use_ids = and i1 %has_ids_ptr, %not_shared\n\
+         \x20 br i1 %use_ids, label %moe_load_id, label %no_ids\n\n\
+         moe_load_id:\n\
+         \x20 %ch_dst_i64 = zext i32 %ch_dst to i64\n\
+         \x20 %id_p = getelementptr inbounds i32, ptr addrspace(1) %ids_ptr, i64 %ch_dst_i64\n\
+         \x20 %exp_id = load i32, ptr addrspace(1) %id_p, align 4\n\
+         \x20 %id_neg = icmp slt i32 %exp_id, 0\n\
+         \x20 br i1 %id_neg, label %moe_zero_exit, label %moe_id_ok\n\n\
+         moe_zero_exit:\n\
+         \x20 %is_t0_z = icmp eq i32 %tid, 0\n\
+         \x20 %do_z0 = and i1 %is_t0_z, %row0_ok\n\
+         \x20 br i1 %do_z0, label %moe_store_zero0, label %exit\n\n\
+         moe_store_zero0:\n\
+         \x20 %sp_z64 = zext i32 %sp_dst to i64\n\
+         \x20 %ch_z64 = zext i32 %ch_dst to i64\n\
+         \x20 %row0_z64 = zext i32 %row0 to i64\n\
+         \x20 %ssd_z64 = zext i32 %stride_sample_dst to i64\n\
+         \x20 %scd_z64 = zext i32 %stride_channel_dst to i64\n\
+         \x20 %z_sp = mul i64 %sp_z64, %ssd_z64\n\
+         \x20 %z_ch = mul i64 %ch_z64, %scd_z64\n\
+         \x20 %z_sc = add i64 %z_sp, %z_ch\n\
+         \x20 %z_idx0 = add i64 %z_sc, %row0_z64\n\
+         \x20 %z_p0 = getelementptr inbounds float, ptr addrspace(1) %dst_ptr, i64 %z_idx0\n\
+         \x20 store float 0.0, ptr addrspace(1) %z_p0, align 4\n\
+         \x20 br i1 %row1_ok, label %moe_store_zero1, label %exit\n\n\
+         moe_store_zero1:\n\
+         \x20 %row1_z64 = zext i32 %row1 to i64\n\
+         \x20 %z_idx1 = add i64 %z_sc, %row1_z64\n\
+         \x20 %z_p1 = getelementptr inbounds float, ptr addrspace(1) %dst_ptr, i64 %z_idx1\n\
+         \x20 store float 0.0, ptr addrspace(1) %z_p1, align 4\n\
+         \x20 br label %exit\n\n\
+         moe_id_ok:\n\
+         \x20 %ncy_pos = icmp ugt i32 %nchannels_y, 0\n\
+         \x20 %ncy_safe = select i1 %ncy_pos, i32 %nchannels_y, i32 1\n\
+         \x20 %moe_ch_y = urem i32 %ch_dst, %ncy_safe\n\
+         \x20 br label %ch_resolved\n\n\
+         no_ids:\n\
          \x20 %cr_pos = icmp ugt i32 %channel_ratio_d, 0\n\
          \x20 %cr_safe = select i1 %cr_pos, i32 %channel_ratio_d, i32 1\n\
-         \x20 %ch_x = udiv i32 %ch_dst, %cr_safe\n\
+         \x20 %std_ch_x = udiv i32 %ch_dst, %cr_safe\n\
+         \x20 %non_id_ch_x = select i1 %is_shared, i32 0, i32 %std_ch_x\n\
+         \x20 br label %ch_resolved\n\n\
+         ch_resolved:\n\
+         \x20 %ch_x = phi i32 [ %exp_id, %moe_id_ok ], [ %non_id_ch_x, %no_ids ]\n\
+         \x20 %ch_y = phi i32 [ %moe_ch_y, %moe_id_ok ], [ %ch_dst, %no_ids ]\n\
          \x20 %sr_pos = icmp ugt i32 %sample_ratio_d, 0\n\
          \x20 %sr_safe = select i1 %sr_pos, i32 %sample_ratio_d, i32 1\n\
          \x20 %sp_x = udiv i32 %sp_dst, %sr_safe\n\
@@ -3199,13 +3310,14 @@ fn emit_mmvq_single_kernel(
          \x20 %ch_dst64 = zext i32 %ch_dst to i64\n\
          \x20 %sp_x64 = zext i32 %sp_x to i64\n\
          \x20 %ch_x64 = zext i32 %ch_x to i64\n\
+         \x20 %ch_y64 = zext i32 %ch_y to i64\n\
          \x20 %row0_64 = zext i32 %row0 to i64\n\
          \x20 %row1_64 = zext i32 %row1 to i64\n\
          \x20 %row1s_64 = zext i32 %row1_safe to i64\n\
          \x20 %ssy64 = zext i32 %stride_sample_y to i64\n\
          \x20 %scy64 = zext i32 %stride_channel_y to i64\n\
          \x20 %y_sp_off = mul i64 %sp_dst64, %ssy64\n\
-         \x20 %y_ch_off = mul i64 %ch_dst64, %scy64\n\
+         \x20 %y_ch_off = mul i64 %ch_y64, %scy64\n\
          \x20 %y_blk_off = add i64 %y_sp_off, %y_ch_off\n\
          \x20 %y_byte_off = mul i64 %y_blk_off, 36\n\
          \x20 %y_row_ptr = getelementptr inbounds i8, ptr addrspace(1) %vy_ptr, i64 %y_byte_off\n\
@@ -3288,10 +3400,10 @@ fn emit_mmvq_single_kernel(
     let _ = write!(
         out,
         "reduce:\n\
-         \x20 %r_up0 = phi float [ 0.0, %entry ], [ {ng_u0}, %{ng_lbl} ], [ {g_u0}, %{g_lbl} ]\n\
-         \x20 %r_up1 = phi float [ 0.0, %entry ], [ {ng_u1}, %{ng_lbl} ], [ {g_u1}, %{g_lbl} ]\n\
-         \x20 %r_gt0 = phi float [ 0.0, %entry ], [ 0.0, %{ng_lbl} ], [ {g_gt0}, %{g_lbl} ]\n\
-         \x20 %r_gt1 = phi float [ 0.0, %entry ], [ 0.0, %{ng_lbl} ], [ {g_gt1}, %{g_lbl} ]\n"
+         \x20 %r_up0 = phi float [ 0.0, %ch_resolved ], [ {ng_u0}, %{ng_lbl} ], [ {g_u0}, %{g_lbl} ]\n\
+         \x20 %r_up1 = phi float [ 0.0, %ch_resolved ], [ {ng_u1}, %{ng_lbl} ], [ {g_u1}, %{g_lbl} ]\n\
+         \x20 %r_gt0 = phi float [ 0.0, %ch_resolved ], [ 0.0, %{ng_lbl} ], [ {g_gt0}, %{g_lbl} ]\n\
+         \x20 %r_gt1 = phi float [ 0.0, %ch_resolved ], [ 0.0, %{ng_lbl} ], [ {g_gt1}, %{g_lbl} ]\n"
     );
     let r_up0_32 = emit_intra32_swizzle_reduce(out, "rup0", "%r_up0");
     let r_up1_32 = emit_intra32_swizzle_reduce(out, "rup1", "%r_up1");
@@ -3951,7 +4063,8 @@ pub fn emit_q4_gemv_module_llvm_ir(target: IsaTarget) -> String {
     emit_rms_norm_q8_1_kernel(&mut out, 6);
     emit_fattn_combine_q8_1_kernel(&mut out, 5);
     for qtype in GgmlMmQuantType::ALL {
-        emit_mmvq_glu_q8_1_kernel(&mut out, target, qtype, 7);
+        let glu_attr = if qtype.qk() == 256 { 6 } else { 7 };
+        emit_mmvq_glu_q8_1_kernel(&mut out, target, qtype, glu_attr);
     }
     emit_rope_qk_set_rows_v_kernel(&mut out, 4);
     crate::hybrid_ops::append_hybrid_ops_llvm_ir(&mut out, target);
@@ -4706,8 +4819,8 @@ fn emit_mmvq_glu_q8_1_kernel(
          i32 %ncols_x, i32 %stride_row_x, i32 %nrows, i32 %glu_op, float %glu_limit, i32 %ne0_padded) #{attr_idx} {{"
     );
     if qtype.qk() == 256 {
-        // Sequential 4-pass loop (`1` row × `2` matrices per Wave64 per pass = `32` rows/WG)
-        // keeps live registers and simultaneous L2 streams 4× lower than 4-row parallel mode.
+        // 4 Wave64s × 8 sequential passes × 1 compact row per pass (= 32 rows/WG) keeps live
+        // VGPRs low (`<=64`) so `256`-thread WGs hit 4× CU occupancy on MI300X (`544` WGs in ~1 wave).
         let _ = write!(
             out,
             "entry:\n\
@@ -4717,7 +4830,7 @@ fn emit_mmvq_glu_q8_1_kernel(
              \x20 %tid = and i32 %raw_tid, 63\n\
              \x20 %is_t0 = icmp eq i32 %tid, 0\n\
              \x20 %row_base0 = shl i32 %bid, 5\n\
-             \x20 %w8 = shl i32 %wave_id, 3\n\
+             \x20 %w2 = shl i32 %wave_id, 1\n\
              \x20 %srx64 = zext i32 %stride_row_x to i64\n\
              \x20 %nblocks = lshr i32 %ncols_x, {k_shift}\n\
              \x20 %b_in_step = lshr i32 %tid, {b_shift}\n\
@@ -4725,42 +4838,57 @@ fn emit_mmvq_glu_q8_1_kernel(
              \x20 br label %pass_loop\n\n\
              pass_loop:\n\
              \x20 %pass = phi i32 [ 0, %entry ], [ %pass_next, %pass_latch ]\n\
-             \x20 %p8 = shl i32 %pass, 3\n\
-             \x20 %w_local_row = add i32 %p8, %wave_id\n\
+             \x20 %p4 = shl i32 %pass, 2\n\
+             \x20 %w_local_row = add i32 %p4, %wave_id\n\
              \x20 %p_row = add i32 %row_base0, %w_local_row\n\
              \x20 %p_ok = icmp ult i32 %p_row, %nrows\n\
              \x20 %p_rs = select i1 %p_ok, i32 %p_row, i32 0\n\
              \x20 %p_r64 = zext i32 %p_rs to i64\n\
              \x20 %p_blk = mul i64 %p_r64, %srx64\n\
              \x20 %enter_k = and i1 %p_ok, %nb_gt0\n\
-             \x20 br i1 %enter_k, label %glp0_entry, label %pass_reduce\n\n"
+             \x20 br i1 %enter_k, label %pk_loop, label %pass_reduce\n\n\
+             pk_loop:\n\
+             \x20 %pk_b = phi i32 [ 0, %pass_loop ], [ %pk_b_next, %pk_latch ]\n\
+             \x20 %pk_au = phi float [ 0.0, %pass_loop ], [ %pk_au_next, %pk_latch ]\n\
+             \x20 %pk_ag = phi float [ 0.0, %pass_loop ], [ %pk_ag_next, %pk_latch ]\n\
+             \x20 %pk_kbx = add i32 %pk_b, %b_in_step\n\
+             \x20 %pk_ok = icmp ult i32 %pk_kbx, %nblocks\n\
+             \x20 br i1 %pk_ok, label %pk_body, label %pk_latch\n\n\
+             pk_body:\n"
         );
-        let row_cfgs = [LoopRowCfg {
+        let row_cfgs = [RowDotSpec {
+            tag_suffix: "r0",
             w_ptr: "%vx_up_ptr",
             gate_ptr: Some("%vx_gate_ptr"),
             x_row_blk: "%p_blk",
+            acc_in: "%pk_au",
+            gate_acc_in: Some("%pk_ag"),
         }];
-        let (lbl_end, res) = emit_unrolled_dot_subgraph(
+        let res = emit_quant_block_dot_multi(
             out,
             target,
             qtype,
             "glp0",
             "ptr addrspace(1)",
             "%vy_in_ptr",
-            "%b_in_step",
+            "%pk_kbx",
             "%tid",
-            "%nblocks",
-            step_blocks,
             &row_cfgs,
-            "pass_reduce",
         );
         let up_val = &res[0].0;
         let gt_val = res[0].1.as_deref().expect("gate acc emitted");
         let _ = write!(
             out,
-            "pass_reduce:\n\
-             \x20 %p_ru = phi float [ 0.0, %pass_loop ], [ {up_val}, %{lbl_end} ]\n\
-             \x20 %p_rg = phi float [ 0.0, %pass_loop ], [ {gt_val}, %{lbl_end} ]\n"
+            "  br label %pk_latch\n\n\
+             pk_latch:\n\
+             \x20 %pk_au_next = phi float [ %pk_au, %pk_loop ], [ {up_val}, %pk_body ]\n\
+             \x20 %pk_ag_next = phi float [ %pk_ag, %pk_loop ], [ {gt_val}, %pk_body ]\n\
+             \x20 %pk_b_next = add i32 %pk_b, {step_blocks}\n\
+             \x20 %pk_more = icmp ult i32 %pk_b_next, %nblocks\n\
+             \x20 br i1 %pk_more, label %pk_loop, label %pass_reduce\n\n\
+             pass_reduce:\n\
+             \x20 %p_ru = phi float [ 0.0, %pass_loop ], [ %pk_au_next, %pk_latch ]\n\
+             \x20 %p_rg = phi float [ 0.0, %pass_loop ], [ %pk_ag_next, %pk_latch ]\n"
         );
         let ru = emit_intra32_swizzle_reduce(out, "g0u0", "%p_ru");
         let rg = emit_intra32_swizzle_reduce(out, "g0g0", "%p_rg");
@@ -4785,8 +4913,8 @@ fn emit_mmvq_glu_q8_1_kernel(
                 "  %p_is32 = icmp eq i32 %tid, 32\n\
                  \x20 br i1 %p_is32, label %pass_red_wr, label %pass_red_sync\n\n\
                  pass_red_wr:\n\
-                 \x20 %p_ridxg = add i32 %w8, 1\n\
-                 \x20 %p_rwpu = getelementptr inbounds float, ptr addrspace(3) @{kname}.lds_red, i32 %w8\n\
+                 \x20 %p_ridxg = add i32 %w2, 1\n\
+                 \x20 %p_rwpu = getelementptr inbounds float, ptr addrspace(3) @{kname}.lds_red, i32 %w2\n\
                  \x20 %p_rwpg = getelementptr inbounds float, ptr addrspace(3) @{kname}.lds_red, i32 %p_ridxg\n\
                  \x20 store float {ru}, ptr addrspace(3) %p_rwpu, align 4\n\
                  \x20 store float {rg}, ptr addrspace(3) %p_rwpg, align 4\n\
@@ -4797,8 +4925,8 @@ fn emit_mmvq_glu_q8_1_kernel(
                  \x20 fence syncscope(\"workgroup\") acquire\n\
                  \x20 br i1 %is_t0, label %pass_wr_lds, label %pass_latch\n\n\
                  pass_wr_lds:\n\
-                 \x20 %p_rrxg = add i32 %w8, 1\n\
-                 \x20 %p_rrpu = getelementptr inbounds float, ptr addrspace(3) @{kname}.lds_red, i32 %w8\n\
+                 \x20 %p_rrxg = add i32 %w2, 1\n\
+                 \x20 %p_rrpu = getelementptr inbounds float, ptr addrspace(3) @{kname}.lds_red, i32 %w2\n\
                  \x20 %p_rrpg = getelementptr inbounds float, ptr addrspace(3) @{kname}.lds_red, i32 %p_rrxg\n\
                  \x20 %p_hiu = load float, ptr addrspace(3) %p_rrpu, align 4\n\
                  \x20 %p_hig = load float, ptr addrspace(3) %p_rrpg, align 4\n\
@@ -4815,7 +4943,7 @@ fn emit_mmvq_glu_q8_1_kernel(
              \x20 br label %pass_latch\n\n\
              pass_latch:\n\
              \x20 %pass_next = add i32 %pass, 1\n\
-             \x20 %pass_more = icmp ult i32 %pass_next, 4\n\
+             \x20 %pass_more = icmp ult i32 %pass_next, 8\n\
              \x20 br i1 %pass_more, label %pass_loop, label %p0_done\n\np0_done:\n"
         );
     } else {
@@ -5514,7 +5642,8 @@ mod tests {
             decode_ggml_mmvq_launch(parsed_v3, &v3_meta, [448, 1, 1], [32, 2, 1], &v3_ka).is_none()
         );
 
-        // 4. MoE routed + shared expert (`ids_ptr != 0` and `fusion.shared_up != 0`) must decode to W64.
+        // 4. MoE routed + shared expert (`ids_ptr != 0` and `fusion.shared_up != 0`):
+        // large shapes (`>= 512` rows, multiple of 4) upgrade to W256 (`4` rows/WG), smaller stay W64.
         let mut moe_ka = [0u8; 204];
         moe_ka[0..8].copy_from_slice(&0xA000u64.to_le_bytes()); // vx
         moe_ka[8..16].copy_from_slice(&0xB000u64.to_le_bytes()); // vy
@@ -5538,8 +5667,9 @@ mod tests {
                 .expect("decode moe");
         assert!(dec_moe.is_moe);
         assert!(!dec_moe.is_simple_1d);
-        assert_eq!(dec_moe.width, MmvqWaveWidth::W64);
-        assert_eq!(dec_moe.grid_dim, [512, 9, 1]);
+        assert_eq!(dec_moe.width, MmvqWaveWidth::W256);
+        assert_eq!(dec_moe.grid_dim, [128, 9, 1]);
+        assert_eq!(dec_moe.block_dim, [128, 1, 1]);
         assert_eq!(dec_moe.ids_ptr, 0xC000);
         assert_eq!(dec_moe.shared_up_ptr, 0xAA00);
         assert_eq!(
@@ -5550,5 +5680,13 @@ mod tests {
             u32::from_le_bytes(dec_moe.kernarg[152..156].try_into().unwrap()),
             8
         );
+
+        moe_ka[96..100].copy_from_slice(&256u32.to_le_bytes());
+        moe_ka[140..144].copy_from_slice(&256u32.to_le_bytes());
+        let dec_moe_small =
+            decode_ggml_mmvq_launch(parsed_v3, &v3_meta, [128, 9, 1], [32, 2, 1], &moe_ka)
+                .expect("decode small moe");
+        assert_eq!(dec_moe_small.width, MmvqWaveWidth::W64);
+        assert_eq!(dec_moe_small.grid_dim, [256, 9, 1]);
     }
 }

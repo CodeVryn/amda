@@ -584,6 +584,25 @@ Measured live on **Hot Aisle Bare Metal (`ENC1-CLS01-SVR14`, 8× AMD Instinct MI
 
 ---
 
+### 18. DevCloud MI300X (`gfx942`) — Native Wave64 MoE, Mixed K-Quant, & Hybrid Attention Optimization
+
+Measured on **AMD Developer Cloud MI300X VF (`gfx942`, `196,288 MiB` HBM3, 304 CUs, `Linux 6.8.0-149-generic`, ROCm `7.17.26434`)** running matched upstream `llama.cpp` (`677fdb7`, `-p 512 -n 128 -r 5 -ngl 99`) with AMDA's standalone embedded AOT bundle (`42` HSACOs = `5,984.6 KiB` LZ4, `13.07 MiB` core tarball, `BAD_LDD=0`, `amda doctor` **HEALTHY**, KFD workspace tests `100%` pass / `0` skipped, `DMESG_BEFORE=21 DMESG_AFTER=21 DMESG_DELTA=0`).
+
+| Model (`-ngl 99`) | Test | **AMDA (`build-cuda61`, 0 ROCm)** | Stock ROCm 10.2 (`build-hip`) | Ratio | Greedy Parity (`64` tok) |
+| --- | --- | ---: | ---: | ---: | --- |
+| **`Qwen3.8-27B Q4_0`** | **`pp512`** | **`3,092.01 ± 146.17 tok/s`** | `3,017.44 ± 17.14 tok/s` | **`1.02×` (AMDA win)** | `BIT_EXACT_MATCH` |
+| **`Qwen3.8-27B Q4_0`** | **`tg128`** | **`99.95 ± 0.30 tok/s`** | `91.65 ± 0.12 tok/s` | **`1.09×` (AMDA win)** | `BIT_EXACT_MATCH` |
+| **`Qwen3.8-27B UD-Q4_K_M`** | **`pp512`** | **`2,861.49 ± 61.50 tok/s`** | `2,852.63 ± 89.10 tok/s` | **`1.00×` (AMDA win)** | `BIT_EXACT_MATCH` |
+| `Qwen3.8-27B UD-Q4_K_M` | `tg128` | `86.73 ± 0.19 tok/s` | **`93.19 ± 0.08 tok/s`** | `0.93×` | `BIT_EXACT_MATCH` |
+| `Qwen4-35B-A3B Q8_0` | `pp512` | `5,163.13 ± 107.17 tok/s` | **`6,352.18 ± 104.80 tok/s`** | `0.81×` | `BIT_EXACT_MATCH` (`AMDA_CUBLAS_NO_MFMA=1`) |
+| `Qwen4-35B-A3B Q8_0` | `tg128` | `98.95 ± 6.29 tok/s` | **`116.12 ± 0.05 tok/s`** | `0.85×` | `BIT_EXACT_MATCH` (`AMDA_CUBLAS_NO_MFMA=1`) |
+
+- **Implemented Wave64 Native Kernels (`amda-compiler`, `amda-runtime`)**:
+  - **Hybrid-attention & conversions (`hybrid_ops.rs`)**: `amda_ggml_gdn_f32_d128` (`64`-thread `4`-col/WG grid `[H, n_seqs, 32]`), `amda_ggml_bf16_gemv_w64`, `amda_ggml_topk_moe_w64`, coalesced `amda_ggml_concat_non_cont_u32` (power-of-2 bitshift lane mapping + aligned `u32`/`vec4` copy), `amda_ggml_unary_gated_q8_1`, `16`-block/`256`-thread `amda_ggml_dequant_{q4_k,q5_k,iq4_xs}_f16`, and `4`-vec4/thread `amda_ggml_cvt_{f32_to_f16,f16_to_f32}_v4`.
+  - **K-quant & MoE MMVQ (`q4_gemv.rs`)**: `16` lanes/super-block `4`-superblock/Wave64 `<4 x i32>` `sdot4` loops for `Q4_K`, `Q5_K`, and `IQ4_XS` (`v_perm` LUT), plus `W256` (`4`-row/WG) Wave64 routed+shared MoE kernels (`nrows_dst >= 512`), multi-row `rms_norm_q8_1`, and `d=256` FlashAttention-2 (`attention.rs`).
+
+---
+
 ## Analysis of Each Benchmark Section
 
 ### [1] Tiered JIT Compile Latency

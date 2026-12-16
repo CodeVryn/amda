@@ -4,14 +4,19 @@ use crate::error::RuntimeError;
 use amda_compiler::{
     fingerprint_ggml_fattn_tile, fingerprint_ggml_mmq, fingerprint_ggml_mmvq,
     ggml_mmq_kernel_name, ggml_mmvq_glu_q8_1_kernel_name, ggml_mmvq_kernel_name,
-    ggml_mmvq_qkv3_kernel_name, inspect_module_bytes_for_target, is_ggml_fattn_combine_symbol,
-    is_ggml_concat_non_cont_u32_symbol, is_ggml_mmq_fixup_symbol, parse_ggml_bf16_gemv_symbol,
-    parse_ggml_gdn_symbol, parse_ggml_topk_moe_symbol, scan_ptx_entries_fast, sha256, CompileTier,
-    Compiler, ExtractedInput, GgmlMmQuantType, IrKernel, IrModule, MmqTileVariant, MmvqWaveWidth,
-    ParsedGgmlBf16GemvSymbol, ParsedGgmlFattnTileSymbol, ParsedGgmlGdnSymbol,
-    ParsedGgmlMmqSymbol, ParsedGgmlMmvqSymbol, ParsedGgmlTopkMoeSymbol, PtxModule,
-    RegAllocSummary, TierPolicy, GGML_BF16_GEMV_W64_KERNEL_NAME,
-    GGML_CONCAT_NON_CONT_U32_KERNEL_NAME, GGML_FATTN_COMBINE_Q8_1_KERNEL_NAME, GGML_FATTN_MFMA_F16,
+    ggml_mmvq_qkv3_kernel_name, inspect_module_bytes_for_target, is_ggml_concat_non_cont_u32_symbol,
+    is_ggml_cvt_f16_to_f32_v4_symbol, is_ggml_cvt_f32_to_f16_v4_symbol,
+    is_ggml_dequant_iq4_xs_f16_symbol, is_ggml_dequant_q4_k_f16_symbol,
+    is_ggml_dequant_q5_k_f16_symbol, is_ggml_fattn_combine_symbol, is_ggml_mmq_fixup_symbol,
+    parse_ggml_bf16_gemv_symbol, parse_ggml_gdn_symbol, parse_ggml_topk_moe_symbol,
+    scan_ptx_entries_fast, sha256, CompileTier, Compiler, ExtractedInput, GgmlMmQuantType,
+    IrKernel, IrModule, MmqTileVariant, MmvqWaveWidth, ParsedGgmlBf16GemvSymbol,
+    ParsedGgmlFattnTileSymbol, ParsedGgmlGdnSymbol, ParsedGgmlMmqSymbol, ParsedGgmlMmvqSymbol,
+    ParsedGgmlTopkMoeSymbol, PtxModule, RegAllocSummary, TierPolicy,
+    GGML_BF16_GEMV_W64_KERNEL_NAME, GGML_CONCAT_NON_CONT_U32_KERNEL_NAME,
+    GGML_CVT_F16_TO_F32_V4_KERNEL_NAME, GGML_CVT_F32_TO_F16_V4_KERNEL_NAME,
+    GGML_DEQUANT_IQ4_XS_F16_KERNEL_NAME, GGML_DEQUANT_Q4_K_F16_KERNEL_NAME,
+    GGML_DEQUANT_Q5_K_F16_KERNEL_NAME, GGML_FATTN_COMBINE_Q8_1_KERNEL_NAME, GGML_FATTN_MFMA_F16,
     GGML_FATTN_MFMA_F16_D256, GGML_GDN_F32_D128_KERNEL_NAME, GGML_RMS_NORM_Q8_1_KERNEL_NAME,
     GGML_ROPE_QK_SET_ROWS_V_KERNEL_NAME, GGML_TOPK_MOE_W64_KERNEL_NAME,
     GGML_UNARY_GATED_Q8_1_KERNEL_NAME, WARP_PACK64_SUFFIX,
@@ -45,6 +50,11 @@ pub struct MmvqNativeTable {
     pub gdn_f32_d128: MmvqNativeEntry,
     pub concat_non_cont_u32: MmvqNativeEntry,
     pub unary_gated_q8_1: MmvqNativeEntry,
+    pub dequant_q4_k_f16: MmvqNativeEntry,
+    pub dequant_q5_k_f16: MmvqNativeEntry,
+    pub dequant_iq4_xs_f16: MmvqNativeEntry,
+    pub cvt_f32_to_f16_v4: MmvqNativeEntry,
+    pub cvt_f16_to_f32_v4: MmvqNativeEntry,
 }
 
 impl MmvqNativeTable {
@@ -105,6 +115,11 @@ impl MmvqNativeTable {
         let gdn_f32_d128 = load_extra(GGML_GDN_F32_D128_KERNEL_NAME)?;
         let concat_non_cont_u32 = load_extra(GGML_CONCAT_NON_CONT_U32_KERNEL_NAME)?;
         let unary_gated_q8_1 = load_extra(GGML_UNARY_GATED_Q8_1_KERNEL_NAME)?;
+        let dequant_q4_k_f16 = load_extra(GGML_DEQUANT_Q4_K_F16_KERNEL_NAME)?;
+        let dequant_q5_k_f16 = load_extra(GGML_DEQUANT_Q5_K_F16_KERNEL_NAME)?;
+        let dequant_iq4_xs_f16 = load_extra(GGML_DEQUANT_IQ4_XS_F16_KERNEL_NAME)?;
+        let cvt_f32_to_f16_v4 = load_extra(GGML_CVT_F32_TO_F16_V4_KERNEL_NAME)?;
+        let cvt_f16_to_f32_v4 = load_extra(GGML_CVT_F16_TO_F32_V4_KERNEL_NAME)?;
         Ok(Self {
             code_object,
             single,
@@ -118,6 +133,11 @@ impl MmvqNativeTable {
             gdn_f32_d128,
             concat_non_cont_u32,
             unary_gated_q8_1,
+            dequant_q4_k_f16,
+            dequant_q5_k_f16,
+            dequant_iq4_xs_f16,
+            cvt_f32_to_f16_v4,
+            cvt_f16_to_f32_v4,
         })
     }
 }
@@ -218,6 +238,11 @@ pub struct KernelFunction {
     pub topk_moe_symbol: Option<ParsedGgmlTopkMoeSymbol>,
     pub gdn_symbol: Option<ParsedGgmlGdnSymbol>,
     pub is_concat_non_cont_u32: bool,
+    pub is_dequant_q4_k_f16: bool,
+    pub is_dequant_q5_k_f16: bool,
+    pub is_dequant_iq4_xs_f16: bool,
+    pub is_cvt_f32_to_f16_v4: bool,
+    pub is_cvt_f16_to_f32_v4: bool,
     pub metadata: KernelMetadata,
     pub ir_kernel: Option<Arc<IrKernel>>,
     pub tier: CompileTier,
@@ -395,6 +420,16 @@ impl LoadedModule {
             let gdn_symbol = parse_ggml_gdn_symbol(&resolved_meta.name, &resolved_meta);
             let is_concat_non_cont_u32 =
                 is_ggml_concat_non_cont_u32_symbol(&resolved_meta.name, &resolved_meta);
+            let is_dequant_q4_k_f16 =
+                is_ggml_dequant_q4_k_f16_symbol(&resolved_meta.name, &resolved_meta);
+            let is_dequant_q5_k_f16 =
+                is_ggml_dequant_q5_k_f16_symbol(&resolved_meta.name, &resolved_meta);
+            let is_dequant_iq4_xs_f16 =
+                is_ggml_dequant_iq4_xs_f16_symbol(&resolved_meta.name, &resolved_meta);
+            let is_cvt_f32_to_f16_v4 =
+                is_ggml_cvt_f32_to_f16_v4_symbol(&resolved_meta.name, &resolved_meta);
+            let is_cvt_f16_to_f32_v4 =
+                is_ggml_cvt_f16_to_f32_v4_symbol(&resolved_meta.name, &resolved_meta);
             kernels.insert(
                 resolved_meta.name.clone(),
                 KernelFunction {
@@ -411,6 +446,11 @@ impl LoadedModule {
                     topk_moe_symbol,
                     gdn_symbol,
                     is_concat_non_cont_u32,
+                    is_dequant_q4_k_f16,
+                    is_dequant_q5_k_f16,
+                    is_dequant_iq4_xs_f16,
+                    is_cvt_f32_to_f16_v4,
+                    is_cvt_f16_to_f32_v4,
                     metadata: resolved_meta,
                     ir_kernel,
                     tier: artifact.tier,
@@ -520,6 +560,16 @@ impl LoadedModule {
         let gdn_symbol = parse_ggml_gdn_symbol(&resolved_meta.name, &resolved_meta);
         let is_concat_non_cont_u32 =
             is_ggml_concat_non_cont_u32_symbol(&resolved_meta.name, &resolved_meta);
+        let is_dequant_q4_k_f16 =
+            is_ggml_dequant_q4_k_f16_symbol(&resolved_meta.name, &resolved_meta);
+        let is_dequant_q5_k_f16 =
+            is_ggml_dequant_q5_k_f16_symbol(&resolved_meta.name, &resolved_meta);
+        let is_dequant_iq4_xs_f16 =
+            is_ggml_dequant_iq4_xs_f16_symbol(&resolved_meta.name, &resolved_meta);
+        let is_cvt_f32_to_f16_v4 =
+            is_ggml_cvt_f32_to_f16_v4_symbol(&resolved_meta.name, &resolved_meta);
+        let is_cvt_f16_to_f32_v4 =
+            is_ggml_cvt_f16_to_f32_v4_symbol(&resolved_meta.name, &resolved_meta);
         let kf = KernelFunction {
             name: resolved_meta.name.clone(),
             handle,
@@ -534,6 +584,11 @@ impl LoadedModule {
             topk_moe_symbol,
             gdn_symbol,
             is_concat_non_cont_u32,
+            is_dequant_q4_k_f16,
+            is_dequant_q5_k_f16,
+            is_dequant_iq4_xs_f16,
+            is_cvt_f32_to_f16_v4,
+            is_cvt_f16_to_f32_v4,
             metadata: resolved_meta,
             ir_kernel,
             tier: artifact.tier,

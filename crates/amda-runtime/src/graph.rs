@@ -11,14 +11,16 @@ use crate::module::{
 use crate::stream::Stream;
 use amda_compiler::{
     analyze_kernel_fusion, decode_ggml_bf16_gemv_launch, decode_ggml_concat_non_cont_u32_launch,
-    decode_ggml_fattn_combine_ptrs, decode_ggml_fattn_tile_launch, decode_ggml_gdn_launch,
-    decode_ggml_mmq_fixup_ptrs, decode_ggml_mmq_launch, decode_ggml_mmq_launch_for_target,
-    decode_ggml_mmvq_launch, decode_ggml_topk_moe_launch, detect_readonly_global_ptr_params,
-    emit_portable_gemm_lt_ptx, find_fusible_buffer_params, fuse_elementwise_kernels,
-    match_gemm_epilogue_consumer, pack_fused_kernargs, pack_ggml_fattn_combine_q8_1_kernargs,
-    pack_ggml_mmq_kernargs, pack_ggml_mmvq_glu_q8_1_kernargs, pack_ggml_mmvq_qkv3_kernargs,
+    decode_ggml_cvt_v4_launch, decode_ggml_dequant_f16_launch, decode_ggml_fattn_combine_ptrs,
+    decode_ggml_fattn_tile_launch, decode_ggml_gdn_launch, decode_ggml_mmq_fixup_ptrs,
+    decode_ggml_mmq_launch, decode_ggml_mmq_launch_for_target, decode_ggml_mmvq_launch,
+    decode_ggml_topk_moe_launch, detect_readonly_global_ptr_params, emit_portable_gemm_lt_ptx,
+    find_fusible_buffer_params, fuse_elementwise_kernels, match_gemm_epilogue_consumer,
+    pack_fused_kernargs, pack_ggml_fattn_combine_q8_1_kernargs, pack_ggml_mmq_kernargs,
+    pack_ggml_mmvq_glu_q8_1_kernargs, pack_ggml_mmvq_qkv3_kernargs,
     pack_ggml_rms_norm_q8_1_kernargs, pack_ggml_rope_qk_set_rows_v_kernargs,
     pack_ggml_unary_gated_q8_1_kernargs, patch_ggml_fattn_dst_ptr, CompileTier, Compiler,
+    DecodedGgmlBf16GemvLaunch, DecodedGgmlCvtV4Launch, DecodedGgmlDequantF16Launch,
     DecodedGgmlMmqLaunch, DecodedGgmlMmvqLaunch, FusionCandidate, IrKernel, IrModule, IrType,
     MmqTileVariant, MmvqWaveWidth, ParsedGgmlBf16GemvSymbol, ParsedGgmlFattnTileSymbol,
     ParsedGgmlGdnSymbol, ParsedGgmlMmqSymbol, ParsedGgmlMmvqSymbol, ParsedGgmlTopkMoeSymbol,
@@ -133,6 +135,11 @@ pub enum GraphNode {
         topk_moe_symbol: Option<ParsedGgmlTopkMoeSymbol>,
         gdn_symbol: Option<ParsedGgmlGdnSymbol>,
         is_concat_non_cont_u32: bool,
+        is_dequant_q4_k_f16: bool,
+        is_dequant_q5_k_f16: bool,
+        is_dequant_iq4_xs_f16: bool,
+        is_cvt_f32_to_f16_v4: bool,
+        is_cvt_f16_to_f32_v4: bool,
         metadata: KernelMetadata,
         ir_kernel: Option<Arc<IrKernel>>,
         grid_dim: [u32; 3],
@@ -384,6 +391,11 @@ impl ExecutionGraph {
                 topk_moe_symbol: None,
                 gdn_symbol: None,
                 is_concat_non_cont_u32: false,
+                is_dequant_q4_k_f16: false,
+                is_dequant_q5_k_f16: false,
+                is_dequant_iq4_xs_f16: false,
+                is_cvt_f32_to_f16_v4: false,
+                is_cvt_f16_to_f32_v4: false,
                 metadata,
                 ir_kernel: Some(ir_k),
                 ..
@@ -464,6 +476,11 @@ impl ExecutionGraph {
                 topk_moe_symbol: func.topk_moe_symbol,
                 gdn_symbol: func.gdn_symbol,
                 is_concat_non_cont_u32: func.is_concat_non_cont_u32,
+                is_dequant_q4_k_f16: func.is_dequant_q4_k_f16,
+                is_dequant_q5_k_f16: func.is_dequant_q5_k_f16,
+                is_dequant_iq4_xs_f16: func.is_dequant_iq4_xs_f16,
+                is_cvt_f32_to_f16_v4: func.is_cvt_f32_to_f16_v4,
+                is_cvt_f16_to_f32_v4: func.is_cvt_f16_to_f32_v4,
                 metadata: func.metadata.clone(),
                 ir_kernel: func.ir_kernel.clone(),
                 grid_dim,
@@ -2322,7 +2339,7 @@ impl ExecutionGraph {
                     kernel_handle: entry.handle,
                     metadata: entry.metadata.clone(),
                     grid_dim: [dec.nrows_dst / 32, 1, 1],
-                    block_dim: [amda_compiler::GGML_MMVQ_GLU_Q8_1_THREADS, 1, 1],
+                    block_dim: [amda_compiler::ggml_mmvq_glu_q8_1_threads(dec.qtype), 1, 1],
                     shared_mem: 0,
                     kernarg_bytes: ka.to_vec(),
                     access,
@@ -2402,7 +2419,7 @@ impl ExecutionGraph {
                     kernel_handle: entry.handle,
                     metadata: entry.metadata.clone(),
                     grid_dim: [dec.nrows_dst / 32, 1, 1],
-                    block_dim: [amda_compiler::GGML_MMVQ_GLU_Q8_1_THREADS, 1, 1],
+                    block_dim: [amda_compiler::ggml_mmvq_glu_q8_1_threads(dec.qtype), 1, 1],
                     shared_mem: 0,
                     kernarg_bytes: glu_ka.to_vec(),
                     access: glu_access,
@@ -2518,6 +2535,11 @@ impl ExecutionGraph {
         if !validate_rms_norm_quantize_pair(&rms, &q0) {
             return None;
         }
+        let ne0_padded_row = if rms.nrows > 1 && q0.ne1 == 1 {
+            rms.ncols
+        } else {
+            q0.ne0 as u32
+        };
         let entry = &mmvq_table.rms_norm_q8_1;
         let ka = pack_ggml_rms_norm_q8_1_kernargs(
             rms.x_ptr,
@@ -2526,7 +2548,7 @@ impl ExecutionGraph {
             rms.dst_ptr,
             q0.vy_ptr,
             rms.ncols,
-            q0.ne0 as u32,
+            ne0_padded_row,
             rms.eps,
             rms.scale_out,
             rms.stride_row_x,
@@ -2583,6 +2605,15 @@ impl ExecutionGraph {
         }
         let dst_iv = ByteInterval::from_base_len(ug.dst_ptr, ug.k.saturating_mul(4));
         let skip_dst_f32 = self.is_f32_temp_dead_after(topo, pos + 2, dst_iv, &[]);
+        let flat_contiguous = q0.ne1 == 1
+            && u64::from(q0.ne00) == ug.k
+            && ug.o0 == ug.n
+            && ug.o1 == ug.n;
+        let (eff_o0, eff_o1) = if flat_contiguous {
+            (q0.ne00, q0.ne00)
+        } else {
+            (ug.o0 as u32, ug.o1 as u32)
+        };
         let entry = &mmvq_table.unary_gated_q8_1;
         let ka = pack_ggml_unary_gated_q8_1_kernargs(
             ug.x_ptr,
@@ -2591,8 +2622,8 @@ impl ExecutionGraph {
             q0.vy_ptr,
             q0.ne00,
             q0.ne1,
-            ug.o0 as u32,
-            ug.o1 as u32,
+            eff_o0,
+            eff_o1,
             q0.ne0 as u32,
             (q0.ne0 / 32) as u32,
         );
@@ -5273,6 +5304,44 @@ enum NativeSimpleOpKind {
     TopkMoe(ParsedGgmlTopkMoeSymbol),
     GdnD128(ParsedGgmlGdnSymbol),
     ConcatNonContU32,
+    DequantQ4KF16,
+    DequantQ5KF16,
+    DequantIq4XsF16,
+    CvtF32ToF16V4,
+    CvtF16ToF32V4,
+}
+
+fn bf16_gemv_access_profile(dec: &DecodedGgmlBf16GemvLaunch) -> StepAccessProfile {
+    if dec.grid_dim[1] != 1 || dec.grid_dim[2] != 1 {
+        return StepAccessProfile::unknown();
+    }
+    let x_bytes = u64::from(dec.nrows)
+        .saturating_mul(u64::from(dec.stride_row))
+        .saturating_mul(2);
+    let y_bytes = u64::from(dec.ncols2).saturating_mul(8);
+    let dst_bytes = u64::from(dec.nrows).saturating_mul(4);
+    let mut reads = vec![
+        ByteInterval::from_base_len(dec.x_ptr, x_bytes),
+        ByteInterval::from_base_len(dec.y_ptr, y_bytes),
+    ];
+    if dec.x_bias_ptr != 0 {
+        reads.push(ByteInterval::from_base_len(dec.x_bias_ptr, dst_bytes));
+    }
+    StepAccessProfile::exact(reads, vec![ByteInterval::from_base_len(dec.dst_ptr, dst_bytes)])
+}
+
+fn dequant_f16_access_profile(dec: &DecodedGgmlDequantF16Launch) -> StepAccessProfile {
+    StepAccessProfile::exact(
+        vec![ByteInterval::from_base_len(dec.vx_ptr, dec.vx_bytes)],
+        vec![ByteInterval::from_base_len(dec.y_ptr, dec.y_bytes)],
+    )
+}
+
+fn cvt_v4_access_profile(dec: &DecodedGgmlCvtV4Launch) -> StepAccessProfile {
+    StepAccessProfile::exact(
+        vec![ByteInterval::from_base_len(dec.vx_ptr, dec.vx_bytes)],
+        vec![ByteInterval::from_base_len(dec.y_ptr, dec.y_bytes)],
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -6397,10 +6466,16 @@ fn rms_norm_q8_1_direct_access_profile(rms: &DecodedRmsNormF32) -> StepAccessPro
 }
 
 fn validate_rms_norm_quantize_pair(rms: &DecodedRmsNormF32, q0: &DecodedQuantizeQ8_1) -> bool {
+    let exact_shape = q0.ne00 == rms.ncols
+        && q0.ne1 == rms.nrows
+        && (rms.nrows <= 1 || q0.s01 == i64::from(rms.ncols));
+    let flattened_multi_row = rms.nrows > 1
+        && rms.stride_row_x == rms.ncols
+        && q0.ne1 == 1
+        && u64::from(q0.ne00) == u64::from(rms.ncols).saturating_mul(u64::from(rms.nrows))
+        && q0.ne0 == u64::from(q0.ne00);
     if q0.x_ptr != rms.dst_ptr
-        || q0.ne00 != rms.ncols
-        || q0.ne1 != rms.nrows
-        || (rms.nrows > 1 && q0.s01 != i64::from(rms.ncols))
+        || (!exact_shape && !flattened_multi_row)
         || q0.ne0 > u64::from(u32::MAX)
     {
         return false;
@@ -6905,9 +6980,15 @@ fn validate_unary_gated_quantize_pair(
     ug: &DecodedUnaryGatedSilu,
     q0: &DecodedQuantizeQ8_1,
 ) -> bool {
+    let exact_rows = u64::from(q0.ne00) == ug.n
+        && ug.k == u64::from(q0.ne00).saturating_mul(u64::from(q0.ne1));
+    let flat_contiguous = q0.ne1 == 1
+        && u64::from(q0.ne00) == ug.k
+        && ug.o0 == ug.n
+        && ug.o1 == ug.n
+        && q0.ne0 == u64::from(q0.ne00);
     if q0.x_ptr != ug.dst_ptr
-        || u64::from(q0.ne00) != ug.n
-        || ug.k != u64::from(q0.ne00).saturating_mul(u64::from(q0.ne1))
+        || (!exact_rows && !flat_contiguous)
         || !q0.ne0.is_multiple_of(32)
         || q0.ne0 < u64::from(q0.ne00)
         || q0.ne0 > u64::from(u32::MAX)
@@ -6917,18 +6998,9 @@ fn validate_unary_gated_quantize_pair(
         return false;
     }
     let vy_iv = q0.vy_interval();
-    let x_bytes = u64::from(q0.ne1.saturating_sub(1))
-        .saturating_mul(ug.o0)
-        .saturating_add(u64::from(q0.ne00))
-        .saturating_mul(4);
-    let g_bytes = u64::from(q0.ne1.saturating_sub(1))
-        .saturating_mul(ug.o1)
-        .saturating_add(u64::from(q0.ne00))
-        .saturating_mul(4);
-    let dst_bytes = ug.k.saturating_mul(4);
-    let x_iv = ByteInterval::from_base_len(ug.x_ptr, x_bytes);
-    let g_iv = ByteInterval::from_base_len(ug.g_ptr, g_bytes);
-    let dst_iv = ByteInterval::from_base_len(ug.dst_ptr, dst_bytes);
+    let x_iv = ug.x_interval();
+    let g_iv = ug.g_interval();
+    let dst_iv = ug.dst_interval();
     !vy_iv.overlaps(x_iv) && !vy_iv.overlaps(g_iv) && !vy_iv.overlaps(dst_iv)
 }
 
@@ -6937,24 +7009,10 @@ fn unary_gated_q8_1_access_profile(
     q0: &DecodedQuantizeQ8_1,
     write_dst_f32: bool,
 ) -> StepAccessProfile {
-    let x_bytes = u64::from(q0.ne1.saturating_sub(1))
-        .saturating_mul(ug.o0)
-        .saturating_add(u64::from(q0.ne00))
-        .saturating_mul(4);
-    let g_bytes = u64::from(q0.ne1.saturating_sub(1))
-        .saturating_mul(ug.o1)
-        .saturating_add(u64::from(q0.ne00))
-        .saturating_mul(4);
-    let reads = vec![
-        ByteInterval::from_base_len(ug.x_ptr, x_bytes),
-        ByteInterval::from_base_len(ug.g_ptr, g_bytes),
-    ];
+    let reads = vec![ug.x_interval(), ug.g_interval()];
     let mut writes = vec![q0.vy_interval()];
     if write_dst_f32 {
-        writes.push(ByteInterval::from_base_len(
-            ug.dst_ptr,
-            ug.k.saturating_mul(4),
-        ));
+        writes.push(ug.dst_interval());
     }
     StepAccessProfile::exact(reads, writes)
 }
@@ -6980,6 +7038,11 @@ fn try_decode_simple_native_override(
         topk_moe_symbol,
         gdn_symbol,
         is_concat_non_cont_u32,
+        is_dequant_q4_k_f16,
+        is_dequant_q5_k_f16,
+        is_dequant_iq4_xs_f16,
+        is_cvt_f32_to_f16_v4,
+        is_cvt_f16_to_f32_v4,
         metadata,
         grid_dim,
         kernarg_bytes,
@@ -6989,6 +7052,9 @@ fn try_decode_simple_native_override(
         return None;
     };
     if let Some(parsed) = *bf16_gemv_symbol {
+        if std::env::var("AMDA_DISABLE_BF16_GEMV").as_deref() == Ok("1") {
+            return None;
+        }
         let dec = decode_ggml_bf16_gemv_launch(parsed, metadata, *grid_dim, kernarg_bytes)?;
         let entry = &table.bf16_gemv_w64;
         return Some((
@@ -6998,10 +7064,13 @@ fn try_decode_simple_native_override(
             dec.block_dim,
             dec.kernarg.to_vec(),
             NativeSimpleOpKind::Bf16Gemv(parsed),
-            StepAccessProfile::unknown(),
+            bf16_gemv_access_profile(&dec),
         ));
     }
     if let Some(parsed) = *topk_moe_symbol {
+        if std::env::var("AMDA_DISABLE_TOPK_MOE").as_deref() == Ok("1") {
+            return None;
+        }
         let dec = decode_ggml_topk_moe_launch(parsed, metadata, kernarg_bytes)?;
         let entry = &table.topk_moe_w64;
         let logits_bytes = u64::from(dec.n_rows).saturating_mul(256 * 4);
@@ -7078,6 +7147,76 @@ fn try_decode_simple_native_override(
             dec.block_dim,
             dec.kernarg.to_vec(),
             NativeSimpleOpKind::ConcatNonContU32,
+            access,
+        ));
+    }
+    if *is_dequant_q4_k_f16 {
+        let dec = decode_ggml_dequant_f16_launch(metadata, *grid_dim, kernarg_bytes, 256, 144)?;
+        let entry = &table.dequant_q4_k_f16;
+        let access = dequant_f16_access_profile(&dec);
+        return Some((
+            entry.handle,
+            entry.metadata.clone(),
+            dec.grid_dim,
+            dec.block_dim,
+            dec.kernarg.to_vec(),
+            NativeSimpleOpKind::DequantQ4KF16,
+            access,
+        ));
+    }
+    if *is_dequant_q5_k_f16 {
+        let dec = decode_ggml_dequant_f16_launch(metadata, *grid_dim, kernarg_bytes, 256, 176)?;
+        let entry = &table.dequant_q5_k_f16;
+        let access = dequant_f16_access_profile(&dec);
+        return Some((
+            entry.handle,
+            entry.metadata.clone(),
+            dec.grid_dim,
+            dec.block_dim,
+            dec.kernarg.to_vec(),
+            NativeSimpleOpKind::DequantQ5KF16,
+            access,
+        ));
+    }
+    if *is_dequant_iq4_xs_f16 {
+        let dec = decode_ggml_dequant_f16_launch(metadata, *grid_dim, kernarg_bytes, 256, 136)?;
+        let entry = &table.dequant_iq4_xs_f16;
+        let access = dequant_f16_access_profile(&dec);
+        return Some((
+            entry.handle,
+            entry.metadata.clone(),
+            dec.grid_dim,
+            dec.block_dim,
+            dec.kernarg.to_vec(),
+            NativeSimpleOpKind::DequantIq4XsF16,
+            access,
+        ));
+    }
+    if *is_cvt_f32_to_f16_v4 {
+        let dec = decode_ggml_cvt_v4_launch(metadata, *grid_dim, kernarg_bytes, 4, 2)?;
+        let entry = &table.cvt_f32_to_f16_v4;
+        let access = cvt_v4_access_profile(&dec);
+        return Some((
+            entry.handle,
+            entry.metadata.clone(),
+            dec.grid_dim,
+            dec.block_dim,
+            dec.kernarg.to_vec(),
+            NativeSimpleOpKind::CvtF32ToF16V4,
+            access,
+        ));
+    }
+    if *is_cvt_f16_to_f32_v4 {
+        let dec = decode_ggml_cvt_v4_launch(metadata, *grid_dim, kernarg_bytes, 2, 4)?;
+        let entry = &table.cvt_f16_to_f32_v4;
+        let access = cvt_v4_access_profile(&dec);
+        return Some((
+            entry.handle,
+            entry.metadata.clone(),
+            dec.grid_dim,
+            dec.block_dim,
+            dec.kernarg.to_vec(),
+            NativeSimpleOpKind::CvtF16ToF32V4,
             access,
         ));
     }
@@ -7401,12 +7540,21 @@ struct DecodedUnaryGatedSilu {
 }
 
 impl DecodedUnaryGatedSilu {
+    fn span_bytes(self, stride: u64) -> u64 {
+        let nrows = self.k / self.n.max(1);
+        nrows
+            .saturating_sub(1)
+            .saturating_mul(stride)
+            .saturating_add(self.n)
+            .saturating_mul(4)
+    }
+
     fn x_interval(self) -> ByteInterval {
-        ByteInterval::from_base_len(self.x_ptr, self.k.saturating_mul(4))
+        ByteInterval::from_base_len(self.x_ptr, self.span_bytes(self.o0))
     }
 
     fn g_interval(self) -> ByteInterval {
-        ByteInterval::from_base_len(self.g_ptr, self.k.saturating_mul(4))
+        ByteInterval::from_base_len(self.g_ptr, self.span_bytes(self.o1))
     }
 
     fn dst_interval(self) -> ByteInterval {
@@ -7442,7 +7590,7 @@ fn decode_ggml_unary_gated_silu_params(
     let n = read_ka_u64(kernarg_bytes, a[4].offset as usize)? as i64;
     let o0 = read_ka_u64(kernarg_bytes, a[5].offset as usize)? as i64;
     let o1 = read_ka_u64(kernarg_bytes, a[6].offset as usize)? as i64;
-    if x_ptr == 0 || g_ptr == 0 || dst_ptr == 0 || k <= 0 || n <= 0 || o0 != n || o1 != n {
+    if x_ptr == 0 || g_ptr == 0 || dst_ptr == 0 || k <= 0 || n <= 0 || o0 < n || o1 < n {
         return None;
     }
     let (k, n, o0, o1) = (k as u64, n as u64, o0 as u64, o1 as u64);
@@ -7849,7 +7997,7 @@ fn validate_mmvq_glu_quantize_pair(
     dec: &DecodedGgmlMmvqLaunch,
     q0: &DecodedQuantizeQ8_1,
 ) -> bool {
-    let allow_k256 = std::env::var("AMDA_DISABLE_K256_GLU_Q8_1").as_deref() != Ok("1");
+    let allow_k256 = std::env::var("AMDA_ENABLE_K256_GLU_Q8_1").as_deref() == Ok("1");
     let qtype_ok = dec.qtype.qk() == 32
         || (allow_k256
             && matches!(
@@ -9969,7 +10117,7 @@ impl ExecutableGraph {
                                     cur_handle,
                                     native_meta,
                                     [dec.nrows_dst / 32, 1, 1],
-                                    [amda_compiler::GGML_MMVQ_GLU_Q8_1_THREADS, 1, 1],
+                                    [amda_compiler::ggml_mmvq_glu_q8_1_threads(dec.qtype), 1, 1],
                                     0,
                                     ka_va,
                                 )?;
@@ -10435,6 +10583,11 @@ impl ExecutableGraph {
                                     topk_moe_symbol,
                                     gdn_symbol,
                                     is_concat_non_cont_u32,
+                                    is_dequant_q4_k_f16,
+                                    is_dequant_q5_k_f16,
+                                    is_dequant_iq4_xs_f16,
+                                    is_cvt_f32_to_f16_v4,
+                                    is_cvt_f16_to_f32_v4,
                                     metadata,
                                     grid_dim,
                                     kernarg_bytes,
@@ -10459,11 +10612,12 @@ impl ExecutableGraph {
                                         ) else {
                                             return Ok(Some(false));
                                         };
+                                        let access = bf16_gemv_access_profile(&dec);
                                         (
                                             dec.grid_dim,
                                             dec.block_dim,
                                             dec.kernarg.to_vec(),
-                                            StepAccessProfile::unknown(),
+                                            access,
                                         )
                                     }
                                     NativeSimpleOpKind::TopkMoe(exp) => {
@@ -10587,6 +10741,106 @@ impl ExecutableGraph {
                                                     dec.dst_bytes,
                                                 )],
                                             ),
+                                        )
+                                    }
+                                    NativeSimpleOpKind::DequantQ4KF16 => {
+                                        if !*is_dequant_q4_k_f16 {
+                                            return Ok(Some(false));
+                                        }
+                                        let Some(dec) = decode_ggml_dequant_f16_launch(
+                                            metadata,
+                                            *grid_dim,
+                                            kernarg_bytes,
+                                            256,
+                                            144,
+                                        ) else {
+                                            return Ok(Some(false));
+                                        };
+                                        (
+                                            dec.grid_dim,
+                                            dec.block_dim,
+                                            dec.kernarg.to_vec(),
+                                            dequant_f16_access_profile(&dec),
+                                        )
+                                    }
+                                    NativeSimpleOpKind::DequantQ5KF16 => {
+                                        if !*is_dequant_q5_k_f16 {
+                                            return Ok(Some(false));
+                                        }
+                                        let Some(dec) = decode_ggml_dequant_f16_launch(
+                                            metadata,
+                                            *grid_dim,
+                                            kernarg_bytes,
+                                            256,
+                                            176,
+                                        ) else {
+                                            return Ok(Some(false));
+                                        };
+                                        (
+                                            dec.grid_dim,
+                                            dec.block_dim,
+                                            dec.kernarg.to_vec(),
+                                            dequant_f16_access_profile(&dec),
+                                        )
+                                    }
+                                    NativeSimpleOpKind::DequantIq4XsF16 => {
+                                        if !*is_dequant_iq4_xs_f16 {
+                                            return Ok(Some(false));
+                                        }
+                                        let Some(dec) = decode_ggml_dequant_f16_launch(
+                                            metadata,
+                                            *grid_dim,
+                                            kernarg_bytes,
+                                            256,
+                                            136,
+                                        ) else {
+                                            return Ok(Some(false));
+                                        };
+                                        (
+                                            dec.grid_dim,
+                                            dec.block_dim,
+                                            dec.kernarg.to_vec(),
+                                            dequant_f16_access_profile(&dec),
+                                        )
+                                    }
+                                    NativeSimpleOpKind::CvtF32ToF16V4 => {
+                                        if !*is_cvt_f32_to_f16_v4 {
+                                            return Ok(Some(false));
+                                        }
+                                        let Some(dec) = decode_ggml_cvt_v4_launch(
+                                            metadata,
+                                            *grid_dim,
+                                            kernarg_bytes,
+                                            4,
+                                            2,
+                                        ) else {
+                                            return Ok(Some(false));
+                                        };
+                                        (
+                                            dec.grid_dim,
+                                            dec.block_dim,
+                                            dec.kernarg.to_vec(),
+                                            cvt_v4_access_profile(&dec),
+                                        )
+                                    }
+                                    NativeSimpleOpKind::CvtF16ToF32V4 => {
+                                        if !*is_cvt_f16_to_f32_v4 {
+                                            return Ok(Some(false));
+                                        }
+                                        let Some(dec) = decode_ggml_cvt_v4_launch(
+                                            metadata,
+                                            *grid_dim,
+                                            kernarg_bytes,
+                                            2,
+                                            4,
+                                        ) else {
+                                            return Ok(Some(false));
+                                        };
+                                        (
+                                            dec.grid_dim,
+                                            dec.block_dim,
+                                            dec.kernarg.to_vec(),
+                                            cvt_v4_access_profile(&dec),
                                         )
                                     }
                                 };

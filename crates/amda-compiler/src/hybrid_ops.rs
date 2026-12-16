@@ -21,8 +21,8 @@ pub const GGML_TOPK_MOE_W64_KERNARG_BYTES: u32 = 56;
 
 /// Exported kernel symbol for native Wave64/Wave32 F32 `S_v=128` Gated Delta Net kernel.
 pub const GGML_GDN_F32_D128_KERNEL_NAME: &str = "amda_ggml_gdn_f32_d128";
-/// Workgroup thread count for [`GGML_GDN_F32_D128_KERNEL_NAME`] (`256` threads = `16` columns/WG).
-pub const GGML_GDN_F32_D128_THREADS: u32 = 256;
+/// Workgroup thread count for [`GGML_GDN_F32_D128_KERNEL_NAME`] (`64` threads = `4` columns/WG).
+pub const GGML_GDN_F32_D128_THREADS: u32 = 64;
 /// Kernarg byte size for [`GGML_GDN_F32_D128_KERNEL_NAME`] (`10` ptrs + `12` i64 + `6` i32/f32 = `200` B).
 pub const GGML_GDN_F32_D128_KERNARG_BYTES: u32 = 200;
 
@@ -40,8 +40,38 @@ pub const GGML_UNARY_GATED_Q8_1_THREADS: u32 = 256;
 /// Kernarg byte size for [`GGML_UNARY_GATED_Q8_1_KERNEL_NAME`] (`4` ptrs + `8` u32 = `64` B).
 pub const GGML_UNARY_GATED_Q8_1_KERNARG_BYTES: u32 = 64;
 
+/// Exported kernel symbol for multi-block `256`-thread `dequantize_block_q4_K<half>`.
+pub const GGML_DEQUANT_Q4_K_F16_KERNEL_NAME: &str = "amda_ggml_dequant_q4_k_f16";
+/// Workgroup thread count for [`GGML_DEQUANT_Q4_K_F16_KERNEL_NAME`] (`256` threads = `16` blocks/WG).
+pub const GGML_DEQUANT_Q4_K_F16_THREADS: u32 = 256;
+/// Kernarg byte size for [`GGML_DEQUANT_Q4_K_F16_KERNEL_NAME`] (`2` ptrs + `2` u32 = `24` B).
+pub const GGML_DEQUANT_Q4_K_F16_KERNARG_BYTES: u32 = 24;
+
+/// Exported kernel symbol for multi-block `256`-thread `dequantize_block_q5_K<half>`.
+pub const GGML_DEQUANT_Q5_K_F16_KERNEL_NAME: &str = "amda_ggml_dequant_q5_k_f16";
+/// Workgroup thread count for [`GGML_DEQUANT_Q5_K_F16_KERNEL_NAME`] (`256` threads = `16` blocks/WG).
+pub const GGML_DEQUANT_Q5_K_F16_THREADS: u32 = 256;
+/// Kernarg byte size for [`GGML_DEQUANT_Q5_K_F16_KERNEL_NAME`] (`2` ptrs + `2` u32 = `24` B).
+pub const GGML_DEQUANT_Q5_K_F16_KERNARG_BYTES: u32 = 24;
+
+/// Exported kernel symbol for multi-block `256`-thread `dequantize_block_iq4_xs<half>`.
+pub const GGML_DEQUANT_IQ4_XS_F16_KERNEL_NAME: &str = "amda_ggml_dequant_iq4_xs_f16";
+/// Workgroup thread count for [`GGML_DEQUANT_IQ4_XS_F16_KERNEL_NAME`] (`256` threads = `16` blocks/WG).
+pub const GGML_DEQUANT_IQ4_XS_F16_THREADS: u32 = 256;
+/// Kernarg byte size for [`GGML_DEQUANT_IQ4_XS_F16_KERNEL_NAME`] (`2` ptrs + `2` u32 = `24` B).
+pub const GGML_DEQUANT_IQ4_XS_F16_KERNARG_BYTES: u32 = 24;
+
+/// Exported kernel symbol for `256`-thread `convert_unary_cont_vec4<float, __half>`.
+pub const GGML_CVT_F32_TO_F16_V4_KERNEL_NAME: &str = "amda_ggml_cvt_f32_to_f16_v4";
+/// Exported kernel symbol for `256`-thread `convert_unary_cont_vec4<__half, float>`.
+pub const GGML_CVT_F16_TO_F32_V4_KERNEL_NAME: &str = "amda_ggml_cvt_f16_to_f32_v4";
+/// Workgroup thread count for native vec4 unary conversions (`256` threads × `4` vec4/thread).
+pub const GGML_CVT_V4_THREADS: u32 = 256;
+/// Kernarg byte size for native vec4 unary conversions (`2` ptrs + `1` u64 = `24` B).
+pub const GGML_CVT_V4_KERNARG_BYTES: u32 = 24;
+
 /// Number of kernels appended by `hybrid_ops` into `Q4_GEMV_MODULE`.
-pub const HYBRID_OPS_KERNEL_COUNT: usize = 5;
+pub const HYBRID_OPS_KERNEL_COUNT: usize = 10;
 
 /// Parsed upstream BF16 GEMV symbol (`mul_mat_vec_f_bf16_warp_rows` or `mul_mat_vec_f<__nv_bfloat16, ...>`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -126,6 +156,31 @@ pub struct DecodedGgmlConcatU32Launch {
     pub grid_dim: [u32; 3],
     pub block_dim: [u32; 3],
     pub kernarg: [u8; GGML_CONCAT_NON_CONT_U32_KERNARG_BYTES as usize],
+}
+
+/// Decoded `dequantize_block_q4_K/q5_K/iq4_xs<half>` launch (`16` blocks per `256`-thread WG).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedGgmlDequantF16Launch {
+    pub vx_ptr: u64,
+    pub y_ptr: u64,
+    pub vx_bytes: u64,
+    pub y_bytes: u64,
+    pub grid_dim: [u32; 3],
+    pub block_dim: [u32; 3],
+    pub kernarg: [u8; 24],
+}
+
+/// Decoded `convert_unary_cont_vec4<float, __half>` or `<__half, float>` launch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedGgmlCvtV4Launch {
+    pub vx_ptr: u64,
+    pub y_ptr: u64,
+    pub k4: u64,
+    pub vx_bytes: u64,
+    pub y_bytes: u64,
+    pub grid_dim: [u32; 3],
+    pub block_dim: [u32; 3],
+    pub kernarg: [u8; GGML_CVT_V4_KERNARG_BYTES as usize],
 }
 
 fn read_le_i64(buf: &[u8], off: usize) -> Option<i64> {
@@ -831,7 +886,7 @@ pub fn decode_ggml_gdn_launch(
         h,
         n_tokens,
         n_seqs,
-        grid_dim: [h as u32, n_seqs as u32, 8],
+        grid_dim: [h as u32, n_seqs as u32, 32],
         block_dim: [GGML_GDN_F32_D128_THREADS, 1, 1],
         kernarg: ka,
     })
@@ -925,15 +980,23 @@ pub fn decode_ggml_concat_non_cont_u32_launch(
         return None;
     }
 
-    let lanes_per_row: u32 = if ne0 <= 64 {
-        16
-    } else if ne0 <= 128 {
-        32
-    } else if ne0 <= 256 {
-        64
+    let (lanes_per_row, lane_shift): (u32, u32) = if ne0 <= 128 {
+        (32, 5)
+    } else if ne0 <= 1024 {
+        (64, 6)
+    } else if ne0 <= 2048 {
+        (128, 7)
     } else {
-        256
+        (256, 8)
     };
+    let lane_mask = lanes_per_row - 1;
+    let use_vec4 = u32::from(
+        ne00.is_multiple_of(4)
+            && ne10.is_multiple_of(4)
+            && nb01.is_multiple_of(16)
+            && nb11.is_multiple_of(16)
+            && nb1.is_multiple_of(16),
+    );
     let rows_per_wg = GGML_CONCAT_NON_CONT_U32_THREADS / lanes_per_row;
     let grid_x = n_rows_u32.div_ceil(rows_per_wg);
 
@@ -964,9 +1027,9 @@ pub fn decode_ggml_concat_non_cont_u32_launch(
         n_rows_u32,
         lanes_per_row,
         rows_per_wg,
-        0,
-        0,
-        0,
+        lane_shift,
+        lane_mask,
+        use_vec4,
     ]
     .iter()
     .enumerate()
@@ -1015,12 +1078,213 @@ pub fn pack_ggml_unary_gated_q8_1_kernargs(
     ka
 }
 
+fn dequant_f16_kernel_metadata(
+    target: IsaTarget,
+    name: &str,
+    threads: u32,
+) -> KernelMetadata {
+    KernelMetadata {
+        symbol: format!("{name}.kd"),
+        name: name.to_owned(),
+        kernarg_segment_size: 24,
+        group_segment_fixed_size: 0,
+        private_segment_fixed_size: 0,
+        wavefront_size: target.native_wave_size(),
+        max_flat_workgroup_size: threads,
+        args: vec![
+            ptr_arg("vx_ptr", 0),
+            ptr_arg("y_ptr", 8),
+            val32_arg("nb", 16),
+            val32_arg("_pad", 20),
+        ],
+    }
+}
+
+fn cvt_v4_kernel_metadata(target: IsaTarget, name: &str) -> KernelMetadata {
+    KernelMetadata {
+        symbol: format!("{name}.kd"),
+        name: name.to_owned(),
+        kernarg_segment_size: GGML_CVT_V4_KERNARG_BYTES,
+        group_segment_fixed_size: 0,
+        private_segment_fixed_size: 0,
+        wavefront_size: target.native_wave_size(),
+        max_flat_workgroup_size: GGML_CVT_V4_THREADS,
+        args: vec![
+            ptr_arg("vx_ptr", 0),
+            ptr_arg("y_ptr", 8),
+            KernelArgMetadata {
+                name: "k4".to_owned(),
+                offset: 16,
+                size: 8,
+                value_kind: ValueKind::ByValue,
+            },
+        ],
+    }
+}
+
+fn is_ggml_dequant_f16_symbol(name: &str, stem: &str, meta: &KernelMetadata) -> bool {
+    if meta.args.len() != 2 || meta.args[0].size != 8 || meta.args[1].size != 8 {
+        return false;
+    }
+    let prefix = format!("_Z{}{stem}I", stem.len());
+    let Some(rest) = name.strip_prefix(&prefix) else {
+        return false;
+    };
+    let is_half = rest.starts_with("6__halfE")
+        || rest.starts_with("9__nv_halfE")
+        || rest.starts_with("4halfE")
+        || rest.starts_with("DhE");
+    is_half
+        && (rest.ends_with("vPKvPT_") || rest.ends_with("vPKvPT0_") || rest.ends_with("vPKvP6__half"))
+}
+
+/// Matches upstream `dequantize_block_q4_K<half>(const void * vx, half * yy)`.
+pub fn is_ggml_dequant_q4_k_f16_symbol(name: &str, meta: &KernelMetadata) -> bool {
+    is_ggml_dequant_f16_symbol(name, "dequantize_block_q4_K", meta)
+}
+
+/// Matches upstream `dequantize_block_q5_K<half>(const void * vx, half * yy)`.
+pub fn is_ggml_dequant_q5_k_f16_symbol(name: &str, meta: &KernelMetadata) -> bool {
+    is_ggml_dequant_f16_symbol(name, "dequantize_block_q5_K", meta)
+}
+
+/// Matches upstream `dequantize_block_iq4_xs<half>(const void * vx, half * yy)`.
+pub fn is_ggml_dequant_iq4_xs_f16_symbol(name: &str, meta: &KernelMetadata) -> bool {
+    is_ggml_dequant_f16_symbol(name, "dequantize_block_iq4_xs", meta)
+}
+
+fn is_ggml_cvt_vec4_symbol(name: &str, meta: &KernelMetadata, f32_to_f16: bool) -> bool {
+    if meta.args.len() != 3 || !meta.args.iter().all(|a| a.size == 8) {
+        return false;
+    }
+    let Some(rest) = name.strip_prefix("_Z23convert_unary_cont_vec4I") else {
+        return false;
+    };
+    let types_ok = if f32_to_f16 {
+        rest.starts_with("f6__halfE")
+            || rest.starts_with("f9__nv_halfE")
+            || rest.starts_with("f4halfE")
+            || rest.starts_with("fDhE")
+    } else {
+        rest.starts_with("6__halffE")
+            || rest.starts_with("9__nv_halffE")
+            || rest.starts_with("4halffE")
+            || rest.starts_with("DhfE")
+    };
+    types_ok && (rest.ends_with("vPKvPT0_l") || rest.ends_with("vPKvPT0_x"))
+}
+
+/// Matches upstream `convert_unary_cont_vec4<float, __half>(const void * vx, half * y, int64_t k4)`.
+pub fn is_ggml_cvt_f32_to_f16_v4_symbol(name: &str, meta: &KernelMetadata) -> bool {
+    is_ggml_cvt_vec4_symbol(name, meta, true)
+}
+
+/// Matches upstream `convert_unary_cont_vec4<__half, float>(const void * vx, float * y, int64_t k4)`.
+pub fn is_ggml_cvt_f16_to_f32_v4_symbol(name: &str, meta: &KernelMetadata) -> bool {
+    is_ggml_cvt_vec4_symbol(name, meta, false)
+}
+
+/// Decodes a `2`-arg `dequantize_block_*<half>` launch into native `256`-thread `16`-blocks/WG kernargs.
+pub fn decode_ggml_dequant_f16_launch(
+    meta: &KernelMetadata,
+    orig_grid: [u32; 3],
+    kernarg: &[u8],
+    qk: u32,
+    block_bytes: u32,
+) -> Option<DecodedGgmlDequantF16Launch> {
+    if meta.args.len() != 2 || orig_grid[0] == 0 || orig_grid[1] != 1 || orig_grid[2] != 1 {
+        return None;
+    }
+    if meta.args[0].size != 8 || meta.args[1].size != 8 {
+        return None;
+    }
+    let vx_ptr = read_le_u64(kernarg, meta.args[0].offset as usize)?;
+    let y_ptr = read_le_u64(kernarg, meta.args[1].offset as usize)?;
+    if vx_ptr == 0 || y_ptr == 0 {
+        return None;
+    }
+    let nb32 = orig_grid[0];
+    let nb = u64::from(nb32);
+    let vx_bytes = nb.checked_mul(u64::from(block_bytes))?;
+    let y_bytes = nb.checked_mul(u64::from(qk))?.checked_mul(2)?;
+    let mut ka = [0u8; 24];
+    ka[0..8].copy_from_slice(&vx_ptr.to_le_bytes());
+    ka[8..16].copy_from_slice(&y_ptr.to_le_bytes());
+    ka[16..20].copy_from_slice(&nb32.to_le_bytes());
+    Some(DecodedGgmlDequantF16Launch {
+        vx_ptr,
+        y_ptr,
+        vx_bytes,
+        y_bytes,
+        grid_dim: [nb32.div_ceil(16), 1, 1],
+        block_dim: [GGML_DEQUANT_Q5_K_F16_THREADS, 1, 1],
+        kernarg: ka,
+    })
+}
+
+/// Decodes a `convert_unary_cont_vec4<T0, T1>` launch into native `256`-thread `4`-vec4/thread kernargs.
+pub fn decode_ggml_cvt_v4_launch(
+    meta: &KernelMetadata,
+    orig_grid: [u32; 3],
+    kernarg: &[u8],
+    src_elem_bytes: u32,
+    dst_elem_bytes: u32,
+) -> Option<DecodedGgmlCvtV4Launch> {
+    if meta.args.len() != 3 || orig_grid[0] == 0 || orig_grid[1] != 1 || orig_grid[2] != 1 {
+        return None;
+    }
+    if !meta.args.iter().all(|a| a.size == 8) {
+        return None;
+    }
+    let vx_ptr = read_le_u64(kernarg, meta.args[0].offset as usize)?;
+    let y_ptr = read_le_u64(kernarg, meta.args[1].offset as usize)?;
+    let k4_i64 = read_le_i64(kernarg, meta.args[2].offset as usize)?;
+    if vx_ptr == 0 || y_ptr == 0 || k4_i64 <= 0 {
+        return None;
+    }
+    let k4 = k4_i64 as u64;
+    let vx_bytes = k4.checked_mul(u64::from(src_elem_bytes).checked_mul(4)?)?;
+    let y_bytes = k4.checked_mul(u64::from(dst_elem_bytes).checked_mul(4)?)?;
+    let grid_x = u32::try_from(k4.div_ceil(1024)).ok()?.max(1);
+    let mut ka = [0u8; GGML_CVT_V4_KERNARG_BYTES as usize];
+    ka[0..8].copy_from_slice(&vx_ptr.to_le_bytes());
+    ka[8..16].copy_from_slice(&y_ptr.to_le_bytes());
+    ka[16..24].copy_from_slice(&k4.to_le_bytes());
+    Some(DecodedGgmlCvtV4Launch {
+        vx_ptr,
+        y_ptr,
+        k4,
+        vx_bytes,
+        y_bytes,
+        grid_dim: [grid_x, 1, 1],
+        block_dim: [GGML_CVT_V4_THREADS, 1, 1],
+        kernarg: ka,
+    })
+}
+
 pub(crate) fn append_hybrid_ops_metadata(target: IsaTarget, metas: &mut Vec<KernelMetadata>) {
     metas.push(bf16_gemv_w64_kernel_metadata(target));
     metas.push(topk_moe_w64_kernel_metadata(target));
     metas.push(gdn_f32_d128_kernel_metadata(target));
     metas.push(concat_non_cont_u32_kernel_metadata(target));
     metas.push(unary_gated_q8_1_kernel_metadata(target));
+    metas.push(dequant_f16_kernel_metadata(
+        target,
+        GGML_DEQUANT_Q4_K_F16_KERNEL_NAME,
+        GGML_DEQUANT_Q4_K_F16_THREADS,
+    ));
+    metas.push(dequant_f16_kernel_metadata(
+        target,
+        GGML_DEQUANT_Q5_K_F16_KERNEL_NAME,
+        GGML_DEQUANT_Q5_K_F16_THREADS,
+    ));
+    metas.push(dequant_f16_kernel_metadata(
+        target,
+        GGML_DEQUANT_IQ4_XS_F16_KERNEL_NAME,
+        GGML_DEQUANT_IQ4_XS_F16_THREADS,
+    ));
+    metas.push(cvt_v4_kernel_metadata(target, GGML_CVT_F32_TO_F16_V4_KERNEL_NAME));
+    metas.push(cvt_v4_kernel_metadata(target, GGML_CVT_F16_TO_F32_V4_KERNEL_NAME));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1190,10 +1454,10 @@ fn emit_bf16_gemv_w64_kernel(out: &mut String, target: IsaTarget, attr_idx: u32)
     let _ = writeln!(
         out,
         "define amdgpu_kernel void @{kname}(\
-         ptr addrspace(1) readonly %x_ptr, \
-         ptr addrspace(1) readonly %y_ptr, \
-         ptr addrspace(1) readonly %x_bias_ptr, \
-         ptr addrspace(1) writeonly %dst_ptr, \
+         ptr addrspace(1) noalias readonly %x_ptr, \
+         ptr addrspace(1) noalias readonly %y_ptr, \
+         ptr addrspace(1) noalias readonly %x_bias_ptr, \
+         ptr addrspace(1) noalias writeonly %dst_ptr, \
          i32 %ncols2, i32 %nrows, i32 %stride_row, \
          i32 %channel_ratio, i32 %stride_channel_x, i32 %stride_channel_y, i32 %stride_channel_dst, \
          i32 %sample_ratio, i32 %stride_sample_x, i32 %stride_sample_y, i32 %stride_sample_dst, \
@@ -1236,39 +1500,91 @@ fn emit_bf16_gemv_w64_kernel(out: &mut String, target: IsaTarget, attr_idx: u32)
          \x20 %nvec4 = lshr i32 %ncols2, 1\n\
          \x20 %has_tail2_bit = and i32 %ncols2, 1\n\
          \x20 %has_tail2 = icmp ne i32 %has_tail2_bit, 0\n\
-         \x20 %v4_gt0 = icmp ugt i32 %nvec4, 0\n\
-         \x20 %in_v4 = icmp ult i32 %tid, %nvec4\n\
-         \x20 %enter_v4 = and i1 %row_ok, %v4_gt0\n\
-         \x20 %enter_loop = and i1 %enter_v4, %in_v4\n\
-         \x20 br i1 %enter_loop, label %v4_loop, label %after_v4\n\n\
-         v4_loop:\n\
-         \x20 %i4 = phi i32 [ %tid, %entry ], [ %i4_next, %v4_loop ]\n\
-         \x20 %acc = phi float [ 0.0, %entry ], [ %s3, %v4_loop ]\n\
-         \x20 %i4_64 = zext i32 %i4 to i64\n\
-         \x20 %xp4 = getelementptr inbounds <4 x i16>, ptr addrspace(1) %x_row_p, i64 %i4_64\n\
-         \x20 %yp4 = getelementptr inbounds <4 x float>, ptr addrspace(1) %y_row_p, i64 %i4_64\n\
-         \x20 %x16 = load <4 x i16>, ptr addrspace(1) %xp4, align 2\n\
-         \x20 %yf = load <4 x float>, ptr addrspace(1) %yp4, align 4\n\
-         \x20 %x32 = zext <4 x i16> %x16 to <4 x i32>\n\
-         \x20 %xsh = shl <4 x i32> %x32, <i32 16, i32 16, i32 16, i32 16>\n\
-         \x20 %xf = bitcast <4 x i32> %xsh to <4 x float>\n\
-         \x20 %x0 = extractelement <4 x float> %xf, i32 0\n\
-         \x20 %x1 = extractelement <4 x float> %xf, i32 1\n\
-         \x20 %x2 = extractelement <4 x float> %xf, i32 2\n\
-         \x20 %x3 = extractelement <4 x float> %xf, i32 3\n\
-         \x20 %y0 = extractelement <4 x float> %yf, i32 0\n\
-         \x20 %y1 = extractelement <4 x float> %yf, i32 1\n\
-         \x20 %y2 = extractelement <4 x float> %yf, i32 2\n\
-         \x20 %y3 = extractelement <4 x float> %yf, i32 3\n\
-         \x20 %s0 = call float @llvm.fma.f32(float %x0, float %y0, float %acc)\n\
-         \x20 %s1 = call float @llvm.fma.f32(float %x1, float %y1, float %s0)\n\
-         \x20 %s2 = call float @llvm.fma.f32(float %x2, float %y2, float %s1)\n\
-         \x20 %s3 = call float @llvm.fma.f32(float %x3, float %y3, float %s2)\n\
-         \x20 %i4_next = add i32 %i4, 64\n\
-         \x20 %more4 = icmp ult i32 %i4_next, %nvec4\n\
-         \x20 br i1 %more4, label %v4_loop, label %after_v4\n\n\
+         \x20 %tid_p64 = add i32 %tid, 64\n\
+         \x20 %in_v8 = icmp ult i32 %tid_p64, %nvec4\n\
+         \x20 %enter_v8 = and i1 %row_ok, %in_v8\n\
+         \x20 br i1 %enter_v8, label %v8_loop, label %v4_rem_chk\n\n\
+         v8_loop:\n\
+         \x20 %i8 = phi i32 [ %tid, %entry ], [ %i8_next, %v8_loop ]\n\
+         \x20 %acc0 = phi float [ 0.0, %entry ], [ %a0_3, %v8_loop ]\n\
+         \x20 %acc1 = phi float [ 0.0, %entry ], [ %a1_3, %v8_loop ]\n\
+         \x20 %i8_lo64 = zext i32 %i8 to i64\n\
+         \x20 %i8_hi = add i32 %i8, 64\n\
+         \x20 %i8_hi64 = zext i32 %i8_hi to i64\n\
+         \x20 %xp0 = getelementptr inbounds <4 x i16>, ptr addrspace(1) %x_row_p, i64 %i8_lo64\n\
+         \x20 %yp0 = getelementptr inbounds <4 x float>, ptr addrspace(1) %y_row_p, i64 %i8_lo64\n\
+         \x20 %xp1 = getelementptr inbounds <4 x i16>, ptr addrspace(1) %x_row_p, i64 %i8_hi64\n\
+         \x20 %yp1 = getelementptr inbounds <4 x float>, ptr addrspace(1) %y_row_p, i64 %i8_hi64\n\
+         \x20 %x16_0 = load <4 x i16>, ptr addrspace(1) %xp0, align 2\n\
+         \x20 %yf_0 = load <4 x float>, ptr addrspace(1) %yp0, align 4\n\
+         \x20 %x16_1 = load <4 x i16>, ptr addrspace(1) %xp1, align 2\n\
+         \x20 %yf_1 = load <4 x float>, ptr addrspace(1) %yp1, align 4\n\
+         \x20 %x32_0 = zext <4 x i16> %x16_0 to <4 x i32>\n\
+         \x20 %xsh_0 = shl <4 x i32> %x32_0, <i32 16, i32 16, i32 16, i32 16>\n\
+         \x20 %xf_0 = bitcast <4 x i32> %xsh_0 to <4 x float>\n\
+         \x20 %x32_1 = zext <4 x i16> %x16_1 to <4 x i32>\n\
+         \x20 %xsh_1 = shl <4 x i32> %x32_1, <i32 16, i32 16, i32 16, i32 16>\n\
+         \x20 %xf_1 = bitcast <4 x i32> %xsh_1 to <4 x float>\n\
+         \x20 %x0_0 = extractelement <4 x float> %xf_0, i32 0\n\
+         \x20 %x0_1 = extractelement <4 x float> %xf_0, i32 1\n\
+         \x20 %x0_2 = extractelement <4 x float> %xf_0, i32 2\n\
+         \x20 %x0_3 = extractelement <4 x float> %xf_0, i32 3\n\
+         \x20 %y0_0 = extractelement <4 x float> %yf_0, i32 0\n\
+         \x20 %y0_1 = extractelement <4 x float> %yf_0, i32 1\n\
+         \x20 %y0_2 = extractelement <4 x float> %yf_0, i32 2\n\
+         \x20 %y0_3 = extractelement <4 x float> %yf_0, i32 3\n\
+         \x20 %a0_0 = call float @llvm.fma.f32(float %x0_0, float %y0_0, float %acc0)\n\
+         \x20 %a0_1 = call float @llvm.fma.f32(float %x0_1, float %y0_1, float %a0_0)\n\
+         \x20 %a0_2 = call float @llvm.fma.f32(float %x0_2, float %y0_2, float %a0_1)\n\
+         \x20 %a0_3 = call float @llvm.fma.f32(float %x0_3, float %y0_3, float %a0_2)\n\
+         \x20 %x1_0 = extractelement <4 x float> %xf_1, i32 0\n\
+         \x20 %x1_1 = extractelement <4 x float> %xf_1, i32 1\n\
+         \x20 %x1_2 = extractelement <4 x float> %xf_1, i32 2\n\
+         \x20 %x1_3 = extractelement <4 x float> %xf_1, i32 3\n\
+         \x20 %y1_0 = extractelement <4 x float> %yf_1, i32 0\n\
+         \x20 %y1_1 = extractelement <4 x float> %yf_1, i32 1\n\
+         \x20 %y1_2 = extractelement <4 x float> %yf_1, i32 2\n\
+         \x20 %y1_3 = extractelement <4 x float> %yf_1, i32 3\n\
+         \x20 %a1_0 = call float @llvm.fma.f32(float %x1_0, float %y1_0, float %acc1)\n\
+         \x20 %a1_1 = call float @llvm.fma.f32(float %x1_1, float %y1_1, float %a1_0)\n\
+         \x20 %a1_2 = call float @llvm.fma.f32(float %x1_2, float %y1_2, float %a1_1)\n\
+         \x20 %a1_3 = call float @llvm.fma.f32(float %x1_3, float %y1_3, float %a1_2)\n\
+         \x20 %i8_next = add i32 %i8, 128\n\
+         \x20 %i8_next_hi = add i32 %i8_next, 64\n\
+         \x20 %more8 = icmp ult i32 %i8_next_hi, %nvec4\n\
+         \x20 br i1 %more8, label %v8_loop, label %v4_rem_chk\n\n\
+         v4_rem_chk:\n\
+         \x20 %rem_i4 = phi i32 [ %tid, %entry ], [ %i8_next, %v8_loop ]\n\
+         \x20 %v8_s0 = phi float [ 0.0, %entry ], [ %a0_3, %v8_loop ]\n\
+         \x20 %v8_s1 = phi float [ 0.0, %entry ], [ %a1_3, %v8_loop ]\n\
+         \x20 %v8_sum = fadd float %v8_s0, %v8_s1\n\
+         \x20 %rem_in = icmp ult i32 %rem_i4, %nvec4\n\
+         \x20 %enter_rem = and i1 %row_ok, %rem_in\n\
+         \x20 br i1 %enter_rem, label %v4_rem_body, label %after_v4\n\n\
+         v4_rem_body:\n\
+         \x20 %r_i4_64 = zext i32 %rem_i4 to i64\n\
+         \x20 %rxp4 = getelementptr inbounds <4 x i16>, ptr addrspace(1) %x_row_p, i64 %r_i4_64\n\
+         \x20 %ryp4 = getelementptr inbounds <4 x float>, ptr addrspace(1) %y_row_p, i64 %r_i4_64\n\
+         \x20 %rx16 = load <4 x i16>, ptr addrspace(1) %rxp4, align 2\n\
+         \x20 %ryf = load <4 x float>, ptr addrspace(1) %ryp4, align 4\n\
+         \x20 %rx32 = zext <4 x i16> %rx16 to <4 x i32>\n\
+         \x20 %rxsh = shl <4 x i32> %rx32, <i32 16, i32 16, i32 16, i32 16>\n\
+         \x20 %rxf = bitcast <4 x i32> %rxsh to <4 x float>\n\
+         \x20 %rx0 = extractelement <4 x float> %rxf, i32 0\n\
+         \x20 %rx1 = extractelement <4 x float> %rxf, i32 1\n\
+         \x20 %rx2 = extractelement <4 x float> %rxf, i32 2\n\
+         \x20 %rx3 = extractelement <4 x float> %rxf, i32 3\n\
+         \x20 %ry0 = extractelement <4 x float> %ryf, i32 0\n\
+         \x20 %ry1 = extractelement <4 x float> %ryf, i32 1\n\
+         \x20 %ry2 = extractelement <4 x float> %ryf, i32 2\n\
+         \x20 %ry3 = extractelement <4 x float> %ryf, i32 3\n\
+         \x20 %rs0 = call float @llvm.fma.f32(float %rx0, float %ry0, float %v8_sum)\n\
+         \x20 %rs1 = call float @llvm.fma.f32(float %rx1, float %ry1, float %rs0)\n\
+         \x20 %rs2 = call float @llvm.fma.f32(float %rx2, float %ry2, float %rs1)\n\
+         \x20 %rs3 = call float @llvm.fma.f32(float %rx3, float %ry3, float %rs2)\n\
+         \x20 br label %after_v4\n\n\
          after_v4:\n\
-         \x20 %sum_v4 = phi float [ 0.0, %entry ], [ %s3, %v4_loop ]\n\
+         \x20 %sum_v4 = phi float [ %v8_sum, %v4_rem_chk ], [ %rs3, %v4_rem_body ]\n\
          \x20 %is_t0 = icmp eq i32 %tid, 0\n\
          \x20 %do_tail0 = and i1 %row_ok, %has_tail2\n\
          \x20 %do_tail = and i1 %do_tail0, %is_t0\n\
@@ -1650,17 +1966,16 @@ fn emit_swizzle_reduce_f32(
 fn emit_gdn_f32_d128_kernel(out: &mut String, attr_idx: u32) {
     const LOG2E_F64: &str = "0x3FF7154760000000";
     const LN2_F64: &str = "0x3FE62E4300000000";
-    const SW32: [(u32, u32); 5] = [(16, 16415), (8, 8223), (4, 4127), (2, 2079), (1, 1055)];
     const SW16: [(u32, u32); 4] = [(8, 8223), (4, 4127), (2, 2079), (1, 1055)];
     let kname = GGML_GDN_F32_D128_KERNEL_NAME;
     let _ = writeln!(
         out,
         "define amdgpu_kernel void @{kname}(\
-         ptr addrspace(1) readonly %q_ptr, ptr addrspace(1) readonly %k_ptr, \
-         ptr addrspace(1) readonly %v_ptr, ptr addrspace(1) readonly %g_ptr, \
-         ptr addrspace(1) readonly %beta_ptr, ptr addrspace(1) readonly %curr_state_ptr, \
+         ptr addrspace(1) noalias readonly %q_ptr, ptr addrspace(1) noalias readonly %k_ptr, \
+         ptr addrspace(1) noalias readonly %v_ptr, ptr addrspace(1) noalias readonly %g_ptr, \
+         ptr addrspace(1) noalias readonly %beta_ptr, ptr addrspace(1) readonly %curr_state_ptr, \
          ptr addrspace(1) noalias writeonly %dst_ptr, ptr addrspace(1) writeonly %state_ptr, \
-         ptr addrspace(1) readonly %dt_ptr, ptr addrspace(1) readonly %a_ptr, \
+         ptr addrspace(1) noalias readonly %dt_ptr, ptr addrspace(1) noalias readonly %a_ptr, \
          i64 %H, i64 %n_tokens, i64 %n_seqs, \
          i64 %sq1, i64 %sq2, i64 %sq3, i64 %sv1, i64 %sv2, i64 %sv3, \
          i64 %sb1, i64 %sb2, i64 %sb3, \
@@ -1679,11 +1994,10 @@ fn emit_gdn_f32_d128_kernel(out: &mut String, attr_idx: u32) {
          \x20 %col_wg64 = zext i32 %col_wg to i64\n\
          \x20 %lane_col = and i32 %tid, 15\n\
          \x20 %lane_col64 = zext i32 %lane_col to i64\n\
-         \x20 %lane32 = and i32 %tid, 31\n\
-         \x20 %lane32_v4 = shl i32 %lane32, 2\n\
-         \x20 %lane32_v4_64 = zext i32 %lane32_v4 to i64\n\
-         \x20 %bz16 = shl i64 %bz, 4\n\
-         \x20 %col = add i64 %bz16, %col_wg64\n\
+         \x20 %row8 = shl i64 %lane_col64, 3\n\
+         \x20 %row8_hi = add i64 %row8, 4\n\
+         \x20 %bz4 = shl i64 %bz, 2\n\
+         \x20 %col = add i64 %bz4, %col_wg64\n\
          \x20 %neqk1_64 = zext i32 %neqk1 to i64\n\
          \x20 %rq3_64 = zext i32 %rq3 to i64\n\
          \x20 %iq1 = urem i64 %h_idx, %neqk1_64\n\
@@ -1710,23 +2024,39 @@ fn emit_gdn_f32_d128_kernel(out: &mut String, attr_idx: u32) {
          \x20 %attn_base = add i64 %attn_s3, %col\n\
          \x20 %is_l0 = icmp eq i32 %lane_col, 0\n\
          \x20 %pro_bit = and i32 %flags, 1\n\
-         \x20 %has_pro = icmp ne i32 %pro_bit, 0\n",
+         \x20 %has_pro = icmp ne i32 %pro_bit, 0\n\
+         \x20 %si_i_lo = add i64 %state_base, %row8\n\
+         \x20 %si_p_lo = getelementptr inbounds float, ptr addrspace(1) %curr_state_ptr, i64 %si_i_lo\n\
+         \x20 %si_v_lo = load <4 x float>, ptr addrspace(1) %si_p_lo, align 4\n\
+         \x20 %si_i_hi = add i64 %state_base, %row8_hi\n\
+         \x20 %si_p_hi = getelementptr inbounds float, ptr addrspace(1) %curr_state_ptr, i64 %si_i_hi\n\
+         \x20 %si_v_hi = load <4 x float>, ptr addrspace(1) %si_p_hi, align 4\n\
+         \x20 %s_init_0 = extractelement <4 x float> %si_v_lo, i32 0\n\
+         \x20 %s_init_1 = extractelement <4 x float> %si_v_lo, i32 1\n\
+         \x20 %s_init_2 = extractelement <4 x float> %si_v_lo, i32 2\n\
+         \x20 %s_init_3 = extractelement <4 x float> %si_v_lo, i32 3\n\
+         \x20 %s_init_4 = extractelement <4 x float> %si_v_hi, i32 0\n\
+         \x20 %s_init_5 = extractelement <4 x float> %si_v_hi, i32 1\n\
+         \x20 %s_init_6 = extractelement <4 x float> %si_v_hi, i32 2\n\
+         \x20 %s_init_7 = extractelement <4 x float> %si_v_hi, i32 3\n\
+         \x20 br i1 %has_pro, label %entry_pro_ld, label %gdn_pre_loop\n\n\
+         entry_pro_ld:\n\
+         \x20 %dt_p = getelementptr inbounds float, ptr addrspace(1) %dt_ptr, i64 %h_idx\n\
+         \x20 %dt_ld = load float, ptr addrspace(1) %dt_p, align 4\n\
+         \x20 %a_p = getelementptr inbounds float, ptr addrspace(1) %a_ptr, i64 %h_idx\n\
+         \x20 %a_ld = load float, ptr addrspace(1) %a_p, align 4\n\
+         \x20 br label %gdn_pre_loop\n\n\
+         gdn_pre_loop:\n\
+         \x20 %dt_v = phi float [ 0.0, %entry ], [ %dt_ld, %entry_pro_ld ]\n\
+         \x20 %a_v = phi float [ 0.0, %entry ], [ %a_ld, %entry_pro_ld ]\n\
+         \x20 br label %gdn_loop\n\n\
+         gdn_loop:\n\
+         \x20 %t = phi i64 [ 0, %gdn_pre_loop ], [ %t_next, %gdn_iter_end ]\n",
     );
-    for r in 0..8u64 {
-        let off = r * 16;
-        let _ = write!(
-            out,
-            "  %si_o{r} = add i64 %lane_col64, {off}\n\
-             \x20 %si_i{r} = add i64 %state_base, %si_o{r}\n\
-             \x20 %si_p{r} = getelementptr inbounds float, ptr addrspace(1) %curr_state_ptr, i64 %si_i{r}\n\
-             \x20 %s_init_{r} = load float, ptr addrspace(1) %si_p{r}, align 4\n"
-        );
-    }
-    out.push_str("  br label %gdn_loop\n\ngdn_loop:\n  %t = phi i64 [ 0, %entry ], [ %t_next, %gdn_iter_end ]\n");
     for r in 0..8 {
         let _ = writeln!(
             out,
-            "  %s_{r} = phi float [ %s_init_{r}, %entry ], [ %s_next_{r}, %gdn_iter_end ]"
+            "  %s_{r} = phi float [ %s_init_{r}, %gdn_pre_loop ], [ %s_next_{r}, %gdn_iter_end ]"
         );
     }
     out.push_str(
@@ -1745,49 +2075,60 @@ fn emit_gdn_f32_d128_kernel(out: &mut String, attr_idx: u32) {
          \x20 %g_raw = load float, ptr addrspace(1) %g_p, align 4\n\
          \x20 %v_idx = add i64 %v_row_off, %col\n\
          \x20 %v_p = getelementptr inbounds float, ptr addrspace(1) %v_ptr, i64 %v_idx\n\
-         \x20 %v_col = load float, ptr addrspace(1) %v_p, align 4\n",
-    );
-    for r in 0..8u64 {
-        let off = r * 16;
-        let _ = write!(
-            out,
-            "  %qk_el{r} = add i64 %lane_col64, {off}\n\
-             \x20 %qk_i{r} = add i64 %qk_off, %qk_el{r}\n\
-             \x20 %kp_{r} = getelementptr inbounds float, ptr addrspace(1) %k_ptr, i64 %qk_i{r}\n\
-             \x20 %kr_raw_{r} = load float, ptr addrspace(1) %kp_{r}, align 4\n\
-             \x20 %qp_{r} = getelementptr inbounds float, ptr addrspace(1) %q_ptr, i64 %qk_i{r}\n\
-             \x20 %qr_raw_{r} = load float, ptr addrspace(1) %qp_{r}, align 4\n"
-        );
-    }
-    out.push_str(
-        "  br i1 %has_pro, label %gdn_pro, label %gdn_post_pro\n\n\
+         \x20 %v_col = load float, ptr addrspace(1) %v_p, align 4\n\
+         \x20 %qk_i_lo = add i64 %qk_off, %row8\n\
+         \x20 %qk_i_hi = add i64 %qk_off, %row8_hi\n\
+         \x20 %kp_lo = getelementptr inbounds float, ptr addrspace(1) %k_ptr, i64 %qk_i_lo\n\
+         \x20 %kp_hi = getelementptr inbounds float, ptr addrspace(1) %k_ptr, i64 %qk_i_hi\n\
+         \x20 %kv_lo = load <4 x float>, ptr addrspace(1) %kp_lo, align 4\n\
+         \x20 %kv_hi = load <4 x float>, ptr addrspace(1) %kp_hi, align 4\n\
+         \x20 %qp_lo = getelementptr inbounds float, ptr addrspace(1) %q_ptr, i64 %qk_i_lo\n\
+         \x20 %qp_hi = getelementptr inbounds float, ptr addrspace(1) %q_ptr, i64 %qk_i_hi\n\
+         \x20 %qv_lo = load <4 x float>, ptr addrspace(1) %qp_lo, align 4\n\
+         \x20 %qv_hi = load <4 x float>, ptr addrspace(1) %qp_hi, align 4\n\
+         \x20 %kr_raw_0 = extractelement <4 x float> %kv_lo, i32 0\n\
+         \x20 %kr_raw_1 = extractelement <4 x float> %kv_lo, i32 1\n\
+         \x20 %kr_raw_2 = extractelement <4 x float> %kv_lo, i32 2\n\
+         \x20 %kr_raw_3 = extractelement <4 x float> %kv_lo, i32 3\n\
+         \x20 %kr_raw_4 = extractelement <4 x float> %kv_hi, i32 0\n\
+         \x20 %kr_raw_5 = extractelement <4 x float> %kv_hi, i32 1\n\
+         \x20 %kr_raw_6 = extractelement <4 x float> %kv_hi, i32 2\n\
+         \x20 %kr_raw_7 = extractelement <4 x float> %kv_hi, i32 3\n\
+         \x20 %qr_raw_0 = extractelement <4 x float> %qv_lo, i32 0\n\
+         \x20 %qr_raw_1 = extractelement <4 x float> %qv_lo, i32 1\n\
+         \x20 %qr_raw_2 = extractelement <4 x float> %qv_lo, i32 2\n\
+         \x20 %qr_raw_3 = extractelement <4 x float> %qv_lo, i32 3\n\
+         \x20 %qr_raw_4 = extractelement <4 x float> %qv_hi, i32 0\n\
+         \x20 %qr_raw_5 = extractelement <4 x float> %qv_hi, i32 1\n\
+         \x20 %qr_raw_6 = extractelement <4 x float> %qv_hi, i32 2\n\
+         \x20 %qr_raw_7 = extractelement <4 x float> %qv_hi, i32 3\n\
+         \x20 br i1 %has_pro, label %gdn_pro, label %gdn_post_pro\n\n\
          gdn_pro:\n\
-         \x20 %rms_off = add i64 %qk_off, %lane32_v4_64\n\
-         \x20 %k_rms_p = getelementptr inbounds float, ptr addrspace(1) %k_ptr, i64 %rms_off\n\
-         \x20 %k_v4 = load <4 x float>, ptr addrspace(1) %k_rms_p, align 4\n\
-         \x20 %k_v4_sq = fmul <4 x float> %k_v4, %k_v4\n\
-         \x20 %k0 = extractelement <4 x float> %k_v4_sq, i32 0\n\
-         \x20 %k1 = extractelement <4 x float> %k_v4_sq, i32 1\n\
-         \x20 %k2 = extractelement <4 x float> %k_v4_sq, i32 2\n\
-         \x20 %k3 = extractelement <4 x float> %k_v4_sq, i32 3\n\
-         \x20 %k01 = fadd float %k0, %k1\n\
-         \x20 %k23 = fadd float %k2, %k3\n\
-         \x20 %ksq_loc = fadd float %k01, %k23\n",
+         \x20 %k_sq_lo = fmul <4 x float> %kv_lo, %kv_lo\n\
+         \x20 %k_sq_hi = fmul <4 x float> %kv_hi, %kv_hi\n\
+         \x20 %k_sq_v = fadd <4 x float> %k_sq_lo, %k_sq_hi\n\
+         \x20 %ks0 = extractelement <4 x float> %k_sq_v, i32 0\n\
+         \x20 %ks1 = extractelement <4 x float> %k_sq_v, i32 1\n\
+         \x20 %ks2 = extractelement <4 x float> %k_sq_v, i32 2\n\
+         \x20 %ks3 = extractelement <4 x float> %k_sq_v, i32 3\n\
+         \x20 %ks01 = fadd float %ks0, %ks1\n\
+         \x20 %ks23 = fadd float %ks2, %ks3\n\
+         \x20 %ksq_loc = fadd float %ks01, %ks23\n",
     );
-    let ksum = emit_swizzle_reduce_f32(out, "gdn_ksq", "%ksq_loc", &SW32, false);
+    let ksum = emit_swizzle_reduce_f32(out, "gdn_ksq", "%ksq_loc", &SW16, false);
     out.push_str(
-        "  %q_rms_p = getelementptr inbounds float, ptr addrspace(1) %q_ptr, i64 %rms_off\n\
-         \x20 %q_v4 = load <4 x float>, ptr addrspace(1) %q_rms_p, align 4\n\
-         \x20 %q_v4_sq = fmul <4 x float> %q_v4, %q_v4\n\
-         \x20 %q0 = extractelement <4 x float> %q_v4_sq, i32 0\n\
-         \x20 %q1 = extractelement <4 x float> %q_v4_sq, i32 1\n\
-         \x20 %q2 = extractelement <4 x float> %q_v4_sq, i32 2\n\
-         \x20 %q3 = extractelement <4 x float> %q_v4_sq, i32 3\n\
-         \x20 %q01 = fadd float %q0, %q1\n\
-         \x20 %q23 = fadd float %q2, %q3\n\
-         \x20 %qsq_loc = fadd float %q01, %q23\n",
+        "  %q_sq_lo = fmul <4 x float> %qv_lo, %qv_lo\n\
+         \x20 %q_sq_hi = fmul <4 x float> %qv_hi, %qv_hi\n\
+         \x20 %q_sq_v = fadd <4 x float> %q_sq_lo, %q_sq_hi\n\
+         \x20 %qs0 = extractelement <4 x float> %q_sq_v, i32 0\n\
+         \x20 %qs1 = extractelement <4 x float> %q_sq_v, i32 1\n\
+         \x20 %qs2 = extractelement <4 x float> %q_sq_v, i32 2\n\
+         \x20 %qs3 = extractelement <4 x float> %q_sq_v, i32 3\n\
+         \x20 %qs01 = fadd float %qs0, %qs1\n\
+         \x20 %qs23 = fadd float %qs2, %qs3\n\
+         \x20 %qsq_loc = fadd float %qs01, %qs23\n",
     );
-    let qsum = emit_swizzle_reduce_f32(out, "gdn_qsq", "%qsq_loc", &SW32, false);
+    let qsum = emit_swizzle_reduce_f32(out, "gdn_qsq", "%qsq_loc", &SW16, false);
     let _ = write!(
         out,
         "  %k_mean = fmul float {ksum}, 0.0078125\n\
@@ -1803,10 +2144,6 @@ fn emit_gdn_f32_d128_kernel(out: &mut String, attr_idx: u32) {
          \x20 %exp_neg_b = call float @llvm.exp2.f32(float %neg_b_l2)\n\
          \x20 %b_den = fadd float 1.0, %exp_neg_b\n\
          \x20 %beta_pro = fdiv float 1.0, %b_den\n\
-         \x20 %dt_p = getelementptr inbounds float, ptr addrspace(1) %dt_ptr, i64 %h_idx\n\
-         \x20 %dt_v = load float, ptr addrspace(1) %dt_p, align 4\n\
-         \x20 %a_p = getelementptr inbounds float, ptr addrspace(1) %a_ptr, i64 %h_idx\n\
-         \x20 %a_v = load float, ptr addrspace(1) %a_p, align 4\n\
          \x20 %alpha = fadd float %g_raw, %dt_v\n\
          \x20 %alpha_l2 = fmul float %alpha, {LOG2E_F64}\n\
          \x20 %exp_a = call float @llvm.exp2.f32(float %alpha_l2)\n\
@@ -1883,19 +2220,24 @@ fn emit_gdn_f32_d128_kernel(out: &mut String, attr_idx: u32) {
          gdn_iter_end:\n\
          \x20 %t_next = add i64 %t, 1\n\
          \x20 br label %gdn_loop\n\n\
-         gdn_store:\n"
+         gdn_store:\n\
+         \x20 %so_v0 = insertelement <4 x float> poison, float %s_0, i32 0\n\
+         \x20 %so_v1 = insertelement <4 x float> %so_v0, float %s_1, i32 1\n\
+         \x20 %so_v2 = insertelement <4 x float> %so_v1, float %s_2, i32 2\n\
+         \x20 %so_v3 = insertelement <4 x float> %so_v2, float %s_3, i32 3\n\
+         \x20 %so_v4 = insertelement <4 x float> poison, float %s_4, i32 0\n\
+         \x20 %so_v5 = insertelement <4 x float> %so_v4, float %s_5, i32 1\n\
+         \x20 %so_v6 = insertelement <4 x float> %so_v5, float %s_6, i32 2\n\
+         \x20 %so_v7 = insertelement <4 x float> %so_v6, float %s_7, i32 3\n\
+         \x20 %so_p_lo = getelementptr inbounds float, ptr addrspace(1) %state_ptr, i64 %si_i_lo\n\
+         \x20 %so_p_hi = getelementptr inbounds float, ptr addrspace(1) %state_ptr, i64 %si_i_hi\n\
+         \x20 store <4 x float> %so_v3, ptr addrspace(1) %so_p_lo, align 4\n\
+         \x20 store <4 x float> %so_v7, ptr addrspace(1) %so_p_hi, align 4\n\
+         \x20 br label %exit\n\n\
+         exit:\n\
+         \x20 ret void\n\
+         }}\n\n"
     );
-    for r in 0..8u64 {
-        let off = r * 16;
-        let _ = write!(
-            out,
-            "  %so_o{r} = add i64 %lane_col64, {off}\n\
-             \x20 %so_i{r} = add i64 %state_base, %so_o{r}\n\
-             \x20 %so_p{r} = getelementptr inbounds float, ptr addrspace(1) %state_ptr, i64 %so_i{r}\n\
-             \x20 store float %s_{r}, ptr addrspace(1) %so_p{r}, align 4\n"
-        );
-    }
-    out.push_str("  br label %exit\n\nexit:\n  ret void\n}\n\n");
 }
 
 fn emit_concat_non_cont_u32_kernel(out: &mut String, attr_idx: u32) {
@@ -1903,19 +2245,19 @@ fn emit_concat_non_cont_u32_kernel(out: &mut String, attr_idx: u32) {
     let _ = writeln!(
         out,
         "define amdgpu_kernel void @{kname}(\
-         ptr addrspace(1) readonly %src0_ptr, ptr addrspace(1) readonly %src1_ptr, \
-         ptr addrspace(1) writeonly %dst_ptr, \
+         ptr addrspace(1) noalias readonly %src0_ptr, ptr addrspace(1) noalias readonly %src1_ptr, \
+         ptr addrspace(1) noalias writeonly %dst_ptr, \
          i64 %nb01, i64 %nb02, i64 %nb03, i64 %nb11, i64 %nb12, i64 %nb13, \
          i64 %nb1, i64 %nb2, i64 %nb3, \
          i32 %ne00, i32 %ne10, i32 %ne0, i32 %ne1, i32 %ne2, i32 %ne3, \
-         i32 %n_rows, i32 %lanes_per_row, i32 %rows_per_wg, i32 %_pad0, i32 %_pad1, i32 %_pad2) #{attr_idx} {{"
+         i32 %n_rows, i32 %lanes_per_row, i32 %rows_per_wg, i32 %lane_shift, i32 %lane_mask, i32 %use_vec4) #{attr_idx} {{"
     );
     out.push_str(
         "entry:\n\
          \x20 %tid = call i32 @llvm.amdgcn.workitem.id.x()\n\
          \x20 %wg_x = call i32 @llvm.amdgcn.workgroup.id.x()\n\
-         \x20 %row_wg = udiv i32 %tid, %lanes_per_row\n\
-         \x20 %lane = urem i32 %tid, %lanes_per_row\n\
+         \x20 %row_wg = lshr i32 %tid, %lane_shift\n\
+         \x20 %lane = and i32 %tid, %lane_mask\n\
          \x20 %row_base = mul i32 %wg_x, %rows_per_wg\n\
          \x20 %row = add i32 %row_base, %row_wg\n\
          \x20 %row_ok = icmp ult i32 %row, %n_rows\n\
@@ -1965,7 +2307,35 @@ fn emit_concat_non_cont_u32_kernel(out: &mut String, attr_idx: u32) {
          \x20 %vtail0 = shl i32 %nvec0, 2\n\
          \x20 %nvec1 = lshr i32 %ne10, 2\n\
          \x20 %vtail1 = shl i32 %nvec1, 2\n\
-         \x20 br label %p0_vloop\n\n\
+         \x20 %vec_ok = icmp ne i32 %use_vec4, 0\n\
+         \x20 br i1 %vec_ok, label %p0_vloop, label %u32_loop_ent\n\n\
+         u32_loop_ent:\n\
+         \x20 br label %u32_loop\n\n\
+         u32_loop:\n\
+         \x20 %i0 = phi i32 [ %lane, %u32_loop_ent ], [ %i0_n, %u32_wr ]\n\
+         \x20 %i0_ok = icmp ult i32 %i0, %ne0\n\
+         \x20 br i1 %i0_ok, label %u32_body, label %exit\n\n\
+         u32_body:\n\
+         \x20 %in_s0 = icmp ult i32 %i0, %ne00\n\
+         \x20 br i1 %in_s0, label %u32_s0, label %u32_s1\n\n\
+         u32_s0:\n\
+         \x20 %i0_64a = zext i32 %i0 to i64\n\
+         \x20 %s0p = getelementptr inbounds i32, ptr addrspace(1) %p_s0, i64 %i0_64a\n\
+         \x20 %v_s0 = load i32, ptr addrspace(1) %s0p, align 4\n\
+         \x20 br label %u32_wr\n\n\
+         u32_s1:\n\
+         \x20 %j1 = sub i32 %i0, %ne00\n\
+         \x20 %j1_64 = zext i32 %j1 to i64\n\
+         \x20 %s1p = getelementptr inbounds i32, ptr addrspace(1) %p_s1, i64 %j1_64\n\
+         \x20 %v_s1 = load i32, ptr addrspace(1) %s1p, align 4\n\
+         \x20 br label %u32_wr\n\n\
+         u32_wr:\n\
+         \x20 %val_u = phi i32 [ %v_s0, %u32_s0 ], [ %v_s1, %u32_s1 ]\n\
+         \x20 %i0_64b = zext i32 %i0 to i64\n\
+         \x20 %dp = getelementptr inbounds i32, ptr addrspace(1) %p_dst0, i64 %i0_64b\n\
+         \x20 store i32 %val_u, ptr addrspace(1) %dp, align 4\n\
+         \x20 %i0_n = add i32 %i0, %lanes_per_row\n\
+         \x20 br label %u32_loop\n\n\
          p0_vloop:\n\
          \x20 %v0 = phi i32 [ %lane, %idx_mrg ], [ %v0_n, %p0_vbody ]\n\
          \x20 %v0_ok = icmp ult i32 %v0, %nvec0\n\
@@ -2153,12 +2523,426 @@ fn emit_unary_gated_q8_1_kernel(out: &mut String, attr_idx: u32) {
     );
 }
 
+fn emit_dequant_k_f16_kernel(out: &mut String, attr_id: u32, is_q5k: bool) {
+    let kname = if is_q5k {
+        GGML_DEQUANT_Q5_K_F16_KERNEL_NAME
+    } else {
+        GGML_DEQUANT_Q4_K_F16_KERNEL_NAME
+    };
+    let blk_bytes: u64 = if is_q5k { 176 } else { 144 };
+    let qs_off: u64 = if is_q5k { 48 } else { 16 };
+    let _ = write!(
+        out,
+        "define amdgpu_kernel void @{kname}(ptr addrspace(1) noalias readonly %vx_ptr, ptr addrspace(1) noalias writeonly %y_ptr, i32 %nb, i32 %_pad) #{attr_id} {{\n\
+         entry:\n\
+         \x20 %raw_tid = call i32 @llvm.amdgcn.workitem.id.x()\n\
+         \x20 %wg_x = call i32 @llvm.amdgcn.workgroup.id.x()\n\
+         \x20 %wave_id = lshr i32 %raw_tid, 6\n\
+         \x20 %tid = and i32 %raw_tid, 63\n\
+         \x20 %wg16 = shl i32 %wg_x, 4\n\
+         \x20 %base_ib = add i32 %wg16, %wave_id\n\
+         \x20 %il = lshr i32 %tid, 4\n\
+         \x20 %ir = and i32 %tid, 15\n\
+         \x20 %is = shl i32 %il, 1\n\
+         \x20 %il32 = mul i32 %il, 32\n\
+         \x20 %ir2 = shl i32 %ir, 1\n\
+         \x20 %ql_rel = add i32 %il32, %ir2\n\
+         \x20 %ql_rel64 = zext i32 %ql_rel to i64\n\
+         \x20 %ir2_64 = zext i32 %ir2 to i64\n\
+         \x20 %il64 = shl i32 %il, 6\n\
+         \x20 %y_rel = add i32 %il64, %ir2\n\
+         \x20 %y_rel64 = zext i32 %y_rel to i64\n\
+         \x20 %is64 = zext i32 %is to i64\n\
+         \x20 %il_ge2 = icmp uge i32 %il, 2\n\
+         \x20 %hm = shl i32 1, %is\n\
+         \x20 %hm2 = shl i32 %hm, 1\n\
+         \x20 br label %blk_loop\n\n\
+         blk_loop:\n\
+         \x20 %k = phi i32 [ 0, %entry ], [ %k_next, %blk_latch ]\n\
+         \x20 %k4 = shl i32 %k, 2\n\
+         \x20 %ib = add i32 %base_ib, %k4\n\
+         \x20 %ib_ok = icmp ult i32 %ib, %nb\n\
+         \x20 br i1 %ib_ok, label %blk_body, label %exit\n\n\
+         blk_body:\n\
+         \x20 %ib64 = zext i32 %ib to i64\n\
+         \x20 %blk_off = mul i64 %ib64, {blk_bytes}\n\
+         \x20 %dm_p = getelementptr inbounds i8, ptr addrspace(1) %vx_ptr, i64 %blk_off\n\
+         \x20 %dm = load <2 x half>, ptr addrspace(1) %dm_p, align 2\n\
+         \x20 %dall_h = extractelement <2 x half> %dm, i32 0\n\
+         \x20 %dmin_h = extractelement <2 x half> %dm, i32 1\n\
+         \x20 %dall = fpext half %dall_h to float\n\
+         \x20 %dmin = fpext half %dmin_h to float\n\
+         \x20 %sc_base = add i64 %blk_off, 4\n\
+         \x20 br i1 %il_ge2, label %sc_hi, label %sc_lo\n\n\
+         sc_lo:\n\
+         \x20 %i0_lo = add i64 %sc_base, %is64\n\
+         \x20 %i1_lo = add i64 %i0_lo, 1\n\
+         \x20 %i4_lo = add i64 %i0_lo, 4\n\
+         \x20 %i5_lo = add i64 %i0_lo, 5\n\
+         \x20 %p0_lo = getelementptr inbounds i8, ptr addrspace(1) %vx_ptr, i64 %i0_lo\n\
+         \x20 %p1_lo = getelementptr inbounds i8, ptr addrspace(1) %vx_ptr, i64 %i1_lo\n\
+         \x20 %p4_lo = getelementptr inbounds i8, ptr addrspace(1) %vx_ptr, i64 %i4_lo\n\
+         \x20 %p5_lo = getelementptr inbounds i8, ptr addrspace(1) %vx_ptr, i64 %i5_lo\n\
+         \x20 %b0_lo = load i8, ptr addrspace(1) %p0_lo, align 1\n\
+         \x20 %b1_lo = load i8, ptr addrspace(1) %p1_lo, align 1\n\
+         \x20 %b4_lo = load i8, ptr addrspace(1) %p4_lo, align 1\n\
+         \x20 %b5_lo = load i8, ptr addrspace(1) %p5_lo, align 1\n\
+         \x20 %u0_lo = zext i8 %b0_lo to i32\n\
+         \x20 %u1_lo = zext i8 %b1_lo to i32\n\
+         \x20 %u4_lo = zext i8 %b4_lo to i32\n\
+         \x20 %u5_lo = zext i8 %b5_lo to i32\n\
+         \x20 %sc1_lo = and i32 %u0_lo, 63\n\
+         \x20 %m1_lo = and i32 %u4_lo, 63\n\
+         \x20 %sc2_lo = and i32 %u1_lo, 63\n\
+         \x20 %m2_lo = and i32 %u5_lo, 63\n\
+         \x20 br label %dequant\n\n\
+         sc_hi:\n\
+         \x20 %i_m4 = add i64 %sc_base, %is64\n\
+         \x20 %i_s_m4 = sub i64 %i_m4, 4\n\
+         \x20 %i_s_m3 = sub i64 %i_m4, 3\n\
+         \x20 %i_s_0 = add i64 %sc_base, %is64\n\
+         \x20 %i_s_1 = add i64 %i_s_0, 1\n\
+         \x20 %i_s_4 = add i64 %i_s_0, 4\n\
+         \x20 %i_s_5 = add i64 %i_s_0, 5\n\
+         \x20 %pm4 = getelementptr inbounds i8, ptr addrspace(1) %vx_ptr, i64 %i_s_m4\n\
+         \x20 %pm3 = getelementptr inbounds i8, ptr addrspace(1) %vx_ptr, i64 %i_s_m3\n\
+         \x20 %p0_hi = getelementptr inbounds i8, ptr addrspace(1) %vx_ptr, i64 %i_s_0\n\
+         \x20 %p1_hi = getelementptr inbounds i8, ptr addrspace(1) %vx_ptr, i64 %i_s_1\n\
+         \x20 %p4_hi = getelementptr inbounds i8, ptr addrspace(1) %vx_ptr, i64 %i_s_4\n\
+         \x20 %p5_hi = getelementptr inbounds i8, ptr addrspace(1) %vx_ptr, i64 %i_s_5\n\
+         \x20 %bm4 = load i8, ptr addrspace(1) %pm4, align 1\n\
+         \x20 %bm3 = load i8, ptr addrspace(1) %pm3, align 1\n\
+         \x20 %b0_hi = load i8, ptr addrspace(1) %p0_hi, align 1\n\
+         \x20 %b1_hi = load i8, ptr addrspace(1) %p1_hi, align 1\n\
+         \x20 %b4_hi = load i8, ptr addrspace(1) %p4_hi, align 1\n\
+         \x20 %b5_hi = load i8, ptr addrspace(1) %p5_hi, align 1\n\
+         \x20 %um4 = zext i8 %bm4 to i32\n\
+         \x20 %um3 = zext i8 %bm3 to i32\n\
+         \x20 %u0_hi = zext i8 %b0_hi to i32\n\
+         \x20 %u1_hi = zext i8 %b1_hi to i32\n\
+         \x20 %u4_hi = zext i8 %b4_hi to i32\n\
+         \x20 %u5_hi = zext i8 %b5_hi to i32\n\
+         \x20 %u4_hi_lo = and i32 %u4_hi, 15\n\
+         \x20 %um4_top = lshr i32 %um4, 6\n\
+         \x20 %um4_s4 = shl i32 %um4_top, 4\n\
+         \x20 %sc1_hi = or i32 %u4_hi_lo, %um4_s4\n\
+         \x20 %u4_hi_hi = lshr i32 %u4_hi, 4\n\
+         \x20 %u0_top = lshr i32 %u0_hi, 6\n\
+         \x20 %u0_s4 = shl i32 %u0_top, 4\n\
+         \x20 %m1_hi = or i32 %u4_hi_hi, %u0_s4\n\
+         \x20 %u5_hi_lo = and i32 %u5_hi, 15\n\
+         \x20 %um3_top = lshr i32 %um3, 6\n\
+         \x20 %um3_s4 = shl i32 %um3_top, 4\n\
+         \x20 %sc2_hi = or i32 %u5_hi_lo, %um3_s4\n\
+         \x20 %u5_hi_hi = lshr i32 %u5_hi, 4\n\
+         \x20 %u1_top = lshr i32 %u1_hi, 6\n\
+         \x20 %u1_s4 = shl i32 %u1_top, 4\n\
+         \x20 %m2_hi = or i32 %u5_hi_hi, %u1_s4\n\
+         \x20 br label %dequant\n\n\
+         dequant:\n\
+         \x20 %sc1_i = phi i32 [ %sc1_lo, %sc_lo ], [ %sc1_hi, %sc_hi ]\n\
+         \x20 %mn1_i = phi i32 [ %m1_lo, %sc_lo ], [ %m1_hi, %sc_hi ]\n\
+         \x20 %sc2_i = phi i32 [ %sc2_lo, %sc_lo ], [ %sc2_hi, %sc_hi ]\n\
+         \x20 %mn2_i = phi i32 [ %m2_lo, %sc_lo ], [ %m2_hi, %sc_hi ]\n\
+         \x20 %sc1_f = uitofp i32 %sc1_i to float\n\
+         \x20 %mn1_f = uitofp i32 %mn1_i to float\n\
+         \x20 %sc2_f = uitofp i32 %sc2_i to float\n\
+         \x20 %mn2_f = uitofp i32 %mn2_i to float\n\
+         \x20 %d1 = fmul float %dall, %sc1_f\n\
+         \x20 %m1 = fmul float %dmin, %mn1_f\n\
+         \x20 %d2 = fmul float %dall, %sc2_f\n\
+         \x20 %m2 = fmul float %dmin, %mn2_f\n\
+         \x20 %ql_off0 = add i64 %blk_off, {qs_off}\n\
+         \x20 %ql_off = add i64 %ql_off0, %ql_rel64\n\
+         \x20 %ql_p = getelementptr inbounds i8, ptr addrspace(1) %vx_ptr, i64 %ql_off\n\
+         \x20 %ql_pair = load <2 x i8>, ptr addrspace(1) %ql_p, align 2\n\
+         \x20 %ql0_8 = extractelement <2 x i8> %ql_pair, i32 0\n\
+         \x20 %ql1_8 = extractelement <2 x i8> %ql_pair, i32 1\n\
+         \x20 %ql0 = zext i8 %ql0_8 to i32\n\
+         \x20 %ql1 = zext i8 %ql1_8 to i32\n\
+         \x20 %l0_nib = and i32 %ql0, 15\n\
+         \x20 %l1_nib = and i32 %ql1, 15\n\
+         \x20 %h0_nib = lshr i32 %ql0, 4\n\
+         \x20 %h1_nib = lshr i32 %ql1, 4\n"
+    );
+    if is_q5k {
+        out.push_str(
+            "  %qh_off0 = add i64 %blk_off, 16\n\
+             \x20 %qh_off = add i64 %qh_off0, %ir2_64\n\
+             \x20 %qh_p = getelementptr inbounds i8, ptr addrspace(1) %vx_ptr, i64 %qh_off\n\
+             \x20 %qh_pair = load <2 x i8>, ptr addrspace(1) %qh_p, align 2\n\
+             \x20 %qh0_8 = extractelement <2 x i8> %qh_pair, i32 0\n\
+             \x20 %qh1_8 = extractelement <2 x i8> %qh_pair, i32 1\n\
+             \x20 %qh0 = zext i8 %qh0_8 to i32\n\
+             \x20 %qh1 = zext i8 %qh1_8 to i32\n\
+             \x20 %qh0_m1 = and i32 %qh0, %hm\n\
+             \x20 %qh1_m1 = and i32 %qh1, %hm\n\
+             \x20 %hb0_c1 = icmp ne i32 %qh0_m1, 0\n\
+             \x20 %hb1_c1 = icmp ne i32 %qh1_m1, 0\n\
+             \x20 %hb0_1 = select i1 %hb0_c1, i32 16, i32 0\n\
+             \x20 %hb1_1 = select i1 %hb1_c1, i32 16, i32 0\n\
+             \x20 %q0_1 = add i32 %l0_nib, %hb0_1\n\
+             \x20 %q1_1 = add i32 %l1_nib, %hb1_1\n\
+             \x20 %qh0_m2 = and i32 %qh0, %hm2\n\
+             \x20 %qh1_m2 = and i32 %qh1, %hm2\n\
+             \x20 %hb0_c2 = icmp ne i32 %qh0_m2, 0\n\
+             \x20 %hb1_c2 = icmp ne i32 %qh1_m2, 0\n\
+             \x20 %hb0_2 = select i1 %hb0_c2, i32 16, i32 0\n\
+             \x20 %hb1_2 = select i1 %hb1_c2, i32 16, i32 0\n\
+             \x20 %q0_2 = add i32 %h0_nib, %hb0_2\n\
+             \x20 %q1_2 = add i32 %h1_nib, %hb1_2\n"
+        );
+    } else {
+        out.push_str(
+            "  %q0_1 = add i32 %l0_nib, 0\n\
+             \x20 %q1_1 = add i32 %l1_nib, 0\n\
+             \x20 %q0_2 = add i32 %h0_nib, 0\n\
+             \x20 %q1_2 = add i32 %h1_nib, 0\n"
+        );
+    }
+    out.push_str(
+        "  %q0_1f = uitofp i32 %q0_1 to float\n\
+         \x20 %q1_1f = uitofp i32 %q1_1 to float\n\
+         \x20 %y0_p = fmul float %d1, %q0_1f\n\
+         \x20 %y1_p = fmul float %d1, %q1_1f\n\
+         \x20 %y0_f = fsub float %y0_p, %m1\n\
+         \x20 %y1_f = fsub float %y1_p, %m1\n\
+         \x20 %y0_h = fptrunc float %y0_f to half\n\
+         \x20 %y1_h = fptrunc float %y1_f to half\n\
+         \x20 %q0_2f = uitofp i32 %q0_2 to float\n\
+         \x20 %q1_2f = uitofp i32 %q1_2 to float\n\
+         \x20 %y32_p = fmul float %d2, %q0_2f\n\
+         \x20 %y33_p = fmul float %d2, %q1_2f\n\
+         \x20 %y32_f = fsub float %y32_p, %m2\n\
+         \x20 %y33_f = fsub float %y33_p, %m2\n\
+         \x20 %y32_h = fptrunc float %y32_f to half\n\
+         \x20 %y33_h = fptrunc float %y33_f to half\n\
+         \x20 %v1_a = insertelement <2 x half> poison, half %y0_h, i32 0\n\
+         \x20 %v1 = insertelement <2 x half> %v1_a, half %y1_h, i32 1\n\
+         \x20 %v2_a = insertelement <2 x half> poison, half %y32_h, i32 0\n\
+         \x20 %v2 = insertelement <2 x half> %v2_a, half %y33_h, i32 1\n\
+         \x20 %y_base = shl i64 %ib64, 8\n\
+         \x20 %y_idx0 = add i64 %y_base, %y_rel64\n\
+         \x20 %y_idx32 = add i64 %y_idx0, 32\n\
+         \x20 %yp0 = getelementptr inbounds half, ptr addrspace(1) %y_ptr, i64 %y_idx0\n\
+         \x20 %yp32 = getelementptr inbounds half, ptr addrspace(1) %y_ptr, i64 %y_idx32\n\
+         \x20 store <2 x half> %v1, ptr addrspace(1) %yp0, align 4\n\
+         \x20 store <2 x half> %v2, ptr addrspace(1) %yp32, align 4\n\
+         \x20 br label %blk_latch\n\n\
+         blk_latch:\n\
+         \x20 %k_next = add i32 %k, 1\n\
+         \x20 %k_more = icmp ult i32 %k_next, 4\n\
+         \x20 br i1 %k_more, label %blk_loop, label %exit\n\n\
+         exit:\n\
+         \x20 ret void\n\
+         }\n\n"
+    );
+}
+
+fn emit_dequant_iq4_xs_f16_kernel(out: &mut String, attr_id: u32) {
+    const KVALUES_IQ4NL: [i8; 16] = [
+        -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+    ];
+    let lo_tbl = i64::from_le_bytes([
+        KVALUES_IQ4NL[0] as u8,
+        KVALUES_IQ4NL[1] as u8,
+        KVALUES_IQ4NL[2] as u8,
+        KVALUES_IQ4NL[3] as u8,
+        KVALUES_IQ4NL[4] as u8,
+        KVALUES_IQ4NL[5] as u8,
+        KVALUES_IQ4NL[6] as u8,
+        KVALUES_IQ4NL[7] as u8,
+    ]);
+    let hi_tbl = i64::from_le_bytes([
+        KVALUES_IQ4NL[8] as u8,
+        KVALUES_IQ4NL[9] as u8,
+        KVALUES_IQ4NL[10] as u8,
+        KVALUES_IQ4NL[11] as u8,
+        KVALUES_IQ4NL[12] as u8,
+        KVALUES_IQ4NL[13] as u8,
+        KVALUES_IQ4NL[14] as u8,
+        KVALUES_IQ4NL[15] as u8,
+    ]);
+    let _ = write!(
+        out,
+        "define amdgpu_kernel void @{GGML_DEQUANT_IQ4_XS_F16_KERNEL_NAME}(ptr addrspace(1) noalias readonly %vx_ptr, ptr addrspace(1) noalias writeonly %y_ptr, i32 %nb, i32 %_pad) #{attr_id} {{\n\
+         entry:\n\
+         \x20 %raw_tid = call i32 @llvm.amdgcn.workitem.id.x()\n\
+         \x20 %wg_x = call i32 @llvm.amdgcn.workgroup.id.x()\n\
+         \x20 %wave_id = lshr i32 %raw_tid, 6\n\
+         \x20 %tid = and i32 %raw_tid, 63\n\
+         \x20 %wg16 = shl i32 %wg_x, 4\n\
+         \x20 %base_ib = add i32 %wg16, %wave_id\n\
+         \x20 %ib_sub = lshr i32 %tid, 3\n\
+         \x20 %il = and i32 %tid, 7\n\
+         \x20 %sl_idx = lshr i32 %ib_sub, 1\n\
+         \x20 %sl_idx64 = zext i32 %sl_idx to i64\n\
+         \x20 %sub_odd = and i32 %ib_sub, 1\n\
+         \x20 %sl_shift = shl i32 %sub_odd, 2\n\
+         \x20 %sh_shift = shl i32 %ib_sub, 1\n\
+         \x20 %sub16 = shl i32 %ib_sub, 4\n\
+         \x20 %il2 = shl i32 %il, 1\n\
+         \x20 %qs_rel = add i32 %sub16, %il2\n\
+         \x20 %qs_rel64 = zext i32 %qs_rel to i64\n\
+         \x20 %sub32 = shl i32 %ib_sub, 5\n\
+         \x20 %y_rel = add i32 %sub32, %il2\n\
+         \x20 %y_rel64 = zext i32 %y_rel to i64\n\
+         \x20 br label %blk_loop\n\n\
+         blk_loop:\n\
+         \x20 %k = phi i32 [ 0, %entry ], [ %k_next, %blk_latch ]\n\
+         \x20 %k4 = shl i32 %k, 2\n\
+         \x20 %ib = add i32 %base_ib, %k4\n\
+         \x20 %ib_ok = icmp ult i32 %ib, %nb\n\
+         \x20 br i1 %ib_ok, label %blk_body, label %exit\n\n\
+         blk_body:\n\
+         \x20 %ib64 = zext i32 %ib to i64\n\
+         \x20 %blk_off = mul i64 %ib64, 136\n\
+         \x20 %d_p = getelementptr inbounds i8, ptr addrspace(1) %vx_ptr, i64 %blk_off\n\
+         \x20 %d_h = load half, ptr addrspace(1) %d_p, align 2\n\
+         \x20 %d_f = fpext half %d_h to float\n\
+         \x20 %sh_off = add i64 %blk_off, 2\n\
+         \x20 %sh_p = getelementptr inbounds i8, ptr addrspace(1) %vx_ptr, i64 %sh_off\n\
+         \x20 %sh16 = load i16, ptr addrspace(1) %sh_p, align 2\n\
+         \x20 %sh32 = zext i16 %sh16 to i32\n\
+         \x20 %sl_off0 = add i64 %blk_off, 4\n\
+         \x20 %sl_off = add i64 %sl_off0, %sl_idx64\n\
+         \x20 %sl_p = getelementptr inbounds i8, ptr addrspace(1) %vx_ptr, i64 %sl_off\n\
+         \x20 %sl8 = load i8, ptr addrspace(1) %sl_p, align 1\n\
+         \x20 %sl32 = zext i8 %sl8 to i32\n\
+         \x20 %sl_sh = lshr i32 %sl32, %sl_shift\n\
+         \x20 %ls_lo4 = and i32 %sl_sh, 15\n\
+         \x20 %sh_sh = lshr i32 %sh32, %sh_shift\n\
+         \x20 %sh_and = and i32 %sh_sh, 3\n\
+         \x20 %ls_hi2 = shl i32 %sh_and, 4\n\
+         \x20 %ls = or i32 %ls_lo4, %ls_hi2\n\
+         \x20 %ls_m32 = sub i32 %ls, 32\n\
+         \x20 %ls_f = sitofp i32 %ls_m32 to float\n\
+         \x20 %db = fmul float %d_f, %ls_f\n\
+         \x20 %qs_off0 = add i64 %blk_off, 8\n\
+         \x20 %qs_off = add i64 %qs_off0, %qs_rel64\n\
+         \x20 %qs_p = getelementptr inbounds i8, ptr addrspace(1) %vx_ptr, i64 %qs_off\n\
+         \x20 %q_pair = load <2 x i8>, ptr addrspace(1) %qs_p, align 2\n\
+         \x20 %q0_8 = extractelement <2 x i8> %q_pair, i32 0\n\
+         \x20 %q1_8 = extractelement <2 x i8> %q_pair, i32 1\n\
+         \x20 %q0 = zext i8 %q0_8 to i32\n\
+         \x20 %q1 = zext i8 %q1_8 to i32\n"
+    );
+    for (tag, nib_expr) in [
+        ("l0", "and i32 %q0, 15"),
+        ("l1", "and i32 %q1, 15"),
+        ("h0", "lshr i32 %q0, 4"),
+        ("h1", "lshr i32 %q1, 4"),
+    ] {
+        let _ = write!(
+            out,
+            "  %n_{tag} = {nib_expr}\n\
+             \x20 %hi_{tag} = icmp uge i32 %n_{tag}, 8\n\
+             \x20 %tbl_{tag} = select i1 %hi_{tag}, i64 {hi_tbl}, i64 {lo_tbl}\n\
+             \x20 %nlo_{tag} = and i32 %n_{tag}, 7\n\
+             \x20 %sh32_{tag} = shl i32 %nlo_{tag}, 3\n\
+             \x20 %sh64_{tag} = zext i32 %sh32_{tag} to i64\n\
+             \x20 %shv_{tag} = lshr i64 %tbl_{tag}, %sh64_{tag}\n\
+             \x20 %b8_{tag} = trunc i64 %shv_{tag} to i8\n\
+             \x20 %kv_{tag} = sext i8 %b8_{tag} to i32\n\
+             \x20 %kvf_{tag} = sitofp i32 %kv_{tag} to float\n\
+             \x20 %yf_{tag} = fmul float %db, %kvf_{tag}\n\
+             \x20 %yh_{tag} = fptrunc float %yf_{tag} to half\n"
+        );
+    }
+    let _ = write!(
+        out,
+        "  %vlo_a = insertelement <2 x half> poison, half %yh_l0, i32 0\n\
+         \x20 %vlo = insertelement <2 x half> %vlo_a, half %yh_l1, i32 1\n\
+         \x20 %vhi_a = insertelement <2 x half> poison, half %yh_h0, i32 0\n\
+         \x20 %vhi = insertelement <2 x half> %vhi_a, half %yh_h1, i32 1\n\
+         \x20 %y_base = shl i64 %ib64, 8\n\
+         \x20 %y_idx0 = add i64 %y_base, %y_rel64\n\
+         \x20 %y_idx16 = add i64 %y_idx0, 16\n\
+         \x20 %yp0 = getelementptr inbounds half, ptr addrspace(1) %y_ptr, i64 %y_idx0\n\
+         \x20 %yp16 = getelementptr inbounds half, ptr addrspace(1) %y_ptr, i64 %y_idx16\n\
+         \x20 store <2 x half> %vlo, ptr addrspace(1) %yp0, align 4\n\
+         \x20 store <2 x half> %vhi, ptr addrspace(1) %yp16, align 4\n\
+         \x20 br label %blk_latch\n\n\
+         blk_latch:\n\
+         \x20 %k_next = add i32 %k, 1\n\
+         \x20 %k_more = icmp ult i32 %k_next, 4\n\
+         \x20 br i1 %k_more, label %blk_loop, label %exit\n\n\
+         exit:\n\
+         \x20 ret void\n\
+         }}\n\n"
+    );
+}
+
+fn emit_cvt_v4_kernel(out: &mut String, attr_id: u32, f32_to_f16: bool) {
+    let (kname, src_ty, dst_ty, op) = if f32_to_f16 {
+        (GGML_CVT_F32_TO_F16_V4_KERNEL_NAME, "<4 x float>", "<4 x half>", "fptrunc")
+    } else {
+        (GGML_CVT_F16_TO_F32_V4_KERNEL_NAME, "<4 x half>", "<4 x float>", "fpext")
+    };
+    let _ = write!(
+        out,
+        "define amdgpu_kernel void @{kname}(ptr addrspace(1) noalias readonly %vx_ptr, ptr addrspace(1) noalias writeonly %y_ptr, i64 %k4) #{attr_id} {{\n\
+         entry:\n\
+         \x20 %tid = call i32 @llvm.amdgcn.workitem.id.x()\n\
+         \x20 %wg_x = call i32 @llvm.amdgcn.workgroup.id.x()\n\
+         \x20 %wg64 = zext i32 %wg_x to i64\n\
+         \x20 %wg_base = shl i64 %wg64, 10\n\
+         \x20 %tid64 = zext i32 %tid to i64\n\
+         \x20 %i0 = add i64 %wg_base, %tid64\n\
+         \x20 %end_wg = add i64 %wg_base, 1024\n\
+         \x20 %all_in = icmp ule i64 %end_wg, %k4\n\
+         \x20 br i1 %all_in, label %fast4, label %t0\n\n\
+         fast4:\n"
+    );
+    for s in 0..4u64 {
+        let off = s * 256;
+        let _ = write!(
+            out,
+            "  %fi{s} = add i64 %i0, {off}\n\
+             \x20 %fsp{s} = getelementptr inbounds {src_ty}, ptr addrspace(1) %vx_ptr, i64 %fi{s}\n\
+             \x20 %fsv{s} = load {src_ty}, ptr addrspace(1) %fsp{s}, align 4\n\
+             \x20 %fdv{s} = {op} {src_ty} %fsv{s} to {dst_ty}\n\
+             \x20 %fdp{s} = getelementptr inbounds {dst_ty}, ptr addrspace(1) %y_ptr, i64 %fi{s}\n\
+             \x20 store {dst_ty} %fdv{s}, ptr addrspace(1) %fdp{s}, align 4\n"
+        );
+    }
+    out.push_str("  br label %exit\n\n");
+    for s in 0..4u64 {
+        let off = s * 256;
+        let next_lbl = if s == 3 {
+            "exit".to_owned()
+        } else {
+            format!("t{}", s + 1)
+        };
+        let _ = write!(
+            out,
+            "t{s}:\n\
+             \x20 %ti{s} = add i64 %i0, {off}\n\
+             \x20 %tok{s} = icmp ult i64 %ti{s}, %k4\n\
+             \x20 br i1 %tok{s}, label %tb{s}, label %exit\n\n\
+             tb{s}:\n\
+             \x20 %tsp{s} = getelementptr inbounds {src_ty}, ptr addrspace(1) %vx_ptr, i64 %ti{s}\n\
+             \x20 %tsv{s} = load {src_ty}, ptr addrspace(1) %tsp{s}, align 4\n\
+             \x20 %tdv{s} = {op} {src_ty} %tsv{s} to {dst_ty}\n\
+             \x20 %tdp{s} = getelementptr inbounds {dst_ty}, ptr addrspace(1) %y_ptr, i64 %ti{s}\n\
+             \x20 store {dst_ty} %tdv{s}, ptr addrspace(1) %tdp{s}, align 4\n\
+             \x20 br label %{next_lbl}\n\n"
+        );
+    }
+    out.push_str("exit:\n  ret void\n}\n\n");
+}
+
 pub(crate) fn append_hybrid_ops_llvm_ir(out: &mut String, target: IsaTarget) {
     emit_bf16_gemv_w64_kernel(out, target, 4);
     emit_topk_moe_w64_kernel(out, target, 4);
-    emit_gdn_f32_d128_kernel(out, 6);
+    emit_gdn_f32_d128_kernel(out, 4);
     emit_concat_non_cont_u32_kernel(out, 6);
     emit_unary_gated_q8_1_kernel(out, 6);
+    emit_dequant_k_f16_kernel(out, 6, false);
+    emit_dequant_k_f16_kernel(out, 6, true);
+    emit_dequant_iq4_xs_f16_kernel(out, 6);
+    emit_cvt_v4_kernel(out, 6, true);
+    emit_cvt_v4_kernel(out, 6, false);
 }
 
 #[cfg(test)]
@@ -2302,8 +3086,8 @@ mod tests {
         gdn_ka[208 + 216..208 + 224].copy_from_slice(&0x9000u64.to_le_bytes()); // dt
         gdn_ka[208 + 224..208 + 232].copy_from_slice(&0x9800u64.to_le_bytes()); // a
         let d_gdn = decode_ggml_gdn_launch(p_gdn, &gdn_meta, &gdn_ka).expect("decode gdn");
-        assert_eq!(d_gdn.grid_dim, [48, 1, 8]);
-        assert_eq!(d_gdn.block_dim, [256, 1, 1]);
+        assert_eq!(d_gdn.grid_dim, [48, 1, 32]);
+        assert_eq!(d_gdn.block_dim, [64, 1, 1]);
 
         let cat_name = "_Z15concat_non_contIjLi0EEvPKcS1_Pcllllmmmmllllmmmmllllmmmm";
         let cat_args: Vec<KernelArgMetadata> = (0..27)
@@ -2350,5 +3134,72 @@ mod tests {
         cat_ka[184..192].copy_from_slice(&4u64.to_le_bytes()); // nb0
         let d_cat = decode_ggml_concat_non_cont_u32_launch(&cat_meta, &cat_ka).expect("decode concat");
         assert_eq!(d_cat.grid_dim, [64, 1, 1]);
+
+        let q4k_name = "_Z21dequantize_block_q4_KI6__halfEvPKvPT_";
+        let q5k_name = "_Z21dequantize_block_q5_KI6__halfEvPKvPT_";
+        let iq4xs_name = "_Z23dequantize_block_iq4_xsI6__halfEvPKvPT_";
+        let dq_meta = KernelMetadata {
+            symbol: format!("{q5k_name}.kd"),
+            name: q5k_name.to_owned(),
+            kernarg_segment_size: 16,
+            group_segment_fixed_size: 0,
+            private_segment_fixed_size: 0,
+            wavefront_size: 64,
+            max_flat_workgroup_size: 256,
+            args: vec![ptr_arg("vx", 0), ptr_arg("yy", 8)],
+        };
+        assert!(is_ggml_dequant_q4_k_f16_symbol(q4k_name, &dq_meta));
+        assert!(is_ggml_dequant_q5_k_f16_symbol(q5k_name, &dq_meta));
+        assert!(!is_ggml_dequant_iq4_xs_f16_symbol(q5k_name, &dq_meta));
+        assert!(is_ggml_dequant_iq4_xs_f16_symbol(iq4xs_name, &dq_meta));
+        let mut dq_ka = [0u8; 16];
+        dq_ka[0..8].copy_from_slice(&0x1000u64.to_le_bytes());
+        dq_ka[8..16].copy_from_slice(&0x2000u64.to_le_bytes());
+        let d_q5 = decode_ggml_dequant_f16_launch(&dq_meta, [128, 1, 1], &dq_ka, 256, 176)
+            .expect("decode q5k");
+        assert_eq!(d_q5.grid_dim, [8, 1, 1]);
+        assert_eq!(d_q5.block_dim, [256, 1, 1]);
+        assert_eq!(d_q5.vx_bytes, 128 * 176);
+        assert_eq!(d_q5.y_bytes, 128 * 256 * 2);
+        let d_iq4 = decode_ggml_dequant_f16_launch(&dq_meta, [64, 1, 1], &dq_ka, 256, 136)
+            .expect("decode iq4xs");
+        assert_eq!(d_iq4.grid_dim, [4, 1, 1]);
+        assert_eq!(d_iq4.vx_bytes, 64 * 136);
+        assert_eq!(d_iq4.y_bytes, 64 * 256 * 2);
+
+        let f2h_name = "_Z23convert_unary_cont_vec4If6__halfEvPKvPT0_l";
+        let h2f_name = "_Z23convert_unary_cont_vec4I6__halffEvPKvPT0_l";
+        let cvt_meta = KernelMetadata {
+            symbol: format!("{f2h_name}.kd"),
+            name: f2h_name.to_owned(),
+            kernarg_segment_size: 24,
+            group_segment_fixed_size: 0,
+            private_segment_fixed_size: 0,
+            wavefront_size: 64,
+            max_flat_workgroup_size: 256,
+            args: vec![
+                ptr_arg("vx", 0),
+                ptr_arg("y", 8),
+                KernelArgMetadata {
+                    name: "k4".to_owned(),
+                    offset: 16,
+                    size: 8,
+                    value_kind: ValueKind::ByValue,
+                },
+            ],
+        };
+        assert!(is_ggml_cvt_f32_to_f16_v4_symbol(f2h_name, &cvt_meta));
+        assert!(!is_ggml_cvt_f16_to_f32_v4_symbol(f2h_name, &cvt_meta));
+        assert!(is_ggml_cvt_f16_to_f32_v4_symbol(h2f_name, &cvt_meta));
+        let mut cvt_ka = [0u8; 24];
+        cvt_ka[0..8].copy_from_slice(&0x1000u64.to_le_bytes());
+        cvt_ka[8..16].copy_from_slice(&0x2000u64.to_le_bytes());
+        cvt_ka[16..24].copy_from_slice(&2560i64.to_le_bytes());
+        let d_cvt = decode_ggml_cvt_v4_launch(&cvt_meta, [10, 1, 1], &cvt_ka, 4, 2)
+            .expect("decode cvt");
+        assert_eq!(d_cvt.grid_dim, [3, 1, 1]);
+        assert_eq!(d_cvt.block_dim, [256, 1, 1]);
+        assert_eq!(d_cvt.vx_bytes, 2560 * 16);
+        assert_eq!(d_cvt.y_bytes, 2560 * 8);
     }
 }

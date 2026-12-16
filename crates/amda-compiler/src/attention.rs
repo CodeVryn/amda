@@ -5301,11 +5301,11 @@ fn emit_ggml_fattn_mfma_d256_kernel(out: &mut String) {
         "@{name}.lds_k = internal addrspace(3) global [8448 x half] undef, align 16\n\
          @{name}.lds_vt = internal addrspace(3) global [9216 x half] undef, align 16\n\
          @{name}.lds_s = internal addrspace(3) global [2048 x float] undef, align 16\n\n\
-         define amdgpu_kernel void @{name}(ptr addrspace(1) readonly %Q, ptr addrspace(1) readonly %K, \
-         ptr addrspace(1) readonly %V, ptr addrspace(1) readonly %mask, ptr addrspace(1) writeonly %O, \
+         define amdgpu_kernel void @{name}(ptr addrspace(1) noalias readonly %Q, ptr addrspace(1) noalias readonly %K, \
+         ptr addrspace(1) noalias readonly %V, ptr addrspace(1) noalias readonly %mask, ptr addrspace(1) noalias writeonly %O, \
          i64 %k_s3, i64 %v_s3, i64 %m_s2, i64 %m_s3, i32 %nh_q, i32 %nh_kv, i32 %seq_q, \
          i32 %seq_kv, i32 %d, float %scale, i32 %q_s1, i32 %q_s2, i32 %q_s3, \
-         i32 %k_s1, i32 %k_s2, i32 %v_s1, i32 %v_s2, i32 %m_ne2, i32 %m_ne3, i32 %m_s1) #0 {{"
+         i32 %k_s1, i32 %k_s2, i32 %v_s1, i32 %v_s2, i32 %m_ne2, i32 %m_ne3, i32 %m_s1) #6 {{"
     );
     out.push_str(
         "entry:\n\
@@ -5331,7 +5331,8 @@ fn emit_ggml_fattn_mfma_d256_kernel(out: &mut String) {
          \x20 %q_valid = icmp ult i32 %q_pos, %seq_q\n\
          \x20 %q_blk_end = add i32 %qb_blk, 32\n\
          \x20 %wg_q_full = icmp ule i32 %q_blk_end, %seq_q\n\
-         \x20 %o_fast_ok = and i1 %wg_q_full, %q_valid\n\
+         \x20 %d_eq256 = icmp eq i32 %d, 256\n\
+         \x20 %o_fast_ok = and i1 %wg_q_full, %d_eq256\n\
          \x20 %gqa_grp = udiv i32 %nh_q, %nh_kv\n\
          \x20 %hkv = udiv i32 %hq, %gqa_grp\n\
          \x20 %bz64 = zext i32 %bz to i64\n\

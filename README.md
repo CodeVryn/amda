@@ -24,9 +24,11 @@ Measured head-to-head on identical silicon against **Stock ROCm 10.2** (`ggml-hi
 | **8× `AllReduce` `128 MiB` (`f32`)** | 8× MI300X OAM | **`275.95 GB/s`** | `269.19 GB/s` | **`1.03×` xGMI parity** | [`m9`](docs/hardware_reports/gfx942-20261216-m9-hotaisle.md) |
 | **`Qwen2.5-0.5B Q4_0`** (`tg128` / `pp128`) | MI300X (DevCloud) | **`1,007.3` / `20,214 tok/s`** | `788.3` / `16,111 tok/s` | **`1.28×` / `1.25×` faster** | [`m88`](docs/hardware_reports/gfx942-20261215-m88.md) |
 | **`Qwen2.5-7B Q4_0`** (`pp512` / `tg64`) | MI300X (DevCloud) | **`14,970` / `337.3 tok/s`** | `12,586` / `302.3 tok/s` | **`1.19×` / `1.12×` faster** | [`m88`](docs/hardware_reports/gfx942-20261215-m88.md) |
-| **`Qwen3.8-27B Q4_0` 1-GPU** (`tg64`) | MI300X OAM | **`91.51 tok/s`** | `91.48 tok/s` | **`1.00×`** (`BIT_EXACT`) | [`m9`](docs/hardware_reports/gfx942-20261216-m9-hotaisle.md) |
+| **`Qwen3.8-27B Q4_0` 1-GPU** (`pp512` / `tg128`) | MI300X (DevCloud) | **`3,092.0` / `99.95 tok/s`** | `3,017.4` / `91.65 tok/s` | **`1.02×` / `1.09×` faster** (`BIT_EXACT`) | [`BENCHMARKS.md`](docs/BENCHMARKS.md) |
+| **`Qwen3.8-27B UD-Q4_K_M` 1-GPU** (`pp512` / `tg128`) | MI300X (DevCloud) | **`2,861.5`** / `86.73 tok/s` | `2,852.6` / `93.19 tok/s` | **`1.00×`** / `0.93×` (`BIT_EXACT`) | [`BENCHMARKS.md`](docs/BENCHMARKS.md) |
 | **`Qwen3.8-27B Q4_0` 8× DP** (`tg64` sum) | 8× MI300X OAM | **`724.6 tok/s`** (`19,809` pp) | `728.4 tok/s` (`23,309` pp) | **`99.5%`** decode parity | [`m9`](docs/hardware_reports/gfx942-20261216-m9-hotaisle.md) |
-| **`Qwen4-35B-A3B Q8_0` 8× DP** (`444.2B` params) | 8× MI300X OAM | **`770.9 tok/s`** (`31,339` pp) | — (`129.5` 1-GPU) | `0.74×` 1-GPU (`0` fail) | [`m9`](docs/hardware_reports/gfx942-20261216-m9-hotaisle.md) |
+| **`Qwen4-35B-A3B Q8_0` 1-GPU** (`pp512` / `tg128`) | MI300X (DevCloud) | `5,163.1` / `98.95 tok/s` | `6,352.2` / `116.12 tok/s` | `0.81×` / `0.85×` (`0` faults) | [`BENCHMARKS.md`](docs/BENCHMARKS.md) |
+| **`Qwen4-35B-A3B Q8_0` 8× DP** (`444.2B` params) | 8× MI300X OAM | **`770.9 tok/s`** (`31,339` pp) | — (`129.5` 1-GPU) | `0` failures (`25/25` soak) | [`m9`](docs/hardware_reports/gfx942-20261216-m9-hotaisle.md) |
 | **`4096³` BF16 / FP8 GEMM** | MI325X | **`834.1` / `1,488.5 TF/s`** | `828.8` / `1,499.1 TF/s` | **`1.01×` / `0.99×`** | [`m87`](docs/hardware_reports/gfx942-20261215-m87.md) |
 | **8× Node FP8 GEMM (`200` iters)** | 8× MI300X OAM | **`10.133 PFLOP/s`** | — | `1.27–1.31 PF/s per GPU` | [`m9`](docs/hardware_reports/gfx942-20261216-m9-hotaisle.md) |
 | **GQA FlashAttention-2 (`28Q/4KV`)** | MI325X / MI300X | **`264.9` / `260.7 TF/s`** | — | `0` accuracy failures | [`BENCHMARKS.md`](docs/BENCHMARKS.md) |
