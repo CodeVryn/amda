@@ -5,13 +5,16 @@ use amda_compiler::{
     fingerprint_ggml_fattn_tile, fingerprint_ggml_mmq, fingerprint_ggml_mmvq,
     ggml_mmq_kernel_name, ggml_mmvq_glu_q8_1_kernel_name, ggml_mmvq_kernel_name,
     ggml_mmvq_qkv3_kernel_name, inspect_module_bytes_for_target, is_ggml_fattn_combine_symbol,
-    is_ggml_mmq_fixup_symbol, parse_ggml_bf16_gemv_symbol, parse_ggml_topk_moe_symbol,
-    scan_ptx_entries_fast, sha256, CompileTier, Compiler, ExtractedInput, GgmlMmQuantType,
-    IrKernel, IrModule, MmqTileVariant, MmvqWaveWidth, ParsedGgmlBf16GemvSymbol,
-    ParsedGgmlFattnTileSymbol, ParsedGgmlMmqSymbol, ParsedGgmlMmvqSymbol, ParsedGgmlTopkMoeSymbol,
-    PtxModule, RegAllocSummary, TierPolicy, GGML_BF16_GEMV_W64_KERNEL_NAME,
-    GGML_FATTN_COMBINE_Q8_1_KERNEL_NAME, GGML_FATTN_MFMA_F16, GGML_RMS_NORM_Q8_1_KERNEL_NAME,
-    GGML_ROPE_QK_SET_ROWS_V_KERNEL_NAME, GGML_TOPK_MOE_W64_KERNEL_NAME, WARP_PACK64_SUFFIX,
+    is_ggml_concat_non_cont_u32_symbol, is_ggml_mmq_fixup_symbol, parse_ggml_bf16_gemv_symbol,
+    parse_ggml_gdn_symbol, parse_ggml_topk_moe_symbol, scan_ptx_entries_fast, sha256, CompileTier,
+    Compiler, ExtractedInput, GgmlMmQuantType, IrKernel, IrModule, MmqTileVariant, MmvqWaveWidth,
+    ParsedGgmlBf16GemvSymbol, ParsedGgmlFattnTileSymbol, ParsedGgmlGdnSymbol,
+    ParsedGgmlMmqSymbol, ParsedGgmlMmvqSymbol, ParsedGgmlTopkMoeSymbol, PtxModule,
+    RegAllocSummary, TierPolicy, GGML_BF16_GEMV_W64_KERNEL_NAME,
+    GGML_CONCAT_NON_CONT_U32_KERNEL_NAME, GGML_FATTN_COMBINE_Q8_1_KERNEL_NAME, GGML_FATTN_MFMA_F16,
+    GGML_FATTN_MFMA_F16_D256, GGML_GDN_F32_D128_KERNEL_NAME, GGML_RMS_NORM_Q8_1_KERNEL_NAME,
+    GGML_ROPE_QK_SET_ROWS_V_KERNEL_NAME, GGML_TOPK_MOE_W64_KERNEL_NAME,
+    GGML_UNARY_GATED_Q8_1_KERNEL_NAME, WARP_PACK64_SUFFIX,
 };
 use amda_elf::{parse_hsaco, IsaTarget, KernelMetadata};
 use amda_hal::{CodeObjectId, DeviceBackend, KernelHandle};
@@ -39,6 +42,9 @@ pub struct MmvqNativeTable {
     pub rope_qk_set_rows_v: MmvqNativeEntry,
     pub bf16_gemv_w64: MmvqNativeEntry,
     pub topk_moe_w64: MmvqNativeEntry,
+    pub gdn_f32_d128: MmvqNativeEntry,
+    pub concat_non_cont_u32: MmvqNativeEntry,
+    pub unary_gated_q8_1: MmvqNativeEntry,
 }
 
 impl MmvqNativeTable {
@@ -96,6 +102,9 @@ impl MmvqNativeTable {
         let rope_qk_set_rows_v = load_extra(GGML_ROPE_QK_SET_ROWS_V_KERNEL_NAME)?;
         let bf16_gemv_w64 = load_extra(GGML_BF16_GEMV_W64_KERNEL_NAME)?;
         let topk_moe_w64 = load_extra(GGML_TOPK_MOE_W64_KERNEL_NAME)?;
+        let gdn_f32_d128 = load_extra(GGML_GDN_F32_D128_KERNEL_NAME)?;
+        let concat_non_cont_u32 = load_extra(GGML_CONCAT_NON_CONT_U32_KERNEL_NAME)?;
+        let unary_gated_q8_1 = load_extra(GGML_UNARY_GATED_Q8_1_KERNEL_NAME)?;
         Ok(Self {
             code_object,
             single,
@@ -106,6 +115,9 @@ impl MmvqNativeTable {
             rope_qk_set_rows_v,
             bf16_gemv_w64,
             topk_moe_w64,
+            gdn_f32_d128,
+            concat_non_cont_u32,
+            unary_gated_q8_1,
         })
     }
 }
@@ -154,10 +166,11 @@ impl MmqNativeTable {
 pub struct FattnNativeTable {
     pub code_object: CodeObjectId,
     pub prefill: MmvqNativeEntry,
+    pub prefill_d256: Option<MmvqNativeEntry>,
 }
 
 impl FattnNativeTable {
-    /// Compiles (or hits embedded AOT) and loads `amda_ggml_fattn_mfma_f16` onto `device`.
+    /// Compiles (or hits embedded AOT) and loads `amda_ggml_fattn_mfma_f16` (`+ D=256` on CDNA) onto `device`.
     pub fn load(
         backend: &dyn DeviceBackend,
         compiler: &Compiler,
@@ -167,10 +180,20 @@ impl FattnNativeTable {
         let art = compiler.compile_flash_attn_module(isa)?;
         let code_object = backend.load_code_object(device, &art.hsaco)?;
         match backend.get_kernel(code_object, GGML_FATTN_MFMA_F16) {
-            Ok((handle, metadata)) => Ok(Self {
-                code_object,
-                prefill: MmvqNativeEntry { handle, metadata },
-            }),
+            Ok((handle, metadata)) => {
+                let prefill_d256 = backend
+                    .get_kernel(code_object, GGML_FATTN_MFMA_F16_D256)
+                    .ok()
+                    .map(|(h, m)| MmvqNativeEntry {
+                        handle: h,
+                        metadata: m,
+                    });
+                Ok(Self {
+                    code_object,
+                    prefill: MmvqNativeEntry { handle, metadata },
+                    prefill_d256,
+                })
+            }
             Err(e) => {
                 let _ = backend.unload_code_object(code_object);
                 Err(e.into())
@@ -193,6 +216,8 @@ pub struct KernelFunction {
     pub is_fattn_combine: bool,
     pub bf16_gemv_symbol: Option<ParsedGgmlBf16GemvSymbol>,
     pub topk_moe_symbol: Option<ParsedGgmlTopkMoeSymbol>,
+    pub gdn_symbol: Option<ParsedGgmlGdnSymbol>,
+    pub is_concat_non_cont_u32: bool,
     pub metadata: KernelMetadata,
     pub ir_kernel: Option<Arc<IrKernel>>,
     pub tier: CompileTier,
@@ -367,6 +392,9 @@ impl LoadedModule {
             let is_fattn_combine = is_ggml_fattn_combine_symbol(&resolved_meta.name, &resolved_meta);
             let bf16_gemv_symbol = parse_ggml_bf16_gemv_symbol(&resolved_meta.name, &resolved_meta);
             let topk_moe_symbol = parse_ggml_topk_moe_symbol(&resolved_meta.name, &resolved_meta);
+            let gdn_symbol = parse_ggml_gdn_symbol(&resolved_meta.name, &resolved_meta);
+            let is_concat_non_cont_u32 =
+                is_ggml_concat_non_cont_u32_symbol(&resolved_meta.name, &resolved_meta);
             kernels.insert(
                 resolved_meta.name.clone(),
                 KernelFunction {
@@ -381,6 +409,8 @@ impl LoadedModule {
                     is_fattn_combine,
                     bf16_gemv_symbol,
                     topk_moe_symbol,
+                    gdn_symbol,
+                    is_concat_non_cont_u32,
                     metadata: resolved_meta,
                     ir_kernel,
                     tier: artifact.tier,
@@ -487,6 +517,9 @@ impl LoadedModule {
         let is_fattn_combine = is_ggml_fattn_combine_symbol(&resolved_meta.name, &resolved_meta);
         let bf16_gemv_symbol = parse_ggml_bf16_gemv_symbol(&resolved_meta.name, &resolved_meta);
         let topk_moe_symbol = parse_ggml_topk_moe_symbol(&resolved_meta.name, &resolved_meta);
+        let gdn_symbol = parse_ggml_gdn_symbol(&resolved_meta.name, &resolved_meta);
+        let is_concat_non_cont_u32 =
+            is_ggml_concat_non_cont_u32_symbol(&resolved_meta.name, &resolved_meta);
         let kf = KernelFunction {
             name: resolved_meta.name.clone(),
             handle,
@@ -499,6 +532,8 @@ impl LoadedModule {
             is_fattn_combine,
             bf16_gemv_symbol,
             topk_moe_symbol,
+            gdn_symbol,
+            is_concat_non_cont_u32,
             metadata: resolved_meta,
             ir_kernel,
             tier: artifact.tier,

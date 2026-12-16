@@ -652,7 +652,7 @@ pub fn fingerprint_ggml_fattn_tile(
             let kv_rows = info.template_args[8].as_bool()?;
             let bias_idx = info.template_args[9].as_bool()?;
             if dkq != dv
-                || !matches!(dkq, 64 | 128)
+                || !matches!(dkq, 64 | 128 | 256)
                 || softcap
                 || sparse
                 || tk != 1

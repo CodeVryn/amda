@@ -983,10 +983,12 @@ fn m3b_flash_attention_module_compiles_with_zero_spilling() {
             .compile_module_artifact(b"; AMDA_FLASH_ATTN_MODULE v5\0", IsaTarget::Gfx942)
             .expect("flash attn hsaco");
         let image = amda_elf::parse_hsaco(&art.hsaco).expect("parse flash attn hsaco");
-        assert_eq!(image.kernels.len(), 9);
+        assert_eq!(image.kernels.len(), 10);
         for meta in &image.kernels {
             assert_eq!(meta.private_segment_fixed_size, 0, "FA kernel {} spilled on gfx942", meta.name);
-            let expected_ka = if meta.name == amda_compiler::GGML_FATTN_MFMA_F16 {
+            let expected_ka = if meta.name == amda_compiler::GGML_FATTN_MFMA_F16
+                || meta.name == amda_compiler::GGML_FATTN_MFMA_F16_D256
+            {
                 amda_compiler::GGML_FATTN_KERNARG_BYTES
             } else if meta.name == amda_compiler::FLASH_ATTN_PAGED_F16 {
                 amda_compiler::FLASH_ATTN_PAGED_KERNARG_BYTES
@@ -1077,7 +1079,7 @@ fn m4_rdna3_strix_halo_and_rdna4_wmma_tile_and_flash_attn_compile_zero_spill() {
             .unwrap_or_else(|e| panic!("flash attn module failed on {target}: {e}"));
         let fa_img = amda_elf::parse_hsaco(&fa_art.hsaco).expect("parse flash attn hsaco");
         assert_eq!(fa_img.isa, target);
-        let expected_fa_kernels = if target == IsaTarget::Gfx950 { 9 } else { 2 };
+        let expected_fa_kernels = if target == IsaTarget::Gfx950 { 10 } else { 2 };
         assert_eq!(fa_img.kernels.len(), expected_fa_kernels);
         for meta in &fa_img.kernels {
             assert_eq!(

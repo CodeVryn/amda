@@ -19,8 +19,29 @@ pub const GGML_TOPK_MOE_W64_THREADS: u32 = 64;
 /// Kernarg byte size for [`GGML_TOPK_MOE_W64_KERNEL_NAME`] (`3` ptrs + `8` scalars = `56` B).
 pub const GGML_TOPK_MOE_W64_KERNARG_BYTES: u32 = 56;
 
+/// Exported kernel symbol for native Wave64/Wave32 F32 `S_v=128` Gated Delta Net kernel.
+pub const GGML_GDN_F32_D128_KERNEL_NAME: &str = "amda_ggml_gdn_f32_d128";
+/// Workgroup thread count for [`GGML_GDN_F32_D128_KERNEL_NAME`] (`256` threads = `16` columns/WG).
+pub const GGML_GDN_F32_D128_THREADS: u32 = 256;
+/// Kernarg byte size for [`GGML_GDN_F32_D128_KERNEL_NAME`] (`10` ptrs + `12` i64 + `6` i32/f32 = `200` B).
+pub const GGML_GDN_F32_D128_KERNARG_BYTES: u32 = 200;
+
+/// Exported kernel symbol for vectorized `<4 x i32>` `concat_non_cont<uint32_t, 0>`.
+pub const GGML_CONCAT_NON_CONT_U32_KERNEL_NAME: &str = "amda_ggml_concat_non_cont_u32";
+/// Workgroup thread count for [`GGML_CONCAT_NON_CONT_U32_KERNEL_NAME`] (`256` threads).
+pub const GGML_CONCAT_NON_CONT_U32_THREADS: u32 = 256;
+/// Kernarg byte size for [`GGML_CONCAT_NON_CONT_U32_KERNEL_NAME`] (`3` ptrs + `9` i64 + `12` i32 = `144` B).
+pub const GGML_CONCAT_NON_CONT_U32_KERNARG_BYTES: u32 = 144;
+
+/// Exported kernel symbol for fused `unary_gated_op_kernel<op_silu, float>` + `quantize_q8_1`.
+pub const GGML_UNARY_GATED_Q8_1_KERNEL_NAME: &str = "amda_ggml_unary_gated_q8_1";
+/// Workgroup thread count for [`GGML_UNARY_GATED_Q8_1_KERNEL_NAME`] (`256` threads = `8` Q8_1 blocks).
+pub const GGML_UNARY_GATED_Q8_1_THREADS: u32 = 256;
+/// Kernarg byte size for [`GGML_UNARY_GATED_Q8_1_KERNEL_NAME`] (`4` ptrs + `8` u32 = `64` B).
+pub const GGML_UNARY_GATED_Q8_1_KERNARG_BYTES: u32 = 64;
+
 /// Number of kernels appended by `hybrid_ops` into `Q4_GEMV_MODULE`.
-pub const HYBRID_OPS_KERNEL_COUNT: usize = 2;
+pub const HYBRID_OPS_KERNEL_COUNT: usize = 5;
 
 /// Parsed upstream BF16 GEMV symbol (`mul_mat_vec_f_bf16_warp_rows` or `mul_mat_vec_f<__nv_bfloat16, ...>`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -64,6 +85,51 @@ pub struct DecodedGgmlTopkMoeLaunch {
     pub grid_dim: [u32; 3],
     pub block_dim: [u32; 3],
     pub kernarg: [u8; GGML_TOPK_MOE_W64_KERNARG_BYTES as usize],
+}
+
+/// Parsed upstream `gated_delta_net_cuda` symbol (`T=float`, `S_v=128`, non-KDA, non-replay).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ParsedGgmlGdnSymbol {
+    pub prologue: bool,
+}
+
+/// Decoded `gated_delta_net_cuda` launch ready for [`GGML_GDN_F32_D128_KERNEL_NAME`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedGgmlGdnLaunch {
+    pub q_ptr: u64,
+    pub k_ptr: u64,
+    pub v_ptr: u64,
+    pub g_ptr: u64,
+    pub beta_ptr: u64,
+    pub curr_state_ptr: u64,
+    pub dst_ptr: u64,
+    pub state_ptr: u64,
+    pub dt_ptr: u64,
+    pub a_ptr: u64,
+    pub h: u64,
+    pub n_tokens: u64,
+    pub n_seqs: u64,
+    pub grid_dim: [u32; 3],
+    pub block_dim: [u32; 3],
+    pub kernarg: [u8; GGML_GDN_F32_D128_KERNARG_BYTES as usize],
+}
+
+/// Decoded `concat_non_cont<uint32_t, 0>` launch ready for [`GGML_CONCAT_NON_CONT_U32_KERNEL_NAME`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedGgmlConcatU32Launch {
+    pub src0_ptr: u64,
+    pub src1_ptr: u64,
+    pub dst_ptr: u64,
+    pub src0_bytes: u64,
+    pub src1_bytes: u64,
+    pub dst_bytes: u64,
+    pub grid_dim: [u32; 3],
+    pub block_dim: [u32; 3],
+    pub kernarg: [u8; GGML_CONCAT_NON_CONT_U32_KERNARG_BYTES as usize],
+}
+
+fn read_le_i64(buf: &[u8], off: usize) -> Option<i64> {
+    read_le_u64(buf, off).map(|u| u as i64)
 }
 
 fn read_le_u32(buf: &[u8], off: usize) -> Option<u32> {
@@ -471,9 +537,490 @@ pub(crate) fn topk_moe_w64_kernel_metadata(target: IsaTarget) -> KernelMetadata 
     }
 }
 
+pub(crate) fn gdn_f32_d128_kernel_metadata(target: IsaTarget) -> KernelMetadata {
+    let mut args = vec![
+        ptr_arg("q_ptr", 0),
+        ptr_arg("k_ptr", 8),
+        ptr_arg("v_ptr", 16),
+        ptr_arg("g_ptr", 24),
+        ptr_arg("beta_ptr", 32),
+        ptr_arg("curr_state_ptr", 40),
+        ptr_arg("dst_ptr", 48),
+        ptr_arg("state_ptr", 56),
+        ptr_arg("dt_ptr", 64),
+        ptr_arg("a_ptr", 72),
+    ];
+    let i64_names = [
+        "H", "n_tokens", "n_seqs", "sq1", "sq2", "sq3", "sv1", "sv2", "sv3", "sb1", "sb2", "sb3",
+    ];
+    for (idx, name) in i64_names.iter().enumerate() {
+        args.push(KernelArgMetadata {
+            name: (*name).to_owned(),
+            offset: 80 + (idx as u32) * 8,
+            size: 8,
+            value_kind: ValueKind::ByValue,
+        });
+    }
+    for (idx, name) in ["neqk1", "rq3", "scale", "eps", "qk_scale", "flags"]
+        .iter()
+        .enumerate()
+    {
+        args.push(val32_arg(name, 176 + (idx as u32) * 4));
+    }
+    KernelMetadata {
+        symbol: format!("{GGML_GDN_F32_D128_KERNEL_NAME}.kd"),
+        name: GGML_GDN_F32_D128_KERNEL_NAME.to_owned(),
+        kernarg_segment_size: GGML_GDN_F32_D128_KERNARG_BYTES,
+        group_segment_fixed_size: 0,
+        private_segment_fixed_size: 0,
+        wavefront_size: target.native_wave_size(),
+        max_flat_workgroup_size: GGML_GDN_F32_D128_THREADS,
+        args,
+    }
+}
+
+pub(crate) fn concat_non_cont_u32_kernel_metadata(target: IsaTarget) -> KernelMetadata {
+    let mut args = vec![
+        ptr_arg("src0_ptr", 0),
+        ptr_arg("src1_ptr", 8),
+        ptr_arg("dst_ptr", 16),
+    ];
+    let stride_names = [
+        "nb01", "nb02", "nb03", "nb11", "nb12", "nb13", "nb1", "nb2", "nb3",
+    ];
+    for (idx, name) in stride_names.iter().enumerate() {
+        args.push(KernelArgMetadata {
+            name: (*name).to_owned(),
+            offset: 24 + (idx as u32) * 8,
+            size: 8,
+            value_kind: ValueKind::ByValue,
+        });
+    }
+    let u32_names = [
+        "ne00",
+        "ne10",
+        "ne0",
+        "ne1",
+        "ne2",
+        "ne3",
+        "n_rows",
+        "lanes_per_row",
+        "rows_per_wg",
+        "_pad0",
+        "_pad1",
+        "_pad2",
+    ];
+    for (idx, name) in u32_names.iter().enumerate() {
+        args.push(val32_arg(name, 96 + (idx as u32) * 4));
+    }
+    KernelMetadata {
+        symbol: format!("{GGML_CONCAT_NON_CONT_U32_KERNEL_NAME}.kd"),
+        name: GGML_CONCAT_NON_CONT_U32_KERNEL_NAME.to_owned(),
+        kernarg_segment_size: GGML_CONCAT_NON_CONT_U32_KERNARG_BYTES,
+        group_segment_fixed_size: 0,
+        private_segment_fixed_size: 0,
+        wavefront_size: target.native_wave_size(),
+        max_flat_workgroup_size: GGML_CONCAT_NON_CONT_U32_THREADS,
+        args,
+    }
+}
+
+pub(crate) fn unary_gated_q8_1_kernel_metadata(target: IsaTarget) -> KernelMetadata {
+    KernelMetadata {
+        symbol: format!("{GGML_UNARY_GATED_Q8_1_KERNEL_NAME}.kd"),
+        name: GGML_UNARY_GATED_Q8_1_KERNEL_NAME.to_owned(),
+        kernarg_segment_size: GGML_UNARY_GATED_Q8_1_KERNARG_BYTES,
+        group_segment_fixed_size: 0,
+        private_segment_fixed_size: 0,
+        wavefront_size: target.native_wave_size(),
+        max_flat_workgroup_size: GGML_UNARY_GATED_Q8_1_THREADS,
+        args: vec![
+            ptr_arg("x_ptr", 0),
+            ptr_arg("g_ptr", 8),
+            ptr_arg("dst_f32_ptr", 16),
+            ptr_arg("dst_q8_1_ptr", 24),
+            val32_arg("n_cols", 32),
+            val32_arg("nrows", 36),
+            val32_arg("o0", 40),
+            val32_arg("o1", 44),
+            val32_arg("kx_padded", 48),
+            val32_arg("stride_row_q8_blocks", 52),
+            val32_arg("_pad0", 56),
+            val32_arg("_pad1", 60),
+        ],
+    }
+}
+
+/// Matches upstream `gated_delta_net_cuda<float?, 128, false, false, false, cpw, prologue>`.
+pub fn parse_ggml_gdn_symbol(name: &str, meta: &KernelMetadata) -> Option<ParsedGgmlGdnSymbol> {
+    let info = parse_itanium_template(name)?;
+    if info.base_name != "gated_delta_net_cuda" || info.template_args.len() < 3 {
+        return None;
+    }
+    let idx_off = match &info.template_args[0] {
+        crate::ggml_fingerprint::ItaniumTemplateArg::TypeName(t)
+            if t == "f" || t == "float" =>
+        {
+            1
+        }
+        crate::ggml_fingerprint::ItaniumTemplateArg::Int(_) => 0,
+        _ => return None,
+    };
+    let s_v = info.template_args.get(idx_off)?.as_i64()?;
+    let kda = info.template_args.get(idx_off + 1)?.as_bool()?;
+    let keep_rs = info.template_args.get(idx_off + 2)?.as_bool()?;
+    let replay = info
+        .template_args
+        .get(idx_off + 3)
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let prologue = info
+        .template_args
+        .get(idx_off + 5)
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if s_v != 128 || kda || keep_rs || replay {
+        return None;
+    }
+    let a = &meta.args;
+    if a.len() < 23
+        || a[0..20].iter().any(|x| x.size != 8)
+        || a[20].size != 12
+        || a[21].size != 12
+        || a[22].size != 4
+    {
+        return None;
+    }
+    if prologue {
+        let rep_struct_ok = a.len() == 26 && a[25].size >= 232;
+        let sep_args_ok = a.len() == 27
+            && a[23].size == 4
+            && a[24].size == 4
+            && a[25].size == 8
+            && a[26].size == 8;
+        if !rep_struct_ok && !sep_args_ok {
+            return None;
+        }
+    }
+    Some(ParsedGgmlGdnSymbol { prologue })
+}
+
+/// Decodes an intercepted `gated_delta_net_cuda` launch into [`DecodedGgmlGdnLaunch`].
+pub fn decode_ggml_gdn_launch(
+    parsed: ParsedGgmlGdnSymbol,
+    meta: &KernelMetadata,
+    ptx_kernargs: &[u8],
+) -> Option<DecodedGgmlGdnLaunch> {
+    let a = &meta.args;
+    if a.len() < 23 {
+        return None;
+    }
+    let q_ptr = read_le_u64(ptx_kernargs, a[0].offset as usize)?;
+    let k_ptr = read_le_u64(ptx_kernargs, a[1].offset as usize)?;
+    let v_ptr = read_le_u64(ptx_kernargs, a[2].offset as usize)?;
+    let g_ptr = read_le_u64(ptx_kernargs, a[3].offset as usize)?;
+    let beta_ptr = read_le_u64(ptx_kernargs, a[4].offset as usize)?;
+    let curr_state_ptr = read_le_u64(ptx_kernargs, a[5].offset as usize)?;
+    let dst_ptr = read_le_u64(ptx_kernargs, a[6].offset as usize)?;
+    let state_ptr = read_le_u64(ptx_kernargs, a[7].offset as usize)?;
+    if [
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        g_ptr,
+        beta_ptr,
+        curr_state_ptr,
+        dst_ptr,
+        state_ptr,
+    ]
+    .contains(&0)
+    {
+        return None;
+    }
+
+    let mut i64_vals = [0i64; 12];
+    for i in 0..12 {
+        i64_vals[i] = read_le_i64(ptx_kernargs, a[8 + i].offset as usize)?;
+    }
+    let h = u64::try_from(i64_vals[0]).ok()?;
+    let n_tokens = u64::try_from(i64_vals[1]).ok()?;
+    let n_seqs = u64::try_from(i64_vals[2]).ok()?;
+    if h == 0
+        || n_tokens == 0
+        || n_seqs == 0
+        || h > u64::from(u16::MAX)
+        || n_seqs > u64::from(u16::MAX)
+    {
+        return None;
+    }
+
+    let neqk1 = read_le_u32(ptx_kernargs, a[20].offset as usize + 8)?;
+    let rq3 = read_le_u32(ptx_kernargs, a[21].offset as usize + 8)?;
+    let scale_bits = read_le_u32(ptx_kernargs, a[22].offset as usize)?;
+    if neqk1 == 0 || rq3 == 0 {
+        return None;
+    }
+
+    let (eps_bits, qk_scale_bits, dt_ptr, a_ptr, flags) = if parsed.prologue {
+        if a.len() == 26 && a[25].size >= 232 {
+            let base = a[25].offset as usize;
+            (
+                read_le_u32(ptx_kernargs, base + 208)?,
+                read_le_u32(ptx_kernargs, base + 212)?,
+                read_le_u64(ptx_kernargs, base + 216)?,
+                read_le_u64(ptx_kernargs, base + 224)?,
+                1u32,
+            )
+        } else if a.len() == 27 {
+            (
+                read_le_u32(ptx_kernargs, a[23].offset as usize)?,
+                read_le_u32(ptx_kernargs, a[24].offset as usize)?,
+                read_le_u64(ptx_kernargs, a[25].offset as usize)?,
+                read_le_u64(ptx_kernargs, a[26].offset as usize)?,
+                1u32,
+            )
+        } else {
+            return None;
+        }
+    } else {
+        (0u32, 0u32, 0u64, 0u64, 0u32)
+    };
+    if parsed.prologue && (dt_ptr == 0 || a_ptr == 0) {
+        return None;
+    }
+
+    let mut ka = [0u8; GGML_GDN_F32_D128_KERNARG_BYTES as usize];
+    for (idx, p) in [
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        g_ptr,
+        beta_ptr,
+        curr_state_ptr,
+        dst_ptr,
+        state_ptr,
+        dt_ptr,
+        a_ptr,
+    ]
+    .iter()
+    .enumerate()
+    {
+        ka[idx * 8..(idx + 1) * 8].copy_from_slice(&p.to_le_bytes());
+    }
+    for (idx, v) in i64_vals.iter().enumerate() {
+        ka[80 + idx * 8..80 + (idx + 1) * 8].copy_from_slice(&v.to_le_bytes());
+    }
+    ka[176..180].copy_from_slice(&neqk1.to_le_bytes());
+    ka[180..184].copy_from_slice(&rq3.to_le_bytes());
+    ka[184..188].copy_from_slice(&scale_bits.to_le_bytes());
+    ka[188..192].copy_from_slice(&eps_bits.to_le_bytes());
+    ka[192..196].copy_from_slice(&qk_scale_bits.to_le_bytes());
+    ka[196..200].copy_from_slice(&flags.to_le_bytes());
+
+    Some(DecodedGgmlGdnLaunch {
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        g_ptr,
+        beta_ptr,
+        curr_state_ptr,
+        dst_ptr,
+        state_ptr,
+        dt_ptr,
+        a_ptr,
+        h,
+        n_tokens,
+        n_seqs,
+        grid_dim: [h as u32, n_seqs as u32, 8],
+        block_dim: [GGML_GDN_F32_D128_THREADS, 1, 1],
+        kernarg: ka,
+    })
+}
+
+/// Matches upstream `concat_non_cont<uint32_t, 0>` (`27` args).
+pub fn is_ggml_concat_non_cont_u32_symbol(name: &str, meta: &KernelMetadata) -> bool {
+    let Some(info) = parse_itanium_template(name) else {
+        return false;
+    };
+    if info.base_name != "concat_non_cont" || info.template_args.len() != 2 {
+        return false;
+    }
+    let is_u32 = matches!(
+        &info.template_args[0],
+        crate::ggml_fingerprint::ItaniumTemplateArg::TypeName(t)
+            if t == "j" || t == "unsigned int"
+    );
+    let dim_zero = info.template_args[1].as_i64() == Some(0);
+    is_u32
+        && dim_zero
+        && meta.args.len() == 27
+        && meta.args.iter().all(|x| x.size == 8)
+}
+
+/// Decodes an intercepted `concat_non_cont<uint32_t, 0>` launch into [`DecodedGgmlConcatU32Launch`].
+pub fn decode_ggml_concat_non_cont_u32_launch(
+    meta: &KernelMetadata,
+    ptx_kernargs: &[u8],
+) -> Option<DecodedGgmlConcatU32Launch> {
+    let a = &meta.args;
+    if a.len() != 27 {
+        return None;
+    }
+    let src0_ptr = read_le_u64(ptx_kernargs, a[0].offset as usize)?;
+    let src1_ptr = read_le_u64(ptx_kernargs, a[1].offset as usize)?;
+    let dst_ptr = read_le_u64(ptx_kernargs, a[2].offset as usize)?;
+    if src0_ptr == 0 || src1_ptr == 0 || dst_ptr == 0 {
+        return None;
+    }
+    let ne00 = u32::try_from(read_le_i64(ptx_kernargs, a[3].offset as usize)?).ok()?;
+    let ne01 = u64::try_from(read_le_i64(ptx_kernargs, a[4].offset as usize)?).ok()?;
+    let ne02 = u64::try_from(read_le_i64(ptx_kernargs, a[5].offset as usize)?).ok()?;
+    let ne03 = u64::try_from(read_le_i64(ptx_kernargs, a[6].offset as usize)?).ok()?;
+    let nb00 = read_le_u64(ptx_kernargs, a[7].offset as usize)?;
+    let nb01 = read_le_u64(ptx_kernargs, a[8].offset as usize)?;
+    let nb02 = read_le_u64(ptx_kernargs, a[9].offset as usize)?;
+    let nb03 = read_le_u64(ptx_kernargs, a[10].offset as usize)?;
+
+    let ne10 = u32::try_from(read_le_i64(ptx_kernargs, a[11].offset as usize)?).ok()?;
+    let ne11 = u64::try_from(read_le_i64(ptx_kernargs, a[12].offset as usize)?).ok()?;
+    let ne12 = u64::try_from(read_le_i64(ptx_kernargs, a[13].offset as usize)?).ok()?;
+    let ne13 = u64::try_from(read_le_i64(ptx_kernargs, a[14].offset as usize)?).ok()?;
+    let nb10 = read_le_u64(ptx_kernargs, a[15].offset as usize)?;
+    let nb11 = read_le_u64(ptx_kernargs, a[16].offset as usize)?;
+    let nb12 = read_le_u64(ptx_kernargs, a[17].offset as usize)?;
+    let nb13 = read_le_u64(ptx_kernargs, a[18].offset as usize)?;
+
+    let ne0 = u32::try_from(read_le_i64(ptx_kernargs, a[19].offset as usize)?).ok()?;
+    let ne1 = u32::try_from(read_le_i64(ptx_kernargs, a[20].offset as usize)?).ok()?;
+    let ne2 = u32::try_from(read_le_i64(ptx_kernargs, a[21].offset as usize)?).ok()?;
+    let ne3 = u32::try_from(read_le_i64(ptx_kernargs, a[22].offset as usize)?).ok()?;
+    let nb0 = read_le_u64(ptx_kernargs, a[23].offset as usize)?;
+    let nb1 = read_le_u64(ptx_kernargs, a[24].offset as usize)?;
+    let nb2 = read_le_u64(ptx_kernargs, a[25].offset as usize)?;
+    let nb3 = read_le_u64(ptx_kernargs, a[26].offset as usize)?;
+
+    if nb00 != 4
+        || nb10 != 4
+        || nb0 != 4
+        || ne0 == 0
+        || ne1 == 0
+        || ne2 == 0
+        || ne3 == 0
+        || ne00.checked_add(ne10) != Some(ne0)
+        || ne01 < u64::from(ne1)
+        || ne02 < u64::from(ne2)
+        || ne03 < u64::from(ne3)
+        || ne11 < u64::from(ne1)
+        || ne12 < u64::from(ne2)
+        || ne13 < u64::from(ne3)
+    {
+        return None;
+    }
+
+    let n_rows = u64::from(ne1)
+        .checked_mul(u64::from(ne2))?
+        .checked_mul(u64::from(ne3))?;
+    let n_rows_u32 = u32::try_from(n_rows).ok()?;
+    if n_rows_u32 == 0 {
+        return None;
+    }
+
+    let lanes_per_row: u32 = if ne0 <= 64 {
+        16
+    } else if ne0 <= 128 {
+        32
+    } else if ne0 <= 256 {
+        64
+    } else {
+        256
+    };
+    let rows_per_wg = GGML_CONCAT_NON_CONT_U32_THREADS / lanes_per_row;
+    let grid_x = n_rows_u32.div_ceil(rows_per_wg);
+
+    let span_bytes = |elems0: u32, b1: u64, b2: u64, b3: u64| -> u64 {
+        u64::from(ne3.saturating_sub(1))
+            .saturating_mul(b3)
+            .saturating_add(u64::from(ne2.saturating_sub(1)).saturating_mul(b2))
+            .saturating_add(u64::from(ne1.saturating_sub(1)).saturating_mul(b1))
+            .saturating_add(u64::from(elems0).saturating_mul(4))
+    };
+
+    let mut ka = [0u8; GGML_CONCAT_NON_CONT_U32_KERNARG_BYTES as usize];
+    for (idx, v) in [
+        src0_ptr, src1_ptr, dst_ptr, nb01, nb02, nb03, nb11, nb12, nb13, nb1, nb2, nb3,
+    ]
+    .iter()
+    .enumerate()
+    {
+        ka[idx * 8..(idx + 1) * 8].copy_from_slice(&v.to_le_bytes());
+    }
+    for (idx, v) in [
+        ne00,
+        ne10,
+        ne0,
+        ne1,
+        ne2,
+        ne3,
+        n_rows_u32,
+        lanes_per_row,
+        rows_per_wg,
+        0,
+        0,
+        0,
+    ]
+    .iter()
+    .enumerate()
+    {
+        ka[96 + idx * 4..96 + (idx + 1) * 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    Some(DecodedGgmlConcatU32Launch {
+        src0_ptr,
+        src1_ptr,
+        dst_ptr,
+        src0_bytes: span_bytes(ne00, nb01, nb02, nb03),
+        src1_bytes: span_bytes(ne10, nb11, nb12, nb13),
+        dst_bytes: span_bytes(ne0, nb1, nb2, nb3),
+        grid_dim: [grid_x, 1, 1],
+        block_dim: [GGML_CONCAT_NON_CONT_U32_THREADS, 1, 1],
+        kernarg: ka,
+    })
+}
+
+/// Packs a `64`-byte kernarg buffer for [`GGML_UNARY_GATED_Q8_1_KERNEL_NAME`].
+#[allow(clippy::too_many_arguments)]
+pub fn pack_ggml_unary_gated_q8_1_kernargs(
+    x_ptr: u64,
+    g_ptr: u64,
+    dst_f32_ptr: u64,
+    dst_q8_1_ptr: u64,
+    n_cols: u32,
+    nrows: u32,
+    o0: u32,
+    o1: u32,
+    kx_padded: u32,
+    stride_row_q8_blocks: u32,
+) -> [u8; GGML_UNARY_GATED_Q8_1_KERNARG_BYTES as usize] {
+    let mut ka = [0u8; GGML_UNARY_GATED_Q8_1_KERNARG_BYTES as usize];
+    ka[0..8].copy_from_slice(&x_ptr.to_le_bytes());
+    ka[8..16].copy_from_slice(&g_ptr.to_le_bytes());
+    ka[16..24].copy_from_slice(&dst_f32_ptr.to_le_bytes());
+    ka[24..32].copy_from_slice(&dst_q8_1_ptr.to_le_bytes());
+    ka[32..36].copy_from_slice(&n_cols.to_le_bytes());
+    ka[36..40].copy_from_slice(&nrows.to_le_bytes());
+    ka[40..44].copy_from_slice(&o0.to_le_bytes());
+    ka[44..48].copy_from_slice(&o1.to_le_bytes());
+    ka[48..52].copy_from_slice(&kx_padded.to_le_bytes());
+    ka[52..56].copy_from_slice(&stride_row_q8_blocks.to_le_bytes());
+    ka
+}
+
 pub(crate) fn append_hybrid_ops_metadata(target: IsaTarget, metas: &mut Vec<KernelMetadata>) {
     metas.push(bf16_gemv_w64_kernel_metadata(target));
     metas.push(topk_moe_w64_kernel_metadata(target));
+    metas.push(gdn_f32_d128_kernel_metadata(target));
+    metas.push(concat_non_cont_u32_kernel_metadata(target));
+    metas.push(unary_gated_q8_1_kernel_metadata(target));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1072,9 +1619,546 @@ fn emit_topk_moe_w64_kernel(out: &mut String, target: IsaTarget, attr_idx: u32) 
     );
 }
 
+fn emit_swizzle_reduce_f32(
+    out: &mut String,
+    pfx: &str,
+    init: &str,
+    masks: &[(u32, u32)],
+    is_max: bool,
+) -> String {
+    let mut cur = init.to_owned();
+    for &(step, mask) in masks {
+        let _ = write!(
+            out,
+            "  %{pfx}_ri_{step} = bitcast float {cur} to i32\n\
+             \x20 %{pfx}_sw_{step} = call i32 @llvm.amdgcn.ds.swizzle(i32 %{pfx}_ri_{step}, i32 {mask})\n\
+             \x20 %{pfx}_rf_{step} = bitcast i32 %{pfx}_sw_{step} to float\n"
+        );
+        if is_max {
+            let _ = writeln!(
+                out,
+                "  %{pfx}_rs_{step} = call float @llvm.maxnum.f32(float {cur}, float %{pfx}_rf_{step})"
+            );
+        } else {
+            let _ = writeln!(out, "  %{pfx}_rs_{step} = fadd float {cur}, %{pfx}_rf_{step}");
+        }
+        cur = format!("%{pfx}_rs_{step}");
+    }
+    cur
+}
+
+fn emit_gdn_f32_d128_kernel(out: &mut String, attr_idx: u32) {
+    const LOG2E_F64: &str = "0x3FF7154760000000";
+    const LN2_F64: &str = "0x3FE62E4300000000";
+    const SW32: [(u32, u32); 5] = [(16, 16415), (8, 8223), (4, 4127), (2, 2079), (1, 1055)];
+    const SW16: [(u32, u32); 4] = [(8, 8223), (4, 4127), (2, 2079), (1, 1055)];
+    let kname = GGML_GDN_F32_D128_KERNEL_NAME;
+    let _ = writeln!(
+        out,
+        "define amdgpu_kernel void @{kname}(\
+         ptr addrspace(1) readonly %q_ptr, ptr addrspace(1) readonly %k_ptr, \
+         ptr addrspace(1) readonly %v_ptr, ptr addrspace(1) readonly %g_ptr, \
+         ptr addrspace(1) readonly %beta_ptr, ptr addrspace(1) readonly %curr_state_ptr, \
+         ptr addrspace(1) noalias writeonly %dst_ptr, ptr addrspace(1) writeonly %state_ptr, \
+         ptr addrspace(1) readonly %dt_ptr, ptr addrspace(1) readonly %a_ptr, \
+         i64 %H, i64 %n_tokens, i64 %n_seqs, \
+         i64 %sq1, i64 %sq2, i64 %sq3, i64 %sv1, i64 %sv2, i64 %sv3, \
+         i64 %sb1, i64 %sb2, i64 %sb3, \
+         i32 %neqk1, i32 %rq3, float %scale, float %eps, float %qk_scale, i32 %flags) #{attr_idx} {{"
+    );
+    out.push_str(
+        "entry:\n\
+         \x20 %tid = call i32 @llvm.amdgcn.workitem.id.x()\n\
+         \x20 %wg_x = call i32 @llvm.amdgcn.workgroup.id.x()\n\
+         \x20 %wg_y = call i32 @llvm.amdgcn.workgroup.id.y()\n\
+         \x20 %wg_z = call i32 @llvm.amdgcn.workgroup.id.z()\n\
+         \x20 %h_idx = zext i32 %wg_x to i64\n\
+         \x20 %seq = zext i32 %wg_y to i64\n\
+         \x20 %bz = zext i32 %wg_z to i64\n\
+         \x20 %col_wg = lshr i32 %tid, 4\n\
+         \x20 %col_wg64 = zext i32 %col_wg to i64\n\
+         \x20 %lane_col = and i32 %tid, 15\n\
+         \x20 %lane_col64 = zext i32 %lane_col to i64\n\
+         \x20 %lane32 = and i32 %tid, 31\n\
+         \x20 %lane32_v4 = shl i32 %lane32, 2\n\
+         \x20 %lane32_v4_64 = zext i32 %lane32_v4 to i64\n\
+         \x20 %bz16 = shl i64 %bz, 4\n\
+         \x20 %col = add i64 %bz16, %col_wg64\n\
+         \x20 %neqk1_64 = zext i32 %neqk1 to i64\n\
+         \x20 %rq3_64 = zext i32 %rq3 to i64\n\
+         \x20 %iq1 = urem i64 %h_idx, %neqk1_64\n\
+         \x20 %iq3 = udiv i64 %seq, %rq3_64\n\
+         \x20 %sh0 = mul i64 %seq, %H\n\
+         \x20 %sh1 = add i64 %sh0, %h_idx\n\
+         \x20 %sh2 = shl i64 %sh1, 14\n\
+         \x20 %col_row = shl i64 %col, 7\n\
+         \x20 %state_base = add i64 %sh2, %col_row\n\
+         \x20 %iq_base0 = mul i64 %iq3, %sq3\n\
+         \x20 %iq_base1 = mul i64 %iq1, %sq1\n\
+         \x20 %iq_base = add i64 %iq_base0, %iq_base1\n\
+         \x20 %iv_base0 = mul i64 %seq, %sv3\n\
+         \x20 %iv_base1 = mul i64 %h_idx, %sv1\n\
+         \x20 %iv_base = add i64 %iv_base0, %iv_base1\n\
+         \x20 %gb_base0 = mul i64 %seq, %sb3\n\
+         \x20 %gb_base1 = mul i64 %h_idx, %sb1\n\
+         \x20 %gb_base = add i64 %gb_base0, %gb_base1\n\
+         \x20 %attn_step = shl i64 %H, 7\n\
+         \x20 %attn_s0 = mul i64 %seq, %n_tokens\n\
+         \x20 %attn_s1 = mul i64 %attn_s0, %H\n\
+         \x20 %attn_s2 = add i64 %attn_s1, %h_idx\n\
+         \x20 %attn_s3 = shl i64 %attn_s2, 7\n\
+         \x20 %attn_base = add i64 %attn_s3, %col\n\
+         \x20 %is_l0 = icmp eq i32 %lane_col, 0\n\
+         \x20 %pro_bit = and i32 %flags, 1\n\
+         \x20 %has_pro = icmp ne i32 %pro_bit, 0\n",
+    );
+    for r in 0..8u64 {
+        let off = r * 16;
+        let _ = write!(
+            out,
+            "  %si_o{r} = add i64 %lane_col64, {off}\n\
+             \x20 %si_i{r} = add i64 %state_base, %si_o{r}\n\
+             \x20 %si_p{r} = getelementptr inbounds float, ptr addrspace(1) %curr_state_ptr, i64 %si_i{r}\n\
+             \x20 %s_init_{r} = load float, ptr addrspace(1) %si_p{r}, align 4\n"
+        );
+    }
+    out.push_str("  br label %gdn_loop\n\ngdn_loop:\n  %t = phi i64 [ 0, %entry ], [ %t_next, %gdn_iter_end ]\n");
+    for r in 0..8 {
+        let _ = writeln!(
+            out,
+            "  %s_{r} = phi float [ %s_init_{r}, %entry ], [ %s_next_{r}, %gdn_iter_end ]"
+        );
+    }
+    out.push_str(
+        "  %t_cond = icmp slt i64 %t, %n_tokens\n\
+         \x20 br i1 %t_cond, label %gdn_body, label %gdn_store\n\n\
+         gdn_body:\n\
+         \x20 %tq2 = mul i64 %t, %sq2\n\
+         \x20 %qk_off = add i64 %iq_base, %tq2\n\
+         \x20 %tv2 = mul i64 %t, %sv2\n\
+         \x20 %v_row_off = add i64 %iv_base, %tv2\n\
+         \x20 %tgb2 = mul i64 %t, %sb2\n\
+         \x20 %gb_off = add i64 %gb_base, %tgb2\n\
+         \x20 %beta_p = getelementptr inbounds float, ptr addrspace(1) %beta_ptr, i64 %gb_off\n\
+         \x20 %beta_raw = load float, ptr addrspace(1) %beta_p, align 4\n\
+         \x20 %g_p = getelementptr inbounds float, ptr addrspace(1) %g_ptr, i64 %gb_off\n\
+         \x20 %g_raw = load float, ptr addrspace(1) %g_p, align 4\n\
+         \x20 %v_idx = add i64 %v_row_off, %col\n\
+         \x20 %v_p = getelementptr inbounds float, ptr addrspace(1) %v_ptr, i64 %v_idx\n\
+         \x20 %v_col = load float, ptr addrspace(1) %v_p, align 4\n",
+    );
+    for r in 0..8u64 {
+        let off = r * 16;
+        let _ = write!(
+            out,
+            "  %qk_el{r} = add i64 %lane_col64, {off}\n\
+             \x20 %qk_i{r} = add i64 %qk_off, %qk_el{r}\n\
+             \x20 %kp_{r} = getelementptr inbounds float, ptr addrspace(1) %k_ptr, i64 %qk_i{r}\n\
+             \x20 %kr_raw_{r} = load float, ptr addrspace(1) %kp_{r}, align 4\n\
+             \x20 %qp_{r} = getelementptr inbounds float, ptr addrspace(1) %q_ptr, i64 %qk_i{r}\n\
+             \x20 %qr_raw_{r} = load float, ptr addrspace(1) %qp_{r}, align 4\n"
+        );
+    }
+    out.push_str(
+        "  br i1 %has_pro, label %gdn_pro, label %gdn_post_pro\n\n\
+         gdn_pro:\n\
+         \x20 %rms_off = add i64 %qk_off, %lane32_v4_64\n\
+         \x20 %k_rms_p = getelementptr inbounds float, ptr addrspace(1) %k_ptr, i64 %rms_off\n\
+         \x20 %k_v4 = load <4 x float>, ptr addrspace(1) %k_rms_p, align 4\n\
+         \x20 %k_v4_sq = fmul <4 x float> %k_v4, %k_v4\n\
+         \x20 %k0 = extractelement <4 x float> %k_v4_sq, i32 0\n\
+         \x20 %k1 = extractelement <4 x float> %k_v4_sq, i32 1\n\
+         \x20 %k2 = extractelement <4 x float> %k_v4_sq, i32 2\n\
+         \x20 %k3 = extractelement <4 x float> %k_v4_sq, i32 3\n\
+         \x20 %k01 = fadd float %k0, %k1\n\
+         \x20 %k23 = fadd float %k2, %k3\n\
+         \x20 %ksq_loc = fadd float %k01, %k23\n",
+    );
+    let ksum = emit_swizzle_reduce_f32(out, "gdn_ksq", "%ksq_loc", &SW32, false);
+    out.push_str(
+        "  %q_rms_p = getelementptr inbounds float, ptr addrspace(1) %q_ptr, i64 %rms_off\n\
+         \x20 %q_v4 = load <4 x float>, ptr addrspace(1) %q_rms_p, align 4\n\
+         \x20 %q_v4_sq = fmul <4 x float> %q_v4, %q_v4\n\
+         \x20 %q0 = extractelement <4 x float> %q_v4_sq, i32 0\n\
+         \x20 %q1 = extractelement <4 x float> %q_v4_sq, i32 1\n\
+         \x20 %q2 = extractelement <4 x float> %q_v4_sq, i32 2\n\
+         \x20 %q3 = extractelement <4 x float> %q_v4_sq, i32 3\n\
+         \x20 %q01 = fadd float %q0, %q1\n\
+         \x20 %q23 = fadd float %q2, %q3\n\
+         \x20 %qsq_loc = fadd float %q01, %q23\n",
+    );
+    let qsum = emit_swizzle_reduce_f32(out, "gdn_qsq", "%qsq_loc", &SW32, false);
+    let _ = write!(
+        out,
+        "  %k_mean = fmul float {ksum}, 0.0078125\n\
+         \x20 %k_var = fadd float %k_mean, %eps\n\
+         \x20 %k_std = call float @llvm.sqrt.f32(float %k_var)\n\
+         \x20 %scale_k = fdiv float 1.0, %k_std\n\
+         \x20 %q_mean = fmul float {qsum}, 0.0078125\n\
+         \x20 %q_var = fadd float %q_mean, %eps\n\
+         \x20 %q_std = call float @llvm.sqrt.f32(float %q_var)\n\
+         \x20 %scale_q = fdiv float 1.0, %q_std\n\
+         \x20 %neg_b = fsub float 0.0, %beta_raw\n\
+         \x20 %neg_b_l2 = fmul float %neg_b, {LOG2E_F64}\n\
+         \x20 %exp_neg_b = call float @llvm.exp2.f32(float %neg_b_l2)\n\
+         \x20 %b_den = fadd float 1.0, %exp_neg_b\n\
+         \x20 %beta_pro = fdiv float 1.0, %b_den\n\
+         \x20 %dt_p = getelementptr inbounds float, ptr addrspace(1) %dt_ptr, i64 %h_idx\n\
+         \x20 %dt_v = load float, ptr addrspace(1) %dt_p, align 4\n\
+         \x20 %a_p = getelementptr inbounds float, ptr addrspace(1) %a_ptr, i64 %h_idx\n\
+         \x20 %a_v = load float, ptr addrspace(1) %a_p, align 4\n\
+         \x20 %alpha = fadd float %g_raw, %dt_v\n\
+         \x20 %alpha_l2 = fmul float %alpha, {LOG2E_F64}\n\
+         \x20 %exp_a = call float @llvm.exp2.f32(float %alpha_l2)\n\
+         \x20 %one_plus = fadd float 1.0, %exp_a\n\
+         \x20 %sp_l2 = call float @llvm.log2.f32(float %one_plus)\n\
+         \x20 %sp_ln = fmul float %sp_l2, {LN2_F64}\n\
+         \x20 %alpha_gt20 = fcmp ogt float %alpha, 20.0\n\
+         \x20 %sp = select i1 %alpha_gt20, float %alpha, float %sp_ln\n\
+         \x20 %g_pro = fmul float %sp, %a_v\n"
+    );
+    for r in 0..8 {
+        let _ = write!(
+            out,
+            "  %kr_nrm_{r} = fmul float %scale_k, %kr_raw_{r}\n\
+             \x20 %kr_pro_{r} = fmul float %kr_nrm_{r}, %qk_scale\n\
+             \x20 %qr_nrm_{r} = fmul float %scale_q, %qr_raw_{r}\n\
+             \x20 %qr_pro_{r} = fmul float %qr_nrm_{r}, %qk_scale\n"
+        );
+    }
+    out.push_str(
+        "  br label %gdn_post_pro\n\n\
+         gdn_post_pro:\n\
+         \x20 %beta_val = phi float [ %beta_raw, %gdn_body ], [ %beta_pro, %gdn_pro ]\n\
+         \x20 %g_log = phi float [ %g_raw, %gdn_body ], [ %g_pro, %gdn_pro ]\n",
+    );
+    for r in 0..8 {
+        let _ = write!(
+            out,
+            "  %k_reg_{r} = phi float [ %kr_raw_{r}, %gdn_body ], [ %kr_pro_{r}, %gdn_pro ]\n\
+             \x20 %q_reg_{r} = phi float [ %qr_raw_{r}, %gdn_body ], [ %qr_pro_{r}, %gdn_pro ]\n"
+        );
+    }
+    let _ = write!(
+        out,
+        "  %g_l2 = fmul float %g_log, {LOG2E_F64}\n\
+         \x20 %g_val = call float @llvm.exp2.f32(float %g_l2)\n"
+    );
+    let mut kv_acc = "0.0".to_owned();
+    for r in 0..8 {
+        let _ = writeln!(
+            out,
+            "  %kv_sh_{r} = call float @llvm.fma.f32(float %s_{r}, float %k_reg_{r}, float {kv_acc})"
+        );
+        kv_acc = format!("%kv_sh_{r}");
+    }
+    let kv_col = emit_swizzle_reduce_f32(out, "gdn_kv", &kv_acc, &SW16, false);
+    let _ = write!(
+        out,
+        "  %g_kv = fmul float %g_val, {kv_col}\n\
+         \x20 %v_diff = fsub float %v_col, %g_kv\n\
+         \x20 %delta_col = fmul float %v_diff, %beta_val\n"
+    );
+    let mut attn_acc = "0.0".to_owned();
+    for r in 0..8 {
+        let _ = write!(
+            out,
+            "  %gs_{r} = fmul float %g_val, %s_{r}\n\
+             \x20 %s_next_{r} = call float @llvm.fma.f32(float %k_reg_{r}, float %delta_col, float %gs_{r})\n\
+             \x20 %at_sh_{r} = call float @llvm.fma.f32(float %s_next_{r}, float %q_reg_{r}, float {attn_acc})\n"
+        );
+        attn_acc = format!("%at_sh_{r}");
+    }
+    let attn_col = emit_swizzle_reduce_f32(out, "gdn_at", &attn_acc, &SW16, false);
+    let _ = write!(
+        out,
+        "  br i1 %is_l0, label %gdn_wr_at, label %gdn_iter_end\n\n\
+         gdn_wr_at:\n\
+         \x20 %attn_scaled = fmul float {attn_col}, %scale\n\
+         \x20 %t_attn_off = mul i64 %t, %attn_step\n\
+         \x20 %dst_idx = add i64 %attn_base, %t_attn_off\n\
+         \x20 %dst_p = getelementptr inbounds float, ptr addrspace(1) %dst_ptr, i64 %dst_idx\n\
+         \x20 store float %attn_scaled, ptr addrspace(1) %dst_p, align 4\n\
+         \x20 br label %gdn_iter_end\n\n\
+         gdn_iter_end:\n\
+         \x20 %t_next = add i64 %t, 1\n\
+         \x20 br label %gdn_loop\n\n\
+         gdn_store:\n"
+    );
+    for r in 0..8u64 {
+        let off = r * 16;
+        let _ = write!(
+            out,
+            "  %so_o{r} = add i64 %lane_col64, {off}\n\
+             \x20 %so_i{r} = add i64 %state_base, %so_o{r}\n\
+             \x20 %so_p{r} = getelementptr inbounds float, ptr addrspace(1) %state_ptr, i64 %so_i{r}\n\
+             \x20 store float %s_{r}, ptr addrspace(1) %so_p{r}, align 4\n"
+        );
+    }
+    out.push_str("  br label %exit\n\nexit:\n  ret void\n}\n\n");
+}
+
+fn emit_concat_non_cont_u32_kernel(out: &mut String, attr_idx: u32) {
+    let kname = GGML_CONCAT_NON_CONT_U32_KERNEL_NAME;
+    let _ = writeln!(
+        out,
+        "define amdgpu_kernel void @{kname}(\
+         ptr addrspace(1) readonly %src0_ptr, ptr addrspace(1) readonly %src1_ptr, \
+         ptr addrspace(1) writeonly %dst_ptr, \
+         i64 %nb01, i64 %nb02, i64 %nb03, i64 %nb11, i64 %nb12, i64 %nb13, \
+         i64 %nb1, i64 %nb2, i64 %nb3, \
+         i32 %ne00, i32 %ne10, i32 %ne0, i32 %ne1, i32 %ne2, i32 %ne3, \
+         i32 %n_rows, i32 %lanes_per_row, i32 %rows_per_wg, i32 %_pad0, i32 %_pad1, i32 %_pad2) #{attr_idx} {{"
+    );
+    out.push_str(
+        "entry:\n\
+         \x20 %tid = call i32 @llvm.amdgcn.workitem.id.x()\n\
+         \x20 %wg_x = call i32 @llvm.amdgcn.workgroup.id.x()\n\
+         \x20 %row_wg = udiv i32 %tid, %lanes_per_row\n\
+         \x20 %lane = urem i32 %tid, %lanes_per_row\n\
+         \x20 %row_base = mul i32 %wg_x, %rows_per_wg\n\
+         \x20 %row = add i32 %row_base, %row_wg\n\
+         \x20 %row_ok = icmp ult i32 %row, %n_rows\n\
+         \x20 br i1 %row_ok, label %row_init, label %exit\n\n\
+         row_init:\n\
+         \x20 %ne2_1 = icmp eq i32 %ne2, 1\n\
+         \x20 %ne3_1 = icmp eq i32 %ne3, 1\n\
+         \x20 %is_2d = and i1 %ne2_1, %ne3_1\n\
+         \x20 br i1 %is_2d, label %idx_2d, label %idx_4d\n\n\
+         idx_2d:\n\
+         \x20 br label %idx_mrg\n\n\
+         idx_4d:\n\
+         \x20 %i1_4 = urem i32 %row, %ne1\n\
+         \x20 %r12 = udiv i32 %row, %ne1\n\
+         \x20 %i2_4 = urem i32 %r12, %ne2\n\
+         \x20 %i3_4 = udiv i32 %r12, %ne2\n\
+         \x20 br label %idx_mrg\n\n\
+         idx_mrg:\n\
+         \x20 %i1 = phi i32 [ %row, %idx_2d ], [ %i1_4, %idx_4d ]\n\
+         \x20 %i2 = phi i32 [ 0, %idx_2d ], [ %i2_4, %idx_4d ]\n\
+         \x20 %i3 = phi i32 [ 0, %idx_2d ], [ %i3_4, %idx_4d ]\n\
+         \x20 %i1_64 = zext i32 %i1 to i64\n\
+         \x20 %i2_64 = zext i32 %i2 to i64\n\
+         \x20 %i3_64 = zext i32 %i3 to i64\n\
+         \x20 %s0_o1 = mul i64 %i1_64, %nb01\n\
+         \x20 %s0_o2 = mul i64 %i2_64, %nb02\n\
+         \x20 %s0_o3 = mul i64 %i3_64, %nb03\n\
+         \x20 %s0_o12 = add i64 %s0_o1, %s0_o2\n\
+         \x20 %s0_off = add i64 %s0_o12, %s0_o3\n\
+         \x20 %p_s0 = getelementptr inbounds i8, ptr addrspace(1) %src0_ptr, i64 %s0_off\n\
+         \x20 %s1_o1 = mul i64 %i1_64, %nb11\n\
+         \x20 %s1_o2 = mul i64 %i2_64, %nb12\n\
+         \x20 %s1_o3 = mul i64 %i3_64, %nb13\n\
+         \x20 %s1_o12 = add i64 %s1_o1, %s1_o2\n\
+         \x20 %s1_off = add i64 %s1_o12, %s1_o3\n\
+         \x20 %p_s1 = getelementptr inbounds i8, ptr addrspace(1) %src1_ptr, i64 %s1_off\n\
+         \x20 %d_o1 = mul i64 %i1_64, %nb1\n\
+         \x20 %d_o2 = mul i64 %i2_64, %nb2\n\
+         \x20 %d_o3 = mul i64 %i3_64, %nb3\n\
+         \x20 %d_o12 = add i64 %d_o1, %d_o2\n\
+         \x20 %d_off = add i64 %d_o12, %d_o3\n\
+         \x20 %p_dst0 = getelementptr inbounds i8, ptr addrspace(1) %dst_ptr, i64 %d_off\n\
+         \x20 %ne00_64 = zext i32 %ne00 to i64\n\
+         \x20 %ne00_bytes = shl i64 %ne00_64, 2\n\
+         \x20 %p_dst1 = getelementptr inbounds i8, ptr addrspace(1) %p_dst0, i64 %ne00_bytes\n\
+         \x20 %nvec0 = lshr i32 %ne00, 2\n\
+         \x20 %vtail0 = shl i32 %nvec0, 2\n\
+         \x20 %nvec1 = lshr i32 %ne10, 2\n\
+         \x20 %vtail1 = shl i32 %nvec1, 2\n\
+         \x20 br label %p0_vloop\n\n\
+         p0_vloop:\n\
+         \x20 %v0 = phi i32 [ %lane, %idx_mrg ], [ %v0_n, %p0_vbody ]\n\
+         \x20 %v0_ok = icmp ult i32 %v0, %nvec0\n\
+         \x20 br i1 %v0_ok, label %p0_vbody, label %p0_tloop_ent\n\n\
+         p0_vbody:\n\
+         \x20 %v0_64 = zext i32 %v0 to i64\n\
+         \x20 %v0_b = shl i64 %v0_64, 4\n\
+         \x20 %p0_sp = getelementptr inbounds i8, ptr addrspace(1) %p_s0, i64 %v0_b\n\
+         \x20 %p0_vv = load <4 x i32>, ptr addrspace(1) %p0_sp, align 4\n\
+         \x20 %p0_dp = getelementptr inbounds i8, ptr addrspace(1) %p_dst0, i64 %v0_b\n\
+         \x20 store <4 x i32> %p0_vv, ptr addrspace(1) %p0_dp, align 4\n\
+         \x20 %v0_n = add i32 %v0, %lanes_per_row\n\
+         \x20 br label %p0_vloop\n\n\
+         p0_tloop_ent:\n\
+         \x20 %t0_init = add i32 %vtail0, %lane\n\
+         \x20 br label %p0_tloop\n\n\
+         p0_tloop:\n\
+         \x20 %t0 = phi i32 [ %t0_init, %p0_tloop_ent ], [ %t0_n, %p0_tbody ]\n\
+         \x20 %t0_ok = icmp ult i32 %t0, %ne00\n\
+         \x20 br i1 %t0_ok, label %p0_tbody, label %p1_vloop_ent\n\n\
+         p0_tbody:\n\
+         \x20 %t0_64 = zext i32 %t0 to i64\n\
+         \x20 %t0_b = shl i64 %t0_64, 2\n\
+         \x20 %t0_sp = getelementptr inbounds i8, ptr addrspace(1) %p_s0, i64 %t0_b\n\
+         \x20 %t0_val = load i32, ptr addrspace(1) %t0_sp, align 4\n\
+         \x20 %t0_dp = getelementptr inbounds i8, ptr addrspace(1) %p_dst0, i64 %t0_b\n\
+         \x20 store i32 %t0_val, ptr addrspace(1) %t0_dp, align 4\n\
+         \x20 %t0_n = add i32 %t0, %lanes_per_row\n\
+         \x20 br label %p0_tloop\n\n\
+         p1_vloop_ent:\n\
+         \x20 br label %p1_vloop\n\n\
+         p1_vloop:\n\
+         \x20 %v1 = phi i32 [ %lane, %p1_vloop_ent ], [ %v1_n, %p1_vbody ]\n\
+         \x20 %v1_ok = icmp ult i32 %v1, %nvec1\n\
+         \x20 br i1 %v1_ok, label %p1_vbody, label %p1_tloop_ent\n\n\
+         p1_vbody:\n\
+         \x20 %v1_64 = zext i32 %v1 to i64\n\
+         \x20 %v1_b = shl i64 %v1_64, 4\n\
+         \x20 %p1_sp = getelementptr inbounds i8, ptr addrspace(1) %p_s1, i64 %v1_b\n\
+         \x20 %p1_vv = load <4 x i32>, ptr addrspace(1) %p1_sp, align 4\n\
+         \x20 %p1_dp = getelementptr inbounds i8, ptr addrspace(1) %p_dst1, i64 %v1_b\n\
+         \x20 store <4 x i32> %p1_vv, ptr addrspace(1) %p1_dp, align 4\n\
+         \x20 %v1_n = add i32 %v1, %lanes_per_row\n\
+         \x20 br label %p1_vloop\n\n\
+         p1_tloop_ent:\n\
+         \x20 %t1_init = add i32 %vtail1, %lane\n\
+         \x20 br label %p1_tloop\n\n\
+         p1_tloop:\n\
+         \x20 %t1 = phi i32 [ %t1_init, %p1_tloop_ent ], [ %t1_n, %p1_tbody ]\n\
+         \x20 %t1_ok = icmp ult i32 %t1, %ne10\n\
+         \x20 br i1 %t1_ok, label %p1_tbody, label %exit\n\n\
+         p1_tbody:\n\
+         \x20 %t1_64 = zext i32 %t1 to i64\n\
+         \x20 %t1_b = shl i64 %t1_64, 2\n\
+         \x20 %t1_sp = getelementptr inbounds i8, ptr addrspace(1) %p_s1, i64 %t1_b\n\
+         \x20 %t1_val = load i32, ptr addrspace(1) %t1_sp, align 4\n\
+         \x20 %t1_dp = getelementptr inbounds i8, ptr addrspace(1) %p_dst1, i64 %t1_b\n\
+         \x20 store i32 %t1_val, ptr addrspace(1) %t1_dp, align 4\n\
+         \x20 %t1_n = add i32 %t1, %lanes_per_row\n\
+         \x20 br label %p1_tloop\n\n\
+         exit:\n\
+         \x20 ret void\n\
+         }\n\n"
+    );
+}
+
+fn emit_unary_gated_q8_1_kernel(out: &mut String, attr_idx: u32) {
+    const LOG2E_F64: &str = "0x3FF7154760000000";
+    const SW32: [(u32, u32); 5] = [(16, 16415), (8, 8223), (4, 4127), (2, 2079), (1, 1055)];
+    let kname = GGML_UNARY_GATED_Q8_1_KERNEL_NAME;
+    let _ = writeln!(
+        out,
+        "define amdgpu_kernel void @{kname}(\
+         ptr addrspace(1) readonly %x_ptr, ptr addrspace(1) readonly %g_ptr, \
+         ptr addrspace(1) writeonly %dst_f32_ptr, ptr addrspace(1) noalias writeonly %dst_q8_1_ptr, \
+         i32 %n_cols, i32 %nrows, i32 %o0, i32 %o1, i32 %kx_padded, i32 %stride_row_q8_blocks, \
+         i32 %_pad0, i32 %_pad1) #{attr_idx} {{"
+    );
+    out.push_str(
+        "entry:\n\
+         \x20 %tid = call i32 @llvm.amdgcn.workitem.id.x()\n\
+         \x20 %wg_x = call i32 @llvm.amdgcn.workgroup.id.x()\n\
+         \x20 %wg_y = call i32 @llvm.amdgcn.workgroup.id.y()\n\
+         \x20 %row_ok = icmp ult i32 %wg_y, %nrows\n\
+         \x20 %grp = lshr i32 %tid, 5\n\
+         \x20 %lane32 = and i32 %tid, 31\n\
+         \x20 %blk_wg = shl i32 %wg_x, 3\n\
+         \x20 %blk = add i32 %blk_wg, %grp\n\
+         \x20 %n_blks = lshr i32 %kx_padded, 5\n\
+         \x20 %blk_ok = icmp ult i32 %blk, %n_blks\n\
+         \x20 %active = and i1 %row_ok, %blk_ok\n\
+         \x20 br i1 %active, label %calc, label %exit\n\n\
+         calc:\n\
+         \x20 %col0 = shl i32 %blk, 5\n\
+         \x20 %col = add i32 %col0, %lane32\n\
+         \x20 %col_ok = icmp ult i32 %col, %n_cols\n\
+         \x20 %row64 = zext i32 %wg_y to i64\n\
+         \x20 %col64 = zext i32 %col to i64\n\
+         \x20 br i1 %col_ok, label %do_silu, label %quant\n\n\
+         do_silu:\n\
+         \x20 %o0_64 = zext i32 %o0 to i64\n\
+         \x20 %o1_64 = zext i32 %o1 to i64\n\
+         \x20 %xb = mul i64 %row64, %o0_64\n\
+         \x20 %xi = add i64 %xb, %col64\n\
+         \x20 %xp = getelementptr inbounds float, ptr addrspace(1) %x_ptr, i64 %xi\n\
+         \x20 %xv = load float, ptr addrspace(1) %xp, align 4\n\
+         \x20 %gb = mul i64 %row64, %o1_64\n\
+         \x20 %gi = add i64 %gb, %col64\n\
+         \x20 %gp = getelementptr inbounds float, ptr addrspace(1) %g_ptr, i64 %gi\n\
+         \x20 %gv = load float, ptr addrspace(1) %gp, align 4\n",
+    );
+    let _ = write!(
+        out,
+        "  %neg_x = fsub float 0.0, %xv\n\
+         \x20 %nx_l2 = fmul float %neg_x, {LOG2E_F64}\n\
+         \x20 %exp_nx = call float @llvm.exp2.f32(float %nx_l2)\n\
+         \x20 %sig_den = fadd float 1.0, %exp_nx\n\
+         \x20 %sig = fdiv float %xv, %sig_den\n\
+         \x20 %sv_calc = fmul float %sig, %gv\n\
+         \x20 %has_f32 = icmp ne ptr addrspace(1) %dst_f32_ptr, null\n\
+         \x20 br i1 %has_f32, label %wr_f32, label %quant\n\n\
+         wr_f32:\n\
+         \x20 %nc64 = zext i32 %n_cols to i64\n\
+         \x20 %fb = mul i64 %row64, %nc64\n\
+         \x20 %fi = add i64 %fb, %col64\n\
+         \x20 %fp = getelementptr inbounds float, ptr addrspace(1) %dst_f32_ptr, i64 %fi\n\
+         \x20 store float %sv_calc, ptr addrspace(1) %fp, align 4\n\
+         \x20 br label %quant\n\n\
+         quant:\n\
+         \x20 %sv = phi float [ 0.0, %calc ], [ %sv_calc, %do_silu ], [ %sv_calc, %wr_f32 ]\n\
+         \x20 %abs_sv = call float @llvm.fabs.f32(float %sv)\n"
+    );
+    let amax = emit_swizzle_reduce_f32(out, "ug_mx", "%abs_sv", &SW32, true);
+    let _ = write!(
+        out,
+        "  %qd = fdiv float {amax}, 127.0\n\
+         \x20 %qnz = fcmp one float {amax}, 0.0\n\
+         \x20 %invd_r = fdiv float 127.0, {amax}\n\
+         \x20 %qinv = select i1 %qnz, float %invd_r, float 0.0\n\
+         \x20 %qsc = fmul float %sv, %qinv\n\
+         \x20 %qrd = call float @llvm.round.f32(float %qsc)\n\
+         \x20 %qi32 = fptosi float %qrd to i32\n\
+         \x20 %qi8 = trunc i32 %qi32 to i8\n"
+    );
+    let mut scur = "%qi32".to_owned();
+    for (step, mask) in SW32 {
+        let _ = write!(
+            out,
+            "  %ug_ssw_{step} = call i32 @llvm.amdgcn.ds.swizzle(i32 {scur}, i32 {mask})\n\
+             \x20 %ug_ss_{step} = add i32 {scur}, %ug_ssw_{step}\n"
+        );
+        scur = format!("%ug_ss_{step}");
+    }
+    let _ = write!(
+        out,
+        "  %srq64 = zext i32 %stride_row_q8_blocks to i64\n\
+         \x20 %blk64 = zext i32 %blk to i64\n\
+         \x20 %qblk0 = mul i64 %row64, %srq64\n\
+         \x20 %qblk = add i64 %qblk0, %blk64\n\
+         \x20 %qbyte = mul i64 %qblk, 36\n\
+         \x20 %lane_off = add i32 %lane32, 4\n\
+         \x20 %lane_off64 = zext i32 %lane_off to i64\n\
+         \x20 %qoff = add i64 %qbyte, %lane_off64\n\
+         \x20 %qp = getelementptr inbounds i8, ptr addrspace(1) %dst_q8_1_ptr, i64 %qoff\n\
+         \x20 store i8 %qi8, ptr addrspace(1) %qp, align 1\n\
+         \x20 %is_l0 = icmp eq i32 %lane32, 0\n\
+         \x20 br i1 %is_l0, label %wr_ds, label %exit\n\n\
+         wr_ds:\n\
+         \x20 %dh = fptrunc float %qd to half\n\
+         \x20 %sumf = sitofp i32 {scur} to float\n\
+         \x20 %dsf = fmul float %qd, %sumf\n\
+         \x20 %sh = fptrunc float %dsf to half\n\
+         \x20 %d16 = bitcast half %dh to i16\n\
+         \x20 %s16 = bitcast half %sh to i16\n\
+         \x20 %d32 = zext i16 %d16 to i32\n\
+         \x20 %s32 = zext i16 %s16 to i32\n\
+         \x20 %s32hi = shl i32 %s32, 16\n\
+         \x20 %ds32 = or i32 %d32, %s32hi\n\
+         \x20 %dsp = getelementptr inbounds i8, ptr addrspace(1) %dst_q8_1_ptr, i64 %qbyte\n\
+         \x20 store i32 %ds32, ptr addrspace(1) %dsp, align 4\n\
+         \x20 br label %exit\n\n\
+         exit:\n\
+         \x20 ret void\n\
+         }}\n\n"
+    );
+}
+
 pub(crate) fn append_hybrid_ops_llvm_ir(out: &mut String, target: IsaTarget) {
     emit_bf16_gemv_w64_kernel(out, target, 4);
     emit_topk_moe_w64_kernel(out, target, 4);
+    emit_gdn_f32_d128_kernel(out, 6);
+    emit_concat_non_cont_u32_kernel(out, 6);
+    emit_unary_gated_q8_1_kernel(out, 6);
 }
 
 #[cfg(test)]
@@ -1154,5 +2238,117 @@ mod tests {
         assert_eq!(d_tk.grid_dim, [128, 1, 1]);
         assert_eq!(d_tk.block_dim, [64, 1, 1]);
         assert_eq!(u32::from_le_bytes(d_tk.kernarg[44..48].try_into().unwrap()), 4);
+
+        let gdn_name = "_Z20gated_delta_net_cudaILi128ELb0ELb0ELb0ELi4ELb1EEvPKfS1_S1_S1_S1_S1_PfS2_llll";
+        let mut gdn_args: Vec<KernelArgMetadata> = (0..20)
+            .map(|i| KernelArgMetadata {
+                name: format!("a{i}"),
+                offset: i * 8,
+                size: 8,
+                value_kind: if i < 8 {
+                    ValueKind::GlobalBuffer
+                } else {
+                    ValueKind::ByValue
+                },
+            })
+            .collect();
+        gdn_args.push(KernelArgMetadata {
+            name: "neqk1".to_owned(),
+            offset: 160,
+            size: 12,
+            value_kind: ValueKind::ByValue,
+        });
+        gdn_args.push(KernelArgMetadata {
+            name: "rq3".to_owned(),
+            offset: 172,
+            size: 12,
+            value_kind: ValueKind::ByValue,
+        });
+        gdn_args.push(val32_arg("scale", 184));
+        gdn_args.push(KernelArgMetadata {
+            name: "state_slot_stride".to_owned(),
+            offset: 192,
+            size: 8,
+            value_kind: ValueKind::ByValue,
+        });
+        gdn_args.push(val32_arg("K", 200));
+        gdn_args.push(KernelArgMetadata {
+            name: "rep".to_owned(),
+            offset: 208,
+            size: 232,
+            value_kind: ValueKind::ByValue,
+        });
+        let gdn_meta = KernelMetadata {
+            symbol: format!("{gdn_name}.kd"),
+            name: gdn_name.to_owned(),
+            kernarg_segment_size: 440,
+            group_segment_fixed_size: 0,
+            private_segment_fixed_size: 0,
+            wavefront_size: 64,
+            max_flat_workgroup_size: 256,
+            args: gdn_args,
+        };
+        let p_gdn = parse_ggml_gdn_symbol(gdn_name, &gdn_meta).expect("parse gdn");
+        assert!(p_gdn.prologue);
+        let mut gdn_ka = [0u8; 440];
+        for i in 0..8usize {
+            gdn_ka[i * 8..(i + 1) * 8].copy_from_slice(&(0x1000u64 + i as u64 * 0x100).to_le_bytes());
+        }
+        gdn_ka[64..72].copy_from_slice(&48u64.to_le_bytes()); // H
+        gdn_ka[72..80].copy_from_slice(&512u64.to_le_bytes()); // n_tokens
+        gdn_ka[80..88].copy_from_slice(&1u64.to_le_bytes()); // n_seqs
+        gdn_ka[168..172].copy_from_slice(&16u32.to_le_bytes()); // neqk1
+        gdn_ka[180..184].copy_from_slice(&1u32.to_le_bytes()); // rq3
+        gdn_ka[208 + 216..208 + 224].copy_from_slice(&0x9000u64.to_le_bytes()); // dt
+        gdn_ka[208 + 224..208 + 232].copy_from_slice(&0x9800u64.to_le_bytes()); // a
+        let d_gdn = decode_ggml_gdn_launch(p_gdn, &gdn_meta, &gdn_ka).expect("decode gdn");
+        assert_eq!(d_gdn.grid_dim, [48, 1, 8]);
+        assert_eq!(d_gdn.block_dim, [256, 1, 1]);
+
+        let cat_name = "_Z15concat_non_contIjLi0EEvPKcS1_Pcllllmmmmllllmmmmllllmmmm";
+        let cat_args: Vec<KernelArgMetadata> = (0..27)
+            .map(|i| KernelArgMetadata {
+                name: format!("c{i}"),
+                offset: i * 8,
+                size: 8,
+                value_kind: if i < 3 {
+                    ValueKind::GlobalBuffer
+                } else {
+                    ValueKind::ByValue
+                },
+            })
+            .collect();
+        let cat_meta = KernelMetadata {
+            symbol: format!("{cat_name}.kd"),
+            name: cat_name.to_owned(),
+            kernarg_segment_size: 216,
+            group_segment_fixed_size: 0,
+            private_segment_fixed_size: 0,
+            wavefront_size: 64,
+            max_flat_workgroup_size: 256,
+            args: cat_args,
+        };
+        assert!(is_ggml_concat_non_cont_u32_symbol(cat_name, &cat_meta));
+        let mut cat_ka = [0u8; 216];
+        for i in 0..3usize {
+            cat_ka[i * 8..(i + 1) * 8].copy_from_slice(&(0x2000u64 + i as u64 * 0x100).to_le_bytes());
+        }
+        cat_ka[24..32].copy_from_slice(&32i64.to_le_bytes()); // ne00
+        cat_ka[32..40].copy_from_slice(&512i64.to_le_bytes()); // ne01
+        cat_ka[40..48].copy_from_slice(&1i64.to_le_bytes());
+        cat_ka[48..56].copy_from_slice(&1i64.to_le_bytes());
+        cat_ka[56..64].copy_from_slice(&4u64.to_le_bytes()); // nb00
+        cat_ka[88..96].copy_from_slice(&96i64.to_le_bytes()); // ne10
+        cat_ka[96..104].copy_from_slice(&512i64.to_le_bytes()); // ne11
+        cat_ka[104..112].copy_from_slice(&1i64.to_le_bytes());
+        cat_ka[112..120].copy_from_slice(&1i64.to_le_bytes());
+        cat_ka[120..128].copy_from_slice(&4u64.to_le_bytes()); // nb10
+        cat_ka[152..160].copy_from_slice(&128i64.to_le_bytes()); // ne0
+        cat_ka[160..168].copy_from_slice(&512i64.to_le_bytes()); // ne1
+        cat_ka[168..176].copy_from_slice(&1i64.to_le_bytes());
+        cat_ka[176..184].copy_from_slice(&1i64.to_le_bytes());
+        cat_ka[184..192].copy_from_slice(&4u64.to_le_bytes()); // nb0
+        let d_cat = decode_ggml_concat_non_cont_u32_launch(&cat_meta, &cat_ka).expect("decode concat");
+        assert_eq!(d_cat.grid_dim, [64, 1, 1]);
     }
 }

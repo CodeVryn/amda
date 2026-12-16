@@ -49,7 +49,8 @@ pub use attention::{
     FLASH_ATTN_MFMA_THREADS, FLASH_ATTN_MODULE_SENTINEL, FLASH_ATTN_PAGED_F16,
     FLASH_ATTN_PAGED_KERNARG_BYTES, FLASH_ATTN_SPLITKV_KERNARG_BYTES, FLASH_ATTN_SPLITKV_REDUCE,
     FLASH_ATTN_SPLITKV_REDUCE_KERNARG_BYTES, FLASH_ATTN_WMMA_LDS_BYTES, GGML_FATTN_KERNARG_BYTES,
-    GGML_FATTN_MFMA_F16, GGML_FATTN_MFMA_LDS_BYTES,
+    GGML_FATTN_MFMA_D256_BR, GGML_FATTN_MFMA_D256_LDS_BYTES, GGML_FATTN_MFMA_F16,
+    GGML_FATTN_MFMA_F16_D256, GGML_FATTN_MFMA_LDS_BYTES,
 };
 pub use backend::{
     allocate_registers, analyze_divergence, compile_tier0_native, verify_encoded_machine_code,
@@ -80,11 +81,18 @@ pub use ggml_fingerprint::{
     ItaniumTemplateArg, ItaniumTemplateInfo, QuantizeQ8ArgMap, RmsNormArgMap,
 };
 pub use hybrid_ops::{
-    decode_ggml_bf16_gemv_launch, decode_ggml_topk_moe_launch, parse_ggml_bf16_gemv_symbol,
-    parse_ggml_topk_moe_symbol, DecodedGgmlBf16GemvLaunch, DecodedGgmlTopkMoeLaunch,
-    ParsedGgmlBf16GemvSymbol, ParsedGgmlTopkMoeSymbol, GGML_BF16_GEMV_W64_KERNARG_BYTES,
-    GGML_BF16_GEMV_W64_KERNEL_NAME, GGML_BF16_GEMV_W64_THREADS, GGML_TOPK_MOE_W64_KERNARG_BYTES,
-    GGML_TOPK_MOE_W64_KERNEL_NAME, GGML_TOPK_MOE_W64_THREADS, HYBRID_OPS_KERNEL_COUNT,
+    decode_ggml_bf16_gemv_launch, decode_ggml_concat_non_cont_u32_launch,
+    decode_ggml_gdn_launch, decode_ggml_topk_moe_launch, is_ggml_concat_non_cont_u32_symbol,
+    pack_ggml_unary_gated_q8_1_kernargs, parse_ggml_bf16_gemv_symbol, parse_ggml_gdn_symbol,
+    parse_ggml_topk_moe_symbol, DecodedGgmlBf16GemvLaunch, DecodedGgmlConcatU32Launch,
+    DecodedGgmlGdnLaunch, DecodedGgmlTopkMoeLaunch, ParsedGgmlBf16GemvSymbol,
+    ParsedGgmlGdnSymbol, ParsedGgmlTopkMoeSymbol, GGML_BF16_GEMV_W64_KERNARG_BYTES,
+    GGML_BF16_GEMV_W64_KERNEL_NAME, GGML_BF16_GEMV_W64_THREADS,
+    GGML_CONCAT_NON_CONT_U32_KERNARG_BYTES, GGML_CONCAT_NON_CONT_U32_KERNEL_NAME,
+    GGML_CONCAT_NON_CONT_U32_THREADS, GGML_GDN_F32_D128_KERNARG_BYTES,
+    GGML_GDN_F32_D128_KERNEL_NAME, GGML_GDN_F32_D128_THREADS, GGML_TOPK_MOE_W64_KERNARG_BYTES,
+    GGML_TOPK_MOE_W64_KERNEL_NAME, GGML_TOPK_MOE_W64_THREADS, GGML_UNARY_GATED_Q8_1_KERNARG_BYTES,
+    GGML_UNARY_GATED_Q8_1_KERNEL_NAME, GGML_UNARY_GATED_Q8_1_THREADS, HYBRID_OPS_KERNEL_COUNT,
 };
 pub use ir::{
     analyze_kernel_fusion, detect_readonly_global_ptr_params, emit_llvm_ir,

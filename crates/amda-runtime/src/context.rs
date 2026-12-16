@@ -20,7 +20,8 @@ use crate::trace::{
     trace_log,
 };
 use amda_compiler::{
-    decode_ggml_bf16_gemv_launch, decode_ggml_fattn_combine_ptrs, decode_ggml_fattn_tile_launch,
+    decode_ggml_bf16_gemv_launch, decode_ggml_concat_non_cont_u32_launch,
+    decode_ggml_fattn_combine_ptrs, decode_ggml_fattn_tile_launch, decode_ggml_gdn_launch,
     decode_ggml_mmq_fixup_ptrs, decode_ggml_mmq_launch_for_target, decode_ggml_mmvq_launch,
     decode_ggml_topk_moe_launch, mmq_matrix_supported, patch_ggml_fattn_dst_ptr,
     promote_threshold_from_env, tile_mfma_supported, CompileTier, Compiler, DecodedGgmlFattnLaunch,
@@ -1799,21 +1800,35 @@ impl Context {
                         .remove(&(target_stream.queue_id, parts_ptr, meta_ptr))
                     {
                         patch_ggml_fattn_dst_ptr(&mut dec.kernarg, real_dst_ptr);
-                        fattn_override = Some((&table.prefill, dec));
+                        let entry = if dec.head_dim == 256 {
+                            table.prefill_d256.as_ref()
+                        } else {
+                            Some(&table.prefill)
+                        };
+                        if let Some(entry) = entry {
+                            fattn_override = Some((entry, dec));
+                        }
                     }
                 }
             } else if let Some(parsed) = func.fattn_tile_symbol {
                 if let Some(dec) =
                     decode_ggml_fattn_tile_launch(parsed, active_meta, raw_kernarg_bytes)
                 {
-                    if grid_dim[1] > 1 && dec.dst_meta_ptr != 0 {
-                        self.pending_fattn_combines
-                            .lock()
-                            .expect("pending fattn combines lock")
-                            .insert((target_stream.queue_id, dec.dst_ptr, dec.dst_meta_ptr), dec);
-                        return Ok(());
+                    let entry = if dec.head_dim == 256 {
+                        table.prefill_d256.as_ref()
+                    } else {
+                        Some(&table.prefill)
+                    };
+                    if let Some(entry) = entry {
+                        if grid_dim[1] > 1 && dec.dst_meta_ptr != 0 {
+                            self.pending_fattn_combines
+                                .lock()
+                                .expect("pending fattn combines lock")
+                                .insert((target_stream.queue_id, dec.dst_ptr, dec.dst_meta_ptr), dec);
+                            return Ok(());
+                        }
+                        fattn_override = Some((entry, dec));
                     }
-                    fattn_override = Some((&table.prefill, dec));
                 }
             }
         }
@@ -1823,7 +1838,10 @@ impl Context {
             && mmq_override.is_none()
             && mmvq_override.is_none()
             && fattn_override.is_none()
-            && (func.bf16_gemv_symbol.is_some() || func.topk_moe_symbol.is_some())
+            && (func.bf16_gemv_symbol.is_some()
+                || func.topk_moe_symbol.is_some()
+                || func.gdn_symbol.is_some()
+                || func.is_concat_non_cont_u32)
         {
             self.mmvq_native_table()
         } else {
@@ -1847,6 +1865,22 @@ impl Context {
                 let dec = decode_ggml_topk_moe_launch(parsed, active_meta, raw_kernarg_bytes)?;
                 Some((
                     &table.topk_moe_w64,
+                    dec.grid_dim,
+                    dec.block_dim,
+                    dec.kernarg.to_vec(),
+                ))
+            } else if let Some(parsed) = func.gdn_symbol {
+                let dec = decode_ggml_gdn_launch(parsed, active_meta, raw_kernarg_bytes)?;
+                Some((
+                    &table.gdn_f32_d128,
+                    dec.grid_dim,
+                    dec.block_dim,
+                    dec.kernarg.to_vec(),
+                ))
+            } else if func.is_concat_non_cont_u32 {
+                let dec = decode_ggml_concat_non_cont_u32_launch(active_meta, raw_kernarg_bytes)?;
+                Some((
+                    &table.concat_non_cont_u32,
                     dec.grid_dim,
                     dec.block_dim,
                     dec.kernarg.to_vec(),

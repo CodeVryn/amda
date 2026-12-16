@@ -10,17 +10,18 @@ use crate::module::{
 };
 use crate::stream::Stream;
 use amda_compiler::{
-    analyze_kernel_fusion, decode_ggml_bf16_gemv_launch, decode_ggml_fattn_combine_ptrs,
-    decode_ggml_fattn_tile_launch, decode_ggml_mmq_fixup_ptrs, decode_ggml_mmq_launch,
-    decode_ggml_mmq_launch_for_target, decode_ggml_mmvq_launch, decode_ggml_topk_moe_launch,
-    detect_readonly_global_ptr_params, emit_portable_gemm_lt_ptx, find_fusible_buffer_params,
-    fuse_elementwise_kernels, match_gemm_epilogue_consumer, pack_fused_kernargs,
-    pack_ggml_fattn_combine_q8_1_kernargs, pack_ggml_mmq_kernargs, pack_ggml_mmvq_glu_q8_1_kernargs,
-    pack_ggml_mmvq_qkv3_kernargs, pack_ggml_rms_norm_q8_1_kernargs,
-    pack_ggml_rope_qk_set_rows_v_kernargs, patch_ggml_fattn_dst_ptr, CompileTier, Compiler,
+    analyze_kernel_fusion, decode_ggml_bf16_gemv_launch, decode_ggml_concat_non_cont_u32_launch,
+    decode_ggml_fattn_combine_ptrs, decode_ggml_fattn_tile_launch, decode_ggml_gdn_launch,
+    decode_ggml_mmq_fixup_ptrs, decode_ggml_mmq_launch, decode_ggml_mmq_launch_for_target,
+    decode_ggml_mmvq_launch, decode_ggml_topk_moe_launch, detect_readonly_global_ptr_params,
+    emit_portable_gemm_lt_ptx, find_fusible_buffer_params, fuse_elementwise_kernels,
+    match_gemm_epilogue_consumer, pack_fused_kernargs, pack_ggml_fattn_combine_q8_1_kernargs,
+    pack_ggml_mmq_kernargs, pack_ggml_mmvq_glu_q8_1_kernargs, pack_ggml_mmvq_qkv3_kernargs,
+    pack_ggml_rms_norm_q8_1_kernargs, pack_ggml_rope_qk_set_rows_v_kernargs,
+    pack_ggml_unary_gated_q8_1_kernargs, patch_ggml_fattn_dst_ptr, CompileTier, Compiler,
     DecodedGgmlMmqLaunch, DecodedGgmlMmvqLaunch, FusionCandidate, IrKernel, IrModule, IrType,
     MmqTileVariant, MmvqWaveWidth, ParsedGgmlBf16GemvSymbol, ParsedGgmlFattnTileSymbol,
-    ParsedGgmlMmqSymbol, ParsedGgmlMmvqSymbol, ParsedGgmlTopkMoeSymbol,
+    ParsedGgmlGdnSymbol, ParsedGgmlMmqSymbol, ParsedGgmlMmvqSymbol, ParsedGgmlTopkMoeSymbol,
 };
 use amda_elf::{IsaTarget, KernelMetadata};
 use amda_hal::{
@@ -130,6 +131,8 @@ pub enum GraphNode {
         is_fattn_combine: bool,
         bf16_gemv_symbol: Option<ParsedGgmlBf16GemvSymbol>,
         topk_moe_symbol: Option<ParsedGgmlTopkMoeSymbol>,
+        gdn_symbol: Option<ParsedGgmlGdnSymbol>,
+        is_concat_non_cont_u32: bool,
         metadata: KernelMetadata,
         ir_kernel: Option<Arc<IrKernel>>,
         grid_dim: [u32; 3],
@@ -379,6 +382,8 @@ impl ExecutionGraph {
                 is_fattn_combine: false,
                 bf16_gemv_symbol: None,
                 topk_moe_symbol: None,
+                gdn_symbol: None,
+                is_concat_non_cont_u32: false,
                 metadata,
                 ir_kernel: Some(ir_k),
                 ..
@@ -457,6 +462,8 @@ impl ExecutionGraph {
                 is_fattn_combine: func.is_fattn_combine,
                 bf16_gemv_symbol: func.bf16_gemv_symbol,
                 topk_moe_symbol: func.topk_moe_symbol,
+                gdn_symbol: func.gdn_symbol,
+                is_concat_non_cont_u32: func.is_concat_non_cont_u32,
                 metadata: func.metadata.clone(),
                 ir_kernel: func.ir_kernel.clone(),
                 grid_dim,
@@ -2549,6 +2556,71 @@ impl ExecutionGraph {
         ))
     }
 
+    /// Fuses `unary_gated_op_kernel<op_silu, float>` + multi-row `quantize_q8_1` into a single
+    /// `amda_ggml_unary_gated_q8_1` dispatch, eliding the dead `F32` temp store when possible.
+    fn try_fuse_unary_gated_quantize_q8_1_staged(
+        &self,
+        topo: &[usize],
+        pos: usize,
+        mmvq_table: &MmvqNativeTable,
+        flags: &GraphFusionFlags,
+    ) -> Option<(StagedStep, usize, usize, DecodedQuantizeQ8_1)> {
+        if !flags.quantize_mmvq_fusion {
+            return None;
+        }
+        let ug_idx = topo[pos];
+        if pos + 1 >= topo.len() || topo[pos + 1] != ug_idx + 1 {
+            return None;
+        }
+        let q_idx = topo[pos + 1];
+        if !self.is_linear_span(ug_idx, q_idx) {
+            return None;
+        }
+        let ug = decode_ggml_unary_gated_silu_node(&self.nodes[ug_idx])?;
+        let q0 = decode_ggml_quantize_q8_1_multi_node(&self.nodes[q_idx])?;
+        if !validate_unary_gated_quantize_pair(&ug, &q0) {
+            return None;
+        }
+        let dst_iv = ByteInterval::from_base_len(ug.dst_ptr, ug.k.saturating_mul(4));
+        let skip_dst_f32 = self.is_f32_temp_dead_after(topo, pos + 2, dst_iv, &[]);
+        let entry = &mmvq_table.unary_gated_q8_1;
+        let ka = pack_ggml_unary_gated_q8_1_kernargs(
+            ug.x_ptr,
+            ug.g_ptr,
+            if skip_dst_f32 { 0 } else { ug.dst_ptr },
+            q0.vy_ptr,
+            q0.ne00,
+            q0.ne1,
+            ug.o0 as u32,
+            ug.o1 as u32,
+            q0.ne0 as u32,
+            (q0.ne0 / 32) as u32,
+        );
+        let access = unary_gated_q8_1_access_profile(&ug, &q0, !skip_dst_f32);
+        Some((
+            StagedStep::Kernel {
+                kernel_handle: entry.handle,
+                metadata: entry.metadata.clone(),
+                grid_dim: [(q0.ne0 as u32).div_ceil(256), q0.ne1, 1],
+                block_dim: [amda_compiler::GGML_UNARY_GATED_Q8_1_THREADS, 1, 1],
+                shared_mem: 0,
+                kernarg_bytes: ka.to_vec(),
+                access,
+                recipe: Box::new(PacketRecipeKind::NativeUnaryGatedQ8_1 {
+                    ug_idx,
+                    ug_orig_handle: ug.orig_handle,
+                    quant_idx: q_idx,
+                    quant_orig_handle: q0.orig_handle,
+                    dst_dead_after_pos: pos + 2,
+                    native_meta: entry.metadata.clone(),
+                }),
+            },
+            2,
+            q_idx,
+            q0,
+        ))
+    }
+
     /// Fuses a 1D `flash_attn_combine_results<D>` launch immediately followed by `quantize_q8_1`
     /// into a multi-CU (`grid = [n_heads, 1, 1]`, `block = [128, 1, 1]`) `amda_ggml_fattn_combine_q8_1`
     /// dispatch. When `vkq_parts_ptr` aliases `vy_q8_1_ptr` in `ggml`'s VMM pool and the following
@@ -3972,6 +4044,20 @@ impl ExecutionGraph {
                             pos += consumed;
                             continue;
                         }
+                        if let Some((fused_ug, consumed, q_src_idx, q0_live)) = self
+                            .try_fuse_unary_gated_quantize_q8_1_staged(
+                                &topo,
+                                pos,
+                                table,
+                                &fusion_flags,
+                            )
+                        {
+                            staged_steps.push(fused_ug);
+                            fused_pairs += consumed - 1;
+                            pos += consumed;
+                            live_quant = Some((q_src_idx, pos, q0_live));
+                            continue;
+                        }
                     }
                     if let Some(comp) = compiler {
                         if let Some((fused_tp, consumed)) = self.try_fuse_tp_collective_staged(
@@ -4061,53 +4147,79 @@ impl ExecutionGraph {
                             if let Some(mut dec) =
                                 decode_ggml_fattn_tile_launch(parsed_ft, metadata, kernarg_bytes)
                             {
-                                let entry = &table.prefill;
-                                if grid_dim[1] > 1 && dec.dst_meta_ptr != 0 {
-                                    if let Some((comb_pos, comb_idx, comb_handle, real_dst_ptr)) =
-                                        (pos + 1..topo.len()).find_map(|cpos| {
-                                            let cidx = topo[cpos];
-                                            if elided_fattn_combine_nodes.contains(&cidx) {
-                                                return None;
-                                            }
-                                            let GraphNode::KernelLaunch {
-                                                kernel_handle: ch,
-                                                is_fattn_combine: true,
-                                                metadata: cmeta,
-                                                kernarg_bytes: cka,
-                                                ..
-                                            } = &self.nodes[cidx]
-                                            else {
-                                                return None;
-                                            };
-                                            let (parts_ptr, meta_ptr, real_dst_ptr) =
-                                                decode_ggml_fattn_combine_ptrs(cmeta, cka)?;
-                                            if parts_ptr == dec.dst_ptr
-                                                && meta_ptr == dec.dst_meta_ptr
-                                                && fattn_combine_gap_safe(
-                                                    &self.nodes,
-                                                    &topo[(pos + 1)..cpos],
-                                                    parts_ptr,
-                                                    meta_ptr,
-                                                    real_dst_ptr,
-                                                )
-                                            {
-                                                Some((cpos, cidx, *ch, real_dst_ptr))
-                                            } else {
-                                                None
-                                            }
-                                        })
-                                    {
-                                        patch_ggml_fattn_dst_ptr(&mut dec.kernarg, real_dst_ptr);
-                                        elided_fattn_combine_nodes.insert(comb_idx);
-                                        elided_fattn_combines.push(ElidedFattnCombineRule {
-                                            tile_idx: idx,
-                                            tile_handle: *kernel_handle,
-                                            tile_parsed: parsed_ft,
-                                            tile_pos: pos,
-                                            combine_pos: comb_pos,
-                                            combine_idx: comb_idx,
-                                            combine_handle: comb_handle,
-                                        });
+                                let entry_opt = if dec.head_dim == 256 {
+                                    table.prefill_d256.as_ref()
+                                } else {
+                                    Some(&table.prefill)
+                                };
+                                if let Some(entry) = entry_opt {
+                                    if grid_dim[1] > 1 && dec.dst_meta_ptr != 0 {
+                                        if let Some((comb_pos, comb_idx, comb_handle, real_dst_ptr)) =
+                                            (pos + 1..topo.len()).find_map(|cpos| {
+                                                let cidx = topo[cpos];
+                                                if elided_fattn_combine_nodes.contains(&cidx) {
+                                                    return None;
+                                                }
+                                                let GraphNode::KernelLaunch {
+                                                    kernel_handle: ch,
+                                                    is_fattn_combine: true,
+                                                    metadata: cmeta,
+                                                    kernarg_bytes: cka,
+                                                    ..
+                                                } = &self.nodes[cidx]
+                                                else {
+                                                    return None;
+                                                };
+                                                let (parts_ptr, meta_ptr, real_dst_ptr) =
+                                                    decode_ggml_fattn_combine_ptrs(cmeta, cka)?;
+                                                if parts_ptr == dec.dst_ptr
+                                                    && meta_ptr == dec.dst_meta_ptr
+                                                    && fattn_combine_gap_safe(
+                                                        &self.nodes,
+                                                        &topo[(pos + 1)..cpos],
+                                                        parts_ptr,
+                                                        meta_ptr,
+                                                        real_dst_ptr,
+                                                    )
+                                                {
+                                                    Some((cpos, cidx, *ch, real_dst_ptr))
+                                                } else {
+                                                    None
+                                                }
+                                            })
+                                        {
+                                            patch_ggml_fattn_dst_ptr(&mut dec.kernarg, real_dst_ptr);
+                                            elided_fattn_combine_nodes.insert(comb_idx);
+                                            elided_fattn_combines.push(ElidedFattnCombineRule {
+                                                tile_idx: idx,
+                                                tile_handle: *kernel_handle,
+                                                tile_parsed: parsed_ft,
+                                                tile_pos: pos,
+                                                combine_pos: comb_pos,
+                                                combine_idx: comb_idx,
+                                                combine_handle: comb_handle,
+                                            });
+                                            staged_steps.push(StagedStep::Kernel {
+                                                kernel_handle: entry.handle,
+                                                metadata: entry.metadata.clone(),
+                                                grid_dim: dec.grid_dim,
+                                                block_dim: dec.block_dim,
+                                                shared_mem: 0,
+                                                kernarg_bytes: dec.kernarg.to_vec(),
+                                                access: StepAccessProfile::unknown(),
+                                                recipe: Box::new(PacketRecipeKind::NativeGgmlFattn {
+                                                    tile_idx: idx,
+                                                    tile_handle: *kernel_handle,
+                                                    tile_parsed: parsed_ft,
+                                                    combine_idx: Some(comb_idx),
+                                                    combine_handle: Some(comb_handle),
+                                                    native_meta: entry.metadata.clone(),
+                                                }),
+                                            });
+                                            pos += 1;
+                                            continue;
+                                        }
+                                    } else {
                                         staged_steps.push(StagedStep::Kernel {
                                             kernel_handle: entry.handle,
                                             metadata: entry.metadata.clone(),
@@ -4120,34 +4232,14 @@ impl ExecutionGraph {
                                                 tile_idx: idx,
                                                 tile_handle: *kernel_handle,
                                                 tile_parsed: parsed_ft,
-                                                combine_idx: Some(comb_idx),
-                                                combine_handle: Some(comb_handle),
+                                                combine_idx: None,
+                                                combine_handle: None,
                                                 native_meta: entry.metadata.clone(),
                                             }),
                                         });
                                         pos += 1;
                                         continue;
                                     }
-                                } else {
-                                    staged_steps.push(StagedStep::Kernel {
-                                        kernel_handle: entry.handle,
-                                        metadata: entry.metadata.clone(),
-                                        grid_dim: dec.grid_dim,
-                                        block_dim: dec.block_dim,
-                                        shared_mem: 0,
-                                        kernarg_bytes: dec.kernarg.to_vec(),
-                                        access: StepAccessProfile::unknown(),
-                                        recipe: Box::new(PacketRecipeKind::NativeGgmlFattn {
-                                            tile_idx: idx,
-                                            tile_handle: *kernel_handle,
-                                            tile_parsed: parsed_ft,
-                                            combine_idx: None,
-                                            combine_handle: None,
-                                            native_meta: entry.metadata.clone(),
-                                        }),
-                                    });
-                                    pos += 1;
-                                    continue;
                                 }
                             }
                         }
@@ -5179,6 +5271,8 @@ struct FusedQkvQuantizeRecipe {
 enum NativeSimpleOpKind {
     Bf16Gemv(ParsedGgmlBf16GemvSymbol),
     TopkMoe(ParsedGgmlTopkMoeSymbol),
+    GdnD128(ParsedGgmlGdnSymbol),
+    ConcatNonContU32,
 }
 
 #[derive(Debug, Clone)]
@@ -5201,6 +5295,14 @@ enum PacketRecipeKind {
     NativeRmsNormQ8_1Direct {
         rms_idx: usize,
         rms_orig_handle: KernelHandle,
+        native_meta: KernelMetadata,
+    },
+    NativeUnaryGatedQ8_1 {
+        ug_idx: usize,
+        ug_orig_handle: KernelHandle,
+        quant_idx: usize,
+        quant_orig_handle: KernelHandle,
+        dst_dead_after_pos: usize,
         native_meta: KernelMetadata,
     },
     NativeFattnCombineQ8_1 {
@@ -5877,6 +5979,11 @@ fn packet_recipe_unchanged(
         }
         | PacketRecipeKind::NativeMmvqGluQ8_1 {
             mmvq_idx: rms_idx,
+            quant_idx,
+            ..
+        }
+        | PacketRecipeKind::NativeUnaryGatedQ8_1 {
+            ug_idx: rms_idx,
             quant_idx,
             ..
         } => !changed_nodes[*rms_idx] && !changed_nodes[*quant_idx],
@@ -6794,6 +6901,64 @@ fn decode_ggml_quantize_q8_1_node(node: &GraphNode) -> Option<DecodedQuantizeQ8_
     Some(q0)
 }
 
+fn validate_unary_gated_quantize_pair(
+    ug: &DecodedUnaryGatedSilu,
+    q0: &DecodedQuantizeQ8_1,
+) -> bool {
+    if q0.x_ptr != ug.dst_ptr
+        || u64::from(q0.ne00) != ug.n
+        || ug.k != u64::from(q0.ne00).saturating_mul(u64::from(q0.ne1))
+        || !q0.ne0.is_multiple_of(32)
+        || q0.ne0 < u64::from(q0.ne00)
+        || q0.ne0 > u64::from(u32::MAX)
+        || ug.o0 > u64::from(u32::MAX)
+        || ug.o1 > u64::from(u32::MAX)
+    {
+        return false;
+    }
+    let vy_iv = q0.vy_interval();
+    let x_bytes = u64::from(q0.ne1.saturating_sub(1))
+        .saturating_mul(ug.o0)
+        .saturating_add(u64::from(q0.ne00))
+        .saturating_mul(4);
+    let g_bytes = u64::from(q0.ne1.saturating_sub(1))
+        .saturating_mul(ug.o1)
+        .saturating_add(u64::from(q0.ne00))
+        .saturating_mul(4);
+    let dst_bytes = ug.k.saturating_mul(4);
+    let x_iv = ByteInterval::from_base_len(ug.x_ptr, x_bytes);
+    let g_iv = ByteInterval::from_base_len(ug.g_ptr, g_bytes);
+    let dst_iv = ByteInterval::from_base_len(ug.dst_ptr, dst_bytes);
+    !vy_iv.overlaps(x_iv) && !vy_iv.overlaps(g_iv) && !vy_iv.overlaps(dst_iv)
+}
+
+fn unary_gated_q8_1_access_profile(
+    ug: &DecodedUnaryGatedSilu,
+    q0: &DecodedQuantizeQ8_1,
+    write_dst_f32: bool,
+) -> StepAccessProfile {
+    let x_bytes = u64::from(q0.ne1.saturating_sub(1))
+        .saturating_mul(ug.o0)
+        .saturating_add(u64::from(q0.ne00))
+        .saturating_mul(4);
+    let g_bytes = u64::from(q0.ne1.saturating_sub(1))
+        .saturating_mul(ug.o1)
+        .saturating_add(u64::from(q0.ne00))
+        .saturating_mul(4);
+    let reads = vec![
+        ByteInterval::from_base_len(ug.x_ptr, x_bytes),
+        ByteInterval::from_base_len(ug.g_ptr, g_bytes),
+    ];
+    let mut writes = vec![q0.vy_interval()];
+    if write_dst_f32 {
+        writes.push(ByteInterval::from_base_len(
+            ug.dst_ptr,
+            ug.k.saturating_mul(4),
+        ));
+    }
+    StepAccessProfile::exact(reads, writes)
+}
+
 #[allow(clippy::type_complexity)]
 fn try_decode_simple_native_override(
     node: &GraphNode,
@@ -6813,6 +6978,8 @@ fn try_decode_simple_native_override(
     let GraphNode::KernelLaunch {
         bf16_gemv_symbol,
         topk_moe_symbol,
+        gdn_symbol,
+        is_concat_non_cont_u32,
         metadata,
         grid_dim,
         kernarg_bytes,
@@ -6855,6 +7022,62 @@ fn try_decode_simple_native_override(
             dec.block_dim,
             dec.kernarg.to_vec(),
             NativeSimpleOpKind::TopkMoe(parsed),
+            access,
+        ));
+    }
+    if let Some(parsed) = *gdn_symbol {
+        let dec = decode_ggml_gdn_launch(parsed, metadata, kernarg_bytes)?;
+        let entry = &table.gdn_f32_d128;
+        let state_bytes = dec
+            .n_seqs
+            .saturating_mul(dec.h)
+            .saturating_mul(128 * 128 * 4);
+        let dst_bytes = dec
+            .n_seqs
+            .saturating_mul(dec.n_tokens)
+            .saturating_mul(dec.h)
+            .saturating_mul(128 * 4);
+        let access = StepAccessProfile::exact(
+            vec![
+                ByteInterval::from_base_len(dec.q_ptr, dst_bytes),
+                ByteInterval::from_base_len(dec.k_ptr, dst_bytes),
+                ByteInterval::from_base_len(dec.v_ptr, dst_bytes),
+                ByteInterval::from_base_len(dec.g_ptr, dec.n_seqs * dec.n_tokens * dec.h * 4),
+                ByteInterval::from_base_len(dec.beta_ptr, dec.n_seqs * dec.n_tokens * dec.h * 4),
+                ByteInterval::from_base_len(dec.curr_state_ptr, state_bytes),
+            ],
+            vec![
+                ByteInterval::from_base_len(dec.dst_ptr, dst_bytes),
+                ByteInterval::from_base_len(dec.state_ptr, state_bytes),
+            ],
+        );
+        return Some((
+            entry.handle,
+            entry.metadata.clone(),
+            dec.grid_dim,
+            dec.block_dim,
+            dec.kernarg.to_vec(),
+            NativeSimpleOpKind::GdnD128(parsed),
+            access,
+        ));
+    }
+    if *is_concat_non_cont_u32 {
+        let dec = decode_ggml_concat_non_cont_u32_launch(metadata, kernarg_bytes)?;
+        let entry = &table.concat_non_cont_u32;
+        let access = StepAccessProfile::exact(
+            vec![
+                ByteInterval::from_base_len(dec.src0_ptr, dec.src0_bytes),
+                ByteInterval::from_base_len(dec.src1_ptr, dec.src1_bytes),
+            ],
+            vec![ByteInterval::from_base_len(dec.dst_ptr, dec.dst_bytes)],
+        );
+        return Some((
+            entry.handle,
+            entry.metadata.clone(),
+            dec.grid_dim,
+            dec.block_dim,
+            dec.kernarg.to_vec(),
+            NativeSimpleOpKind::ConcatNonContU32,
             access,
         ));
     }
@@ -9493,6 +9716,75 @@ impl ExecutableGraph {
                                 )?;
                                 set_access(rms_norm_q8_1_access_profile(&rms, &q0));
                             }
+                            PacketRecipeKind::NativeUnaryGatedQ8_1 {
+                                ug_idx,
+                                ug_orig_handle,
+                                quant_idx,
+                                quant_orig_handle,
+                                dst_dead_after_pos,
+                                native_meta,
+                            } => {
+                                let Some(ug) =
+                                    nodes.get(*ug_idx).and_then(decode_ggml_unary_gated_silu_node)
+                                else {
+                                    return Ok(Some(false));
+                                };
+                                let Some(q0) = nodes
+                                    .get(*quant_idx)
+                                    .and_then(decode_ggml_quantize_q8_1_multi_node)
+                                else {
+                                    return Ok(Some(false));
+                                };
+                                if ug.orig_handle != *ug_orig_handle
+                                    || q0.orig_handle != *quant_orig_handle
+                                    || !validate_unary_gated_quantize_pair(&ug, &q0)
+                                {
+                                    return Ok(Some(false));
+                                }
+                                let dst_iv = ByteInterval::from_base_len(
+                                    ug.dst_ptr,
+                                    ug.k.saturating_mul(4),
+                                );
+                                let skip_dst_f32 = new_graph.is_f32_temp_dead_after(
+                                    &self.expected_topo,
+                                    *dst_dead_after_pos,
+                                    dst_iv,
+                                    &[],
+                                );
+                                let ka = pack_ggml_unary_gated_q8_1_kernargs(
+                                    ug.x_ptr,
+                                    ug.g_ptr,
+                                    if skip_dst_f32 { 0 } else { ug.dst_ptr },
+                                    q0.vy_ptr,
+                                    q0.ne00,
+                                    q0.ne1,
+                                    ug.o0 as u32,
+                                    ug.o1 as u32,
+                                    q0.ne0 as u32,
+                                    (q0.ne0 / 32) as u32,
+                                );
+                                if !write_ka(&ka) {
+                                    return Ok(Some(false));
+                                }
+                                let cur_handle = KernelHandle(u64::from_le_bytes([
+                                    pkt[32], pkt[33], pkt[34], pkt[35], pkt[36], pkt[37], pkt[38],
+                                    pkt[39],
+                                ]));
+                                patch_packet_geometry_and_ka(
+                                    pkt,
+                                    cur_handle,
+                                    native_meta,
+                                    [(q0.ne0 as u32).div_ceil(256), q0.ne1, 1],
+                                    [amda_compiler::GGML_UNARY_GATED_Q8_1_THREADS, 1, 1],
+                                    0,
+                                    ka_va,
+                                )?;
+                                set_access(unary_gated_q8_1_access_profile(
+                                    &ug,
+                                    &q0,
+                                    !skip_dst_f32,
+                                ));
+                            }
                             PacketRecipeKind::NativeRmsNormQ8_1Direct {
                                 rms_idx,
                                 rms_orig_handle,
@@ -10141,6 +10433,8 @@ impl ExecutableGraph {
                                     kernel_handle,
                                     bf16_gemv_symbol,
                                     topk_moe_symbol,
+                                    gdn_symbol,
+                                    is_concat_non_cont_u32,
                                     metadata,
                                     grid_dim,
                                     kernarg_bytes,
@@ -10207,6 +10501,91 @@ impl ExecutableGraph {
                                                         logits_bytes,
                                                     ),
                                                 ],
+                                            ),
+                                        )
+                                    }
+                                    NativeSimpleOpKind::GdnD128(exp) => {
+                                        if *gdn_symbol != Some(exp) {
+                                            return Ok(Some(false));
+                                        }
+                                        let Some(dec) =
+                                            decode_ggml_gdn_launch(exp, metadata, kernarg_bytes)
+                                        else {
+                                            return Ok(Some(false));
+                                        };
+                                        let state_bytes = dec
+                                            .n_seqs
+                                            .saturating_mul(dec.h)
+                                            .saturating_mul(128 * 128 * 4);
+                                        let dst_bytes = dec
+                                            .n_seqs
+                                            .saturating_mul(dec.n_tokens)
+                                            .saturating_mul(dec.h)
+                                            .saturating_mul(128 * 4);
+                                        (
+                                            dec.grid_dim,
+                                            dec.block_dim,
+                                            dec.kernarg.to_vec(),
+                                            StepAccessProfile::exact(
+                                                vec![
+                                                    ByteInterval::from_base_len(dec.q_ptr, dst_bytes),
+                                                    ByteInterval::from_base_len(dec.k_ptr, dst_bytes),
+                                                    ByteInterval::from_base_len(dec.v_ptr, dst_bytes),
+                                                    ByteInterval::from_base_len(
+                                                        dec.g_ptr,
+                                                        dec.n_seqs * dec.n_tokens * dec.h * 4,
+                                                    ),
+                                                    ByteInterval::from_base_len(
+                                                        dec.beta_ptr,
+                                                        dec.n_seqs * dec.n_tokens * dec.h * 4,
+                                                    ),
+                                                    ByteInterval::from_base_len(
+                                                        dec.curr_state_ptr,
+                                                        state_bytes,
+                                                    ),
+                                                ],
+                                                vec![
+                                                    ByteInterval::from_base_len(
+                                                        dec.dst_ptr,
+                                                        dst_bytes,
+                                                    ),
+                                                    ByteInterval::from_base_len(
+                                                        dec.state_ptr,
+                                                        state_bytes,
+                                                    ),
+                                                ],
+                                            ),
+                                        )
+                                    }
+                                    NativeSimpleOpKind::ConcatNonContU32 => {
+                                        if !*is_concat_non_cont_u32 {
+                                            return Ok(Some(false));
+                                        }
+                                        let Some(dec) = decode_ggml_concat_non_cont_u32_launch(
+                                            metadata,
+                                            kernarg_bytes,
+                                        ) else {
+                                            return Ok(Some(false));
+                                        };
+                                        (
+                                            dec.grid_dim,
+                                            dec.block_dim,
+                                            dec.kernarg.to_vec(),
+                                            StepAccessProfile::exact(
+                                                vec![
+                                                    ByteInterval::from_base_len(
+                                                        dec.src0_ptr,
+                                                        dec.src0_bytes,
+                                                    ),
+                                                    ByteInterval::from_base_len(
+                                                        dec.src1_ptr,
+                                                        dec.src1_bytes,
+                                                    ),
+                                                ],
+                                                vec![ByteInterval::from_base_len(
+                                                    dec.dst_ptr,
+                                                    dec.dst_bytes,
+                                                )],
                                             ),
                                         )
                                     }
@@ -11149,6 +11528,7 @@ impl ExecutableGraph {
                 }
                 Some(
                     PacketRecipeKind::NativeRmsNormQ8_1 { native_meta, .. }
+                    | PacketRecipeKind::NativeUnaryGatedQ8_1 { native_meta, .. }
                     | PacketRecipeKind::NativeRmsNormQ8_1Direct { native_meta, .. }
                     | PacketRecipeKind::NativeFattnCombineQ8_1 { native_meta, .. }
                     | PacketRecipeKind::NativeMmvqGluQ8_1 { native_meta, .. }
