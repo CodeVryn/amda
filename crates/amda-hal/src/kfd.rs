@@ -3969,7 +3969,7 @@ pub mod linux {
                     PAGE_SIZE
                 };
                 if let Ok(alt_eop) =
-                    self.alloc_kfd_buffer(device, alt_eop_bytes, PAGE_SIZE, false, false)
+                    self.alloc_kfd_buffer(device, alt_eop_bytes, PAGE_SIZE, true, false)
                 {
                     let _ = self.free_kfd_buffer(eop_alloc.gpu_va);
                     eop_alloc = alt_eop;
