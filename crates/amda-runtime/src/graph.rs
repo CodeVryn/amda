@@ -7448,10 +7448,17 @@ fn validate_mmvq_glu_quantize_pair(
     dec: &DecodedGgmlMmvqLaunch,
     q0: &DecodedQuantizeQ8_1,
 ) -> bool {
-    // 256-weight superblock GLU kernels (`step_blocks = 2`, `wg = 512`) stall on simultaneous
-    // dual-matrix L2 pressure (`~108 us` on `Q5_K` vs `~58 us` for separate `w256`); restrict
-    // fused `mmvq_glu_q8_1` to 32-weight blocks (`Q4_0`, `Q4_1`, `Q8_0`).
-    if dec.qtype.qk() != 32
+    let allow_k256 = std::env::var("AMDA_DISABLE_K256_GLU_Q8_1").as_deref() != Ok("1");
+    let qtype_ok = dec.qtype.qk() == 32
+        || (allow_k256
+            && matches!(
+                dec.qtype,
+                amda_compiler::GgmlMmQuantType::Q4K
+                    | amda_compiler::GgmlMmQuantType::Q5K
+                    | amda_compiler::GgmlMmQuantType::Q6K
+                    | amda_compiler::GgmlMmQuantType::Iq4Xs
+            ));
+    if !qtype_ok
         || dec.gate_ptr == 0
         || dec.x_bias_ptr != 0
         || dec.gate_bias_ptr != 0

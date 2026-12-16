@@ -785,6 +785,9 @@ fn infer_qtype_from_ir_and_name(name: &str, k: &IrKernel) -> Option<GgmlMmQuantT
     if name.contains("q6_K") || name.contains("type14E") {
         return Some(GgmlMmQuantType::Q6K);
     }
+    if name.contains("iq4_nl") || name.contains("IQ4_NL") || name.contains("type20E") {
+        return Some(GgmlMmQuantType::Iq4Nl);
+    }
     if name.contains("iq4_xs") || name.contains("IQ4_XS") || name.contains("type23E") {
         return Some(GgmlMmQuantType::Iq4Xs);
     }

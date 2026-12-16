@@ -13,13 +13,13 @@ use std::fmt::Write as _;
 /// Sentinel string passed to `cuModuleLoadData` to request the native matrix-core MMQ module.
 pub const MMQ_MODULE_SENTINEL: &str = "; AMDA_MMQ_MODULE";
 /// Versioned AOT / artifact-cache key tag for the multi-kernel matrix-core MMQ module.
-pub const MMQ_AOT_TAG: &[u8] = b"; AMDA_MMQ_MODULE v5";
+pub const MMQ_AOT_TAG: &[u8] = b"; AMDA_MMQ_MODULE v6";
 /// Workgroup thread count shared across all native `amda_ggml_mmq_*` kernels (`256` threads).
 pub const GGML_MMQ_THREADS: u32 = 256;
 /// Kernarg segment byte size for `amda_ggml_mmq_*` (`4` pointers + `18` scalars = `104` B).
 pub const GGML_MMQ_KERNARG_BYTES: u32 = 104;
-/// Number of kernels exported by [`emit_mmq_module_llvm_ir`] (`4` tile variants × `5` quant types).
-pub const MMQ_KERNEL_COUNT: usize = 20;
+/// Number of kernels exported by [`emit_mmq_module_llvm_ir`] (`4` tile variants × `7` quant types).
+pub const MMQ_KERNEL_COUNT: usize = 28;
 
 const LDS_ROW_STRIDE_I32: u32 = 36;
 
@@ -144,18 +144,18 @@ impl MmqTileVariant {
     }
 
     const fn has_x_min(qtype: GgmlMmQuantType) -> bool {
-        matches!(qtype, GgmlMmQuantType::Q4_1 | GgmlMmQuantType::Q4K)
+        matches!(qtype, GgmlMmQuantType::Q4_1 | GgmlMmQuantType::Q4K | GgmlMmQuantType::Q5K)
     }
 
     const fn y_has_half2_ds4(qtype: GgmlMmQuantType) -> bool {
         matches!(
             qtype,
-            GgmlMmQuantType::Q4_0 | GgmlMmQuantType::Q4_1 | GgmlMmQuantType::Q4K
+            GgmlMmQuantType::Q4_0 | GgmlMmQuantType::Q4_1 | GgmlMmQuantType::Q4K | GgmlMmQuantType::Q5K
         )
     }
 
     const fn y_uses_ds4(qtype: GgmlMmQuantType) -> bool {
-        matches!(qtype, GgmlMmQuantType::Q4_1 | GgmlMmQuantType::Q4K)
+        matches!(qtype, GgmlMmQuantType::Q4_1 | GgmlMmQuantType::Q4K | GgmlMmQuantType::Q5K)
     }
 
     /// Static LDS byte footprint needed for one buffer stage of `(variant, qtype)`.
@@ -395,9 +395,12 @@ pub fn decode_ggml_mmq_launch_for_target(
     let n_tiles_m = nrows_x.div_ceil(variant.bm());
     let n_tiles_n = ncols_dst.div_ceil(variant.bn());
     let n_chunks = match parsed.qtype {
-        GgmlMmQuantType::Q4_0 | GgmlMmQuantType::Q4_1 | GgmlMmQuantType::Q8_0 => k_blocks_x >> 2,
-        GgmlMmQuantType::Q4K | GgmlMmQuantType::Q6K => k_blocks_x << 1,
-        GgmlMmQuantType::Q5K | GgmlMmQuantType::Iq4Xs => return None,
+        GgmlMmQuantType::Q4_0 | GgmlMmQuantType::Q4_1 | GgmlMmQuantType::Q8_0 | GgmlMmQuantType::Iq4Nl => {
+            k_blocks_x >> 2
+        }
+        GgmlMmQuantType::Q4K | GgmlMmQuantType::Q5K | GgmlMmQuantType::Q6K | GgmlMmQuantType::Iq4Xs => {
+            k_blocks_x << 1
+        }
     };
     let base_ctas = n_tiles_m.saturating_mul(n_tiles_n);
     let sk_cutoff = ((cu_count.saturating_mul(3)) / 4).max(1);
@@ -638,6 +641,7 @@ pub fn emit_mmq_module_llvm_ir(target: IsaTarget) -> Result<String, CompileError
          declare void @llvm.amdgcn.s.barrier() #2\n\
          declare void @llvm.amdgcn.sched.group.barrier(i32 immarg, i32 immarg, i32 immarg) #2\n\
          declare i32 @llvm.fshl.i32(i32, i32, i32) #1\n\
+         declare i32 @llvm.amdgcn.perm(i32, i32, i32) #1\n\
          declare float @llvm.fma.f32(float, float, float) #1\n\
          declare float @llvm.exp2.f32(float) #1\n\
          declare float @llvm.minnum.f32(float, float) #1\n\
@@ -841,13 +845,12 @@ fn emit_mmq_kernel(
     );
 
     let kchunks_expr = match qtype {
-        GgmlMmQuantType::Q4_0 | GgmlMmQuantType::Q4_1 | GgmlMmQuantType::Q8_0 => {
+        GgmlMmQuantType::Q4_0 | GgmlMmQuantType::Q4_1 | GgmlMmQuantType::Q8_0 | GgmlMmQuantType::Iq4Nl => {
             "  %nchunks = lshr i32 %k_blocks_x, 2\n"
         }
-        GgmlMmQuantType::Q4K | GgmlMmQuantType::Q6K => {
+        GgmlMmQuantType::Q4K | GgmlMmQuantType::Q5K | GgmlMmQuantType::Q6K | GgmlMmQuantType::Iq4Xs => {
             "  %nchunks = shl i32 %k_blocks_x, 1\n"
         }
-        GgmlMmQuantType::Q5K | GgmlMmQuantType::Iq4Xs => unreachable!(),
     };
     out.push_str(kchunks_expr);
 
@@ -1612,21 +1615,24 @@ fn emit_prefetch_x_pass(
                 vec_vals.push((format!("%{t}_w8"), "i32"));
                 vec_vals.push((format!("%{t}_is_odd"), "i1"));
             }
-            GgmlMmQuantType::Q4K => {
+            GgmlMmQuantType::Q4K | GgmlMmQuantType::Q5K => {
+                let is_q5k = qtype == GgmlMmQuantType::Q5K;
+                let blk_bytes = if is_q5k { 176 } else { 144 };
+                let qs_base = if is_q5k { 48 } else { 16 };
                 let _ = write!(
                     out,
                     "  %{t}_sblk_k = lshr i32 {kb_var}, 1\n\
                      \x20 %{t}_khalf = and i32 {kb_var}, 1\n\
                      \x20 %{t}_ksub64 = zext i32 %{t}_sblk_k to i64\n\
                      \x20 %{t}_gblk = add i64 %{t}_rblk, %{t}_ksub64\n\
-                     \x20 %{t}_boff = mul i64 %{t}_gblk, 144\n\
+                     \x20 %{t}_boff = mul i64 %{t}_gblk, {blk_bytes}\n\
                      \x20 %{t}_bp = getelementptr inbounds i8, ptr addrspace(1) {base_ptr}, i64 %{t}_boff\n\
                      \x20 %{t}_hdr = load <4 x i32>, ptr addrspace(1) %{t}_bp, align 4\n\
                      \x20 %{t}_half4 = shl i32 %{t}_khalf, 2\n\
                      \x20 %{t}_sb_idx = add i32 %{t}_half4, %sub4\n\
                      \x20 %{t}_pair = lshr i32 %{t}_sb_idx, 1\n\
                      \x20 %{t}_pair32 = shl i32 %{t}_pair, 5\n\
-                     \x20 %{t}_qoff32 = add i32 %{t}_pair32, 16\n\
+                     \x20 %{t}_qoff32 = add i32 %{t}_pair32, {qs_base}\n\
                      \x20 %{t}_qoff = zext i32 %{t}_qoff32 to i64\n\
                      \x20 %{t}_qp0 = getelementptr inbounds i8, ptr addrspace(1) %{t}_bp, i64 %{t}_qoff\n\
                      \x20 %{t}_qv0 = load <4 x i32>, ptr addrspace(1) %{t}_qp0, align 4\n\
@@ -1637,6 +1643,17 @@ fn emit_prefetch_x_pass(
                 vec_vals.push((format!("%{t}_qv0"), "<4 x i32>"));
                 vec_vals.push((format!("%{t}_qv1"), "<4 x i32>"));
                 vec_vals.push((format!("%{t}_khalf"), "i32"));
+                if is_q5k {
+                    let _ = write!(
+                        out,
+                        "  %{t}_qhp0 = getelementptr inbounds i8, ptr addrspace(1) %{t}_bp, i64 16\n\
+                         \x20 %{t}_qhv0 = load <4 x i32>, ptr addrspace(1) %{t}_qhp0, align 4\n\
+                         \x20 %{t}_qhp1 = getelementptr inbounds i8, ptr addrspace(1) %{t}_bp, i64 32\n\
+                         \x20 %{t}_qhv1 = load <4 x i32>, ptr addrspace(1) %{t}_qhp1, align 4\n"
+                    );
+                    vec_vals.push((format!("%{t}_qhv0"), "<4 x i32>"));
+                    vec_vals.push((format!("%{t}_qhv1"), "<4 x i32>"));
+                }
             }
             GgmlMmQuantType::Q6K => {
                 let _ = write!(
@@ -1693,7 +1710,29 @@ fn emit_prefetch_x_pass(
                 vec_vals.push((format!("%{t}_qh_v1"), "<4 x i32>"));
                 vec_vals.push((format!("%{t}_qh_w8"), "i32"));
             }
-            GgmlMmQuantType::Q5K | GgmlMmQuantType::Iq4Xs => unreachable!(),
+            GgmlMmQuantType::Iq4Xs => {
+                let _ = write!(
+                    out,
+                    "  %{t}_sblk_k = lshr i32 {kb_var}, 1\n\
+                     \x20 %{t}_khalf = and i32 {kb_var}, 1\n\
+                     \x20 %{t}_ksub64 = zext i32 %{t}_sblk_k to i64\n\
+                     \x20 %{t}_gblk = add i64 %{t}_rblk, %{t}_ksub64\n\
+                     \x20 %{t}_boff = mul i64 %{t}_gblk, 136\n\
+                     \x20 %{t}_bp = getelementptr inbounds i8, ptr addrspace(1) {base_ptr}, i64 %{t}_boff\n\
+                     \x20 %{t}_hdr = load <2 x i32>, ptr addrspace(1) %{t}_bp, align 4\n\
+                     \x20 %{t}_half4 = shl i32 %{t}_khalf, 2\n\
+                     \x20 %{t}_sb_idx = add i32 %{t}_half4, %sub4\n\
+                     \x20 %{t}_sb16 = shl i32 %{t}_sb_idx, 4\n\
+                     \x20 %{t}_qoff32 = add i32 %{t}_sb16, 8\n\
+                     \x20 %{t}_qoff = zext i32 %{t}_qoff32 to i64\n\
+                     \x20 %{t}_qp = getelementptr inbounds i8, ptr addrspace(1) %{t}_bp, i64 %{t}_qoff\n\
+                     \x20 %{t}_qv = load <4 x i32>, ptr addrspace(1) %{t}_qp, align 4\n"
+                );
+                vec_vals.push((format!("%{t}_hdr"), "<2 x i32>"));
+                vec_vals.push((format!("%{t}_qv"), "<4 x i32>"));
+                vec_vals.push((format!("%{t}_sb_idx"), "i32"));
+            }
+            GgmlMmQuantType::Iq4Nl => unreachable!(),
         }
     XPassPrefetch {
         rok: format!("%{t}_rok"),
@@ -1728,7 +1767,7 @@ fn emit_x_prefetch_phis(
         let mut vec_vals = Vec::with_capacity(item.vec_vals.len());
         for (vi, (vname, ty)) in item.vec_vals.iter().enumerate() {
             let z = match *ty {
-                "<4 x i32>" => "zeroinitializer",
+                "<4 x i32>" | "<2 x i32>" => "zeroinitializer",
                 "half" => "0.0",
                 "i1" => "false",
                 _ => "0",
@@ -1953,7 +1992,8 @@ fn emit_store_x_tile(
                 );
                 emit_store_float_masked(out, &item.da_i, da_off_var, &format!("%{t}_df"), "lds_da", "da");
             }
-            GgmlMmQuantType::Q4K => {
+            GgmlMmQuantType::Q4K | GgmlMmQuantType::Q5K => {
+                let is_q5k = qtype == GgmlMmQuantType::Q5K;
                 let hdr = &item.vec_vals[0].0;
                 let qv0 = &item.vec_vals[1].0;
                 let qv1 = &item.vec_vals[2].0;
@@ -2008,8 +2048,21 @@ fn emit_store_x_tile(
                         out,
                         "  %{t}_qw{i} = extractelement <4 x i32> {vec_s}, i32 {elem}\n\
                          \x20 %{t}_qsh{i} = lshr i32 %{t}_qw{i}, %{t}_nsh\n\
-                         \x20 %{t}_qu{i} = and i32 %{t}_qsh{i}, 252645135\n"
+                         \x20 %{t}_ql4_{i} = and i32 %{t}_qsh{i}, 252645135\n"
                     );
+                    if is_q5k {
+                        let qhv = if i < 4 { &item.vec_vals[4].0 } else { &item.vec_vals[5].0 };
+                        let _ = write!(
+                            out,
+                            "  %{t}_qhw{i} = extractelement <4 x i32> {qhv}, i32 {elem}\n\
+                             \x20 %{t}_qhs{i} = lshr i32 %{t}_qhw{i}, %{t}_sb_idx\n\
+                             \x20 %{t}_qhm{i} = and i32 %{t}_qhs{i}, 16843009\n\
+                             \x20 %{t}_qhb{i} = shl i32 %{t}_qhm{i}, 4\n\
+                             \x20 %{t}_qu{i} = or i32 %{t}_ql4_{i}, %{t}_qhb{i}\n"
+                        );
+                    } else {
+                        let _ = writeln!(out, "  %{t}_qu{i} = add i32 %{t}_ql4_{i}, 0");
+                    }
                 }
                 emit_store_vec4_masked(
                     out,
@@ -2145,7 +2198,71 @@ fn emit_store_x_tile(
                     ],
                 );
             }
-            GgmlMmQuantType::Q5K | GgmlMmQuantType::Iq4Xs => unreachable!(),
+            GgmlMmQuantType::Iq4Xs => {
+                let t0 = i32::from_le_bytes([-127i8 as u8, -104i8 as u8, -83i8 as u8, -65i8 as u8]);
+                let t1 = i32::from_le_bytes([-49i8 as u8, -35i8 as u8, -22i8 as u8, -10i8 as u8]);
+                let t2 = i32::from_le_bytes([1u8, 13, 25, 38]);
+                let t3 = i32::from_le_bytes([53u8, 69, 89, 113]);
+                let hdr = &item.vec_vals[0].0;
+                let qv = &item.vec_vals[1].0;
+                let sb_idx = &item.vec_vals[2].0;
+                let _ = write!(
+                    out,
+                    "  %{t}_dsh = extractelement <2 x i32> {hdr}, i32 0\n\
+                     \x20 %{t}_slw = extractelement <2 x i32> {hdr}, i32 1\n\
+                     \x20 %{t}_d16 = trunc i32 %{t}_dsh to i16\n\
+                     \x20 %{t}_dh = bitcast i16 %{t}_d16 to half\n\
+                     \x20 %{t}_df = fpext half %{t}_dh to float\n\
+                     \x20 %{t}_sch = lshr i32 %{t}_dsh, 16\n\
+                     \x20 %{t}_sb4 = shl i32 {sb_idx}, 2\n\
+                     \x20 %{t}_sh_sh = shl i32 {sb_idx}, 1\n\
+                     \x20 %{t}_sls = lshr i32 %{t}_slw, %{t}_sb4\n\
+                     \x20 %{t}_lslo = and i32 %{t}_sls, 15\n\
+                     \x20 %{t}_shs = lshr i32 %{t}_sch, %{t}_sh_sh\n\
+                     \x20 %{t}_shm = and i32 %{t}_shs, 3\n\
+                     \x20 %{t}_lshi = shl i32 %{t}_shm, 4\n\
+                     \x20 %{t}_lsu = or i32 %{t}_lslo, %{t}_lshi\n\
+                     \x20 %{t}_lss = sub i32 %{t}_lsu, 32\n\
+                     \x20 %{t}_lsf = sitofp i32 %{t}_lss to float\n\
+                     \x20 %{t}_dsc = fmul float %{t}_df, %{t}_lsf\n"
+                );
+                let emit_perm_word = |out: &mut String, tag_w: &str, q_in: &str| -> String {
+                    let _ = write!(
+                        out,
+                        "  %{t}_{tag_w}_q7 = and i32 {q_in}, 117901063\n\
+                         \x20 %{t}_{tag_w}_lo = call i32 @llvm.amdgcn.perm(i32 {t1}, i32 {t0}, i32 %{t}_{tag_w}_q7)\n\
+                         \x20 %{t}_{tag_w}_hi = call i32 @llvm.amdgcn.perm(i32 {t3}, i32 {t2}, i32 %{t}_{tag_w}_q7)\n\
+                         \x20 %{t}_{tag_w}_msb = and i32 {q_in}, 134744072\n\
+                         \x20 %{t}_{tag_w}_msh = lshr i32 %{t}_{tag_w}_msb, 1\n\
+                         \x20 %{t}_{tag_w}_msk = or i32 %{t}_{tag_w}_msh, 50462976\n\
+                         \x20 %{t}_{tag_w}_out = call i32 @llvm.amdgcn.perm(i32 %{t}_{tag_w}_hi, i32 %{t}_{tag_w}_lo, i32 %{t}_{tag_w}_msk)\n"
+                    );
+                    format!("%{t}_{tag_w}_out")
+                };
+                let mut lo_vals = Vec::with_capacity(4);
+                let mut hi_vals = Vec::with_capacity(4);
+                for i in 0..4u32 {
+                    let _ = write!(
+                        out,
+                        "  %{t}_qw{i} = extractelement <4 x i32> {qv}, i32 {i}\n\
+                         \x20 %{t}_qh{i} = lshr i32 %{t}_qw{i}, 4\n"
+                    );
+                    lo_vals.push(emit_perm_word(out, &format!("l{i}"), &format!("%{t}_qw{i}")));
+                    hi_vals.push(emit_perm_word(out, &format!("h{i}"), &format!("%{t}_qh{i}")));
+                }
+                emit_store_vec4_masked(
+                    out,
+                    0,
+                    [&lo_vals[0], &lo_vals[1], &lo_vals[2], &lo_vals[3]],
+                );
+                emit_store_vec4_masked(
+                    out,
+                    4,
+                    [&hi_vals[0], &hi_vals[1], &hi_vals[2], &hi_vals[3]],
+                );
+                emit_store_float_masked(out, &item.da_i, da_off_var, &format!("%{t}_dsc"), "lds_da", "da");
+            }
+            GgmlMmQuantType::Iq4Nl => unreachable!(),
         }
     }
 }
@@ -2422,7 +2539,7 @@ fn emit_cdna_ksub_scale_only(
                         dw_vecs[mi as usize]
                     );
                     match qtype {
-                        GgmlMmQuantType::Q4_0 | GgmlMmQuantType::Q8_0 => {
+                        GgmlMmQuantType::Q4_0 | GgmlMmQuantType::Q8_0 | GgmlMmQuantType::Iq4Xs => {
                             let _ = write!(
                                 out,
                                 "  %{p}_dwy = fmul float %{p}_dw, {dy}\n\
@@ -2440,8 +2557,8 @@ fn emit_cdna_ksub_scale_only(
                                 mw_vecs[mi as usize]
                             );
                         }
-                        GgmlMmQuantType::Q4K => {
-                            let sy_v = sy.expect("Q4K has sy");
+                        GgmlMmQuantType::Q4K | GgmlMmQuantType::Q5K => {
+                            let sy_v = sy.expect("Q4K/Q5K has sy");
                             let _ = write!(
                                 out,
                                 "  %{p}_dwy = fmul float %{p}_dw, {dy}\n\
@@ -2452,7 +2569,7 @@ fn emit_cdna_ksub_scale_only(
                                 mw_vecs[mi as usize]
                             );
                         }
-                        GgmlMmQuantType::Q6K | GgmlMmQuantType::Q5K | GgmlMmQuantType::Iq4Xs => unreachable!(),
+                        GgmlMmQuantType::Q6K | GgmlMmQuantType::Iq4Nl => unreachable!(),
                     }
                     let _ = writeln!(
                         out,
@@ -2746,7 +2863,7 @@ fn emit_ksub_mma_and_scale(
                                 dw_vecs[mi as usize]
                             );
                             match qtype {
-                                GgmlMmQuantType::Q4_0 | GgmlMmQuantType::Q8_0 => {
+                                GgmlMmQuantType::Q4_0 | GgmlMmQuantType::Q8_0 | GgmlMmQuantType::Iq4Xs => {
                                     let _ = write!(
                                         out,
                                         "  %{p}_dwy = fmul float %{p}_dw, {dy}\n\
@@ -2764,8 +2881,8 @@ fn emit_ksub_mma_and_scale(
                                         mw_vecs[mi as usize]
                                     );
                                 }
-                                GgmlMmQuantType::Q4K => {
-                                    let sy_v = sy.expect("Q4K has sy");
+                                GgmlMmQuantType::Q4K | GgmlMmQuantType::Q5K => {
+                                    let sy_v = sy.expect("Q4K/Q5K has sy");
                                     let _ = write!(
                                         out,
                                         "  %{p}_dwy = fmul float %{p}_dw, {dy}\n\
@@ -2776,7 +2893,7 @@ fn emit_ksub_mma_and_scale(
                                         mw_vecs[mi as usize]
                                     );
                                 }
-                                GgmlMmQuantType::Q6K | GgmlMmQuantType::Q5K | GgmlMmQuantType::Iq4Xs => unreachable!(),
+                                GgmlMmQuantType::Q6K | GgmlMmQuantType::Iq4Nl => unreachable!(),
                             }
                             let _ = writeln!(
                                 out,
@@ -2926,7 +3043,7 @@ fn emit_ksub_mma_and_scale(
                                 acc32[slot]
                             );
                             match qtype {
-                                GgmlMmQuantType::Q4_0 | GgmlMmQuantType::Q8_0 => {
+                                GgmlMmQuantType::Q4_0 | GgmlMmQuantType::Q8_0 | GgmlMmQuantType::Iq4Xs => {
                                     let _ = writeln!(
                                         out,
                                         "  %{p}_new = call float @llvm.fma.f32(float %{p}_dwy, float %{p}_df, float %{p}_old)"
@@ -2942,8 +3059,8 @@ fn emit_ksub_mma_and_scale(
                                          \x20 %{p}_new = call float @llvm.fma.f32(float %{p}_dwy, float %{p}_df, float %{p}_o1)\n"
                                     );
                                 }
-                                GgmlMmQuantType::Q4K => {
-                                    let sy_v = sy.expect("Q4K has sy");
+                                GgmlMmQuantType::Q4K | GgmlMmQuantType::Q5K => {
+                                    let sy_v = sy.expect("Q4K/Q5K has sy");
                                     let mt = format!("{tag}_rm_{mi}_{ni}_{e}");
                                     load_rdna_scale(out, mi, e, 0, "lds_ma", &mt);
                                     let _ = write!(
@@ -2953,7 +3070,7 @@ fn emit_ksub_mma_and_scale(
                                          \x20 %{p}_new = call float @llvm.fma.f32(float %{p}_dwy, float %{p}_df, float %{p}_o1)\n"
                                     );
                                 }
-                                GgmlMmQuantType::Q6K | GgmlMmQuantType::Q5K | GgmlMmQuantType::Iq4Xs => unreachable!(),
+                                GgmlMmQuantType::Q6K | GgmlMmQuantType::Iq4Nl => unreachable!(),
                             }
                             let _ = writeln!(
                                 out,
