@@ -105,8 +105,9 @@ if [[ -r /dev/kfd && -w /dev/kfd ]]; then
             1100*)   g="gfx1103" ;;
             110500)  g="gfx1150" ;;
             1105*)   g="gfx1151" ;;
-            1200*)   g="gfx1200" ;;
-            1201*)   g="gfx1201" ;;
+            120000)     g="gfx1200" ;;
+            12000[1-9]) g="gfx1201" ;;
+            1201*)      g="gfx1201" ;;
             *)       g="gfx${gfx_ver}" ;;
         esac
         DETECTED_GFX="${g}"

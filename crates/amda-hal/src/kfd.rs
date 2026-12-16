@@ -143,6 +143,13 @@ pub struct KfdIoctlCreateQueueArgs {
     pub ctx_save_restore_address: u64,
     pub ctx_save_restore_size: u32,
     pub ctl_stack_size: u32,
+    /// `sdma_engine_id` (only meaningful for SDMA queues).
+    pub sdma_engine_id: u32,
+    /// Trailing field of `kfd_ioctl_create_queue_args` in current UAPI headers (`pad` on older
+    /// kernels). Must be present so the ioctl argument size matches the kernel's: with an 88-byte
+    /// struct, `amdkfd` copied only 88 bytes and then read `sdma_engine_id` from uninitialized
+    /// kernel memory.
+    pub metadata_ring_size: u32,
 }
 
 /// `kfd_ioctl_destroy_queue_args`
@@ -391,6 +398,8 @@ pub const fn build_kfd_sdma_create_queue_args(
         ctx_save_restore_address: 0,
         ctx_save_restore_size: 0,
         ctl_stack_size: 0,
+        sdma_engine_id: 0,
+        metadata_ring_size: 0,
     }
 }
 
@@ -687,7 +696,8 @@ pub fn decode_gfx_target_version(ver: u32) -> Result<IsaTarget, HalError> {
         110003 | 110004 => Ok(IsaTarget::Gfx1103),
         110500 => Ok(IsaTarget::Gfx1150),
         110501..=110503 => Ok(IsaTarget::Gfx1151),
-        120000..=120009 => Ok(IsaTarget::Gfx1200),
+        120000 => Ok(IsaTarget::Gfx1200),
+        120001..=120009 => Ok(IsaTarget::Gfx1201),
         120100..=120109 => Ok(IsaTarget::Gfx1201),
         other => Err(HalError::KfdError(format!(
             "unrecognized KFD gfx_target_version {other}"
@@ -3913,8 +3923,13 @@ pub mod linux {
                     return Err(e);
                 }
             };
+            // The CP's EOP fetcher reads the end-of-pipe ring through UTCL2, and that fetch
+            // requires execute permission on the mapping.  A non-executable EOP buffer takes a
+            // no-execute protection fault (UTCL2 client CPF, RW=read), after which the CP decodes
+            // the failed fetch as an illegal opcode and resets the queue.  ROCr always allocates
+            // the EOP buffer executable, so do the same here.
             let mut eop_alloc =
-                match self.alloc_kfd_buffer(device, q_sizes.eop_bytes, PAGE_SIZE, false, false) {
+                match self.alloc_kfd_buffer(device, q_sizes.eop_bytes, PAGE_SIZE, true, false) {
                     Ok(a) => a,
                     Err(e) => {
                         let _ = self.free_kfd_buffer(ring_alloc.gpu_va);
@@ -4061,6 +4076,8 @@ pub mod linux {
                 ctx_save_restore_address: ctx_alloc.gpu_va,
                 ctx_save_restore_size: rt.per_xcc_cwsr_size,
                 ctl_stack_size: q_sizes.ctl_stack_bytes as u32,
+                sdma_engine_id: 0,
+                metadata_ring_size: 0,
             };
 
             let mut rc = unsafe {
@@ -4080,7 +4097,7 @@ pub mod linux {
                     PAGE_SIZE
                 };
                 if let Ok(alt_eop) =
-                    self.alloc_kfd_buffer(device, alt_eop_bytes, PAGE_SIZE, false, false)
+                    self.alloc_kfd_buffer(device, alt_eop_bytes, PAGE_SIZE, true, false)
                 {
                     let _ = self.free_kfd_buffer(eop_alloc.gpu_va);
                     eop_alloc = alt_eop;
