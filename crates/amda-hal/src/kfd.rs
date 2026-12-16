@@ -3785,8 +3785,13 @@ pub mod linux {
                     return Err(e);
                 }
             };
+            // The CP's EOP fetcher reads the end-of-pipe ring through UTCL2, and that fetch
+            // requires execute permission on the mapping.  A non-executable EOP buffer takes a
+            // no-execute protection fault (UTCL2 client CPF, RW=read), after which the CP decodes
+            // the failed fetch as an illegal opcode and resets the queue.  ROCr always allocates
+            // the EOP buffer executable, so do the same here.
             let mut eop_alloc =
-                match self.alloc_kfd_buffer(device, q_sizes.eop_bytes, PAGE_SIZE, false, false) {
+                match self.alloc_kfd_buffer(device, q_sizes.eop_bytes, PAGE_SIZE, true, false) {
                     Ok(a) => a,
                     Err(e) => {
                         let _ = self.free_kfd_buffer(ring_alloc.gpu_va);
