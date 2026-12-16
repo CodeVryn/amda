@@ -46,6 +46,8 @@ No GPU allowlists — AMDA targets datacenter CDNA, consumer RDNA, and unified-m
 | **1× AMD Instinct MI325X** (`gfx942`, `256 GiB` HBM3E) | `gfx942` | **Live `/dev/kfd` cloud VM** (AMD DevCloud) | `834.1 TF/s` `4096³` BF16 (`1.01×` ROCm), `1,488.5 TF/s` FP8, `264.9 TF/s` GQA FA2 |
 | **CDNA1/2/4 & RDNA2/3/3.5/4** (`MI100`, `MI250X`, `RX 7900 XTX`, `Radeon 780M`, `128 GB Strix Halo`, `RX 9070 XT`) | `gfx908`, `gfx90a`, `gfx950`, `gfx1030`, `gfx1100`–`1103`, `gfx1150`–`1151`, `gfx1200`–`1201` | **Not verified running on live hardware** (offline only: embedded AOT + `MockBackend` + `isa_verify`) | Offline compilation and `0`-spill `v_wmma` / `v_mfma` ISA checks only — live `/dev/kfd` execution is untested / WIP (see [Hardware Guide](docs/HARDWARE_TESTING.md)) |
 
+> **Have one of the untested GPUs or APUs above?** Contributors with CDNA1/2/4, RDNA2/3/3.5/4, or unified-memory APU hardware are very welcome to test and contribute — run `./scripts/hardware_report.sh` and share your results or fixes via a GitHub issue or pull request (see [Hardware Guide](docs/HARDWARE_TESTING.md) and [CONTRIBUTING.md](CONTRIBUTING.md)).
+
 ---
 
 ## Verified Running End-to-End
