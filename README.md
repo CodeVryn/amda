@@ -31,8 +31,6 @@ Measured head-to-head on identical silicon against **Stock ROCm 10.2** (`ggml-hi
 | **8× Node FP8 GEMM (`200` iters)** | 8× MI300X OAM | **`10.133 PFLOP/s`** | — | `1.27–1.31 PF/s per GPU` | [`m9`](docs/hardware_reports/gfx942-20261216-m9-hotaisle.md) |
 | **GQA FlashAttention-2 (`28Q/4KV`)** | MI325X / MI300X | **`264.9` / `260.7 TF/s`** | — | `0` accuracy failures | [`BENCHMARKS.md`](docs/BENCHMARKS.md) |
 
-*Honest gaps:* MoE routed `mul_mat_vec_q` (`Qwen4-35B-A3B`, `0.74×` decode / `0.65×` prefill) and mixed `Q5_K`/`IQ4_XS`/`IQ3_S` K-quants (`Qwen3.8-27B UD-Q4_K_M`, `68.1` vs `92.6 tok/s`) still fall back partially to translated PTX kernels instead of native Wave64 kernels; both run accurately with zero faults today.
-
 ---
 
 ## Tested & Verified Hardware
