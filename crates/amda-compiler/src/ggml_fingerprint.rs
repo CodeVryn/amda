@@ -563,7 +563,7 @@ pub fn fingerprint_ggml_mmq(
     ir: Option<&IrKernel>,
 ) -> Option<ParsedGgmlMmqSymbol> {
     let a = &meta.args;
-    if a.len() != 30 {
+    if !(a.len() == 30 || (a.len() == 31 && a[30].size == 4)) {
         return None;
     }
     if !check_mmq_30_arg_sizes(a) {
@@ -597,7 +597,7 @@ pub fn fingerprint_ggml_mmq(
 }
 
 fn check_mmq_30_arg_sizes(a: &[amda_elf::KernelArgMetadata]) -> bool {
-    if a.len() != 30 {
+    if !(a.len() == 30 || (a.len() == 31 && a[30].size == 4)) {
         return false;
     }
     if a[0..8].iter().any(|arg| arg.size != 8) {

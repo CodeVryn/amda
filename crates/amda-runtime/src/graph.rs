@@ -10,17 +10,17 @@ use crate::module::{
 };
 use crate::stream::Stream;
 use amda_compiler::{
-    analyze_kernel_fusion, decode_ggml_fattn_combine_ptrs, decode_ggml_fattn_tile_launch,
-    decode_ggml_mmq_fixup_ptrs, decode_ggml_mmq_launch, decode_ggml_mmq_launch_for_target,
-    decode_ggml_mmvq_launch, detect_readonly_global_ptr_params, emit_portable_gemm_lt_ptx,
-    find_fusible_buffer_params, fuse_elementwise_kernels, match_gemm_epilogue_consumer,
-    pack_fused_kernargs, pack_ggml_fattn_combine_q8_1_kernargs, pack_ggml_mmq_kernargs,
-    pack_ggml_mmvq_glu_q8_1_kernargs, pack_ggml_mmvq_qkv3_kernargs,
-    pack_ggml_rms_norm_q8_1_kernargs, pack_ggml_rope_qk_set_rows_v_kernargs,
-    patch_ggml_fattn_dst_ptr, CompileTier, Compiler, DecodedGgmlMmqLaunch,
-    DecodedGgmlMmvqLaunch, FusionCandidate, IrKernel, IrModule, IrType,
-    MmqTileVariant, MmvqWaveWidth, ParsedGgmlFattnTileSymbol, ParsedGgmlMmqSymbol,
-    ParsedGgmlMmvqSymbol,
+    analyze_kernel_fusion, decode_ggml_bf16_gemv_launch, decode_ggml_fattn_combine_ptrs,
+    decode_ggml_fattn_tile_launch, decode_ggml_mmq_fixup_ptrs, decode_ggml_mmq_launch,
+    decode_ggml_mmq_launch_for_target, decode_ggml_mmvq_launch, decode_ggml_topk_moe_launch,
+    detect_readonly_global_ptr_params, emit_portable_gemm_lt_ptx, find_fusible_buffer_params,
+    fuse_elementwise_kernels, match_gemm_epilogue_consumer, pack_fused_kernargs,
+    pack_ggml_fattn_combine_q8_1_kernargs, pack_ggml_mmq_kernargs, pack_ggml_mmvq_glu_q8_1_kernargs,
+    pack_ggml_mmvq_qkv3_kernargs, pack_ggml_rms_norm_q8_1_kernargs,
+    pack_ggml_rope_qk_set_rows_v_kernargs, patch_ggml_fattn_dst_ptr, CompileTier, Compiler,
+    DecodedGgmlMmqLaunch, DecodedGgmlMmvqLaunch, FusionCandidate, IrKernel, IrModule, IrType,
+    MmqTileVariant, MmvqWaveWidth, ParsedGgmlBf16GemvSymbol, ParsedGgmlFattnTileSymbol,
+    ParsedGgmlMmqSymbol, ParsedGgmlMmvqSymbol, ParsedGgmlTopkMoeSymbol,
 };
 use amda_elf::{IsaTarget, KernelMetadata};
 use amda_hal::{
@@ -128,6 +128,8 @@ pub enum GraphNode {
         is_mmq_fixup: bool,
         fattn_tile_symbol: Option<ParsedGgmlFattnTileSymbol>,
         is_fattn_combine: bool,
+        bf16_gemv_symbol: Option<ParsedGgmlBf16GemvSymbol>,
+        topk_moe_symbol: Option<ParsedGgmlTopkMoeSymbol>,
         metadata: KernelMetadata,
         ir_kernel: Option<Arc<IrKernel>>,
         grid_dim: [u32; 3],
@@ -375,6 +377,8 @@ impl ExecutionGraph {
                 is_mmq_fixup: false,
                 fattn_tile_symbol: None,
                 is_fattn_combine: false,
+                bf16_gemv_symbol: None,
+                topk_moe_symbol: None,
                 metadata,
                 ir_kernel: Some(ir_k),
                 ..
@@ -451,6 +455,8 @@ impl ExecutionGraph {
                 is_mmq_fixup: func.is_mmq_fixup,
                 fattn_tile_symbol: func.fattn_tile_symbol,
                 is_fattn_combine: func.is_fattn_combine,
+                bf16_gemv_symbol: func.bf16_gemv_symbol,
+                topk_moe_symbol: func.topk_moe_symbol,
                 metadata: func.metadata.clone(),
                 ir_kernel: func.ir_kernel.clone(),
                 grid_dim,
@@ -908,6 +914,8 @@ impl ExecutionGraph {
             is_mmq_fixup,
             fattn_tile_symbol,
             is_fattn_combine,
+            bf16_gemv_symbol,
+            topk_moe_symbol,
             ir_kernel: Some(first_ir),
             grid_dim,
             block_dim,
@@ -927,6 +935,8 @@ impl ExecutionGraph {
             || *is_mmq_fixup
             || fattn_tile_symbol.is_some()
             || *is_fattn_combine
+            || bf16_gemv_symbol.is_some()
+            || topk_moe_symbol.is_some()
             || first_ir.insts.len() > 512
         {
             return Ok(None);
@@ -943,6 +953,8 @@ impl ExecutionGraph {
             is_mmq_fixup: false,
             fattn_tile_symbol: None,
             is_fattn_combine: false,
+            bf16_gemv_symbol: None,
+            topk_moe_symbol: None,
             grid_dim: next_grid,
             block_dim: next_block,
             ir_kernel: Some(next_ir),
@@ -2451,12 +2463,14 @@ impl ExecutionGraph {
             rms.ncols,
             rms.eps,
             rms.scale_out,
+            rms.stride_row_x,
+            rms.ncols,
         );
         let access = rms_norm_q8_1_direct_access_profile(&rms);
         Some(StagedStep::Kernel {
             kernel_handle: entry.handle,
             metadata: entry.metadata.clone(),
-            grid_dim: [1, 1, 1],
+            grid_dim: [rms.nrows, 1, 1],
             block_dim: [amda_compiler::q4_gemv::GGML_RMS_NORM_Q8_1_THREADS, 1, 1],
             shared_mem: 0,
             kernarg_bytes: ka.to_vec(),
@@ -2493,7 +2507,7 @@ impl ExecutionGraph {
         if rms.convert_q8_1_ptr != 0 {
             return None;
         }
-        let q0 = decode_ggml_quantize_q8_1_node(&self.nodes[q_idx])?;
+        let q0 = decode_ggml_quantize_q8_1_multi_node(&self.nodes[q_idx])?;
         if !validate_rms_norm_quantize_pair(&rms, &q0) {
             return None;
         }
@@ -2508,13 +2522,15 @@ impl ExecutionGraph {
             q0.ne0 as u32,
             rms.eps,
             rms.scale_out,
+            rms.stride_row_x,
+            rms.ncols,
         );
         let access = rms_norm_q8_1_access_profile(&rms, &q0);
         Some((
             StagedStep::Kernel {
                 kernel_handle: entry.handle,
                 metadata: entry.metadata.clone(),
-                grid_dim: [1, 1, 1],
+                grid_dim: [rms.nrows, 1, 1],
                 block_dim: [amda_compiler::q4_gemv::GGML_RMS_NORM_Q8_1_THREADS, 1, 1],
                 shared_mem: 0,
                 kernarg_bytes: ka.to_vec(),
@@ -2780,7 +2796,7 @@ impl ExecutionGraph {
         let idx_a = topo[pos];
         let (handle_a, parsed_a, dec_a) =
             decode_graph_node_mmq(&self.nodes[idx_a], compute_units, is_cdna)?;
-        if parsed_a.has_fusion || dec_a.nchannels_y != 1 || dec_a.nsamples_y != 1 {
+        if parsed_a.has_fusion || dec_a.is_moe || dec_a.nchannels_y != 1 || dec_a.nsamples_y != 1 {
             return None;
         }
         let mut cur = pos + 1;
@@ -4225,6 +4241,30 @@ impl ExecutionGraph {
                             }
                         }
 
+                        if let Some(table) = mmvq_table.as_deref() {
+                            if let Some((h, meta, ng, nb, nka, op, access)) =
+                                try_decode_simple_native_override(&self.nodes[idx], table)
+                            {
+                                staged_steps.push(StagedStep::Kernel {
+                                    kernel_handle: h,
+                                    metadata: meta.clone(),
+                                    grid_dim: ng,
+                                    block_dim: nb,
+                                    shared_mem: 0,
+                                    kernarg_bytes: nka,
+                                    access,
+                                    recipe: Box::new(PacketRecipeKind::NativeSimpleOverride {
+                                        node_idx: idx,
+                                        orig_handle: *kernel_handle,
+                                        op,
+                                        native_meta: meta,
+                                    }),
+                                });
+                                pos += 1;
+                                continue;
+                            }
+                        }
+
                         if let Some(q_unfused) = decode_ggml_quantize_q8_1_node(&self.nodes[idx]) {
                             live_quant = Some((idx, pos + 1, q_unfused));
                         } else if let Some(q_mmq) = decode_ggml_quantize_mmq_node(&self.nodes[idx]) {
@@ -5135,6 +5175,12 @@ struct FusedQkvQuantizeRecipe {
     after_pos: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NativeSimpleOpKind {
+    Bf16Gemv(ParsedGgmlBf16GemvSymbol),
+    TopkMoe(ParsedGgmlTopkMoeSymbol),
+}
+
 #[derive(Debug, Clone)]
 enum PacketRecipeKind {
     RegularKernel {
@@ -5232,6 +5278,12 @@ enum PacketRecipeKind {
         native_meta: KernelMetadata,
         fused_quantize: Option<(usize, KernelHandle, usize)>,
         vy_override: Option<(u64, usize, KernelHandle, usize)>,
+    },
+    NativeSimpleOverride {
+        node_idx: usize,
+        orig_handle: KernelHandle,
+        op: NativeSimpleOpKind,
+        native_meta: KernelMetadata,
     },
     NativeMmvqQkv {
         node_indices: [usize; 3],
@@ -5879,6 +5931,7 @@ fn packet_recipe_unchanged(
             }
             true
         }
+        PacketRecipeKind::NativeSimpleOverride { node_idx, .. } => !changed_nodes[*node_idx],
         PacketRecipeKind::NativeMmvqSingle {
             node_idx,
             fused_quantize,
@@ -5949,6 +6002,10 @@ struct DecodedRmsNormF32MultiRow {
     add_ptr: u64,
     ncols: u32,
     nrows: u32,
+    stride_row_x: u32,
+    mul_is_bcast: bool,
+    add_is_bcast: bool,
+    c_stride_row: u32,
     x_bytes: u64,
     dst_bytes: u64,
     mul_bytes: u64,
@@ -6005,9 +6062,16 @@ struct DecodedRmsNormF32 {
     mul_ptr: u64,
     add_ptr: u64,
     ncols: u32,
+    nrows: u32,
+    stride_row_x: u32,
+    x_bytes: u64,
+    dst_bytes: u64,
+    mul_bytes: u64,
+    add_bytes: u64,
     eps: f32,
     scale_out: f32,
     convert_q8_1_ptr: u64,
+    convert_q8_1_bytes: u64,
 }
 
 fn decode_ggml_rms_norm_f32_params(
@@ -6041,7 +6105,7 @@ fn decode_ggml_rms_norm_f32_params(
     {
         return None;
     }
-    let (mul_ptr, mul_bytes) = if map.do_mul {
+    let (mul_ptr, mul_bytes, mul_is_bcast) = if map.do_mul {
         let p = read_ka_u64(kernarg_bytes, a[map.mul_ptr_idx].offset as usize)?;
         let mul_stride_row =
             read_ka_u64(kernarg_bytes, a[map.mul_stride_row_idx].offset as usize)? as i64;
@@ -6054,11 +6118,11 @@ fn decode_ggml_rms_norm_f32_params(
             .saturating_mul(mul_stride_row as u64)
             .saturating_add(u64::from(ncols))
             .saturating_mul(4);
-        (p, span)
+        (p, span, mul_nrows == 1 || mul_stride_row == 0)
     } else {
-        (0, 0)
+        (0, 0, true)
     };
-    let (add_ptr, add_bytes) = if map.do_add {
+    let (add_ptr, add_bytes, add_is_bcast) = if map.do_add {
         let p = read_ka_u64(kernarg_bytes, a[map.add_ptr_idx].offset as usize)?;
         let add_stride_row =
             read_ka_u64(kernarg_bytes, a[map.add_stride_row_idx].offset as usize)? as i64;
@@ -6071,9 +6135,9 @@ fn decode_ggml_rms_norm_f32_params(
             .saturating_mul(add_stride_row as u64)
             .saturating_add(u64::from(ncols))
             .saturating_mul(4);
-        (p, span)
+        (p, span, add_nrows == 1 || add_stride_row == 0)
     } else {
-        (0, 0)
+        (0, 0, true)
     };
     let scale_out = if map.do_scale {
         f32::from_bits(read_ka_u32(kernarg_bytes, a[map.scale_out_idx].offset as usize)?)
@@ -6087,7 +6151,8 @@ fn decode_ggml_rms_norm_f32_params(
     let dst_bytes = u64::from(nrows)
         .saturating_mul(u64::from(ncols))
         .saturating_mul(4);
-    let (convert_q8_1_ptr, convert_q8_1_bytes) = if let Some(c_idx) = map.convert_dst_idx {
+    let (convert_q8_1_ptr, convert_q8_1_bytes, c_stride_row) = if let Some(c_idx) = map.convert_dst_idx
+    {
         let c_ptr = read_ka_u64(kernarg_bytes, a[c_idx].offset as usize)?;
         let c_stride_row = read_ka_u64(kernarg_bytes, a[c_idx].offset as usize + 8)? as i64;
         if c_ptr == 0
@@ -6100,9 +6165,14 @@ fn decode_ggml_rms_norm_f32_params(
             .saturating_mul(c_stride_row as u64)
             .saturating_add(u64::from(ncols / 32))
             .saturating_mul(36);
-        (c_ptr, c_bytes)
+        (c_ptr, c_bytes, u32::try_from(c_stride_row).ok()?)
     } else {
-        (0, 0)
+        (0, 0, 0)
+    };
+    let stride_row_x = if nrows > 1 {
+        u32::try_from(stride_row).ok()?
+    } else {
+        ncols
     };
     Some(DecodedRmsNormF32MultiRow {
         orig_handle: kernel_handle,
@@ -6112,6 +6182,10 @@ fn decode_ggml_rms_norm_f32_params(
         add_ptr,
         ncols,
         nrows,
+        stride_row_x,
+        mul_is_bcast,
+        add_is_bcast,
+        c_stride_row,
         x_bytes,
         dst_bytes,
         mul_bytes,
@@ -6146,7 +6220,11 @@ fn decode_ggml_rms_norm_f32_multi_node(node: &GraphNode) -> Option<DecodedRmsNor
 
 fn decode_ggml_rms_norm_f32_node(node: &GraphNode) -> Option<DecodedRmsNormF32> {
     let dec = decode_ggml_rms_norm_f32_multi_node(node)?;
-    if dec.nrows != 1 {
+    if dec.nrows > 1
+        && (!dec.mul_is_bcast
+            || !dec.add_is_bcast
+            || (dec.convert_q8_1_ptr != 0 && dec.c_stride_row != dec.ncols / 32))
+    {
         return None;
     }
     Some(DecodedRmsNormF32 {
@@ -6156,9 +6234,16 @@ fn decode_ggml_rms_norm_f32_node(node: &GraphNode) -> Option<DecodedRmsNormF32> 
         mul_ptr: dec.mul_ptr,
         add_ptr: dec.add_ptr,
         ncols: dec.ncols,
+        nrows: dec.nrows,
+        stride_row_x: dec.stride_row_x,
+        x_bytes: dec.x_bytes,
+        dst_bytes: dec.dst_bytes,
+        mul_bytes: dec.mul_bytes,
+        add_bytes: dec.add_bytes,
         eps: dec.eps,
         scale_out: dec.scale_out,
         convert_q8_1_ptr: dec.convert_q8_1_ptr,
+        convert_q8_1_bytes: dec.convert_q8_1_bytes,
     })
 }
 
@@ -6166,68 +6251,70 @@ fn validate_rms_norm_q8_1_direct(rms: &DecodedRmsNormF32) -> bool {
     if rms.convert_q8_1_ptr == 0 {
         return false;
     }
-    let f32_bytes = u64::from(rms.ncols).saturating_mul(4);
-    let q8_bytes = u64::from(rms.ncols / 32).saturating_mul(36);
-    let vy_iv = ByteInterval::from_base_len(rms.convert_q8_1_ptr, q8_bytes);
-    if ByteInterval::from_base_len(rms.x_ptr, f32_bytes).overlaps(vy_iv)
-        || ByteInterval::from_base_len(rms.dst_ptr, f32_bytes).overlaps(vy_iv)
+    let vy_iv = ByteInterval::from_base_len(rms.convert_q8_1_ptr, rms.convert_q8_1_bytes);
+    let x_iv = ByteInterval::from_base_len(rms.x_ptr, rms.x_bytes);
+    let dst_iv = ByteInterval::from_base_len(rms.dst_ptr, rms.dst_bytes);
+    if x_iv.overlaps(vy_iv) || dst_iv.overlaps(vy_iv) {
+        return false;
+    }
+    if rms.mul_ptr != 0
+        && ByteInterval::from_base_len(rms.mul_ptr, rms.mul_bytes).overlaps(vy_iv)
     {
         return false;
     }
-    if rms.mul_ptr != 0 && ByteInterval::from_base_len(rms.mul_ptr, f32_bytes).overlaps(vy_iv) {
-        return false;
-    }
-    if rms.add_ptr != 0 && ByteInterval::from_base_len(rms.add_ptr, f32_bytes).overlaps(vy_iv) {
-        return false;
-    }
-    if rms.dst_ptr != rms.x_ptr
-        && ByteInterval::from_base_len(rms.dst_ptr, f32_bytes)
-            .overlaps(ByteInterval::from_base_len(rms.x_ptr, f32_bytes))
+    if rms.add_ptr != 0
+        && ByteInterval::from_base_len(rms.add_ptr, rms.add_bytes).overlaps(vy_iv)
     {
+        return false;
+    }
+    if rms.dst_ptr != rms.x_ptr && dst_iv.overlaps(x_iv) {
         return false;
     }
     true
 }
 
 fn rms_norm_q8_1_direct_access_profile(rms: &DecodedRmsNormF32) -> StepAccessProfile {
-    let f32_bytes = u64::from(rms.ncols).saturating_mul(4);
-    let q8_bytes = u64::from(rms.ncols / 32).saturating_mul(36);
     let mut reads = Vec::with_capacity(3);
-    reads.push(ByteInterval::from_base_len(rms.x_ptr, f32_bytes));
+    reads.push(ByteInterval::from_base_len(rms.x_ptr, rms.x_bytes));
     if rms.mul_ptr != 0 {
-        reads.push(ByteInterval::from_base_len(rms.mul_ptr, f32_bytes));
+        reads.push(ByteInterval::from_base_len(rms.mul_ptr, rms.mul_bytes));
     }
     if rms.add_ptr != 0 {
-        reads.push(ByteInterval::from_base_len(rms.add_ptr, f32_bytes));
+        reads.push(ByteInterval::from_base_len(rms.add_ptr, rms.add_bytes));
     }
     let writes = vec![
-        ByteInterval::from_base_len(rms.dst_ptr, f32_bytes),
-        ByteInterval::from_base_len(rms.convert_q8_1_ptr, q8_bytes),
+        ByteInterval::from_base_len(rms.dst_ptr, rms.dst_bytes),
+        ByteInterval::from_base_len(rms.convert_q8_1_ptr, rms.convert_q8_1_bytes),
     ];
     StepAccessProfile::exact(reads, writes)
 }
 
 fn validate_rms_norm_quantize_pair(rms: &DecodedRmsNormF32, q0: &DecodedQuantizeQ8_1) -> bool {
-    if q0.x_ptr != rms.dst_ptr || q0.ne00 != rms.ncols || q0.ne0 > u64::from(u32::MAX) {
+    if q0.x_ptr != rms.dst_ptr
+        || q0.ne00 != rms.ncols
+        || q0.ne1 != rms.nrows
+        || (rms.nrows > 1 && q0.s01 != i64::from(rms.ncols))
+        || q0.ne0 > u64::from(u32::MAX)
+    {
         return false;
     }
-    let f32_bytes = u64::from(rms.ncols).saturating_mul(4);
     let vy_iv = q0.vy_interval();
-    if ByteInterval::from_base_len(rms.x_ptr, f32_bytes).overlaps(vy_iv)
-        || ByteInterval::from_base_len(rms.dst_ptr, f32_bytes).overlaps(vy_iv)
+    let x_iv = ByteInterval::from_base_len(rms.x_ptr, rms.x_bytes);
+    let dst_iv = ByteInterval::from_base_len(rms.dst_ptr, rms.dst_bytes);
+    if x_iv.overlaps(vy_iv) || dst_iv.overlaps(vy_iv) {
+        return false;
+    }
+    if rms.mul_ptr != 0
+        && ByteInterval::from_base_len(rms.mul_ptr, rms.mul_bytes).overlaps(vy_iv)
     {
         return false;
     }
-    if rms.mul_ptr != 0 && ByteInterval::from_base_len(rms.mul_ptr, f32_bytes).overlaps(vy_iv) {
-        return false;
-    }
-    if rms.add_ptr != 0 && ByteInterval::from_base_len(rms.add_ptr, f32_bytes).overlaps(vy_iv) {
-        return false;
-    }
-    if rms.dst_ptr != rms.x_ptr
-        && ByteInterval::from_base_len(rms.dst_ptr, f32_bytes)
-            .overlaps(ByteInterval::from_base_len(rms.x_ptr, f32_bytes))
+    if rms.add_ptr != 0
+        && ByteInterval::from_base_len(rms.add_ptr, rms.add_bytes).overlaps(vy_iv)
     {
+        return false;
+    }
+    if rms.dst_ptr != rms.x_ptr && dst_iv.overlaps(x_iv) {
         return false;
     }
     true
@@ -6237,17 +6324,16 @@ fn rms_norm_q8_1_access_profile(
     rms: &DecodedRmsNormF32,
     q0: &DecodedQuantizeQ8_1,
 ) -> StepAccessProfile {
-    let f32_bytes = u64::from(rms.ncols).saturating_mul(4);
     let mut reads = Vec::with_capacity(3);
-    reads.push(ByteInterval::from_base_len(rms.x_ptr, f32_bytes));
+    reads.push(ByteInterval::from_base_len(rms.x_ptr, rms.x_bytes));
     if rms.mul_ptr != 0 {
-        reads.push(ByteInterval::from_base_len(rms.mul_ptr, f32_bytes));
+        reads.push(ByteInterval::from_base_len(rms.mul_ptr, rms.mul_bytes));
     }
     if rms.add_ptr != 0 {
-        reads.push(ByteInterval::from_base_len(rms.add_ptr, f32_bytes));
+        reads.push(ByteInterval::from_base_len(rms.add_ptr, rms.add_bytes));
     }
     let writes = vec![
-        ByteInterval::from_base_len(rms.dst_ptr, f32_bytes),
+        ByteInterval::from_base_len(rms.dst_ptr, rms.dst_bytes),
         q0.vy_interval(),
     ];
     StepAccessProfile::exact(reads, writes)
@@ -6572,11 +6658,8 @@ fn node_may_clobber_intervals(
         }
         return hits(qn.vy_interval());
     }
-    if let Some(rms) = decode_ggml_rms_norm_f32_node(node) {
-        return hits(ByteInterval::from_base_len(
-            rms.dst_ptr,
-            u64::from(rms.ncols).saturating_mul(4),
-        ));
+    if let Some(rms) = decode_ggml_rms_norm_f32_multi_node(node) {
+        return hits(rms.dst_interval());
     }
     if let Some(fc) = decode_ggml_fattn_combine_node(node) {
         return hits(ByteInterval::from_base_len(
@@ -6593,16 +6676,28 @@ struct DecodedQuantizeQ8_1 {
     x_ptr: u64,
     vy_ptr: u64,
     ne00: u32,
+    ne1: u32,
+    s01: i64,
     ne0: u64,
 }
 
 impl DecodedQuantizeQ8_1 {
     fn x_interval(self) -> ByteInterval {
-        ByteInterval::from_base_len(self.x_ptr, u64::from(self.ne00).saturating_mul(4))
+        let len = if self.ne1 <= 1 {
+            u64::from(self.ne00).saturating_mul(4)
+        } else {
+            u64::from(self.ne1.saturating_sub(1))
+                .saturating_mul(self.s01.max(0) as u64)
+                .saturating_add(u64::from(self.ne00))
+                .saturating_mul(4)
+        };
+        ByteInterval::from_base_len(self.x_ptr, len)
     }
 
     fn vy_written_bytes(self) -> u64 {
-        self.ne0.div_ceil(32).saturating_mul(36)
+        u64::from(self.ne1.max(1))
+            .saturating_mul(self.ne0.div_ceil(32))
+            .saturating_mul(36)
     }
 
     fn vy_interval(self) -> ByteInterval {
@@ -6614,6 +6709,8 @@ impl DecodedQuantizeQ8_1 {
             && self.x_ptr == other.x_ptr
             && self.vy_ptr == other.vy_ptr
             && self.ne00 == other.ne00
+            && self.ne1 == other.ne1
+            && self.s01 == other.s01
             && self.ne0 == other.ne0
     }
 }
@@ -6630,7 +6727,7 @@ fn read_ka_u64(buf: &[u8], off: usize) -> Option<u64> {
     ]))
 }
 
-fn decode_ggml_quantize_q8_1_node(node: &GraphNode) -> Option<DecodedQuantizeQ8_1> {
+fn decode_ggml_quantize_q8_1_multi_node(node: &GraphNode) -> Option<DecodedQuantizeQ8_1> {
     let GraphNode::KernelLaunch {
         kernel_handle,
         metadata,
@@ -6643,7 +6740,7 @@ fn decode_ggml_quantize_q8_1_node(node: &GraphNode) -> Option<DecodedQuantizeQ8_
     else {
         return None;
     };
-    if grid_dim[1] != 1 || grid_dim[2] != 1 || *block_dim != [256, 1, 1] {
+    if grid_dim[2] != 1 || *block_dim != [256, 1, 1] {
         return None;
     }
     let map = amda_compiler::fingerprint_ggml_quantize_q8_1(
@@ -6655,6 +6752,7 @@ fn decode_ggml_quantize_q8_1_node(node: &GraphNode) -> Option<DecodedQuantizeQ8_
     let x_ptr = read_ka_u64(kernarg_bytes, a[map.x_idx].offset as usize)?;
     let vy_ptr = read_ka_u64(kernarg_bytes, a[map.vy_idx].offset as usize)?;
     let ne00_i64 = read_ka_u64(kernarg_bytes, a[map.ne00_idx].offset as usize)? as i64;
+    let s01 = read_ka_u64(kernarg_bytes, a[map.ne00_idx + 1].offset as usize)? as i64;
     let ne0_i64 = read_ka_u64(kernarg_bytes, a[map.ne0_idx].offset as usize)? as i64;
     let ne1 = read_ka_u32(kernarg_bytes, a[map.ne1_idx].offset as usize)?;
     let ne2_z = read_ka_u32(kernarg_bytes, a[map.ne2_u3_idx].offset as usize + 8)?;
@@ -6664,8 +6762,10 @@ fn decode_ggml_quantize_q8_1_node(node: &GraphNode) -> Option<DecodedQuantizeQ8_
         || ne00_i64 <= 0
         || ne00_i64 > i64::from(amda_compiler::q4_gemv::GGML_MMVQ_MAX_LDS_NCOLS)
         || ne0_i64 < ne00_i64
-        || ne1 != 1
+        || ne1 == 0
+        || grid_dim[1] != ne1
         || ne2_z == 0
+        || (ne1 > 1 && s01 != ne00_i64)
     {
         return None;
     }
@@ -6680,8 +6780,85 @@ fn decode_ggml_quantize_q8_1_node(node: &GraphNode) -> Option<DecodedQuantizeQ8_
         x_ptr,
         vy_ptr,
         ne00,
+        ne1,
+        s01,
         ne0: ne0_i64 as u64,
     })
+}
+
+fn decode_ggml_quantize_q8_1_node(node: &GraphNode) -> Option<DecodedQuantizeQ8_1> {
+    let q0 = decode_ggml_quantize_q8_1_multi_node(node)?;
+    if q0.ne1 != 1 {
+        return None;
+    }
+    Some(q0)
+}
+
+#[allow(clippy::type_complexity)]
+fn try_decode_simple_native_override(
+    node: &GraphNode,
+    table: &MmvqNativeTable,
+) -> Option<(
+    KernelHandle,
+    KernelMetadata,
+    [u32; 3],
+    [u32; 3],
+    Vec<u8>,
+    NativeSimpleOpKind,
+    StepAccessProfile,
+)> {
+    if std::env::var("AMDA_DISABLE_HYBRID_NATIVE").as_deref() == Ok("1") {
+        return None;
+    }
+    let GraphNode::KernelLaunch {
+        bf16_gemv_symbol,
+        topk_moe_symbol,
+        metadata,
+        grid_dim,
+        kernarg_bytes,
+        ..
+    } = node
+    else {
+        return None;
+    };
+    if let Some(parsed) = *bf16_gemv_symbol {
+        let dec = decode_ggml_bf16_gemv_launch(parsed, metadata, *grid_dim, kernarg_bytes)?;
+        let entry = &table.bf16_gemv_w64;
+        return Some((
+            entry.handle,
+            entry.metadata.clone(),
+            dec.grid_dim,
+            dec.block_dim,
+            dec.kernarg.to_vec(),
+            NativeSimpleOpKind::Bf16Gemv(parsed),
+            StepAccessProfile::unknown(),
+        ));
+    }
+    if let Some(parsed) = *topk_moe_symbol {
+        let dec = decode_ggml_topk_moe_launch(parsed, metadata, kernarg_bytes)?;
+        let entry = &table.topk_moe_w64;
+        let logits_bytes = u64::from(dec.n_rows).saturating_mul(256 * 4);
+        let weights_bytes = u64::from(dec.n_rows)
+            .saturating_mul(u64::from(dec.n_expert_used))
+            .saturating_mul(4);
+        let access = StepAccessProfile::exact(
+            vec![ByteInterval::from_base_len(dec.logits_ptr, logits_bytes)],
+            vec![
+                ByteInterval::from_base_len(dec.weights_ptr, weights_bytes),
+                ByteInterval::from_base_len(dec.ids_ptr, logits_bytes),
+            ],
+        );
+        return Some((
+            entry.handle,
+            entry.metadata.clone(),
+            dec.grid_dim,
+            dec.block_dim,
+            dec.kernarg.to_vec(),
+            NativeSimpleOpKind::TopkMoe(parsed),
+            access,
+        ));
+    }
+    None
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -7427,7 +7604,8 @@ fn validate_single_quantize_mmvq_pair(
     q0: &DecodedQuantizeQ8_1,
     dec: &DecodedGgmlMmvqLaunch,
 ) -> bool {
-    if dec.grid_dim[1] != 1
+    if dec.is_moe
+        || dec.grid_dim[1] != 1
         || dec.grid_dim[2] != 1
         || dec.vy_ptr != q0.vy_ptr
         || dec.ncols_x != q0.ne00
@@ -7459,6 +7637,7 @@ fn validate_mmvq_glu_quantize_pair(
                     | amda_compiler::GgmlMmQuantType::Iq4Xs
             ));
     if !qtype_ok
+        || dec.is_moe
         || dec.gate_ptr == 0
         || dec.x_bias_ptr != 0
         || dec.gate_bias_ptr != 0
@@ -7828,7 +8007,7 @@ fn decode_graph_node_mmvq(
 }
 
 fn mmq_access_profile(dec: &DecodedGgmlMmqLaunch) -> StepAccessProfile {
-    if dec.nchannels_y != 1 || dec.nsamples_y != 1 {
+    if dec.is_moe || dec.nchannels_y != 1 || dec.nsamples_y != 1 {
         return StepAccessProfile::unknown();
     }
     let w_bytes = u64::from(dec.nrows_x)
@@ -7862,7 +8041,7 @@ fn mmvq_1d_access_profile_with_src(
     dec: &DecodedGgmlMmvqLaunch,
     f32_src_ptr: Option<u64>,
 ) -> StepAccessProfile {
-    if dec.grid_dim[1] != 1 || dec.grid_dim[2] != 1 {
+    if dec.is_moe || dec.grid_dim[1] != 1 || dec.grid_dim[2] != 1 {
         return StepAccessProfile::unknown();
     }
     let w_bytes = u64::from(dec.nrows_dst)
@@ -9273,7 +9452,7 @@ impl ExecutableGraph {
                                 };
                                 let Some(q0) = nodes
                                     .get(*quant_idx)
-                                    .and_then(decode_ggml_quantize_q8_1_node)
+                                    .and_then(decode_ggml_quantize_q8_1_multi_node)
                                 else {
                                     return Ok(Some(false));
                                 };
@@ -9293,6 +9472,8 @@ impl ExecutableGraph {
                                     q0.ne0 as u32,
                                     rms.eps,
                                     rms.scale_out,
+                                    rms.stride_row_x,
+                                    rms.ncols,
                                 );
                                 if !write_ka(&ka) {
                                     return Ok(Some(false));
@@ -9305,7 +9486,7 @@ impl ExecutableGraph {
                                     pkt,
                                     cur_handle,
                                     native_meta,
-                                    [1, 1, 1],
+                                    [rms.nrows, 1, 1],
                                     [amda_compiler::q4_gemv::GGML_RMS_NORM_Q8_1_THREADS, 1, 1],
                                     0,
                                     ka_va,
@@ -9338,6 +9519,8 @@ impl ExecutableGraph {
                                     rms.ncols,
                                     rms.eps,
                                     rms.scale_out,
+                                    rms.stride_row_x,
+                                    rms.ncols,
                                 );
                                 if !write_ka(&ka) {
                                     return Ok(Some(false));
@@ -9350,7 +9533,7 @@ impl ExecutableGraph {
                                     pkt,
                                     cur_handle,
                                     native_meta,
-                                    [1, 1, 1],
+                                    [rms.nrows, 1, 1],
                                     [amda_compiler::q4_gemv::GGML_RMS_NORM_Q8_1_THREADS, 1, 1],
                                     0,
                                     ka_va,
@@ -9737,6 +9920,8 @@ impl ExecutableGraph {
                                     || swiglu.orig_handle != *swiglu_handle
                                     || pa != *parsed_a
                                     || pb != *parsed_b
+                                    || dec_a.is_moe
+                                    || dec_b.is_moe
                                     || dec_a.nchannels_y != 1
                                     || dec_a.nsamples_y != 1
                                     || dec_b.nchannels_y != 1
@@ -9942,6 +10127,107 @@ impl ExecutableGraph {
                                     ka_va,
                                 )?;
                                 set_access(StepAccessProfile::unknown());
+                            }
+                            PacketRecipeKind::NativeSimpleOverride {
+                                node_idx,
+                                orig_handle,
+                                op,
+                                native_meta,
+                            } => {
+                                let Some(node) = nodes.get(*node_idx) else {
+                                    return Ok(Some(false));
+                                };
+                                let GraphNode::KernelLaunch {
+                                    kernel_handle,
+                                    bf16_gemv_symbol,
+                                    topk_moe_symbol,
+                                    metadata,
+                                    grid_dim,
+                                    kernarg_bytes,
+                                    ..
+                                } = node
+                                else {
+                                    return Ok(Some(false));
+                                };
+                                if *kernel_handle != *orig_handle {
+                                    return Ok(Some(false));
+                                }
+                                let (ng, nb, ka, access) = match *op {
+                                    NativeSimpleOpKind::Bf16Gemv(exp) => {
+                                        if *bf16_gemv_symbol != Some(exp) {
+                                            return Ok(Some(false));
+                                        }
+                                        let Some(dec) = decode_ggml_bf16_gemv_launch(
+                                            exp,
+                                            metadata,
+                                            *grid_dim,
+                                            kernarg_bytes,
+                                        ) else {
+                                            return Ok(Some(false));
+                                        };
+                                        (
+                                            dec.grid_dim,
+                                            dec.block_dim,
+                                            dec.kernarg.to_vec(),
+                                            StepAccessProfile::unknown(),
+                                        )
+                                    }
+                                    NativeSimpleOpKind::TopkMoe(exp) => {
+                                        if *topk_moe_symbol != Some(exp) {
+                                            return Ok(Some(false));
+                                        }
+                                        let Some(dec) = decode_ggml_topk_moe_launch(
+                                            exp,
+                                            metadata,
+                                            kernarg_bytes,
+                                        ) else {
+                                            return Ok(Some(false));
+                                        };
+                                        let logits_bytes =
+                                            u64::from(dec.n_rows).saturating_mul(256 * 4);
+                                        let weights_bytes = u64::from(dec.n_rows)
+                                            .saturating_mul(u64::from(dec.n_expert_used))
+                                            .saturating_mul(4);
+                                        (
+                                            dec.grid_dim,
+                                            dec.block_dim,
+                                            dec.kernarg.to_vec(),
+                                            StepAccessProfile::exact(
+                                                vec![ByteInterval::from_base_len(
+                                                    dec.logits_ptr,
+                                                    logits_bytes,
+                                                )],
+                                                vec![
+                                                    ByteInterval::from_base_len(
+                                                        dec.weights_ptr,
+                                                        weights_bytes,
+                                                    ),
+                                                    ByteInterval::from_base_len(
+                                                        dec.ids_ptr,
+                                                        logits_bytes,
+                                                    ),
+                                                ],
+                                            ),
+                                        )
+                                    }
+                                };
+                                if !write_ka(&ka) {
+                                    return Ok(Some(false));
+                                }
+                                let cur_handle = KernelHandle(u64::from_le_bytes([
+                                    pkt[32], pkt[33], pkt[34], pkt[35], pkt[36], pkt[37], pkt[38],
+                                    pkt[39],
+                                ]));
+                                patch_packet_geometry_and_ka(
+                                    pkt,
+                                    cur_handle,
+                                    native_meta,
+                                    ng,
+                                    nb,
+                                    0,
+                                    ka_va,
+                                )?;
+                                set_access(access);
                             }
                             PacketRecipeKind::NativeMmvqSingle {
                                 node_idx,
@@ -10871,7 +11157,8 @@ impl ExecutableGraph {
                     | PacketRecipeKind::NativeMmqGlu { native_meta, .. }
                     | PacketRecipeKind::NativeGgmlFattn { native_meta, .. }
                     | PacketRecipeKind::NativeMmvqSingle { native_meta, .. }
-                    | PacketRecipeKind::NativeMmvqQkv { native_meta, .. },
+                    | PacketRecipeKind::NativeMmvqQkv { native_meta, .. }
+                    | PacketRecipeKind::NativeSimpleOverride { native_meta, .. },
                 ) => native_meta.name.as_str(),
                 Some(
                     PacketRecipeKind::GpuMemopDtoD { memop_meta, .. }

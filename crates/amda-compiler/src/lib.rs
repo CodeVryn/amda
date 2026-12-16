@@ -13,6 +13,7 @@ pub mod error;
 pub mod fatbin;
 pub mod fusion;
 pub mod ggml_fingerprint;
+pub mod hybrid_ops;
 pub mod ir;
 pub mod llvm_toolchain;
 pub mod mmq;
@@ -77,6 +78,13 @@ pub use ggml_fingerprint::{
     fingerprint_ggml_fattn_tile, fingerprint_ggml_mmq, fingerprint_ggml_mmvq,
     fingerprint_ggml_quantize_q8_1, fingerprint_ggml_rms_norm_f32, parse_itanium_template,
     ItaniumTemplateArg, ItaniumTemplateInfo, QuantizeQ8ArgMap, RmsNormArgMap,
+};
+pub use hybrid_ops::{
+    decode_ggml_bf16_gemv_launch, decode_ggml_topk_moe_launch, parse_ggml_bf16_gemv_symbol,
+    parse_ggml_topk_moe_symbol, DecodedGgmlBf16GemvLaunch, DecodedGgmlTopkMoeLaunch,
+    ParsedGgmlBf16GemvSymbol, ParsedGgmlTopkMoeSymbol, GGML_BF16_GEMV_W64_KERNARG_BYTES,
+    GGML_BF16_GEMV_W64_KERNEL_NAME, GGML_BF16_GEMV_W64_THREADS, GGML_TOPK_MOE_W64_KERNARG_BYTES,
+    GGML_TOPK_MOE_W64_KERNEL_NAME, GGML_TOPK_MOE_W64_THREADS, HYBRID_OPS_KERNEL_COUNT,
 };
 pub use ir::{
     analyze_kernel_fusion, detect_readonly_global_ptr_params, emit_llvm_ir,

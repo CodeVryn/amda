@@ -20,10 +20,11 @@ use crate::trace::{
     trace_log,
 };
 use amda_compiler::{
-    decode_ggml_fattn_combine_ptrs, decode_ggml_fattn_tile_launch, decode_ggml_mmq_fixup_ptrs,
-    decode_ggml_mmq_launch_for_target, decode_ggml_mmvq_launch, mmq_matrix_supported,
-    patch_ggml_fattn_dst_ptr, promote_threshold_from_env, tile_mfma_supported, CompileTier,
-    Compiler, DecodedGgmlFattnLaunch, IrModule, WARP_PACK64_SUFFIX,
+    decode_ggml_bf16_gemv_launch, decode_ggml_fattn_combine_ptrs, decode_ggml_fattn_tile_launch,
+    decode_ggml_mmq_fixup_ptrs, decode_ggml_mmq_launch_for_target, decode_ggml_mmvq_launch,
+    decode_ggml_topk_moe_launch, mmq_matrix_supported, patch_ggml_fattn_dst_ptr,
+    promote_threshold_from_env, tile_mfma_supported, CompileTier, Compiler, DecodedGgmlFattnLaunch,
+    IrModule, WARP_PACK64_SUFFIX,
 };
 use amda_elf::KernelMetadata;
 use amda_hal::{
@@ -1817,6 +1818,44 @@ impl Context {
             }
         }
 
+        let disable_hybrid = std::env::var("AMDA_DISABLE_HYBRID_NATIVE").as_deref() == Ok("1");
+        let hybrid_table = if !disable_hybrid
+            && mmq_override.is_none()
+            && mmvq_override.is_none()
+            && fattn_override.is_none()
+            && (func.bf16_gemv_symbol.is_some() || func.topk_moe_symbol.is_some())
+        {
+            self.mmvq_native_table()
+        } else {
+            None
+        };
+        let simple_override = hybrid_table.as_deref().and_then(|table| {
+            if let Some(parsed) = func.bf16_gemv_symbol {
+                let dec = decode_ggml_bf16_gemv_launch(
+                    parsed,
+                    active_meta,
+                    grid_dim,
+                    raw_kernarg_bytes,
+                )?;
+                Some((
+                    &table.bf16_gemv_w64,
+                    dec.grid_dim,
+                    dec.block_dim,
+                    dec.kernarg.to_vec(),
+                ))
+            } else if let Some(parsed) = func.topk_moe_symbol {
+                let dec = decode_ggml_topk_moe_launch(parsed, active_meta, raw_kernarg_bytes)?;
+                Some((
+                    &table.topk_moe_w64,
+                    dec.grid_dim,
+                    dec.block_dim,
+                    dec.kernarg.to_vec(),
+                ))
+            } else {
+                None
+            }
+        });
+
         let (active_handle, active_meta, grid_dim, block_dim, shared_mem, was_warp_packed, kernarg_bytes): (
             KernelHandle,
             &KernelMetadata,
@@ -1854,6 +1893,16 @@ impl Context {
                 0,
                 false,
                 &dec.kernarg,
+            )
+        } else if let Some((entry, sg, sb, ref sk)) = simple_override {
+            (
+                entry.handle,
+                &entry.metadata,
+                sg,
+                sb,
+                0,
+                false,
+                sk.as_slice(),
             )
         } else if let Some(wp_handle) = wp_candidate.filter(|_| {
             self.device_info.isa.native_wave_size() == 64

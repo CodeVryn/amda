@@ -15,7 +15,7 @@ use std::fmt::Write as _;
 /// Sentinel string passed to `cuModuleLoadData` to request the native quantized GEMV module.
 pub const Q4_GEMV_MODULE_SENTINEL: &str = "; AMDA_Q4_GEMV_MODULE";
 /// Versioned AOT / artifact-cache key tag for the multi-kernel quantized GEMV module.
-pub const Q4_GEMV_AOT_TAG: &[u8] = b"; AMDA_Q4_GEMV_MODULE v15";
+pub const Q4_GEMV_AOT_TAG: &[u8] = b"; AMDA_Q4_GEMV_MODULE v16";
 /// Maximum contraction width `K` (`ncols_x`) supported by native `mmvq` (`909 * 32 = 29,088`).
 pub const GGML_MMVQ_MAX_LDS_NCOLS: u32 = 29_088;
 /// Exported kernel symbol name for native `Q4_0 × F32 -> F32` GEMV.
@@ -26,8 +26,8 @@ pub const GGML_RMS_NORM_Q8_1_KERNEL_NAME: &str = "amda_ggml_rms_norm_q8_1";
 pub const GGML_RMS_NORM_Q8_1_THREADS: u32 = 256;
 /// Static LDS bytes for [`GGML_RMS_NORM_Q8_1_KERNEL_NAME`] (`[8 x float]` = `32` B).
 pub const GGML_RMS_NORM_Q8_1_LDS_BYTES: u32 = 32;
-/// Kernarg segment byte size for [`GGML_RMS_NORM_Q8_1_KERNEL_NAME`] (`5` pointers + `4` scalars = `56` B).
-pub const GGML_RMS_NORM_Q8_1_KERNARG_BYTES: u32 = 56;
+/// Kernarg segment byte size for [`GGML_RMS_NORM_Q8_1_KERNEL_NAME`] (`5` pointers + `6` scalars = `64` B).
+pub const GGML_RMS_NORM_Q8_1_KERNARG_BYTES: u32 = 64;
 /// Exported kernel symbol name for fused `FlashAttnCombine + Quantize(Q8_1)` (`n_heads` WGs of `128` threads).
 pub const GGML_FATTN_COMBINE_Q8_1_KERNEL_NAME: &str = "amda_ggml_fattn_combine_q8_1";
 /// Workgroup thread count for [`GGML_FATTN_COMBINE_Q8_1_KERNEL_NAME`].
@@ -62,8 +62,8 @@ pub const Q4_GEMV_ROWS_PER_BLOCK: u32 = 4;
 pub const Q4_GEMV_LDS_BYTES: u32 = 16;
 /// Kernarg segment byte size for [`Q4_GEMV_KERNEL_NAME`] (`3` pointers + `2` `u32` = `32` B).
 pub const Q4_GEMV_KERNARG_BYTES: u32 = 32;
-/// Kernarg segment byte size for `amda_ggml_mmvq_*` (`6` pointers + `16` scalars = `112` B).
-pub const GGML_MMVQ_KERNARG_BYTES: u32 = 112;
+/// Kernarg segment byte size for `amda_ggml_mmvq_*` (`10` pointers + `20` scalars = `160` B).
+pub const GGML_MMVQ_KERNARG_BYTES: u32 = 160;
 /// Kernarg segment byte size for `amda_ggml_mmvq_qkv3_*` (`10` pointers + `8` scalars = `112` B).
 pub const GGML_MMVQ_QKV3_KERNARG_BYTES: u32 = 112;
 
@@ -73,8 +73,8 @@ const Q4_DATALAYOUT: &str = concat!(
     "n32:64-S32-A5-G1-ni:7:8"
 );
 
-/// `AMDA_Q4_GEMV_MODULE` kernel count (`1` + `16` mmvq + `16` qkv3 + `1` rms + `1` fattn_combine + `8` glu_q8_1 + `1` rope).
-pub const Q4_GEMV_KERNEL_COUNT: usize = 44;
+/// `AMDA_Q4_GEMV_MODULE` kernel count (`1` + `16` mmvq + `16` qkv3 + `1` rms + `1` fattn_combine + `8` glu_q8_1 + `1` rope + hybrid_ops).
+pub const Q4_GEMV_KERNEL_COUNT: usize = 44 + crate::hybrid_ops::HYBRID_OPS_KERNEL_COUNT;
 
 /// Supported `ggml_type` quantized weight formats for native `mul_mat_vec_q` acceleration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -365,7 +365,7 @@ pub struct DecodedGgmlMmvqLaunch {
     pub qtype: GgmlMmQuantType,
     /// Selected Wave64/Wave32 workgroup width (`64` or `256`).
     pub width: MmvqWaveWidth,
-    /// Native `112`-byte `amda_ggml_mmvq_*` kernarg payload.
+    /// Native `160`-byte `amda_ggml_mmvq_*` kernarg payload.
     pub kernarg: [u8; GGML_MMVQ_KERNARG_BYTES as usize],
     /// Native grid dimensions `([nrows_dst, grid_y, grid_z])`.
     pub grid_dim: [u32; 3],
@@ -383,6 +383,10 @@ pub struct DecodedGgmlMmvqLaunch {
     pub gate_ptr: u64,
     /// Optional fused gate bias pointer (`gate_bias`).
     pub gate_bias_ptr: u64,
+    /// Optional MoE expert index pointer (`ids`).
+    pub ids_ptr: u64,
+    /// Optional MoE shared-expert up weight pointer (`fusion.shared_up`).
+    pub shared_up_ptr: u64,
     /// Contraction dimension `K` (`ncols_x`).
     pub ncols_x: u32,
     /// Output row count (`nrows_dst`).
@@ -393,7 +397,9 @@ pub struct DecodedGgmlMmvqLaunch {
     pub glu_op: u32,
     /// Clamp limit for `SWIGLU_CLAMP`.
     pub glu_limit: f32,
-    /// `true` when `grid_y == 1 && grid_z == 1 && gate_ptr == 0` (eligible for `Q+K+V` / `Gate+Up` fusion).
+    /// `true` when MoE routing (`ids_ptr != 0` or `shared_up_ptr != 0`) is active.
+    pub is_moe: bool,
+    /// `true` when `grid_y == 1 && grid_z == 1 && gate_ptr == 0 && !is_moe` (eligible for `Q+K+V` / `Gate+Up` fusion).
     pub is_simple_1d: bool,
 }
 
@@ -447,6 +453,13 @@ fn pack_single_mmvq_kernarg(
     stride_sample_dst: u32,
     glu_op: u32,
     glu_limit: f32,
+    ids_ptr: u64,
+    shared_up_ptr: u64,
+    shared_gate_ptr: u64,
+    shared_dst_ptr: u64,
+    nchannels_y: u32,
+    shared_stride_col_dst: u32,
+    n_routed_experts: u32,
 ) -> [u8; GGML_MMVQ_KERNARG_BYTES as usize] {
     let mut ka = [0u8; GGML_MMVQ_KERNARG_BYTES as usize];
     ka[0..8].copy_from_slice(&vx_ptr.to_le_bytes());
@@ -470,13 +483,19 @@ fn pack_single_mmvq_kernarg(
     ka[96..100].copy_from_slice(&stride_sample_dst.to_le_bytes());
     ka[100..104].copy_from_slice(&glu_op.to_le_bytes());
     ka[104..108].copy_from_slice(&glu_limit.to_bits().to_le_bytes());
+    ka[112..120].copy_from_slice(&ids_ptr.to_le_bytes());
+    ka[120..128].copy_from_slice(&shared_up_ptr.to_le_bytes());
+    ka[128..136].copy_from_slice(&shared_gate_ptr.to_le_bytes());
+    ka[136..144].copy_from_slice(&shared_dst_ptr.to_le_bytes());
+    ka[144..148].copy_from_slice(&nchannels_y.max(1).to_le_bytes());
+    ka[148..152].copy_from_slice(&shared_stride_col_dst.to_le_bytes());
+    ka[152..156].copy_from_slice(&n_routed_experts.to_le_bytes());
     ka
 }
 
 /// Decodes an intercepted `mul_mat_vec_q` launch's packed PTX kernargs and launch dimensions into
-/// a native [`DecodedGgmlMmvqLaunch`]. Returns `None` if MoE routing (`ids != null` or
-/// `shared_up != null`) or non-aligned `ncols_x` is encountered so the caller transparently
-/// executes the original PTX kernel.
+/// a native [`DecodedGgmlMmvqLaunch`], supporting dense, fused-GLU, and MoE (`ids != null`,
+/// `shared_up != null`) dispatches. Returns `None` on unsupported types/biases or non-aligned `ncols_x`.
 pub fn decode_ggml_mmvq_launch(
     parsed: ParsedGgmlMmvqSymbol,
     meta: &KernelMetadata,
@@ -535,6 +554,13 @@ pub fn decode_ggml_mmvq_launch(
                 0,
                 0,
                 0.0,
+                0,
+                0,
+                0,
+                0,
+                1,
+                0,
+                u32::MAX,
             );
             Some(DecodedGgmlMmvqLaunch {
                 qtype: parsed.qtype,
@@ -548,11 +574,14 @@ pub fn decode_ggml_mmvq_launch(
                 x_bias_ptr: 0,
                 gate_ptr: 0,
                 gate_bias_ptr: 0,
+                ids_ptr: 0,
+                shared_up_ptr: 0,
                 ncols_x,
                 nrows_dst: effective_rows,
                 stride_row_x,
                 glu_op: 0,
                 glu_limit: 0.0,
+                is_moe: false,
                 is_simple_1d: true,
             })
         }
@@ -570,11 +599,21 @@ pub fn decode_ggml_mmvq_launch(
             let vx_ptr = read_le_u64(ptx_kernargs, a[0].offset as usize)?;
             let vy_ptr = read_le_u64(ptx_kernargs, a[1].offset as usize)?;
             let ids_ptr = read_le_u64(ptx_kernargs, a[2].offset as usize)?;
-            if ids_ptr != 0 || vx_ptr == 0 || vy_ptr == 0 {
+            if vx_ptr == 0 || vy_ptr == 0 {
                 return None;
             }
             let fus_off = a[3].offset as usize;
-            let (x_bias_ptr, gate_ptr, gate_bias_ptr, glu_op, glu_limit) = if has_fusion {
+            let (
+                x_bias_ptr,
+                gate_ptr,
+                gate_bias_ptr,
+                glu_op,
+                glu_limit,
+                shared_up_ptr,
+                shared_gate_ptr,
+                shared_dst_ptr,
+                shared_stride_col_dst,
+            ) = if has_fusion {
                 let xb = read_le_u64(ptx_kernargs, fus_off)?;
                 let gt = read_le_u64(ptx_kernargs, fus_off + 8)?;
                 let gb = read_le_u64(ptx_kernargs, fus_off + 16)?;
@@ -583,13 +622,40 @@ pub fn decode_ggml_mmvq_launch(
                 let op = read_le_u32(ptx_kernargs, fus_off + 40)?;
                 let lim = f32::from_bits(read_le_u32(ptx_kernargs, fus_off + 44)?);
                 let sh_up = read_le_u64(ptx_kernargs, fus_off + 48)?;
-                if xs != 0 || gs != 0 || sh_up != 0 {
+                let sh_gt = if a[3].size >= 64 {
+                    read_le_u64(ptx_kernargs, fus_off + 56)?
+                } else {
+                    0
+                };
+                let sh_dst = if a[3].size >= 72 {
+                    read_le_u64(ptx_kernargs, fus_off + 64)?
+                } else {
+                    0
+                };
+                let sh_sc = if a[3].size >= 76 {
+                    read_le_u32(ptx_kernargs, fus_off + 72)?
+                } else {
+                    0
+                };
+                let x_bias_type = if a[3].size >= 80 {
+                    read_le_u32(ptx_kernargs, fus_off + 76)?
+                } else {
+                    0
+                };
+                if xs != 0 || gs != 0 || (xb != 0 && x_bias_type != 0) {
                     return None;
                 }
-                (xb, gt, gb, op, lim)
+                if sh_up != 0 && (sh_dst == 0 || orig_grid[1] < 2) {
+                    return None;
+                }
+                if (ids_ptr != 0 || sh_up != 0) && (xb != 0 || gb != 0) {
+                    return None;
+                }
+                (xb, gt, gb, op, lim, sh_up, sh_gt, sh_dst, sh_sc)
             } else {
-                (0, 0, 0, 0, 0.0)
+                (0, 0, 0, 0, 0.0, 0, 0, 0, 0)
             };
+            let is_moe = ids_ptr != 0 || shared_up_ptr != 0;
 
             let dst_ptr = read_le_u64(ptx_kernargs, a[4].offset as usize)?;
             if is_v3 {
@@ -607,6 +673,7 @@ pub fn decode_ggml_mmvq_launch(
             {
                 return None;
             }
+            let nchannels_y = read_le_u32(ptx_kernargs, a[6 + s].offset as usize + 8)?.max(1);
             let stride_row_x = read_le_u32(ptx_kernargs, a[7 + s].offset as usize)?;
             let stride_col_y = read_le_u32(ptx_kernargs, a[8 + s].offset as usize)?;
             let stride_col_dst = read_le_u32(ptx_kernargs, a[9 + s].offset as usize)?;
@@ -633,8 +700,16 @@ pub fn decode_ggml_mmvq_launch(
                 return None;
             }
 
-            let width =
-                MmvqWaveWidth::select_for_launch(parsed.qtype, ncols_x, nrows_dst, gate_ptr != 0);
+            let width = if is_moe {
+                MmvqWaveWidth::W64
+            } else {
+                MmvqWaveWidth::select_for_launch(parsed.qtype, ncols_x, nrows_dst, gate_ptr != 0)
+            };
+            let n_routed_experts = if shared_up_ptr != 0 {
+                orig_grid[1] - 1
+            } else {
+                u32::MAX
+            };
             let kernarg = pack_single_mmvq_kernarg(
                 vx_ptr,
                 vy_ptr,
@@ -657,12 +732,24 @@ pub fn decode_ggml_mmvq_launch(
                 stride_sample_dst,
                 glu_op,
                 glu_limit,
+                ids_ptr,
+                shared_up_ptr,
+                shared_gate_ptr,
+                shared_dst_ptr,
+                nchannels_y,
+                shared_stride_col_dst,
+                n_routed_experts,
             );
+            let grid_rows = if shared_up_ptr != 0 {
+                nrows_dst.max(shared_stride_col_dst)
+            } else {
+                nrows_dst
+            };
             Some(DecodedGgmlMmvqLaunch {
                 qtype: parsed.qtype,
                 width,
                 kernarg,
-                grid_dim: [width.grid_x_for_rows(nrows_dst), orig_grid[1], orig_grid[2]],
+                grid_dim: [width.grid_x_for_rows(grid_rows), orig_grid[1], orig_grid[2]],
                 block_dim: [width.threads(), 1, 1],
                 vx_ptr,
                 vy_ptr,
@@ -670,12 +757,15 @@ pub fn decode_ggml_mmvq_launch(
                 x_bias_ptr,
                 gate_ptr,
                 gate_bias_ptr,
+                ids_ptr,
+                shared_up_ptr,
                 ncols_x,
                 nrows_dst,
                 stride_row_x,
                 glu_op,
                 glu_limit,
-                is_simple_1d: orig_grid[1] == 1 && orig_grid[2] == 1 && gate_ptr == 0,
+                is_moe,
+                is_simple_1d: orig_grid[1] == 1 && orig_grid[2] == 1 && gate_ptr == 0 && !is_moe,
             })
         }
     }
@@ -712,6 +802,13 @@ pub fn pack_ggml_mmvq_fused_glu_kernargs(
         0,
         glu_op,
         glu_limit,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        u32::MAX,
     )
 }
 
@@ -747,8 +844,8 @@ pub fn pack_ggml_mmvq_qkv3_kernargs(
     ka
 }
 
-/// Packs a `56`-byte [`GGML_RMS_NORM_Q8_1_KERNEL_NAME`] kernarg block fusing 1D `rms_norm_f32`
-/// and `quantize_q8_1` into a single `256`-thread workgroup dispatch.
+/// Packs a `64`-byte [`GGML_RMS_NORM_Q8_1_KERNEL_NAME`] kernarg block fusing 1D/multi-row
+/// `rms_norm_f32` and `quantize_q8_1` into a single `256`-thread-per-row workgroup dispatch.
 #[allow(clippy::too_many_arguments)]
 pub fn pack_ggml_rms_norm_q8_1_kernargs(
     x_ptr: u64,
@@ -760,6 +857,8 @@ pub fn pack_ggml_rms_norm_q8_1_kernargs(
     ne0_padded: u32,
     eps: f32,
     scale_out: f32,
+    stride_row_x: u32,
+    stride_row_dst: u32,
 ) -> [u8; GGML_RMS_NORM_Q8_1_KERNARG_BYTES as usize] {
     let mut ka = [0u8; GGML_RMS_NORM_Q8_1_KERNARG_BYTES as usize];
     ka[0..8].copy_from_slice(&x_ptr.to_le_bytes());
@@ -771,6 +870,8 @@ pub fn pack_ggml_rms_norm_q8_1_kernargs(
     ka[44..48].copy_from_slice(&ne0_padded.to_le_bytes());
     ka[48..52].copy_from_slice(&eps.to_bits().to_le_bytes());
     ka[52..56].copy_from_slice(&scale_out.to_bits().to_le_bytes());
+    ka[56..60].copy_from_slice(&stride_row_x.to_le_bytes());
+    ka[60..64].copy_from_slice(&stride_row_dst.to_le_bytes());
     ka
 }
 
@@ -961,6 +1062,14 @@ fn ggml_mmvq_kernel_metadata(
             val32_arg("glu_op", 100),
             val32_arg("glu_limit", 104),
             val32_arg("_reserved", 108),
+            ptr_arg("ids_ptr", 112),
+            ptr_arg("shared_up_ptr", 120),
+            ptr_arg("shared_gate_ptr", 128),
+            ptr_arg("shared_dst_ptr", 136),
+            val32_arg("nchannels_y", 144),
+            val32_arg("shared_stride_col_dst", 148),
+            val32_arg("n_routed_experts", 152),
+            val32_arg("_pad2", 156),
         ],
     }
 }
@@ -1021,6 +1130,8 @@ fn ggml_rms_norm_q8_1_kernel_metadata(target: IsaTarget) -> KernelMetadata {
             val32_arg("ne0_padded", 44),
             val32_arg("eps", 48),
             val32_arg("scale_out", 52),
+            val32_arg("stride_row_x", 56),
+            val32_arg("stride_row_dst", 60),
         ],
     }
 }
@@ -1132,6 +1243,7 @@ pub fn q4_gemv_module_kernel_metadata_list(target: IsaTarget) -> Vec<KernelMetad
         metas.push(ggml_mmvq_glu_q8_1_kernel_metadata(target, qtype));
     }
     metas.push(ggml_rope_qk_set_rows_v_kernel_metadata(target));
+    crate::hybrid_ops::append_hybrid_ops_metadata(target, &mut metas);
     metas
 }
 
@@ -2773,19 +2885,29 @@ fn emit_mmvq_single_kernel(
         out.push('\n');
     }
 
+    let (p_vx, p_dst, p_gate) = if width == MmvqWaveWidth::W64 {
+        ("%in_vx_ptr", "%in_dst_ptr", "%in_gate_ptr")
+    } else {
+        ("%vx_ptr", "%dst_ptr", "%gate_ptr")
+    };
     let _ = writeln!(
         out,
         "define amdgpu_kernel void @{kname}(\
-         ptr addrspace(1) readonly %vx_ptr, \
+         ptr addrspace(1) readonly {p_vx}, \
          ptr addrspace(1) readonly %vy_ptr, \
-         ptr addrspace(1) writeonly %dst_ptr, \
+         ptr addrspace(1) writeonly {p_dst}, \
          ptr addrspace(1) readonly %x_bias_ptr, \
-         ptr addrspace(1) readonly %gate_ptr, \
+         ptr addrspace(1) readonly {p_gate}, \
          ptr addrspace(1) readonly %gate_bias_ptr, \
          i32 %ncols_x, i32 %nrows_dst, i32 %stride_row_x, i32 %stride_col_y, i32 %stride_col_dst, \
          i32 %channel_ratio_d, i32 %stride_channel_x, i32 %stride_channel_y, i32 %stride_channel_dst, \
          i32 %sample_ratio_d, i32 %stride_sample_x, i32 %stride_sample_y, i32 %stride_sample_dst, \
-         i32 %glu_op, float %glu_limit, i32 %_reserved) #{attr_idx} {{"
+         i32 %glu_op, float %glu_limit, i32 %_reserved, \
+         ptr addrspace(1) readonly %ids_ptr, \
+         ptr addrspace(1) readonly %shared_up_ptr, \
+         ptr addrspace(1) readonly %shared_gate_ptr, \
+         ptr addrspace(1) writeonly %shared_dst_ptr, \
+         i32 %nchannels_y, i32 %shared_stride_col_dst, i32 %n_routed_experts, i32 %_pad2) #{attr_idx} {{"
     );
 
     if width == MmvqWaveWidth::W64 {
@@ -2796,12 +2918,60 @@ fn emit_mmvq_single_kernel(
              \x20 %wg_x = call i32 @llvm.amdgcn.workgroup.id.x()\n\
              \x20 %tid = add i32 %raw_tid, 0\n\
              \x20 %row = add i32 %wg_x, 0\n\
-             \x20 %row_ok = icmp ult i32 %row, %nrows_dst\n\
-             \x20 %ch_dst = call i32 @llvm.amdgcn.workgroup.id.y()\n\
+             \x20 %wg_y = call i32 @llvm.amdgcn.workgroup.id.y()\n\
              \x20 %sp_dst = call i32 @llvm.amdgcn.workgroup.id.z()\n\
+             \x20 %has_shared = icmp ne ptr addrspace(1) %shared_up_ptr, null\n\
+             \x20 %is_last_y = icmp eq i32 %wg_y, %n_routed_experts\n\
+             \x20 %is_shared = and i1 %has_shared, %is_last_y\n\
+             \x20 %vx_ptr = select i1 %is_shared, ptr addrspace(1) %shared_up_ptr, ptr addrspace(1) %in_vx_ptr\n\
+             \x20 %gate_ptr = select i1 %is_shared, ptr addrspace(1) %shared_gate_ptr, ptr addrspace(1) %in_gate_ptr\n\
+             \x20 %dst_ptr = select i1 %is_shared, ptr addrspace(1) %shared_dst_ptr, ptr addrspace(1) %in_dst_ptr\n\
+             \x20 %ch_dst = select i1 %is_shared, i32 0, i32 %wg_y\n\
+             \x20 %sh_sc_pos = icmp ugt i32 %shared_stride_col_dst, 0\n\
+             \x20 %use_sh_rows = and i1 %is_shared, %sh_sc_pos\n\
+             \x20 %eff_nrows_dst = select i1 %use_sh_rows, i32 %shared_stride_col_dst, i32 %nrows_dst\n\
+             \x20 %row_ok = icmp ult i32 %row, %eff_nrows_dst\n\
+             \x20 %has_ids_ptr = icmp ne ptr addrspace(1) %ids_ptr, null\n\
+             \x20 %not_shared = xor i1 %is_shared, true\n\
+             \x20 %use_ids = and i1 %has_ids_ptr, %not_shared\n\
+             \x20 br i1 %use_ids, label %moe_load_id, label %no_ids\n\n\
+             moe_load_id:\n\
+             \x20 %ch_dst_i64 = zext i32 %ch_dst to i64\n\
+             \x20 %id_p = getelementptr inbounds i32, ptr addrspace(1) %ids_ptr, i64 %ch_dst_i64\n\
+             \x20 %exp_id = load i32, ptr addrspace(1) %id_p, align 4\n\
+             \x20 %id_neg = icmp slt i32 %exp_id, 0\n\
+             \x20 br i1 %id_neg, label %moe_zero_exit, label %moe_id_ok\n\n\
+             moe_zero_exit:\n\
+             \x20 %is_t0_z = icmp eq i32 %tid, 0\n\
+             \x20 %do_z = and i1 %is_t0_z, %row_ok\n\
+             \x20 br i1 %do_z, label %moe_store_zero, label %exit\n\n\
+             moe_store_zero:\n\
+             \x20 %sp_z64 = zext i32 %sp_dst to i64\n\
+             \x20 %ch_z64 = zext i32 %ch_dst to i64\n\
+             \x20 %row_z64 = zext i32 %row to i64\n\
+             \x20 %ssd_z64 = zext i32 %stride_sample_dst to i64\n\
+             \x20 %scd_z64 = zext i32 %stride_channel_dst to i64\n\
+             \x20 %z_sp = mul i64 %sp_z64, %ssd_z64\n\
+             \x20 %z_ch = mul i64 %ch_z64, %scd_z64\n\
+             \x20 %z_sc = add i64 %z_sp, %z_ch\n\
+             \x20 %z_idx = add i64 %z_sc, %row_z64\n\
+             \x20 %z_p = getelementptr inbounds float, ptr addrspace(1) %dst_ptr, i64 %z_idx\n\
+             \x20 store float 0.0, ptr addrspace(1) %z_p, align 4\n\
+             \x20 br label %exit\n\n\
+             moe_id_ok:\n\
+             \x20 %ncy_pos = icmp ugt i32 %nchannels_y, 0\n\
+             \x20 %ncy_safe = select i1 %ncy_pos, i32 %nchannels_y, i32 1\n\
+             \x20 %moe_ch_y = urem i32 %ch_dst, %ncy_safe\n\
+             \x20 br label %ch_resolved\n\n\
+             no_ids:\n\
              \x20 %cr_pos = icmp ugt i32 %channel_ratio_d, 0\n\
              \x20 %cr_safe = select i1 %cr_pos, i32 %channel_ratio_d, i32 1\n\
-             \x20 %ch_x = udiv i32 %ch_dst, %cr_safe\n\
+             \x20 %std_ch_x = udiv i32 %ch_dst, %cr_safe\n\
+             \x20 %non_id_ch_x = select i1 %is_shared, i32 0, i32 %std_ch_x\n\
+             \x20 br label %ch_resolved\n\n\
+             ch_resolved:\n\
+             \x20 %ch_x = phi i32 [ %exp_id, %moe_id_ok ], [ %non_id_ch_x, %no_ids ]\n\
+             \x20 %ch_y = phi i32 [ %moe_ch_y, %moe_id_ok ], [ %ch_dst, %no_ids ]\n\
              \x20 %sr_pos = icmp ugt i32 %sample_ratio_d, 0\n\
              \x20 %sr_safe = select i1 %sr_pos, i32 %sample_ratio_d, i32 1\n\
              \x20 %sp_x = udiv i32 %sp_dst, %sr_safe\n\
@@ -2809,11 +2979,12 @@ fn emit_mmvq_single_kernel(
              \x20 %ch_dst64 = zext i32 %ch_dst to i64\n\
              \x20 %sp_x64 = zext i32 %sp_x to i64\n\
              \x20 %ch_x64 = zext i32 %ch_x to i64\n\
+             \x20 %ch_y64 = zext i32 %ch_y to i64\n\
              \x20 %row64 = zext i32 %row to i64\n\
              \x20 %ssy64 = zext i32 %stride_sample_y to i64\n\
              \x20 %scy64 = zext i32 %stride_channel_y to i64\n\
              \x20 %y_sp_off = mul i64 %sp_dst64, %ssy64\n\
-             \x20 %y_ch_off = mul i64 %ch_dst64, %scy64\n\
+             \x20 %y_ch_off = mul i64 %ch_y64, %scy64\n\
              \x20 %y_blk_off = add i64 %y_sp_off, %y_ch_off\n\
              \x20 %y_byte_off = mul i64 %y_blk_off, 36\n\
              \x20 %y_row_ptr = getelementptr inbounds i8, ptr addrspace(1) %vy_ptr, i64 %y_byte_off\n\
@@ -3783,6 +3954,7 @@ pub fn emit_q4_gemv_module_llvm_ir(target: IsaTarget) -> String {
         emit_mmvq_glu_q8_1_kernel(&mut out, target, qtype, 7);
     }
     emit_rope_qk_set_rows_v_kernel(&mut out, 4);
+    crate::hybrid_ops::append_hybrid_ops_llvm_ir(&mut out, target);
 
     let _ = writeln!(
         out,
@@ -4013,16 +4185,36 @@ fn emit_rms_norm_q8_1_kernel(out: &mut String, attr_idx: u32) {
     let _ = writeln!(
         out,
         "define amdgpu_kernel void @{kname}(\
-         ptr addrspace(1) readonly %x_ptr, \
+         ptr addrspace(1) readonly %in_x_ptr, \
          ptr addrspace(1) readonly %mul_ptr, \
          ptr addrspace(1) readonly %add_ptr, \
-         ptr addrspace(1) writeonly %dst_f32_ptr, \
-         ptr addrspace(1) noalias writeonly %vy_ptr, \
-         i32 %ncols, i32 %ne0_padded, float %eps, float %scale_out) #{attr_idx} {{"
+         ptr addrspace(1) writeonly %in_dst_f32_ptr, \
+         ptr addrspace(1) noalias writeonly %in_vy_ptr, \
+         i32 %ncols, i32 %ne0_padded, float %eps, float %scale_out, \
+         i32 %stride_row_x, i32 %stride_row_dst) #{attr_idx} {{"
     );
     let _ = write!(
         out,
         "entry:\n\
+         \x20 %wg_x = call i32 @llvm.amdgcn.workgroup.id.x()\n\
+         \x20 %wg_x64 = zext i32 %wg_x to i64\n\
+         \x20 %srx_pos = icmp ugt i32 %stride_row_x, 0\n\
+         \x20 %eff_srx = select i1 %srx_pos, i32 %stride_row_x, i32 %ncols\n\
+         \x20 %eff_srx64 = zext i32 %eff_srx to i64\n\
+         \x20 %x_row_off = mul i64 %wg_x64, %eff_srx64\n\
+         \x20 %x_ptr = getelementptr inbounds float, ptr addrspace(1) %in_x_ptr, i64 %x_row_off\n\
+         \x20 %srd_pos = icmp ugt i32 %stride_row_dst, 0\n\
+         \x20 %eff_srd = select i1 %srd_pos, i32 %stride_row_dst, i32 %ncols\n\
+         \x20 %eff_srd64 = zext i32 %eff_srd to i64\n\
+         \x20 %dst_row_off = mul i64 %wg_x64, %eff_srd64\n\
+         \x20 %has_dst = icmp ne ptr addrspace(1) %in_dst_f32_ptr, null\n\
+         \x20 %dst_row_gep = getelementptr inbounds float, ptr addrspace(1) %in_dst_f32_ptr, i64 %dst_row_off\n\
+         \x20 %dst_f32_ptr = select i1 %has_dst, ptr addrspace(1) %dst_row_gep, ptr addrspace(1) null\n\
+         \x20 %nb_total = lshr i32 %ne0_padded, 5\n\
+         \x20 %nb_total64 = zext i32 %nb_total to i64\n\
+         \x20 %vy_row_blks = mul i64 %wg_x64, %nb_total64\n\
+         \x20 %vy_row_i32s = mul i64 %vy_row_blks, 9\n\
+         \x20 %vy_ptr = getelementptr inbounds i32, ptr addrspace(1) %in_vy_ptr, i64 %vy_row_i32s\n\
          \x20 %tid = call i32 @llvm.amdgcn.workitem.id.x()\n\
          \x20 %sw_id = lshr i32 %tid, 5\n\
          \x20 %sw_lane = and i32 %tid, 31\n\
@@ -4032,10 +4224,8 @@ fn emit_rms_norm_q8_1_kernel(out: &mut String, attr_idx: u32) {
          \x20 %is_sub0 = icmp eq i32 %sub8, 0\n\
          \x20 %ncols4 = lshr i32 %ncols, 2\n\
          \x20 %nb_valid = lshr i32 %ncols, 5\n\
-         \x20 %nb_total = lshr i32 %ne0_padded, 5\n\
          \x20 %has_mul = icmp ne ptr addrspace(1) %mul_ptr, null\n\
          \x20 %has_add = icmp ne ptr addrspace(1) %add_ptr, null\n\
-         \x20 %has_dst = icmp ne ptr addrspace(1) %dst_f32_ptr, null\n\
          \x20 %fast_vgpr = icmp ule i32 %ncols, 8192\n\
          \x20 br i1 %fast_vgpr, label %fg0_chk, label %slow_sq_init\n\n"
     );
@@ -5322,6 +5512,43 @@ mod tests {
         v3_ka[112..116].copy_from_slice(&1u32.to_le_bytes());
         assert!(
             decode_ggml_mmvq_launch(parsed_v3, &v3_meta, [448, 1, 1], [32, 2, 1], &v3_ka).is_none()
+        );
+
+        // 4. MoE routed + shared expert (`ids_ptr != 0` and `fusion.shared_up != 0`) must decode to W64.
+        let mut moe_ka = [0u8; 204];
+        moe_ka[0..8].copy_from_slice(&0xA000u64.to_le_bytes()); // vx
+        moe_ka[8..16].copy_from_slice(&0xB000u64.to_le_bytes()); // vy
+        moe_ka[16..24].copy_from_slice(&0xC000u64.to_le_bytes()); // ids_ptr
+        moe_ka[32..40].copy_from_slice(&0xD000u64.to_le_bytes()); // fusion.gate
+        moe_ka[64..68].copy_from_slice(&2u32.to_le_bytes()); // glu_op = SWIGLU
+        moe_ka[72..80].copy_from_slice(&0xAA00u64.to_le_bytes()); // fusion.shared_up
+        moe_ka[80..88].copy_from_slice(&0xBB00u64.to_le_bytes()); // fusion.shared_gate
+        moe_ka[88..96].copy_from_slice(&0xCC00u64.to_le_bytes()); // fusion.shared_dst
+        moe_ka[96..100].copy_from_slice(&512u32.to_le_bytes()); // shared_stride_col_dst
+        moe_ka[104..112].copy_from_slice(&0xE000u64.to_le_bytes()); // dst
+        moe_ka[112..116].copy_from_slice(&0u32.to_le_bytes()); // type_dst = F32
+        moe_ka[116..120].copy_from_slice(&2048u32.to_le_bytes()); // ncols_x
+        moe_ka[128..132].copy_from_slice(&8u32.to_le_bytes()); // nchannels_y.z
+        moe_ka[132..136].copy_from_slice(&64u32.to_le_bytes()); // stride_row_x
+        moe_ka[140..144].copy_from_slice(&512u32.to_le_bytes()); // stride_col_dst
+        moe_ka[152..156].copy_from_slice(&1u32.to_le_bytes());
+        moe_ka[176..180].copy_from_slice(&1u32.to_le_bytes());
+        let dec_moe =
+            decode_ggml_mmvq_launch(parsed_v3, &v3_meta, [256, 9, 1], [32, 2, 1], &moe_ka)
+                .expect("decode moe");
+        assert!(dec_moe.is_moe);
+        assert!(!dec_moe.is_simple_1d);
+        assert_eq!(dec_moe.width, MmvqWaveWidth::W64);
+        assert_eq!(dec_moe.grid_dim, [512, 9, 1]);
+        assert_eq!(dec_moe.ids_ptr, 0xC000);
+        assert_eq!(dec_moe.shared_up_ptr, 0xAA00);
+        assert_eq!(
+            u32::from_le_bytes(dec_moe.kernarg[144..148].try_into().unwrap()),
+            8
+        );
+        assert_eq!(
+            u32::from_le_bytes(dec_moe.kernarg[152..156].try_into().unwrap()),
+            8
         );
     }
 }

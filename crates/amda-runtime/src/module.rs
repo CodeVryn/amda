@@ -3,13 +3,15 @@
 use crate::error::RuntimeError;
 use amda_compiler::{
     fingerprint_ggml_fattn_tile, fingerprint_ggml_mmq, fingerprint_ggml_mmvq,
-    ggml_mmq_kernel_name, ggml_mmvq_glu_q8_1_kernel_name, ggml_mmvq_kernel_name, ggml_mmvq_qkv3_kernel_name,
-    inspect_module_bytes_for_target, is_ggml_fattn_combine_symbol, is_ggml_mmq_fixup_symbol,
+    ggml_mmq_kernel_name, ggml_mmvq_glu_q8_1_kernel_name, ggml_mmvq_kernel_name,
+    ggml_mmvq_qkv3_kernel_name, inspect_module_bytes_for_target, is_ggml_fattn_combine_symbol,
+    is_ggml_mmq_fixup_symbol, parse_ggml_bf16_gemv_symbol, parse_ggml_topk_moe_symbol,
     scan_ptx_entries_fast, sha256, CompileTier, Compiler, ExtractedInput, GgmlMmQuantType,
-    IrKernel, IrModule, MmqTileVariant, MmvqWaveWidth, ParsedGgmlFattnTileSymbol,
-    ParsedGgmlMmqSymbol, ParsedGgmlMmvqSymbol, PtxModule, RegAllocSummary, TierPolicy,
-    GGML_FATTN_COMBINE_Q8_1_KERNEL_NAME, GGML_FATTN_MFMA_F16,
-    GGML_RMS_NORM_Q8_1_KERNEL_NAME, GGML_ROPE_QK_SET_ROWS_V_KERNEL_NAME, WARP_PACK64_SUFFIX,
+    IrKernel, IrModule, MmqTileVariant, MmvqWaveWidth, ParsedGgmlBf16GemvSymbol,
+    ParsedGgmlFattnTileSymbol, ParsedGgmlMmqSymbol, ParsedGgmlMmvqSymbol, ParsedGgmlTopkMoeSymbol,
+    PtxModule, RegAllocSummary, TierPolicy, GGML_BF16_GEMV_W64_KERNEL_NAME,
+    GGML_FATTN_COMBINE_Q8_1_KERNEL_NAME, GGML_FATTN_MFMA_F16, GGML_RMS_NORM_Q8_1_KERNEL_NAME,
+    GGML_ROPE_QK_SET_ROWS_V_KERNEL_NAME, GGML_TOPK_MOE_W64_KERNEL_NAME, WARP_PACK64_SUFFIX,
 };
 use amda_elf::{parse_hsaco, IsaTarget, KernelMetadata};
 use amda_hal::{CodeObjectId, DeviceBackend, KernelHandle};
@@ -35,6 +37,8 @@ pub struct MmvqNativeTable {
     pub fattn_combine_q8_1: MmvqNativeEntry,
     pub mmvq_glu_q8_1: HashMap<GgmlMmQuantType, MmvqNativeEntry>,
     pub rope_qk_set_rows_v: MmvqNativeEntry,
+    pub bf16_gemv_w64: MmvqNativeEntry,
+    pub topk_moe_w64: MmvqNativeEntry,
 }
 
 impl MmvqNativeTable {
@@ -90,6 +94,8 @@ impl MmvqNativeTable {
             mmvq_glu_q8_1.insert(qtype, load_extra(&kname)?);
         }
         let rope_qk_set_rows_v = load_extra(GGML_ROPE_QK_SET_ROWS_V_KERNEL_NAME)?;
+        let bf16_gemv_w64 = load_extra(GGML_BF16_GEMV_W64_KERNEL_NAME)?;
+        let topk_moe_w64 = load_extra(GGML_TOPK_MOE_W64_KERNEL_NAME)?;
         Ok(Self {
             code_object,
             single,
@@ -98,6 +104,8 @@ impl MmvqNativeTable {
             fattn_combine_q8_1,
             mmvq_glu_q8_1,
             rope_qk_set_rows_v,
+            bf16_gemv_w64,
+            topk_moe_w64,
         })
     }
 }
@@ -183,6 +191,8 @@ pub struct KernelFunction {
     pub is_mmq_fixup: bool,
     pub fattn_tile_symbol: Option<ParsedGgmlFattnTileSymbol>,
     pub is_fattn_combine: bool,
+    pub bf16_gemv_symbol: Option<ParsedGgmlBf16GemvSymbol>,
+    pub topk_moe_symbol: Option<ParsedGgmlTopkMoeSymbol>,
     pub metadata: KernelMetadata,
     pub ir_kernel: Option<Arc<IrKernel>>,
     pub tier: CompileTier,
@@ -355,6 +365,8 @@ impl LoadedModule {
                 ir_kernel.as_deref(),
             );
             let is_fattn_combine = is_ggml_fattn_combine_symbol(&resolved_meta.name, &resolved_meta);
+            let bf16_gemv_symbol = parse_ggml_bf16_gemv_symbol(&resolved_meta.name, &resolved_meta);
+            let topk_moe_symbol = parse_ggml_topk_moe_symbol(&resolved_meta.name, &resolved_meta);
             kernels.insert(
                 resolved_meta.name.clone(),
                 KernelFunction {
@@ -367,6 +379,8 @@ impl LoadedModule {
                     is_mmq_fixup,
                     fattn_tile_symbol,
                     is_fattn_combine,
+                    bf16_gemv_symbol,
+                    topk_moe_symbol,
                     metadata: resolved_meta,
                     ir_kernel,
                     tier: artifact.tier,
@@ -471,6 +485,8 @@ impl LoadedModule {
             ir_kernel.as_deref(),
         );
         let is_fattn_combine = is_ggml_fattn_combine_symbol(&resolved_meta.name, &resolved_meta);
+        let bf16_gemv_symbol = parse_ggml_bf16_gemv_symbol(&resolved_meta.name, &resolved_meta);
+        let topk_moe_symbol = parse_ggml_topk_moe_symbol(&resolved_meta.name, &resolved_meta);
         let kf = KernelFunction {
             name: resolved_meta.name.clone(),
             handle,
@@ -481,6 +497,8 @@ impl LoadedModule {
             is_mmq_fixup,
             fattn_tile_symbol,
             is_fattn_combine,
+            bf16_gemv_symbol,
+            topk_moe_symbol,
             metadata: resolved_meta,
             ir_kernel,
             tier: artifact.tier,
