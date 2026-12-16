@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# amda-run — Launch any unmodified NVIDIA CUDA/cuBLAS/NCCL/NVML binary on AMDA.
+set -euo pipefail
+
+if [[ $# -eq 0 || "$1" == "-h" || "$1" == "--help" ]]; then
+    cat <<'EOF'
+Usage: amda-run [AMDA env vars] <cuda-binary> [args...]
+
+Runs an unmodified CUDA binary against AMDA's drop-in /dev/kfd shims without
+modifying system library search paths.
+
+Examples:
+  amda-run ./llama-bench -m model.gguf -p 1024 -n 64 -ngl 99
+  AMDA_TRACE=1 amda-run ./my_cuda_app
+EOF
+    exit $([[ $# -eq 0 ]] && echo 1 || echo 0)
+fi
+
+SOURCE="${BASH_SOURCE[0]}"
+while [[ -L "${SOURCE}" ]]; do
+    DIR="$(cd -P "$(dirname "${SOURCE}")" && pwd)"
+    SOURCE="$(readlink "${SOURCE}")"
+    [[ "${SOURCE}" != /* ]] && SOURCE="${DIR}/${SOURCE}"
+done
+BIN_DIR="$(cd -P "$(dirname "${SOURCE}")" && pwd)"
+PREFIX_DIR="$(cd "${BIN_DIR}/.." && pwd)"
+
+if [[ -d "${PREFIX_DIR}/lib" ]]; then
+    LIB_DIR="${PREFIX_DIR}/lib"
+elif [[ -d "/opt/amda/lib" ]]; then
+    LIB_DIR="/opt/amda/lib"
+else
+    echo "amda-run: cannot locate AMDA lib directory relative to ${BIN_DIR}" >&2
+    exit 1
+fi
+
+export AMDA_BACKEND="${AMDA_BACKEND:-kfd}"
+export LD_LIBRARY_PATH="${LIB_DIR}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+exec "$@"

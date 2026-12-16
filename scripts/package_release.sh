@@ -42,7 +42,7 @@ fi
 CORE_NAME="amda-core-${PLATFORM}"
 CORE_STAGE="${DIST_DIR}/${CORE_NAME}"
 rm -rf "${CORE_STAGE}" "${DIST_DIR}/${CORE_NAME}.tar.gz"
-mkdir -p "${CORE_STAGE}/bin" "${CORE_STAGE}/lib" "${CORE_STAGE}/include" "${CORE_STAGE}/share/amda/aot"
+mkdir -p "${CORE_STAGE}/bin" "${CORE_STAGE}/lib" "${CORE_STAGE}/include" "${CORE_STAGE}/share/amda/aot" "${CORE_STAGE}/share/doc/amda"
 
 strip_bin() {
     local target_file="$1"
@@ -58,6 +58,10 @@ chmod +x "${CORE_STAGE}/bin/amda"
 strip_bin "${CORE_STAGE}/bin/amda"
 cp "${REPO_ROOT}/scripts/amda-nvcc" "${CORE_STAGE}/bin/amda-nvcc"
 chmod +x "${CORE_STAGE}/bin/amda-nvcc"
+cp "${REPO_ROOT}/scripts/amda-run" "${CORE_STAGE}/bin/amda-run"
+chmod +x "${CORE_STAGE}/bin/amda-run"
+cp "${REPO_ROOT}/LICENSE" "${CORE_STAGE}/share/doc/amda/LICENSE"
+cp "${REPO_ROOT}/NOTICE" "${CORE_STAGE}/share/doc/amda/NOTICE"
 
 if [[ "${OS_NAME}" == "darwin" ]]; then
     LIB_EXT="dylib"
