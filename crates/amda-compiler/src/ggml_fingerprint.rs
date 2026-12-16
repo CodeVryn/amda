@@ -779,8 +779,14 @@ fn infer_qtype_from_ir_and_name(name: &str, k: &IrKernel) -> Option<GgmlMmQuantT
     if name.contains("q4_K") || name.contains("type12E") {
         return Some(GgmlMmQuantType::Q4K);
     }
+    if name.contains("q5_K") || name.contains("Q5_K") || name.contains("type13E") {
+        return Some(GgmlMmQuantType::Q5K);
+    }
     if name.contains("q6_K") || name.contains("type14E") {
         return Some(GgmlMmQuantType::Q6K);
+    }
+    if name.contains("iq4_xs") || name.contains("IQ4_XS") || name.contains("type23E") {
+        return Some(GgmlMmQuantType::Iq4Xs);
     }
     // Structural hint: signed `Dp4a` without asymmetric zero-point BFE pattern -> cannot uniquely
     // distinguish Q4_0 vs Q8_0 purely from IR without byte stride constants; check stride constants.
@@ -797,7 +803,9 @@ fn infer_qtype_from_ir_and_name(name: &str, k: &IrKernel) -> Option<GgmlMmQuantT
                     20 => return Some(GgmlMmQuantType::Q4_1),
                     34 => return Some(GgmlMmQuantType::Q8_0),
                     144 => return Some(GgmlMmQuantType::Q4K),
+                    176 => return Some(GgmlMmQuantType::Q5K),
                     210 => return Some(GgmlMmQuantType::Q6K),
+                    136 => return Some(GgmlMmQuantType::Iq4Xs),
                     _ => {}
                 }
             }

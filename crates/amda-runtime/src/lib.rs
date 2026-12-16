@@ -5423,4 +5423,100 @@ mod tests {
         }
         ctx.unload_module(m).unwrap();
     }
+
+    #[test]
+    fn test_event_wait_retires_signal_until_waiter_completes() {
+        use amda_elf::KernelMetadata;
+        use amda_hal::{
+            AqlPacketType, BarrierAndPacket, CodeObjectId, DeviceBackend, DeviceInfo, FenceScope,
+            HalError, KernelHandle, QueueId, SignalId,
+        };
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, Mutex,
+        };
+
+        struct DeferredBarrierBackend {
+            inner: MockBackend,
+            defer_barriers: AtomicBool,
+            barriers: Mutex<Vec<BarrierAndPacket>>,
+            barrier_headers: Mutex<Vec<(FenceScope, FenceScope)>>,
+        }
+
+        impl DeviceBackend for DeferredBarrierBackend {
+            fn devices(&self) -> &[DeviceInfo] { self.inner.devices() }
+            fn alloc_vram(&self, d: usize, s: usize, a: usize) -> Result<u64, HalError> { self.inner.alloc_vram(d, s, a) }
+            fn free_vram(&self, d: usize, p: u64) -> Result<(), HalError> { self.inner.free_vram(d, p) }
+            fn copy_htod(&self, d: usize, dst: u64, src: &[u8]) -> Result<(), HalError> { self.inner.copy_htod(d, dst, src) }
+            fn copy_dtoh(&self, d: usize, dst: &mut [u8], src: u64) -> Result<(), HalError> { self.inner.copy_dtoh(d, dst, src) }
+            fn copy_dtod(&self, d: usize, dst: u64, src: u64, len: usize) -> Result<(), HalError> { self.inner.copy_dtod(d, dst, src, len) }
+            fn load_code_object(&self, d: usize, hsaco: &[u8]) -> Result<CodeObjectId, HalError> { self.inner.load_code_object(d, hsaco) }
+            fn unload_code_object(&self, o: CodeObjectId) -> Result<(), HalError> { self.inner.unload_code_object(o) }
+            fn get_kernel(&self, o: CodeObjectId, n: &str) -> Result<(KernelHandle, KernelMetadata), HalError> { self.inner.get_kernel(o, n) }
+            fn create_queue(&self, d: usize, s: usize) -> Result<QueueId, HalError> { self.inner.create_queue(d, s) }
+            fn destroy_queue(&self, q: QueueId) -> Result<(), HalError> { self.inner.destroy_queue(q) }
+            fn create_signal(&self, iv: i64) -> Result<SignalId, HalError> { self.inner.create_signal(iv) }
+            fn destroy_signal(&self, s: SignalId) -> Result<(), HalError> { self.inner.destroy_signal(s) }
+            fn signal_load(&self, s: SignalId) -> Result<i64, HalError> { self.inner.signal_load(s) }
+            fn signal_store(&self, s: SignalId, v: i64) -> Result<(), HalError> { self.inner.signal_store(s, v) }
+            fn signal_wait(&self, s: SignalId, exp: i64) -> Result<(), HalError> { self.inner.signal_wait(s, exp) }
+            fn submit_aql_packet(&self, q: QueueId, pkt: &[u8; 64]) -> Result<(), HalError> {
+                let (pt, _, acq, rel) =
+                    amda_hal::decode_aql_header(u16::from_le_bytes([pkt[0], pkt[1]]));
+                if pt == AqlPacketType::BarrierAnd as u8 && self.defer_barriers.load(Ordering::Relaxed) {
+                    let bp = BarrierAndPacket::from_bytes(pkt);
+                    self.barriers.lock().unwrap().push(bp);
+                    self.barrier_headers.lock().unwrap().push((acq, rel));
+                    return Ok(());
+                }
+                self.inner.submit_aql_packet(q, pkt)
+            }
+        }
+
+        let backend = Arc::new(DeferredBarrierBackend {
+            inner: MockBackend::with_isa(IsaTarget::Gfx942),
+            defer_barriers: AtomicBool::new(true),
+            barriers: Mutex::new(Vec::new()),
+            barrier_headers: Mutex::new(Vec::new()),
+        });
+        let rt = Runtime::with_backend(backend.clone());
+        let ctx = rt.create_context(0).unwrap();
+        let stream_a = ctx.create_stream(0).unwrap();
+        let stream_b = ctx.create_stream(0).unwrap();
+        let ev = ctx.create_event(0).unwrap();
+
+        // 1. Record event on stream A; its signal remains in flight (`== 1`).
+        ctx.record_event(&ev, Some(stream_a)).unwrap();
+        let sig1 = ev.current_signal_id().expect("recorded sig1");
+        assert_eq!(backend.signal_load(sig1).unwrap(), 1);
+
+        // 2. Stream B waits on the in-flight event -> gets a dedicated `done_sig` on BarrierAnd.
+        ctx.stream_wait_event(Some(stream_b), &ev).unwrap();
+        let (done_sig1, rec_hdr, wait_hdr) = {
+            let barriers = backend.barriers.lock().unwrap();
+            let hdrs = backend.barrier_headers.lock().unwrap();
+            assert_eq!(barriers.len(), 2);
+            assert_eq!(barriers[1].dep_signal[0], sig1.0);
+            assert_ne!(barriers[1].completion_signal, 0);
+            (SignalId(barriers[1].completion_signal), hdrs[0], hdrs[1])
+        };
+        assert_eq!(rec_hdr, (FenceScope::None, FenceScope::System));
+        assert_eq!(wait_hdr, (FenceScope::System, FenceScope::None));
+
+        // 3. Complete `sig1` while `done_sig1` is STILL pending (`== 1`), then re-record `ev`.
+        // Must retire `sig1` rather than resetting `sig1` to 1 in place (no ABA reuse!).
+        backend.signal_store(sig1, 0).unwrap();
+        ctx.record_event(&ev, Some(stream_a)).unwrap();
+        let sig2 = ev.current_signal_id().expect("recorded sig2");
+        assert_ne!(sig2, sig1, "sig1 must stay retired while waiter done_sig1 is in flight");
+        assert_eq!(backend.signal_load(sig1).unwrap(), 0);
+
+        // 4. Complete `sig2`, `done_sig1`, and allow Context drop to synchronize cleanly.
+        backend.signal_store(sig2, 0).unwrap();
+        backend.signal_store(done_sig1, 0).unwrap();
+        backend.defer_barriers.store(false, Ordering::Relaxed);
+        ctx.destroy_event(ev).unwrap();
+        ctx.destroy_stream(stream_b).unwrap();
+        ctx.destroy_stream(stream_a).unwrap();
+    }
 }

@@ -15,7 +15,7 @@ use std::fmt::Write as _;
 /// Sentinel string passed to `cuModuleLoadData` to request the native quantized GEMV module.
 pub const Q4_GEMV_MODULE_SENTINEL: &str = "; AMDA_Q4_GEMV_MODULE";
 /// Versioned AOT / artifact-cache key tag for the multi-kernel quantized GEMV module.
-pub const Q4_GEMV_AOT_TAG: &[u8] = b"; AMDA_Q4_GEMV_MODULE v11";
+pub const Q4_GEMV_AOT_TAG: &[u8] = b"; AMDA_Q4_GEMV_MODULE v14";
 /// Maximum contraction width `K` (`ncols_x`) supported by native `mmvq` (`909 * 32 = 29,088`).
 pub const GGML_MMVQ_MAX_LDS_NCOLS: u32 = 29_088;
 /// Exported kernel symbol name for native `Q4_0 × F32 -> F32` GEMV.
@@ -36,8 +36,14 @@ pub const GGML_FATTN_COMBINE_Q8_1_THREADS: u32 = 128;
 pub const GGML_FATTN_COMBINE_Q8_1_LDS_BYTES: u32 = 1_024;
 /// Kernarg segment byte size for [`GGML_FATTN_COMBINE_Q8_1_KERNEL_NAME`] (`4` pointers + `4` scalars = `48` B).
 pub const GGML_FATTN_COMBINE_Q8_1_KERNARG_BYTES: u32 = 48;
-/// Exported kernel symbol name for fused `FFN Gate+Up+GLU + Quantize(Q8_1)` (`nrows/32` WGs of `512` threads).
+/// Exported kernel symbol name for fused `FFN Gate+Up+GLU + Quantize(Q8_1)` (`Q4_0`, `nrows/32` WGs of `512` threads).
 pub const GGML_MMVQ_GLU_Q8_1_KERNEL_NAME: &str = "amda_ggml_mmvq_glu_q8_1_q4_0";
+
+/// Returns the native fused `FFN Gate+Up+GLU + Quantize(Q8_1)` kernel name for `qtype`.
+#[must_use]
+pub fn ggml_mmvq_glu_q8_1_kernel_name(qtype: GgmlMmQuantType) -> String {
+    format!("amda_ggml_mmvq_glu_q8_1_{}", qtype.suffix())
+}
 /// Workgroup thread count for [`GGML_MMVQ_GLU_Q8_1_KERNEL_NAME`].
 pub const GGML_MMVQ_GLU_Q8_1_THREADS: u32 = 512;
 /// Static LDS bytes on Wave64 for [`GGML_MMVQ_GLU_Q8_1_KERNEL_NAME`] (`[32 x float]` = `128` B).
@@ -78,13 +84,27 @@ pub enum GgmlMmQuantType {
     Q8_0,
     /// `GGML_TYPE_Q4_K = 12` (`256` weights / `144` B).
     Q4K,
+    /// `GGML_TYPE_Q5_K = 13` (`256` weights / `176` B).
+    Q5K,
     /// `GGML_TYPE_Q6_K = 14` (`256` weights / `210` B).
     Q6K,
+    /// `GGML_TYPE_IQ4_XS = 23` (`256` weights / `136` B).
+    Iq4Xs,
 }
 
 impl GgmlMmQuantType {
-    /// All supported quantized weight formats emitted into the native module.
-    pub const ALL: [Self; 5] = [Self::Q4_0, Self::Q4_1, Self::Q8_0, Self::Q4K, Self::Q6K];
+    /// All supported quantized weight formats emitted into the native MMVQ module.
+    pub const ALL: [Self; 7] = [
+        Self::Q4_0,
+        Self::Q4_1,
+        Self::Q8_0,
+        Self::Q4K,
+        Self::Q5K,
+        Self::Q6K,
+        Self::Iq4Xs,
+    ];
+    /// Quantized weight formats emitted into the Matrix-Core MMQ module.
+    pub const MMQ_ALL: [Self; 5] = [Self::Q4_0, Self::Q4_1, Self::Q8_0, Self::Q4K, Self::Q6K];
 
     /// Maps a numeric `enum ggml_type` discriminant to [`GgmlMmQuantType`].
     pub const fn from_ggml_type_id(id: u32) -> Option<Self> {
@@ -93,7 +113,9 @@ impl GgmlMmQuantType {
             3 => Some(Self::Q4_1),
             8 => Some(Self::Q8_0),
             12 => Some(Self::Q4K),
+            13 => Some(Self::Q5K),
             14 => Some(Self::Q6K),
+            23 => Some(Self::Iq4Xs),
             _ => None,
         }
     }
@@ -105,7 +127,9 @@ impl GgmlMmQuantType {
             Self::Q4_1 => "q4_1",
             Self::Q8_0 => "q8_0",
             Self::Q4K => "q4_k",
+            Self::Q5K => "q5_k",
             Self::Q6K => "q6_k",
+            Self::Iq4Xs => "iq4_xs",
         }
     }
 
@@ -113,7 +137,7 @@ impl GgmlMmQuantType {
     pub const fn qk(self) -> u32 {
         match self {
             Self::Q4_0 | Self::Q4_1 | Self::Q8_0 => 32,
-            Self::Q4K | Self::Q6K => 256,
+            Self::Q4K | Self::Q5K | Self::Q6K | Self::Iq4Xs => 256,
         }
     }
 
@@ -124,7 +148,9 @@ impl GgmlMmQuantType {
             Self::Q4_1 => 20,
             Self::Q8_0 => 34,
             Self::Q4K => 144,
+            Self::Q5K => 176,
             Self::Q6K => 210,
+            Self::Iq4Xs => 136,
         }
     }
 }
@@ -986,15 +1012,16 @@ fn ggml_fattn_combine_q8_1_kernel_metadata(target: IsaTarget) -> KernelMetadata 
     }
 }
 
-fn ggml_mmvq_glu_q8_1_kernel_metadata(target: IsaTarget) -> KernelMetadata {
+fn ggml_mmvq_glu_q8_1_kernel_metadata(target: IsaTarget, qtype: GgmlMmQuantType) -> KernelMetadata {
+    let kname = ggml_mmvq_glu_q8_1_kernel_name(qtype);
     let lds = if target.native_wave_size() == 64 {
         GGML_MMVQ_GLU_Q8_1_LDS_BYTES
     } else {
         GGML_MMVQ_GLU_Q8_1_LDS_BYTES * 3
     };
     KernelMetadata {
-        name: GGML_MMVQ_GLU_Q8_1_KERNEL_NAME.to_owned(),
-        symbol: format!("{GGML_MMVQ_GLU_Q8_1_KERNEL_NAME}.kd"),
+        name: kname.clone(),
+        symbol: format!("{kname}.kd"),
         kernarg_segment_size: GGML_MMVQ_GLU_Q8_1_KERNARG_BYTES,
         group_segment_fixed_size: lds,
         private_segment_fixed_size: 0,
@@ -1050,9 +1077,9 @@ fn ggml_rope_qk_set_rows_v_kernel_metadata(target: IsaTarget) -> KernelMetadata 
     }
 }
 
-/// Ordered [`KernelMetadata`] list for all 25 kernels in the quantized GEMV module on `target`.
+/// Ordered [`KernelMetadata`] list for all 39 kernels in the quantized GEMV module on `target`.
 pub fn q4_gemv_module_kernel_metadata_list(target: IsaTarget) -> Vec<KernelMetadata> {
-    let mut metas = Vec::with_capacity(25);
+    let mut metas = Vec::with_capacity(39);
     metas.push(q4_gemv_kernel_metadata(target));
     for width in MmvqWaveWidth::ALL {
         for qtype in GgmlMmQuantType::ALL {
@@ -1066,7 +1093,9 @@ pub fn q4_gemv_module_kernel_metadata_list(target: IsaTarget) -> Vec<KernelMetad
     }
     metas.push(ggml_rms_norm_q8_1_kernel_metadata(target));
     metas.push(ggml_fattn_combine_q8_1_kernel_metadata(target));
-    metas.push(ggml_mmvq_glu_q8_1_kernel_metadata(target));
+    for qtype in GgmlMmQuantType::ALL {
+        metas.push(ggml_mmvq_glu_q8_1_kernel_metadata(target, qtype));
+    }
     metas.push(ggml_rope_qk_set_rows_v_kernel_metadata(target));
     metas
 }
@@ -1576,7 +1605,10 @@ fn emit_quant_block_dot_multi(
             }
             results
         }
-        GgmlMmQuantType::Q4K => {
+        GgmlMmQuantType::Q4K | GgmlMmQuantType::Q5K => {
+            let is_q5k = qtype == GgmlMmQuantType::Q5K;
+            let blk_stride = if is_q5k { 176 } else { 144 };
+            let qs_base = if is_q5k { 48 } else { 16 };
             let _ = write!(
                 out,
                 "  %{pfx}_lsb = and i32 {tid}, 31\n\
@@ -1612,31 +1644,38 @@ fn emit_quant_block_dot_multi(
                  \x20 %{pfx}_y1 = extractelement <2 x i32> %{pfx}_yv, i32 1\n\
                  \x20 %{pfx}_kbx64 = zext i32 {kbx} to i64\n\
                  \x20 %{pfx}_pair32 = shl i32 %{pfx}_pair, 5\n\
-                 \x20 %{pfx}_qbase32 = add i32 %{pfx}_pair32, 16\n\
+                 \x20 %{pfx}_qbase32 = add i32 %{pfx}_pair32, {qs_base}\n\
                  \x20 %{pfx}_q0_off32 = add i32 %{pfx}_qbase32, %{pfx}_sub8\n\
                  \x20 %{pfx}_q0_off = zext i32 %{pfx}_q0_off32 to i64\n\
                  \x20 %{pfx}_lt4 = icmp ult i32 %{pfx}_sblk, 4\n\
-                 \x20 %{pfx}_sblk_m4 = sub i32 %{pfx}_sblk, 4\n\
-                 \x20 %{pfx}_idx_sc_hi = select i1 %{pfx}_lt4, i32 0, i32 %{pfx}_sblk_m4\n\
-                 \x20 %{pfx}_sblk_p4 = add i32 %{pfx}_sblk, 4\n\
-                 \x20 %{pfx}_off_s0 = zext i32 %{pfx}_sblk to i64\n\
-                 \x20 %{pfx}_off_sp4 = zext i32 %{pfx}_sblk_p4 to i64\n\
-                 \x20 %{pfx}_off_sm4 = zext i32 %{pfx}_idx_sc_hi to i64\n"
+                 \x20 %{pfx}_lane_sub = and i32 %{pfx}_sblk, 3\n\
+                 \x20 %{pfx}_sc_sh = shl i32 %{pfx}_lane_sub, 3\n"
             );
+            if is_q5k {
+                let _ = write!(
+                    out,
+                    "  %{pfx}_qh_off32 = add i32 %{pfx}_sub8, 16\n\
+                     \x20 %{pfx}_qh_off = zext i32 %{pfx}_qh_off32 to i64\n"
+                );
+            }
             let mut results = Vec::with_capacity(rows.len());
             for row in rows {
                 let rtag = format!("{pfx}_{}", row.tag_suffix);
                 let _ = write!(
                     out,
                     "  %{rtag}_gblk = add i64 {}, %{pfx}_kbx64\n\
-                     \x20 %{rtag}_w_bbyte = mul i64 %{rtag}_gblk, 144\n",
+                     \x20 %{rtag}_w_bbyte = mul i64 %{rtag}_gblk, {blk_stride}\n",
                     row.x_row_blk
                 );
                 let emit_one_w = |out: &mut String, tag: &str, base: &str, cur_acc: &str| -> String {
                     let _ = write!(
                         out,
                         "  %{tag}_bptr = getelementptr inbounds i8, ptr addrspace(1) {base}, i64 %{rtag}_w_bbyte\n\
-                         \x20 %{tag}_ddm = load i32, ptr addrspace(1) %{tag}_bptr, align 4\n\
+                         \x20 %{tag}_hdr = load <4 x i32>, ptr addrspace(1) %{tag}_bptr, align 4\n\
+                         \x20 %{tag}_ddm = extractelement <4 x i32> %{tag}_hdr, i32 0\n\
+                         \x20 %{tag}_w0 = extractelement <4 x i32> %{tag}_hdr, i32 1\n\
+                         \x20 %{tag}_w1 = extractelement <4 x i32> %{tag}_hdr, i32 2\n\
+                         \x20 %{tag}_w2 = extractelement <4 x i32> %{tag}_hdr, i32 3\n\
                          \x20 %{tag}_d16 = trunc i32 %{tag}_ddm to i16\n\
                          \x20 %{tag}_dh = bitcast i16 %{tag}_d16 to half\n\
                          \x20 %{tag}_df = fpext half %{tag}_dh to float\n\
@@ -1644,26 +1683,22 @@ fn emit_quant_block_dot_multi(
                          \x20 %{tag}_dm16 = trunc i32 %{tag}_dmhi to i16\n\
                          \x20 %{tag}_dmh = bitcast i16 %{tag}_dm16 to half\n\
                          \x20 %{tag}_dmf = fpext half %{tag}_dmh to float\n\
-                         \x20 %{tag}_scbase = getelementptr inbounds i8, ptr addrspace(1) %{tag}_bptr, i64 4\n\
-                         \x20 %{tag}_p_s0 = getelementptr inbounds i8, ptr addrspace(1) %{tag}_scbase, i64 %{pfx}_off_s0\n\
-                         \x20 %{tag}_p_sp4 = getelementptr inbounds i8, ptr addrspace(1) %{tag}_scbase, i64 %{pfx}_off_sp4\n\
-                         \x20 %{tag}_p_sm4 = getelementptr inbounds i8, ptr addrspace(1) %{tag}_scbase, i64 %{pfx}_off_sm4\n\
-                         \x20 %{tag}_b_s0_8 = load i8, ptr addrspace(1) %{tag}_p_s0, align 1\n\
-                         \x20 %{tag}_b_sp4_8 = load i8, ptr addrspace(1) %{tag}_p_sp4, align 1\n\
-                         \x20 %{tag}_b_sm4_8 = load i8, ptr addrspace(1) %{tag}_p_sm4, align 1\n\
-                         \x20 %{tag}_b_s0 = zext i8 %{tag}_b_s0_8 to i32\n\
-                         \x20 %{tag}_b_sp4 = zext i8 %{tag}_b_sp4_8 to i32\n\
-                         \x20 %{tag}_b_sm4 = zext i8 %{tag}_b_sm4_8 to i32\n\
-                         \x20 %{tag}_sc_lo = and i32 %{tag}_b_s0, 63\n\
-                         \x20 %{tag}_mn_lo = and i32 %{tag}_b_sp4, 63\n\
-                         \x20 %{tag}_hi_ln = and i32 %{tag}_b_sp4, 15\n\
-                         \x20 %{tag}_hi_hn = lshr i32 %{tag}_b_sp4, 4\n\
-                         \x20 %{tag}_sm4_top = lshr i32 %{tag}_b_sm4, 6\n\
-                         \x20 %{tag}_sm4_sh = shl i32 %{tag}_sm4_top, 4\n\
-                         \x20 %{tag}_s0_top = lshr i32 %{tag}_b_s0, 6\n\
-                         \x20 %{tag}_s0_sh = shl i32 %{tag}_s0_top, 4\n\
-                         \x20 %{tag}_sc_hi = or i32 %{tag}_hi_ln, %{tag}_sm4_sh\n\
-                         \x20 %{tag}_mn_hi = or i32 %{tag}_hi_hn, %{tag}_s0_sh\n\
+                         \x20 %{tag}_b0_s = lshr i32 %{tag}_w0, %{pfx}_sc_sh\n\
+                         \x20 %{tag}_b1_s = lshr i32 %{tag}_w1, %{pfx}_sc_sh\n\
+                         \x20 %{tag}_b2_s = lshr i32 %{tag}_w2, %{pfx}_sc_sh\n\
+                         \x20 %{tag}_b0 = and i32 %{tag}_b0_s, 255\n\
+                         \x20 %{tag}_b1 = and i32 %{tag}_b1_s, 255\n\
+                         \x20 %{tag}_b2 = and i32 %{tag}_b2_s, 255\n\
+                         \x20 %{tag}_sc_lo = and i32 %{tag}_b0, 63\n\
+                         \x20 %{tag}_mn_lo = and i32 %{tag}_b1, 63\n\
+                         \x20 %{tag}_hi_ln = and i32 %{tag}_b2, 15\n\
+                         \x20 %{tag}_hi_hn = lshr i32 %{tag}_b2, 4\n\
+                         \x20 %{tag}_b0_top = lshr i32 %{tag}_b0, 6\n\
+                         \x20 %{tag}_b0_sh = shl i32 %{tag}_b0_top, 4\n\
+                         \x20 %{tag}_b1_top = lshr i32 %{tag}_b1, 6\n\
+                         \x20 %{tag}_b1_sh = shl i32 %{tag}_b1_top, 4\n\
+                         \x20 %{tag}_sc_hi = or i32 %{tag}_hi_ln, %{tag}_b0_sh\n\
+                         \x20 %{tag}_mn_hi = or i32 %{tag}_hi_hn, %{tag}_b1_sh\n\
                          \x20 %{tag}_sc_i = select i1 %{pfx}_lt4, i32 %{tag}_sc_lo, i32 %{tag}_sc_hi\n\
                          \x20 %{tag}_mn_i = select i1 %{pfx}_lt4, i32 %{tag}_mn_lo, i32 %{tag}_mn_hi\n\
                          \x20 %{tag}_sc_f = uitofp i32 %{tag}_sc_i to float\n\
@@ -1677,8 +1712,28 @@ fn emit_quant_block_dot_multi(
                          \x20 %{tag}_u0 = and i32 %{tag}_q0s, 252645135\n\
                          \x20 %{tag}_u1 = and i32 %{tag}_q1s, 252645135\n"
                     );
-                    emit_sdot4_call(out, target, &format!("%{tag}_d1"), &format!("%{tag}_u0"), &format!("%{pfx}_y0"), "0");
-                    emit_sdot4_call(out, target, &format!("%{tag}_d2"), &format!("%{tag}_u1"), &format!("%{pfx}_y1"), &format!("%{tag}_d1"));
+                    let (q0_val, q1_val) = if is_q5k {
+                        let _ = write!(
+                            out,
+                            "  %{tag}_qhptr = getelementptr inbounds i8, ptr addrspace(1) %{tag}_bptr, i64 %{pfx}_qh_off\n\
+                             \x20 %{tag}_qhv = load <2 x i32>, ptr addrspace(1) %{tag}_qhptr, align 4\n\
+                             \x20 %{tag}_qh0 = extractelement <2 x i32> %{tag}_qhv, i32 0\n\
+                             \x20 %{tag}_qh1 = extractelement <2 x i32> %{tag}_qhv, i32 1\n\
+                             \x20 %{tag}_h0s = lshr i32 %{tag}_qh0, %{pfx}_sblk\n\
+                             \x20 %{tag}_h1s = lshr i32 %{tag}_qh1, %{pfx}_sblk\n\
+                             \x20 %{tag}_h0m = and i32 %{tag}_h0s, 16843009\n\
+                             \x20 %{tag}_h1m = and i32 %{tag}_h1s, 16843009\n\
+                             \x20 %{tag}_h0b4 = shl i32 %{tag}_h0m, 4\n\
+                             \x20 %{tag}_h1b4 = shl i32 %{tag}_h1m, 4\n\
+                             \x20 %{tag}_q5_0 = or i32 %{tag}_u0, %{tag}_h0b4\n\
+                             \x20 %{tag}_q5_1 = or i32 %{tag}_u1, %{tag}_h1b4\n"
+                        );
+                        (format!("%{tag}_q5_0"), format!("%{tag}_q5_1"))
+                    } else {
+                        (format!("%{tag}_u0"), format!("%{tag}_u1"))
+                    };
+                    emit_sdot4_call(out, target, &format!("%{tag}_d1"), &q0_val, &format!("%{pfx}_y0"), "0");
+                    emit_sdot4_call(out, target, &format!("%{tag}_d2"), &q1_val, &format!("%{pfx}_y1"), &format!("%{tag}_d1"));
                     let _ = write!(
                         out,
                         "  %{tag}_dotf = sitofp i32 %{tag}_d2 to float\n\
@@ -1827,6 +1882,132 @@ fn emit_quant_block_dot_multi(
                          \x20 %{tag}_dotf = sitofp i32 %{tag}_sd to float\n\
                          \x20 %{tag}_sc = fmul float %{tag}_df, %{pfx}_dy\n\
                          \x20 %{tag}_nout = call float @llvm.fma.f32(float %{tag}_sc, float %{tag}_dotf, float {cur_acc})\n"
+                    );
+                    format!("%{tag}_nout")
+                };
+                let up_out = emit_one_w(out, &format!("{rtag}_up"), row.w_ptr, row.acc_in);
+                let gate_out = match (row.gate_ptr, row.gate_acc_in) {
+                    (Some(gp), Some(ga)) => Some(emit_one_w(out, &format!("{rtag}_gt"), gp, ga)),
+                    _ => None,
+                };
+                results.push((up_out, gate_out));
+            }
+            results
+        }
+        GgmlMmQuantType::Iq4Xs => {
+            let t0 = i32::from_le_bytes([-127i8 as u8, -104i8 as u8, -83i8 as u8, -65i8 as u8]);
+            let t1 = i32::from_le_bytes([-49i8 as u8, -35i8 as u8, -22i8 as u8, -10i8 as u8]);
+            let t2 = i32::from_le_bytes([1u8, 13, 25, 38]);
+            let t3 = i32::from_le_bytes([53u8, 69, 89, 113]);
+            let _ = write!(
+                out,
+                "  %{pfx}_lsb = and i32 {tid}, 31\n\
+                 \x20 %{pfx}_sblk = lshr i32 %{pfx}_lsb, 2\n\
+                 \x20 %{pfx}_sub = and i32 %{pfx}_lsb, 3\n\
+                 \x20 %{pfx}_sub4 = shl i32 %{pfx}_sub, 2\n\
+                 \x20 %{pfx}_kbx8 = shl i32 {kbx}, 3\n\
+                 \x20 %{pfx}_kby = add i32 %{pfx}_kbx8, %{pfx}_sblk\n\
+                 \x20 %{pfx}_y_bbyte = mul i32 %{pfx}_kby, 36\n"
+            );
+            emit_vy_gep(
+                out,
+                &format!("%{pfx}_y_bptr"),
+                "i8",
+                vy_ptr_ty,
+                vy_ptr,
+                &format!("%{pfx}_y_bbyte"),
+            );
+            let _ = write!(
+                out,
+                "  %{pfx}_yds = load i32, {vy_ptr_ty} %{pfx}_y_bptr, align 4\n\
+                 \x20 %{pfx}_yd16 = trunc i32 %{pfx}_yds to i16\n\
+                 \x20 %{pfx}_dy_h = bitcast i16 %{pfx}_yd16 to half\n\
+                 \x20 %{pfx}_dy = fpext half %{pfx}_dy_h to float\n\
+                 \x20 %{pfx}_y0_off = add i32 %{pfx}_sub4, 4\n\
+                 \x20 %{pfx}_y1_off = add i32 %{pfx}_sub4, 20\n"
+            );
+            emit_vy_gep(
+                out,
+                &format!("%{pfx}_y0_ptr"),
+                "i8",
+                vy_ptr_ty,
+                &format!("%{pfx}_y_bptr"),
+                &format!("%{pfx}_y0_off"),
+            );
+            emit_vy_gep(
+                out,
+                &format!("%{pfx}_y1_ptr"),
+                "i8",
+                vy_ptr_ty,
+                &format!("%{pfx}_y_bptr"),
+                &format!("%{pfx}_y1_off"),
+            );
+            let _ = write!(
+                out,
+                "  %{pfx}_y0 = load i32, {vy_ptr_ty} %{pfx}_y0_ptr, align 4\n\
+                 \x20 %{pfx}_y1 = load i32, {vy_ptr_ty} %{pfx}_y1_ptr, align 4\n\
+                 \x20 %{pfx}_kbx64 = zext i32 {kbx} to i64\n\
+                 \x20 %{pfx}_sblk4 = shl i32 %{pfx}_sblk, 2\n\
+                 \x20 %{pfx}_sh_sh = shl i32 %{pfx}_sblk, 1\n\
+                 \x20 %{pfx}_sblk16 = shl i32 %{pfx}_sblk, 4\n\
+                 \x20 %{pfx}_q_off0 = add i32 %{pfx}_sblk16, %{pfx}_sub4\n\
+                 \x20 %{pfx}_q_off32 = add i32 %{pfx}_q_off0, 8\n\
+                 \x20 %{pfx}_q_off = zext i32 %{pfx}_q_off32 to i64\n"
+            );
+            let mut results = Vec::with_capacity(rows.len());
+            for row in rows {
+                let rtag = format!("{pfx}_{}", row.tag_suffix);
+                let _ = write!(
+                    out,
+                    "  %{rtag}_gblk = add i64 {}, %{pfx}_kbx64\n\
+                     \x20 %{rtag}_w_bbyte = mul i64 %{rtag}_gblk, 136\n",
+                    row.x_row_blk
+                );
+                let emit_one_w = |out: &mut String, tag: &str, base: &str, cur_acc: &str| -> String {
+                    let _ = write!(
+                        out,
+                        "  %{tag}_bptr = getelementptr inbounds i8, ptr addrspace(1) {base}, i64 %{rtag}_w_bbyte\n\
+                         \x20 %{tag}_dsh = load i32, ptr addrspace(1) %{tag}_bptr, align 4\n\
+                         \x20 %{tag}_d16 = trunc i32 %{tag}_dsh to i16\n\
+                         \x20 %{tag}_dh = bitcast i16 %{tag}_d16 to half\n\
+                         \x20 %{tag}_df = fpext half %{tag}_dh to float\n\
+                         \x20 %{tag}_sch = lshr i32 %{tag}_dsh, 16\n\
+                         \x20 %{tag}_slp = getelementptr inbounds i8, ptr addrspace(1) %{tag}_bptr, i64 4\n\
+                         \x20 %{tag}_slw = load i32, ptr addrspace(1) %{tag}_slp, align 4\n\
+                         \x20 %{tag}_sls = lshr i32 %{tag}_slw, %{pfx}_sblk4\n\
+                         \x20 %{tag}_lslo = and i32 %{tag}_sls, 15\n\
+                         \x20 %{tag}_shs = lshr i32 %{tag}_sch, %{pfx}_sh_sh\n\
+                         \x20 %{tag}_shm = and i32 %{tag}_shs, 3\n\
+                         \x20 %{tag}_lshi = shl i32 %{tag}_shm, 4\n\
+                         \x20 %{tag}_lsu = or i32 %{tag}_lslo, %{tag}_lshi\n\
+                         \x20 %{tag}_lss = sub i32 %{tag}_lsu, 32\n\
+                         \x20 %{tag}_qptr = getelementptr inbounds i8, ptr addrspace(1) %{tag}_bptr, i64 %{pfx}_q_off\n\
+                         \x20 %{tag}_q4 = load i32, ptr addrspace(1) %{tag}_qptr, align 4\n\
+                         \x20 %{tag}_q4_hi = lshr i32 %{tag}_q4, 4\n"
+                    );
+                    let mut emit_perm_lut = |htag: &str, q_in: &str| -> String {
+                        let _ = write!(
+                            out,
+                            "  %{tag}_{htag}_q7 = and i32 {q_in}, 117901063\n\
+                             \x20 %{tag}_{htag}_lo = call i32 @llvm.amdgcn.perm(i32 {t1}, i32 {t0}, i32 %{tag}_{htag}_q7)\n\
+                             \x20 %{tag}_{htag}_hi = call i32 @llvm.amdgcn.perm(i32 {t3}, i32 {t2}, i32 %{tag}_{htag}_q7)\n\
+                             \x20 %{tag}_{htag}_msb = and i32 {q_in}, 134744072\n\
+                             \x20 %{tag}_{htag}_msh = lshr i32 %{tag}_{htag}_msb, 1\n\
+                             \x20 %{tag}_{htag}_msk = or i32 %{tag}_{htag}_msh, 50462976\n\
+                             \x20 %{tag}_{htag}_out = call i32 @llvm.amdgcn.perm(i32 %{tag}_{htag}_hi, i32 %{tag}_{htag}_lo, i32 %{tag}_{htag}_msk)\n"
+                        );
+                        format!("%{tag}_{htag}_out")
+                    };
+                    let vx = emit_perm_lut("lx", &format!("%{tag}_q4"));
+                    let vy = emit_perm_lut("hx", &format!("%{tag}_q4_hi"));
+                    emit_sdot4_call(out, target, &format!("%{tag}_d1"), &vx, &format!("%{pfx}_y0"), "0");
+                    emit_sdot4_call(out, target, &format!("%{tag}_d2"), &vy, &format!("%{pfx}_y1"), &format!("%{tag}_d1"));
+                    let _ = write!(
+                        out,
+                        "  %{tag}_sci = mul i32 %{tag}_d2, %{tag}_lss\n\
+                         \x20 %{tag}_dotf = sitofp i32 %{tag}_sci to float\n\
+                         \x20 %{tag}_sc_f = fmul float %{tag}_df, %{pfx}_dy\n\
+                         \x20 %{tag}_nout = call float @llvm.fma.f32(float %{tag}_sc_f, float %{tag}_dotf, float {cur_acc})\n"
                     );
                     format!("%{tag}_nout")
                 };
@@ -2311,21 +2492,21 @@ fn emit_compact_lds_dot_subgraph(
 const fn lanes_per_block(qtype: GgmlMmQuantType) -> u32 {
     match qtype {
         GgmlMmQuantType::Q4_0 | GgmlMmQuantType::Q4_1 | GgmlMmQuantType::Q8_0 => 2,
-        GgmlMmQuantType::Q4K | GgmlMmQuantType::Q6K => 32,
+        GgmlMmQuantType::Q4K | GgmlMmQuantType::Q5K | GgmlMmQuantType::Q6K | GgmlMmQuantType::Iq4Xs => 32,
     }
 }
 
 const fn lanes_per_block_shift(qtype: GgmlMmQuantType) -> u32 {
     match qtype {
         GgmlMmQuantType::Q4_0 | GgmlMmQuantType::Q4_1 | GgmlMmQuantType::Q8_0 => 1,
-        GgmlMmQuantType::Q4K | GgmlMmQuantType::Q6K => 5,
+        GgmlMmQuantType::Q4K | GgmlMmQuantType::Q5K | GgmlMmQuantType::Q6K | GgmlMmQuantType::Iq4Xs => 5,
     }
 }
 
 const fn qk_shift(qtype: GgmlMmQuantType) -> u32 {
     match qtype {
         GgmlMmQuantType::Q4_0 | GgmlMmQuantType::Q4_1 | GgmlMmQuantType::Q8_0 => 5,
-        GgmlMmQuantType::Q4K | GgmlMmQuantType::Q6K => 8,
+        GgmlMmQuantType::Q4K | GgmlMmQuantType::Q5K | GgmlMmQuantType::Q6K | GgmlMmQuantType::Iq4Xs => 8,
     }
 }
 
@@ -3362,6 +3543,7 @@ pub fn emit_q4_gemv_module_llvm_ir(target: IsaTarget) -> String {
          declare void @llvm.amdgcn.s.barrier() #2\n\
          declare i32 @llvm.amdgcn.ds.swizzle(i32, i32 immarg) #3\n\
          declare i32 @llvm.amdgcn.ds.bpermute(i32, i32) #3\n\
+         declare i32 @llvm.amdgcn.perm(i32, i32, i32) #1\n\
          declare i32 @llvm.fshl.i32(i32, i32, i32) #1\n\
          declare float @llvm.fma.f32(float, float, float) #1\n\
          declare float @llvm.fabs.f32(float) #1\n\
@@ -3531,7 +3713,9 @@ pub fn emit_q4_gemv_module_llvm_ir(target: IsaTarget) -> String {
     }
     emit_rms_norm_q8_1_kernel(&mut out, 6);
     emit_fattn_combine_q8_1_kernel(&mut out, 5);
-    emit_mmvq_glu_q8_1_kernel(&mut out, target, 7);
+    for qtype in GgmlMmQuantType::ALL {
+        emit_mmvq_glu_q8_1_kernel(&mut out, target, qtype, 7);
+    }
     emit_rope_qk_set_rows_v_kernel(&mut out, 4);
 
     let _ = writeln!(
@@ -3755,7 +3939,7 @@ fn emit_vec4_q8_1_quantize_and_store_8lane(
 fn emit_rms_norm_q8_1_kernel(out: &mut String, attr_idx: u32) {
     let kname = GGML_RMS_NORM_Q8_1_KERNEL_NAME;
     // `[8 x float]` (`32` B LDS) for 8-subwarp (`256`-thread) single-barrier reduction; `x` stays
-    // in `<4 x float>` VGPRs for `ncols <= 4,096` (`0` LDS cache reads/writes, `1` `s_barrier`!).
+    // in `<4 x float>` VGPRs for `ncols <= 8,192` (`0` LDS cache reads/writes, `1` `s_barrier`!).
     let _ = writeln!(
         out,
         "@{kname}.lds = internal unnamed_addr addrspace(3) global [8 x float] poison, align 16\n"
@@ -3786,17 +3970,17 @@ fn emit_rms_norm_q8_1_kernel(out: &mut String, attr_idx: u32) {
          \x20 %has_mul = icmp ne ptr addrspace(1) %mul_ptr, null\n\
          \x20 %has_add = icmp ne ptr addrspace(1) %add_ptr, null\n\
          \x20 %has_dst = icmp ne ptr addrspace(1) %dst_f32_ptr, null\n\
-         \x20 %fast_vgpr = icmp ule i32 %ncols, 4096\n\
+         \x20 %fast_vgpr = icmp ule i32 %ncols, 8192\n\
          \x20 br i1 %fast_vgpr, label %fg0_chk, label %slow_sq_init\n\n"
     );
-    for k in 0..4u32 {
+    for k in 0..8u32 {
         let base4 = k * 256;
         let prev_sq = if k == 0 {
             "0.0".to_owned()
         } else {
             format!("%fg{}_sq", k - 1)
         };
-        let next_chk = if k == 3 {
+        let next_chk = if k == 7 {
             "fg_reduce".to_owned()
         } else {
             format!("fg{}_chk", k + 1)
@@ -3851,12 +4035,14 @@ fn emit_rms_norm_q8_1_kernel(out: &mut String, attr_idx: u32) {
          fg_reduce:\n\
          \x20 br label %all_reduce\n\n\
          all_reduce:\n\
-         \x20 %sq_part = phi float [ %fg3_sq, %fg_reduce ], [ 0.0, %slow_sq_init ], [ %sl_s3, %slow_sq_loop ]\n\
-         \x20 %all_xv_0 = phi <4 x float> [ %fg0_xv, %fg_reduce ], [ zeroinitializer, %slow_sq_init ], [ zeroinitializer, %slow_sq_loop ]\n\
-         \x20 %all_xv_1 = phi <4 x float> [ %fg1_xv, %fg_reduce ], [ zeroinitializer, %slow_sq_init ], [ zeroinitializer, %slow_sq_loop ]\n\
-         \x20 %all_xv_2 = phi <4 x float> [ %fg2_xv, %fg_reduce ], [ zeroinitializer, %slow_sq_init ], [ zeroinitializer, %slow_sq_loop ]\n\
-         \x20 %all_xv_3 = phi <4 x float> [ %fg3_xv, %fg_reduce ], [ zeroinitializer, %slow_sq_init ], [ zeroinitializer, %slow_sq_loop ]\n"
+         \x20 %sq_part = phi float [ %fg7_sq, %fg_reduce ], [ 0.0, %slow_sq_init ], [ %sl_s3, %slow_sq_loop ]\n"
     );
+    for k in 0..8u32 {
+        let _ = writeln!(
+            out,
+            "  %all_xv_{k} = phi <4 x float> [ %fg{k}_xv, %fg_reduce ], [ zeroinitializer, %slow_sq_init ], [ zeroinitializer, %slow_sq_loop ]"
+        );
+    }
     let sq32 = emit_intra32_swizzle_reduce(out, "rmssq", "%sq_part");
     let _ = write!(
         out,
@@ -3947,10 +4133,10 @@ fn emit_rms_norm_q8_1_kernel(out: &mut String, attr_idx: u32) {
                  {quant_lbl}:\n"
             );
         };
-    for k in 0..4u32 {
+    for k in 0..8u32 {
         let base4 = k * 256;
         let blk_off = k * 32;
-        let next_lbl = if k == 3 {
+        let next_lbl = if k == 7 {
             "pad_chk".to_owned()
         } else {
             format!("fq{}_chk", k + 1)
@@ -4232,8 +4418,16 @@ fn emit_fattn_combine_q8_1_kernel(out: &mut String, attr_idx: u32) {
     );
 }
 
-fn emit_mmvq_glu_q8_1_kernel(out: &mut String, target: IsaTarget, attr_idx: u32) {
-    let kname = GGML_MMVQ_GLU_Q8_1_KERNEL_NAME;
+fn emit_mmvq_glu_q8_1_kernel(
+    out: &mut String,
+    target: IsaTarget,
+    qtype: GgmlMmQuantType,
+    attr_idx: u32,
+) {
+    let kname = ggml_mmvq_glu_q8_1_kernel_name(qtype);
+    let k_shift = qk_shift(qtype);
+    let b_shift = lanes_per_block_shift(qtype);
+    let step_blocks = 64 / lanes_per_block(qtype);
     let is_wave64_hw = target.native_wave_size() == 64;
     let _ = writeln!(
         out,
@@ -4268,8 +4462,8 @@ fn emit_mmvq_glu_q8_1_kernel(out: &mut String, target: IsaTarget, attr_idx: u32)
          \x20 %w8 = shl i32 %wave_id, 3\n\
          \x20 %wrow_base = add i32 %row_base0, %w4\n\
          \x20 %srx64 = zext i32 %stride_row_x to i64\n\
-         \x20 %nblocks = lshr i32 %ncols_x, 5\n\
-         \x20 %b_in_step = lshr i32 %tid, 1\n\
+         \x20 %nblocks = lshr i32 %ncols_x, {k_shift}\n\
+         \x20 %b_in_step = lshr i32 %tid, {b_shift}\n\
          \x20 %wrow_ok = icmp ult i32 %wrow_base, %nrows\n\
          \x20 %nb_gt0 = icmp ugt i32 %nblocks, 0\n\
          \x20 %enter_k = and i1 %wrow_ok, %nb_gt0\n"
@@ -4311,14 +4505,14 @@ fn emit_mmvq_glu_q8_1_kernel(out: &mut String, target: IsaTarget, attr_idx: u32)
     let (lbl_end, res) = emit_unrolled_dot_subgraph(
         out,
         target,
-        GgmlMmQuantType::Q4_0,
+        qtype,
         "glp0",
         "ptr addrspace(1)",
         "%vy_in_ptr",
         "%b_in_step",
         "%tid",
         "%nblocks",
-        32,
+        step_blocks,
         &row_cfgs,
         "p0_reduce",
     );

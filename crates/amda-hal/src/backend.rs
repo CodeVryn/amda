@@ -83,6 +83,16 @@ pub trait DeviceBackend: Send + Sync {
         None
     }
 
+    /// Allocates a host-accessible coherent GTT staging buffer (no `USERPTR` / MMU notifier),
+    /// returning `Ok(Some((gpu_va, host_ptr)))` when supported (freed via `free_vram`).
+    fn alloc_coherent_host_staging(
+        &self,
+        _device: usize,
+        _size: usize,
+    ) -> Result<Option<(u64, *mut u8)>, HalError> {
+        Ok(None)
+    }
+
     /// Copies bytes from host memory into device VRAM.
     fn copy_htod(&self, device: usize, dst: u64, src: &[u8]) -> Result<(), HalError>;
 

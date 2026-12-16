@@ -177,6 +177,7 @@ fn find_or_map_userptr(
                 }
             }
         }
+        crate::driver::synchronize_all_contexts();
         if let Ok(gpu_va) = c.register_userptr(host_base as *mut u8, map_size) {
             mappings.push((Arc::downgrade(c), gpu_va));
             return Some(gpu_va);
@@ -242,6 +243,73 @@ pub(crate) fn is_userptr_device_only_alias(ptr: u64) -> bool {
     false
 }
 
+#[cfg(target_os = "linux")]
+unsafe fn alloc_isolated_pinned_pages(alloc_size: usize) -> Result<*mut u8, CUresult> {
+    const PROT_READ: c_int = 1;
+    const PROT_WRITE: c_int = 2;
+    const MAP_PRIVATE: c_int = 2;
+    const MAP_ANONYMOUS: c_int = 0x20;
+    extern "C" {
+        fn mmap(
+            addr: *mut c_void,
+            length: usize,
+            prot: c_int,
+            flags: c_int,
+            fd: c_int,
+            offset: isize,
+        ) -> *mut c_void;
+    }
+    let ptr = unsafe {
+        mmap(
+            core::ptr::null_mut(),
+            alloc_size,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    if ptr as isize == -1 || ptr.is_null() {
+        Err(CUresult::CUDA_ERROR_OUT_OF_MEMORY)
+    } else {
+        Ok(ptr.cast::<u8>())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+unsafe fn alloc_isolated_pinned_pages(alloc_size: usize) -> Result<*mut u8, CUresult> {
+    let layout = Layout::from_size_align(alloc_size, PINNED_HOST_ALIGN)
+        .map_err(|_| CUresult::CUDA_ERROR_OUT_OF_MEMORY)?;
+    let ptr = unsafe { alloc_zeroed(layout) };
+    if ptr.is_null() {
+        Err(CUresult::CUDA_ERROR_OUT_OF_MEMORY)
+    } else {
+        Ok(ptr)
+    }
+}
+
+unsafe fn free_isolated_pinned_pages(ptr: *mut u8, alloc_size: usize) -> Result<(), CUresult> {
+    #[cfg(target_os = "linux")]
+    {
+        extern "C" {
+            fn munmap(addr: *mut c_void, length: usize) -> c_int;
+        }
+        unsafe {
+            let _ = munmap(ptr.cast::<c_void>(), alloc_size);
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let layout = Layout::from_size_align(alloc_size, PINNED_HOST_ALIGN)
+            .map_err(|_| CUresult::CUDA_ERROR_INVALID_VALUE)?;
+        unsafe {
+            dealloc(ptr, layout);
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn host_alloc_zero_copy(
     ctx: Option<&Arc<Context>>,
     size: usize,
@@ -255,16 +323,14 @@ pub(crate) fn host_alloc_zero_copy(
         .checked_add(PINNED_HOST_ALIGN - 1)
         .map(|n| n & !(PINNED_HOST_ALIGN - 1))
         .ok_or(CUresult::CUDA_ERROR_OUT_OF_MEMORY)?;
-    let layout = Layout::from_size_align(alloc_size, PINNED_HOST_ALIGN)
-        .map_err(|_| CUresult::CUDA_ERROR_OUT_OF_MEMORY)?;
-    let ptr = unsafe { alloc_zeroed(layout) };
-    if ptr.is_null() {
-        return Err(CUresult::CUDA_ERROR_OUT_OF_MEMORY);
-    }
+    let ptr = unsafe { alloc_isolated_pinned_pages(alloc_size) }?;
     let mut mappings = Vec::new();
-    if let Some(c) = ctx {
-        if let Ok(gpu_va) = c.register_userptr(ptr, alloc_size) {
-            mappings.push((Arc::downgrade(c), gpu_va));
+    if (flags & 0x02) != 0 {
+        if let Some(c) = ctx {
+            crate::driver::synchronize_all_contexts();
+            if let Ok(gpu_va) = c.register_userptr(ptr, alloc_size) {
+                mappings.push((Arc::downgrade(c), gpu_va));
+            }
         }
     }
     pinned_host_allocs()
@@ -288,16 +354,15 @@ pub(crate) fn host_free_zero_copy(ptr: *mut c_void) -> Result<(), CUresult> {
         .expect("pinned host alloc lock")
         .remove(&addr)
         .ok_or(CUresult::CUDA_ERROR_INVALID_VALUE)?;
-    for (w, gpu_va) in entry.mappings {
-        if let Some(c) = w.upgrade() {
-            let _ = c.unregister_userptr(gpu_va);
+    if !entry.mappings.is_empty() {
+        crate::driver::synchronize_all_contexts();
+        for (w, gpu_va) in entry.mappings {
+            if let Some(c) = w.upgrade() {
+                let _ = c.unregister_userptr(gpu_va);
+            }
         }
     }
-    let layout = Layout::from_size_align(entry.alloc_size, PINNED_HOST_ALIGN)
-        .map_err(|_| CUresult::CUDA_ERROR_INVALID_VALUE)?;
-    unsafe {
-        dealloc(ptr as *mut u8, layout);
-    }
+    unsafe { free_isolated_pinned_pages(ptr.cast::<u8>(), entry.alloc_size) }?;
     Ok(())
 }
 
@@ -314,26 +379,33 @@ pub(crate) fn host_register_zero_copy(
     if addr.checked_add(size).is_none() {
         return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
     }
-    let gpu_va = ctx
-        .register_userptr(ptr as *mut u8, size)
-        .map_err(map_runtime_err)?;
     let prev = registered_host_ranges()
         .lock()
         .expect("registered host ranges lock")
-        .insert(
-            addr,
-            RegisteredHostEntry {
-                size,
-                mappings: vec![(Arc::downgrade(ctx), gpu_va)],
-            },
-        );
+        .remove(&addr);
     if let Some(old) = prev {
-        for (w, old_va) in old.mappings {
-            if let Some(c) = w.upgrade() {
-                let _ = c.unregister_userptr(old_va);
+        if !old.mappings.is_empty() {
+            crate::driver::synchronize_all_contexts();
+            for (w, old_va) in old.mappings {
+                if let Some(c) = w.upgrade() {
+                    let _ = c.unregister_userptr(old_va);
+                }
             }
         }
     }
+    let mappings = if (flags & 0x02) != 0 {
+        crate::driver::synchronize_all_contexts();
+        let gpu_va = ctx
+            .register_userptr(ptr as *mut u8, size)
+            .map_err(map_runtime_err)?;
+        vec![(Arc::downgrade(ctx), gpu_va)]
+    } else {
+        Vec::new()
+    };
+    registered_host_ranges()
+        .lock()
+        .expect("registered host ranges lock")
+        .insert(addr, RegisteredHostEntry { size, mappings });
     Ok(())
 }
 
@@ -346,9 +418,12 @@ pub(crate) fn host_unregister_zero_copy(ptr: *mut c_void) -> Result<(), CUresult
         .expect("registered host ranges lock")
         .remove(&(ptr as usize))
         .ok_or(CUresult::CUDA_ERROR_INVALID_VALUE)?;
-    for (w, gpu_va) in entry.mappings {
-        if let Some(c) = w.upgrade() {
-            let _ = c.unregister_userptr(gpu_va);
+    if !entry.mappings.is_empty() {
+        crate::driver::synchronize_all_contexts();
+        for (w, gpu_va) in entry.mappings {
+            if let Some(c) = w.upgrade() {
+                let _ = c.unregister_userptr(gpu_va);
+            }
         }
     }
     Ok(())

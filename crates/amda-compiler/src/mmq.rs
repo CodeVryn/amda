@@ -182,7 +182,8 @@ impl MmqTileVariant {
 
     const fn uses_double_buffer(self, arch: MmqArch, qtype: GgmlMmQuantType) -> bool {
         matches!(arch, MmqArch::CdnaMfma)
-            && !(self.has_glu() && matches!(qtype, GgmlMmQuantType::Q6K))
+            && !((self.has_glu() || matches!(self, Self::T128x64))
+                && matches!(qtype, GgmlMmQuantType::Q6K))
             && self.lds_bytes(qtype) * 2 <= 65536
     }
 
@@ -319,7 +320,7 @@ pub fn decode_ggml_mmq_launch_for_target(
     is_cdna: bool,
 ) -> Option<DecodedGgmlMmqLaunch> {
     let a = &meta.args;
-    if a.len() != 30 {
+    if a.len() != 30 || !GgmlMmQuantType::MMQ_ALL.contains(&parsed.qtype) {
         return None;
     }
     let x_ptr = read_le_u64(ptx_kernargs, a[0].offset as usize)?;
@@ -396,6 +397,7 @@ pub fn decode_ggml_mmq_launch_for_target(
     let n_chunks = match parsed.qtype {
         GgmlMmQuantType::Q4_0 | GgmlMmQuantType::Q4_1 | GgmlMmQuantType::Q8_0 => k_blocks_x >> 2,
         GgmlMmQuantType::Q4K | GgmlMmQuantType::Q6K => k_blocks_x << 1,
+        GgmlMmQuantType::Q5K | GgmlMmQuantType::Iq4Xs => return None,
     };
     let base_ctas = n_tiles_m.saturating_mul(n_tiles_n);
     let sk_cutoff = ((cu_count.saturating_mul(3)) / 4).max(1);
@@ -609,7 +611,7 @@ pub fn ggml_mmq_kernel_metadata(
 pub fn mmq_module_kernel_metadata_list(target: IsaTarget) -> Vec<KernelMetadata> {
     let mut metas = Vec::with_capacity(MMQ_KERNEL_COUNT);
     for variant in MmqTileVariant::ALL {
-        for qtype in GgmlMmQuantType::ALL {
+        for qtype in GgmlMmQuantType::MMQ_ALL {
             metas.push(ggml_mmq_kernel_metadata(target, variant, qtype));
         }
     }
@@ -660,7 +662,7 @@ pub fn emit_mmq_module_llvm_ir(target: IsaTarget) -> Result<String, CompileError
     }
 
     for variant in MmqTileVariant::ALL {
-        for qtype in GgmlMmQuantType::ALL {
+        for qtype in GgmlMmQuantType::MMQ_ALL {
             emit_mmq_kernel(&mut out, arch, variant, qtype);
         }
     }
@@ -671,6 +673,7 @@ pub fn emit_mmq_module_llvm_ir(target: IsaTarget) -> Result<String, CompileError
         "attributes #0 = {{ \"amdgpu-flat-work-group-size\"=\"{GGML_MMQ_THREADS},{GGML_MMQ_THREADS}\" \"amdgpu-waves-per-eu\"=\"1,4\" }}\n\
          attributes #1 = {{ nounwind readnone speculatable willreturn }}\n\
          attributes #2 = {{ convergent nounwind }}\n\
+         attributes #3 = {{ \"amdgpu-flat-work-group-size\"=\"{GGML_MMQ_THREADS},{GGML_MMQ_THREADS}\" \"amdgpu-waves-per-eu\"=\"1,2\" }}\n\
          !amda.mmq.wave = !{{!0}}\n\
          !0 = !{{i32 {ws}}}\n\
          !1 = distinct !{{!1, !2}}\n\
@@ -736,6 +739,11 @@ fn emit_mmq_kernel(
         );
     }
 
+    let kernel_attr = if variant == MmqTileVariant::T128x64 && qtype == GgmlMmQuantType::Q6K {
+        "#3"
+    } else {
+        "#0"
+    };
     let _ = writeln!(
         out,
         "define amdgpu_kernel void @{kname}(\
@@ -749,14 +757,15 @@ fn emit_mmq_kernel(
          i32 %stride_channel_x, i32 %stride_channel_y, i32 %stride_channel_dst, \
          i32 %sample_ratio, \
          i32 %stride_sample_x, i32 %stride_sample_y, i32 %stride_sample_dst, \
-         i32 %tile_mn_pack, i32 %glu_op, float %glu_limit) #0 {{"
+         i32 %tile_mn_pack, i32 %glu_op, float %glu_limit) {kernel_attr} {{"
     );
 
     let (sub_m, sub_n) = variant.sub_mn(arch);
     let acc_lanes = if arch == MmqArch::CdnaMfma { 4u32 } else { 8u32 };
     let supports_split_k = arch == MmqArch::CdnaMfma && !variant.has_glu();
     let unroll_ksub = arch == MmqArch::CdnaMfma
-        && !(variant == MmqTileVariant::GluT64x64 && qtype == GgmlMmQuantType::Q6K);
+        && !(matches!(variant, MmqTileVariant::GluT64x64 | MmqTileVariant::T128x64)
+            && qtype == GgmlMmQuantType::Q6K);
 
     // Entry: guard empty M/N so row-0/col-0 are valid for branchless loads, then WGM=8 swizzle
     let _ = write!(
@@ -838,6 +847,7 @@ fn emit_mmq_kernel(
         GgmlMmQuantType::Q4K | GgmlMmQuantType::Q6K => {
             "  %nchunks = shl i32 %k_blocks_x, 1\n"
         }
+        GgmlMmQuantType::Q5K | GgmlMmQuantType::Iq4Xs => unreachable!(),
     };
     out.push_str(kchunks_expr);
 
@@ -1110,16 +1120,38 @@ fn emit_mmq_kernel(
             }
         }
         let yf = emit_prefetch_y_tile(out, "sb", "%kb", bn);
-        let xf_u = emit_prefetch_x_tile(out, "sb_u", qtype, bm, "%x_ptr", "%kb");
-        let xf_g = if variant.has_glu() {
-            Some(emit_prefetch_x_tile(out, "sb_g", qtype, bm, "%x_gate_ptr", "%kb"))
-        } else {
-            None
-        };
         emit_store_y_tile(out, &kname, "sb_ys", qtype, bn, "0", "0", &yf);
-        emit_store_x_tile(out, &kname, "sb_us", qtype, bm, "", "0", "0", "0", &xf_u);
-        if let Some(ref xg) = xf_g {
-            emit_store_x_tile(out, &kname, "sb_gs", qtype, bm, "_g", "0", "0", "0", xg);
+        for p in 0..(bm / 64) {
+            let xp_u = emit_prefetch_x_pass(out, "sb_u", p, qtype, bm, "%x_ptr", "%kb");
+            emit_store_x_tile(
+                out,
+                &kname,
+                &format!("sb_us_p{p}"),
+                qtype,
+                bm,
+                "",
+                "0",
+                "0",
+                "0",
+                &[xp_u],
+            );
+        }
+        if variant.has_glu() {
+            for p in 0..(bm / 64) {
+                let xp_g = emit_prefetch_x_pass(out, "sb_g", p, qtype, bm, "%x_gate_ptr", "%kb");
+                emit_store_x_tile(
+                    out,
+                    &kname,
+                    &format!("sb_gs_p{p}"),
+                    qtype,
+                    bm,
+                    "_g",
+                    "0",
+                    "0",
+                    "0",
+                    &[xp_g],
+                );
+            }
         }
         out.push_str(
             "  fence syncscope(\"workgroup\") release\n\
@@ -1478,6 +1510,22 @@ fn emit_prefetch_x_tile(
     let passes = bm / 64;
     let mut out_passes = Vec::with_capacity(passes as usize);
     for p in 0..passes {
+        out_passes.push(emit_prefetch_x_pass(
+            out, pfx, p, qtype, bm, base_ptr, kb_var,
+        ));
+    }
+    out_passes
+}
+
+fn emit_prefetch_x_pass(
+    out: &mut String,
+    pfx: &str,
+    p: u32,
+    qtype: GgmlMmQuantType,
+    bm: u32,
+    base_ptr: &str,
+    kb_var: &str,
+) -> XPassPrefetch {
         let roff = p * 64;
         let t = format!("{pfx}_{p}");
         let _ = write!(
@@ -1645,17 +1693,16 @@ fn emit_prefetch_x_tile(
                 vec_vals.push((format!("%{t}_qh_v1"), "<4 x i32>"));
                 vec_vals.push((format!("%{t}_qh_w8"), "i32"));
             }
+            GgmlMmQuantType::Q5K | GgmlMmQuantType::Iq4Xs => unreachable!(),
         }
-        out_passes.push(XPassPrefetch {
-            rok: format!("%{t}_rok"),
-            vec_vals,
-            abase: format!("%{t}_abase"),
-            da_i: format!("%{t}_da_i"),
-            da_i0: format!("%{t}_da_i0"),
-            da_i1: format!("%{t}_da_i1"),
-        });
+    XPassPrefetch {
+        rok: format!("%{t}_rok"),
+        vec_vals,
+        abase: format!("%{t}_abase"),
+        da_i: format!("%{t}_da_i"),
+        da_i0: format!("%{t}_da_i0"),
+        da_i1: format!("%{t}_da_i1"),
     }
-    out_passes
 }
 
 fn emit_x_prefetch_phis(
@@ -2098,6 +2145,7 @@ fn emit_store_x_tile(
                     ],
                 );
             }
+            GgmlMmQuantType::Q5K | GgmlMmQuantType::Iq4Xs => unreachable!(),
         }
     }
 }
@@ -2404,7 +2452,7 @@ fn emit_cdna_ksub_scale_only(
                                 mw_vecs[mi as usize]
                             );
                         }
-                        GgmlMmQuantType::Q6K => unreachable!(),
+                        GgmlMmQuantType::Q6K | GgmlMmQuantType::Q5K | GgmlMmQuantType::Iq4Xs => unreachable!(),
                     }
                     let _ = writeln!(
                         out,
@@ -2728,7 +2776,7 @@ fn emit_ksub_mma_and_scale(
                                         mw_vecs[mi as usize]
                                     );
                                 }
-                                GgmlMmQuantType::Q6K => unreachable!(),
+                                GgmlMmQuantType::Q6K | GgmlMmQuantType::Q5K | GgmlMmQuantType::Iq4Xs => unreachable!(),
                             }
                             let _ = writeln!(
                                 out,
@@ -2905,7 +2953,7 @@ fn emit_ksub_mma_and_scale(
                                          \x20 %{p}_new = call float @llvm.fma.f32(float %{p}_dwy, float %{p}_df, float %{p}_o1)\n"
                                     );
                                 }
-                                GgmlMmQuantType::Q6K => unreachable!(),
+                                GgmlMmQuantType::Q6K | GgmlMmQuantType::Q5K | GgmlMmQuantType::Iq4Xs => unreachable!(),
                             }
                             let _ = writeln!(
                                 out,

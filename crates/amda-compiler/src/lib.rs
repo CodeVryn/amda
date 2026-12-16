@@ -86,21 +86,21 @@ pub use ir::{
     WARP_PACK64_SUFFIX,
 };
 pub use q4_gemv::{
-    decode_ggml_mmvq_launch, emit_q4_gemv_module_llvm_ir, ggml_mmvq_kernel_name,
-    ggml_mmvq_qkv3_kernel_name, is_q4_gemv_module_request, pack_ggml_fattn_combine_q8_1_kernargs,
-    pack_ggml_mmvq_fused_glu_kernargs, pack_ggml_mmvq_glu_q8_1_kernargs,
-    pack_ggml_mmvq_qkv3_kernargs, pack_ggml_rms_norm_q8_1_kernargs,
-    pack_ggml_rope_qk_set_rows_v_kernargs, parse_ggml_mmvq_symbol, q4_gemv_kernel_metadata,
-    q4_gemv_module_kernel_metadata_list, DecodedGgmlMmvqLaunch, GgmlMmQuantType, GgmlMmvqAbi,
-    MmvqWaveWidth, ParsedGgmlMmvqSymbol, GGML_FATTN_COMBINE_Q8_1_KERNARG_BYTES,
-    GGML_FATTN_COMBINE_Q8_1_KERNEL_NAME, GGML_FATTN_COMBINE_Q8_1_LDS_BYTES,
-    GGML_MMVQ_GLU_Q8_1_KERNARG_BYTES, GGML_MMVQ_GLU_Q8_1_KERNEL_NAME,
-    GGML_MMVQ_GLU_Q8_1_THREADS, GGML_MMVQ_KERNARG_BYTES, GGML_MMVQ_QKV3_KERNARG_BYTES,
-    GGML_RMS_NORM_Q8_1_KERNARG_BYTES, GGML_RMS_NORM_Q8_1_KERNEL_NAME,
-    GGML_RMS_NORM_Q8_1_LDS_BYTES, GGML_ROPE_QK_SET_ROWS_V_KERNARG_BYTES,
-    GGML_ROPE_QK_SET_ROWS_V_KERNEL_NAME, GGML_ROPE_QK_SET_ROWS_V_THREADS, Q4_GEMV_AOT_TAG,
-    Q4_GEMV_KERNARG_BYTES, Q4_GEMV_KERNEL_NAME, Q4_GEMV_LDS_BYTES, Q4_GEMV_MODULE_SENTINEL,
-    Q4_GEMV_ROWS_PER_BLOCK,
+    decode_ggml_mmvq_launch, emit_q4_gemv_module_llvm_ir, ggml_mmvq_glu_q8_1_kernel_name,
+    ggml_mmvq_kernel_name, ggml_mmvq_qkv3_kernel_name, is_q4_gemv_module_request,
+    pack_ggml_fattn_combine_q8_1_kernargs, pack_ggml_mmvq_fused_glu_kernargs,
+    pack_ggml_mmvq_glu_q8_1_kernargs, pack_ggml_mmvq_qkv3_kernargs,
+    pack_ggml_rms_norm_q8_1_kernargs, pack_ggml_rope_qk_set_rows_v_kernargs,
+    parse_ggml_mmvq_symbol, q4_gemv_kernel_metadata, q4_gemv_module_kernel_metadata_list,
+    DecodedGgmlMmvqLaunch, GgmlMmQuantType, GgmlMmvqAbi, MmvqWaveWidth, ParsedGgmlMmvqSymbol,
+    GGML_FATTN_COMBINE_Q8_1_KERNARG_BYTES, GGML_FATTN_COMBINE_Q8_1_KERNEL_NAME,
+    GGML_FATTN_COMBINE_Q8_1_LDS_BYTES, GGML_MMVQ_GLU_Q8_1_KERNARG_BYTES,
+    GGML_MMVQ_GLU_Q8_1_KERNEL_NAME, GGML_MMVQ_GLU_Q8_1_THREADS, GGML_MMVQ_KERNARG_BYTES,
+    GGML_MMVQ_QKV3_KERNARG_BYTES, GGML_RMS_NORM_Q8_1_KERNARG_BYTES,
+    GGML_RMS_NORM_Q8_1_KERNEL_NAME, GGML_RMS_NORM_Q8_1_LDS_BYTES,
+    GGML_ROPE_QK_SET_ROWS_V_KERNARG_BYTES, GGML_ROPE_QK_SET_ROWS_V_KERNEL_NAME,
+    GGML_ROPE_QK_SET_ROWS_V_THREADS, Q4_GEMV_AOT_TAG, Q4_GEMV_KERNARG_BYTES, Q4_GEMV_KERNEL_NAME,
+    Q4_GEMV_LDS_BYTES, Q4_GEMV_MODULE_SENTINEL, Q4_GEMV_ROWS_PER_BLOCK,
 };
 pub use llvm_toolchain::{
     assemble_amdgpu_asm_to_obj, compile_llvm_ir_and_asm_to_hsaco, compile_llvm_ir_to_hsaco,
@@ -2234,5 +2234,44 @@ mod tests {
             Some(v) => std::env::set_var("AMDA_DISABLE_EXTERNAL_LLVM", v),
             None => std::env::remove_var("AMDA_DISABLE_EXTERNAL_LLVM"),
         }
+    }
+
+    #[test]
+    fn mul_wide_sub64_u16_s16_emits_valid_llvm_ir() {
+        const MUL_WIDE_U16_PTX: &str = r#"
+            .version 7.8
+            .target sm_80
+            .address_size 64
+            .visible .entry mul_wide_16(
+                .param .u64 out_ptr
+            ) {
+                .reg .u16 %rs<4>;
+                .reg .s16 %hs<4>;
+                .reg .u32 %r<4>;
+                .reg .s32 %s<4>;
+                .reg .u64 %rd<3>;
+                ld.param.u64 %rd1, [out_ptr];
+                mov.u32 %r1, %tid.x;
+                cvt.u16.u32 %rs1, %r1;
+                mov.u16 %rs2, 128;
+                mul.wide.u16 %r2, %rs1, %rs2;
+                cvt.s16.s32 %hs1, %r1;
+                mov.s16 %hs2, -3;
+                mul.wide.s16 %s1, %hs1, %hs2;
+                add.s32 %r3, %r2, %s1;
+                cvta.to.global.u64 %rd2, %rd1;
+                st.global.u32 [%rd2], %r3;
+                ret;
+            }
+        "#;
+
+        let parsed = parse_ptx(MUL_WIDE_U16_PTX).expect("parse mul.wide 16-bit PTX");
+        let ir = lower_ptx_to_ir(&parsed, IsaTarget::Gfx942).expect("lower mul.wide 16-bit IR");
+        let llvm = emit_llvm_ir(&ir, IsaTarget::Gfx942);
+        assert!(llvm.contains("zext i16"), "missing zext i16 in:\n{llvm}");
+        assert!(llvm.contains("sext i16"), "missing sext i16 in:\n{llvm}");
+        assert!(llvm.contains("to i32"), "missing to i32 widening in:\n{llvm}");
+        assert!(llvm.contains("mul i32"), "missing mul i32 in:\n{llvm}");
+        validate_llvm_ir(&llvm).expect("mul.wide.u16/s16 LLVM IR must validate");
     }
 }

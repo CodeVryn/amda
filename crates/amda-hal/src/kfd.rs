@@ -6,7 +6,7 @@ use crate::error::HalError;
 use amda_elf::{HsacoImage, IsaTarget, KernelMetadata};
 use core::mem::size_of;
 use core::sync::atomic::AtomicI64;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 const IOC_NRBITS: u32 = 8;
 const IOC_TYPEBITS: u32 = 8;
@@ -569,6 +569,60 @@ impl KfdGpuVaAllocator {
         }
         self.cursor = end;
         Ok(aligned_cursor)
+    }
+
+    /// Allocates a monotonically fresh GPUVM range without reusing previously freed low-address
+    /// blocks so unloaded executable code object VAs never collide with stale SQC I-cache lines.
+    pub fn alloc_fresh(&mut self, size: usize, align: usize) -> Result<u64, HalError> {
+        let alloc_size = u64::try_from(size.max(1).div_ceil(4096) * 4096)
+            .map_err(|_| HalError::OutOfMemory("GPUVM allocation size overflow".to_owned()))?;
+        let req_align = u64::try_from(align.max(4096).next_power_of_two())
+            .map_err(|_| HalError::OutOfMemory("GPUVM alignment overflow".to_owned()))?;
+
+        // Prefer bumping from cursor so free_blocks from unloaded buffers/objects are skipped.
+        let aligned_cursor = self.cursor.div_ceil(req_align) * req_align;
+        if let Some(end) = aligned_cursor.checked_add(alloc_size) {
+            if end <= self.limit && aligned_cursor >= self.base {
+                if aligned_cursor > self.cursor {
+                    self.free_blocks
+                        .insert(self.cursor, aligned_cursor - self.cursor);
+                }
+                self.cursor = end;
+                return Ok(aligned_cursor);
+            }
+        }
+
+        // For pre-seeded `from_ranges` allocators (`cursor == limit`), carve from the tail of the
+        // highest fitting free block so fresh executable VAs descend away from normal allocations.
+        let mut chosen: Option<(u64, u64, u64)> = None;
+        for (&blk_start, &blk_len) in self.free_blocks.iter().rev() {
+            let blk_end = blk_start.saturating_add(blk_len);
+            if let Some(raw_tail) = blk_end.checked_sub(alloc_size) {
+                let tail_va = (raw_tail / req_align) * req_align;
+                if tail_va >= blk_start {
+                    chosen = Some((blk_start, blk_len, tail_va));
+                    break;
+                }
+            }
+        }
+        if let Some((blk_start, blk_len, tail_va)) = chosen {
+            self.free_blocks.remove(&blk_start);
+            let prefix = tail_va - blk_start;
+            if prefix > 0 {
+                self.free_blocks.insert(blk_start, prefix);
+            }
+            let suffix_start = tail_va + alloc_size;
+            let suffix_len = (blk_start + blk_len) - suffix_start;
+            if suffix_len > 0 {
+                self.free_blocks.insert(suffix_start, suffix_len);
+            }
+            return Ok(tail_va);
+        }
+
+        Err(HalError::OutOfMemory(format!(
+            "GPUVM aperture exhausted (requested {alloc_size}B in [0x{:x}..0x{:x}))",
+            self.base, self.limit
+        )))
     }
 
     /// Returns a previously allocated GPUVM block to the free list and coalesces neighbors.
@@ -1696,13 +1750,14 @@ pub mod linux {
                 )));
             }
 
-            let discovered = match discover_kfd_topology_nodes() {
+            let raw_discovered = match discover_kfd_topology_nodes() {
                 Ok(list) => list,
                 Err(e) => {
                     unsafe { close(fd) };
                     return Err(e);
                 }
             };
+            let (discovered, orig_to_new) = filter_visible_devices(raw_discovered);
             let mut node_props = Vec::with_capacity(discovered.len());
             let mut devices = Vec::with_capacity(discovered.len());
             for (props, info) in discovered {
@@ -1710,8 +1765,16 @@ pub mod linux {
                 devices.push(info);
             }
 
-            // Open /dev/dri/renderD<N> per GPU and bind KFD VM context.
-            let mut dev_rt: Vec<KfdDeviceRuntime> = Vec::with_capacity(node_props.len());
+            // Pass 1: Open all `/dev/dri/renderD<N>` nodes upfront so every GPU's initial DRM VM
+            // SDMA root-PD clear runs in parallel, then wait 15ms before Pass 2 (`ACQUIRE_VM`)
+            // switches VMs to CPU page-table updates and maps the CWSR trap handler
+            // (`0x0000ffffffbf0000`), avoiding the `amdgpu` SDMA-vs-CPU PD race (`CVE-2026-99981`).
+            struct PendingRenderFd {
+                drm_fd: c_int,
+                owns_drm_fd: bool,
+                needs_acquire: bool,
+            }
+            let mut pending_fds: Vec<PendingRenderFd> = Vec::with_capacity(node_props.len());
             for (idx, props) in node_props.iter().enumerate() {
                 let cached_fd = acquired_drm_fds()
                     .lock()
@@ -1719,8 +1782,12 @@ pub mod linux {
                     .get(&props.gpu_id)
                     .copied();
 
-                let (drm_fd, owns_drm_fd) = if let Some(existing_fd) = cached_fd {
-                    (existing_fd, false)
+                if let Some(existing_fd) = cached_fd {
+                    pending_fds.push(PendingRenderFd {
+                        drm_fd: existing_fd,
+                        owns_drm_fd: false,
+                        needs_acquire: false,
+                    });
                 } else {
                     let render_minor = if props.drm_render_minor >= 128 {
                         props.drm_render_minor
@@ -1732,9 +1799,9 @@ pub mod linux {
                     let opened_fd = unsafe { open(render_path.as_ptr(), O_RDWR | O_CLOEXEC) };
                     if opened_fd < 0 {
                         let err = std::io::Error::last_os_error();
-                        for rt in &dev_rt {
-                            if rt.owns_drm_fd {
-                                unsafe { close(rt.drm_fd) };
+                        for p in &pending_fds {
+                            if p.owns_drm_fd {
+                                unsafe { close(p.drm_fd) };
                             }
                         }
                         unsafe { close(fd) };
@@ -1742,9 +1809,25 @@ pub mod linux {
                             "failed to open /dev/dri/renderD{render_minor} ({err})"
                         )));
                     }
+                    pending_fds.push(PendingRenderFd {
+                        drm_fd: opened_fd,
+                        owns_drm_fd: true,
+                        needs_acquire: true,
+                    });
+                }
+            }
 
+            if pending_fds.iter().any(|p| p.needs_acquire) {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+
+            // Pass 2: Bind KFD VM context (`AMDKFD_IOC_ACQUIRE_VM`) after DRM VM clears settle.
+            let mut dev_rt: Vec<KfdDeviceRuntime> = Vec::with_capacity(node_props.len());
+            for (idx, (props, pfd)) in node_props.iter().zip(pending_fds.iter()).enumerate() {
+                let mut owns_drm_fd = pfd.owns_drm_fd;
+                if pfd.needs_acquire {
                     let acq = KfdIoctlAcquireVmArgs {
-                        drm_fd: opened_fd as u32,
+                        drm_fd: pfd.drm_fd as u32,
                         gpu_id: props.gpu_id,
                     };
                     let acq_rc = unsafe {
@@ -1759,7 +1842,11 @@ pub mod linux {
                         let errno = err.raw_os_error().unwrap_or(0);
                         // Another AMDA cdylib in the same process may have already bound this KFD process VM.
                         if errno != EINVAL && errno != EBUSY && errno != EEXIST {
-                            unsafe { close(opened_fd) };
+                            for rem in &pending_fds[idx..] {
+                                if rem.owns_drm_fd {
+                                    unsafe { close(rem.drm_fd) };
+                                }
+                            }
                             for rt in &dev_rt {
                                 if rt.owns_drm_fd {
                                     unsafe { close(rt.drm_fd) };
@@ -1771,20 +1858,19 @@ pub mod linux {
                                 props.gpu_id
                             )));
                         }
-                        (opened_fd, true)
                     } else {
                         acquired_drm_fds()
                             .lock()
                             .expect("acquired_drm_fds lock")
-                            .insert(props.gpu_id, opened_fd);
-                        (opened_fd, false)
+                            .insert(props.gpu_id, pfd.drm_fd);
+                        owns_drm_fd = false;
                     }
-                };
+                }
 
                 let (q_sizes, per_xcc_cwsr_size) = compute_kfd_queue_sizes_from_props(props);
                 dev_rt.push(KfdDeviceRuntime {
                     gpu_id: props.gpu_id,
-                    drm_fd,
+                    drm_fd: pfd.drm_fd,
                     owns_drm_fd,
                     isa: devices[idx].isa,
                     compute_units: devices[idx].features.compute_units,
@@ -1881,7 +1967,11 @@ pub mod linux {
 
             let interconnects: Vec<(usize, usize, &'static str, u32)> = discover_kfd_gpu_io_links()
                 .into_iter()
-                .map(|(f, t, l)| (f, t, l.kind_str(), (l.max_bandwidth_mbps / 1000).max(1)))
+                .filter_map(|(f, t, l)| {
+                    let nf = *orig_to_new.get(&f)?;
+                    let nt = *orig_to_new.get(&t)?;
+                    Some((nf, nt, l.kind_str(), (l.max_bandwidth_mbps / 1000).max(1)))
+                })
                 .collect();
 
             Ok(Self {
@@ -1926,6 +2016,25 @@ pub mod linux {
                     .lock()
                     .expect("va_alloc lock")
                     .alloc(size, align)
+            }
+        }
+
+        fn alloc_gpu_va_fresh(
+            &self,
+            device: usize,
+            size: usize,
+            align: usize,
+        ) -> Result<u64, HalError> {
+            if let Some(shared) = &self.shared_va_alloc {
+                shared
+                    .lock()
+                    .expect("shared_va_alloc lock")
+                    .alloc_fresh(size, align)
+            } else {
+                self.va_allocs[device]
+                    .lock()
+                    .expect("va_alloc lock")
+                    .alloc_fresh(size, align)
             }
         }
 
@@ -2094,9 +2203,14 @@ pub mod linux {
             device: usize,
             va_reserve_len: usize,
             align: usize,
+            fresh_va: bool,
         ) -> Result<u64, HalError> {
             for _ in 0..64 {
-                let gpu_va = self.alloc_gpu_va(device, va_reserve_len, align)?;
+                let gpu_va = if fresh_va {
+                    self.alloc_gpu_va_fresh(device, va_reserve_len, align)?
+                } else {
+                    self.alloc_gpu_va(device, va_reserve_len, align)?
+                };
                 let noreplace = unsafe {
                     mmap(
                         gpu_va as *mut c_void,
@@ -2176,7 +2290,7 @@ pub mod linux {
             let va_reserve_len = map_len
                 .checked_mul(va_reserve_multiplier.max(1))
                 .ok_or_else(|| HalError::OutOfMemory("KFD VA reservation size overflow".to_owned()))?;
-            let gpu_va = self.reserve_host_gpu_va(device, va_reserve_len, align)?;
+            let gpu_va = self.reserve_host_gpu_va(device, va_reserve_len, align, executable)?;
 
             let flags = select_kfd_alloc_flags(rt.is_apu, executable, host_visible) | extra_flags;
             let ioc_alloc_size = compute_kfd_ioc_alloc_size(map_len, va_reserve_len, flags);
@@ -2321,7 +2435,7 @@ pub mod linux {
                 kfd_handle: alloc_args.handle,
                 host_addr,
                 has_gpuvm_reservation: true,
-                owns_va_alloc: true,
+                owns_va_alloc: !executable,
                 mapped_gpu_ids: target_gpu_ids,
             };
             self.allocations
@@ -3381,6 +3495,19 @@ pub mod linux {
             &self.devices
         }
 
+        fn alloc_coherent_host_staging(
+            &self,
+            device: usize,
+            size: usize,
+        ) -> Result<Option<(u64, *mut u8)>, HalError> {
+            let alloc = self.alloc_coherent_control_buffer(device, size, PAGE_SIZE, false)?;
+            if alloc.host_addr == 0 {
+                let _ = self.free_kfd_buffer(alloc.gpu_va);
+                return Ok(None);
+            }
+            Ok(Some((alloc.gpu_va, alloc.host_addr as *mut u8)))
+        }
+
         fn alloc_vram(&self, device: usize, size: usize, align: usize) -> Result<u64, HalError> {
             let rec = self.alloc_dgpu_vram_with_host_fallback(device, size, align, false)?;
             Ok(rec.gpu_va)
@@ -3585,6 +3712,7 @@ pub mod linux {
                     core::ptr::copy(src.as_ptr(), dst_info.host_ptr, src.len());
                 }
             }
+            fence(Ordering::Release);
             Ok(())
         }
 
@@ -4228,8 +4356,310 @@ pub mod linux {
                 }
                 let elapsed = start.elapsed();
                 if elapsed >= timeout {
+                    use std::fmt::Write as _;
+                    let mut diag = format!(
+                        "=== AMDA WATCHDOG QUEUE DUMP target_signal=0x{:x} val={cur} expected={expected} ===\n",
+                        signal.0
+                    );
+                    let sigs_guard = self.signals.try_read().ok();
+                    let kerns_guard = self.kernels.try_read().ok();
+                    let queues_guard = self.queues.try_read().ok();
+                    let allocs_guard = self.allocations.try_read().ok();
+                    let describe_gpu_va = |va: u64| -> String {
+                        if va == 0 {
+                            return "null".to_owned();
+                        }
+                        if let Some(ref allocs) = allocs_guard {
+                            if let Some((&base, rec)) = allocs.range(..=va).next_back() {
+                                let off = va - base;
+                                if off < rec.map_len as u64 {
+                                    return format!(
+                                        "dev={} base=0x{base:x} off=0x{off:x} map_len=0x{:x} host=0x{:x} mapped={:?}",
+                                        rec.device, rec.map_len, rec.host_addr, rec.mapped_gpu_ids
+                                    );
+                                }
+                            }
+                        }
+                        "unmapped_in_allocations".to_owned()
+                    };
+                    let dump_gpu_bytes = |va: u64, len: usize| -> Option<(usize, u64, Vec<u8>)> {
+                        if va == 0 {
+                            return None;
+                        }
+                        let allocs = allocs_guard.as_ref()?;
+                        let (&base, rec) = allocs.range(..=va).next_back()?;
+                        let off = usize::try_from(va - base).ok()?;
+                        if off.checked_add(len)? > rec.map_len || rec.host_addr == 0 {
+                            return None;
+                        }
+                        let mut out = vec![0u8; len];
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                (rec.host_addr as *const u8).add(off),
+                                out.as_mut_ptr(),
+                                len,
+                            );
+                        }
+                        Some((rec.device, base, out))
+                    };
+                    let sig_val_str = |va: u64| -> String {
+                        if va == 0 {
+                            return "0".to_owned();
+                        }
+                        if let Some(ref sigs) = sigs_guard {
+                            if let Some(s) = sigs.get(&va) {
+                                if s.host_addr != 0 {
+                                    let v = unsafe {
+                                        (*(s.host_addr as *const HsaSignalStruct))
+                                            .value
+                                            .load(Ordering::Acquire)
+                                    };
+                                    return format!("0x{va:x}(val={v})");
+                                }
+                            }
+                        }
+                        format!("0x{va:x}(unknown)")
+                    };
+                    let mut found_target_slots: Vec<String> = Vec::new();
+                    if let Some(ref qs) = queues_guard {
+                        let mut qids: Vec<u64> = qs.keys().copied().collect();
+                        qids.sort_unstable();
+                        for qid in qids {
+                            let q = &qs[&qid];
+                            let wptr = if q.wptr_host != 0 {
+                                unsafe { (*(q.wptr_host as *const AtomicU64)).load(Ordering::Acquire) }
+                            } else {
+                                0
+                            };
+                            let rptr = if q.rptr_host != 0 {
+                                unsafe { (*(q.rptr_host as *const AtomicU64)).load(Ordering::Acquire) }
+                            } else {
+                                0
+                            };
+                            let host_widx = q
+                                .write_idx
+                                .try_lock()
+                                .map(|g| format!("{}", *g))
+                                .unwrap_or_else(|_| "locked".to_owned());
+                            let _ = writeln!(
+                                diag,
+                                "  qid={qid} kfd_qid={} wptr={wptr} rptr={rptr} host_widx={host_widx} cap={}",
+                                q.kfd_queue_id, q.ring_cap
+                            );
+                            if rptr < wptr && q.ring_host != 0 && q.ring_cap > 0 {
+                                if rptr > 0 {
+                                    let prev_slot = rptr - 1;
+                                    let ring_slot = ((prev_slot as usize) & (q.ring_cap - 1)) * 64;
+                                    let mut pb = [0u8; 64];
+                                    unsafe {
+                                        core::ptr::copy_nonoverlapping(
+                                            (q.ring_host as *const u8).add(ring_slot),
+                                            pb.as_mut_ptr(),
+                                            64,
+                                        );
+                                    }
+                                    let phdr = u16::from_le_bytes([pb[0], pb[1]]);
+                                    let pptype = phdr & 0xff;
+                                    let pkobj = u64::from_le_bytes([
+                                        pb[32], pb[33], pb[34], pb[35], pb[36], pb[37], pb[38], pb[39],
+                                    ]);
+                                    let pkname = if pptype == 2 {
+                                        kerns_guard
+                                            .as_ref()
+                                            .and_then(|ks| {
+                                                ks.values()
+                                                    .find(|e| e.kd_gpu_va == pkobj)
+                                                    .map(|e| e.metadata.name.as_str())
+                                            })
+                                            .unwrap_or("<unknown>")
+                                    } else {
+                                        "-"
+                                    };
+                                    let _ = writeln!(
+                                        diag,
+                                        "    rptr_prev={prev_slot} hdr=0x{phdr:04x}(ptype={pptype}) name={pkname}"
+                                    );
+                                }
+                                let pending = (wptr - rptr).min(q.ring_cap as u64);
+                                let mut inspect_slots: Vec<u64> = Vec::with_capacity(4);
+                                inspect_slots.push(rptr);
+                                if rptr + 1 < wptr {
+                                    inspect_slots.push(rptr + 1);
+                                }
+                                if wptr - 1 > rptr + 1 {
+                                    inspect_slots.push(wptr - 1);
+                                }
+                                for off in 0..pending {
+                                    let slot = rptr + off;
+                                    let ring_slot = ((slot as usize) & (q.ring_cap - 1)) * 64;
+                                    let mut b = [0u8; 64];
+                                    unsafe {
+                                        core::ptr::copy_nonoverlapping(
+                                            (q.ring_host as *const u8).add(ring_slot),
+                                            b.as_mut_ptr(),
+                                            64,
+                                        );
+                                    }
+                                    let comp_sig = u64::from_le_bytes([
+                                        b[56], b[57], b[58], b[59], b[60], b[61], b[62], b[63],
+                                    ]);
+                                    if comp_sig == signal.0 {
+                                        found_target_slots.push(format!("qid={qid} slot={slot}"));
+                                        if !inspect_slots.contains(&slot) {
+                                            inspect_slots.push(slot);
+                                        }
+                                    }
+                                }
+                                inspect_slots.sort_unstable();
+                                for slot in inspect_slots {
+                                    let ring_slot = ((slot as usize) & (q.ring_cap - 1)) * 64;
+                                    let mut b = [0u8; 64];
+                                    unsafe {
+                                        core::ptr::copy_nonoverlapping(
+                                            (q.ring_host as *const u8).add(ring_slot),
+                                            b.as_mut_ptr(),
+                                            64,
+                                        );
+                                    }
+                                    let hdr = u16::from_le_bytes([b[0], b[1]]);
+                                    let ptype = hdr & 0xff;
+                                    let barrier = (hdr >> 8) & 1;
+                                    let acq = (hdr >> 9) & 3;
+                                    let rel = (hdr >> 11) & 3;
+                                    let comp_sig = u64::from_le_bytes([
+                                        b[56], b[57], b[58], b[59], b[60], b[61], b[62], b[63],
+                                    ]);
+                                    if ptype == 2 {
+                                        let wgx = u16::from_le_bytes([b[4], b[5]]);
+                                        let wgy = u16::from_le_bytes([b[6], b[7]]);
+                                        let wgz = u16::from_le_bytes([b[8], b[9]]);
+                                        let gx = u32::from_le_bytes([b[12], b[13], b[14], b[15]]);
+                                        let gy = u32::from_le_bytes([b[16], b[17], b[18], b[19]]);
+                                        let gz = u32::from_le_bytes([b[20], b[21], b[22], b[23]]);
+                                        let priv_sz = u32::from_le_bytes([b[24], b[25], b[26], b[27]]);
+                                        let lds = u32::from_le_bytes([b[28], b[29], b[30], b[31]]);
+                                        let kobj = u64::from_le_bytes([
+                                            b[32], b[33], b[34], b[35], b[36], b[37], b[38], b[39],
+                                        ]);
+                                        let karg = u64::from_le_bytes([
+                                            b[40], b[41], b[42], b[43], b[44], b[45], b[46], b[47],
+                                        ]);
+                                        let kname = kerns_guard
+                                            .as_ref()
+                                            .and_then(|ks| {
+                                                ks.values()
+                                                    .find(|e| e.kd_gpu_va == kobj)
+                                                    .map(|e| e.metadata.name.as_str())
+                                            })
+                                            .unwrap_or("<unknown>");
+                                        let _ = writeln!(
+                                            diag,
+                                            "    slot={slot} hdr=0x{hdr:04x}(ptype={ptype} bar={barrier} acq={acq} rel={rel}) KernelDispatch name={kname} wg=[{wgx},{wgy},{wgz}] grid=[{gx},{gy},{gz}] priv_sz={priv_sz} lds={lds} kobj=0x{kobj:x} karg=0x{karg:x} comp_sig={}",
+                                            sig_val_str(comp_sig)
+                                        );
+                                        let _ = writeln!(diag, "      kobj_alloc: {}", describe_gpu_va(kobj));
+                                        if let Some((_dev, _base, kd)) = dump_gpu_bytes(kobj, 64) {
+                                            let kd_words: Vec<String> = kd
+                                                .chunks_exact(4)
+                                                .map(|c| format!("0x{:08x}", u32::from_le_bytes([c[0], c[1], c[2], c[3]])))
+                                                .collect();
+                                            let group_seg = u32::from_le_bytes([kd[0], kd[1], kd[2], kd[3]]);
+                                            let priv_seg = u32::from_le_bytes([kd[4], kd[5], kd[6], kd[7]]);
+                                            let entry_off = i64::from_le_bytes([
+                                                kd[16], kd[17], kd[18], kd[19], kd[20], kd[21], kd[22], kd[23],
+                                            ]);
+                                            let entry_va = kobj.wrapping_add_signed(entry_off);
+                                            let rsrc1 = u32::from_le_bytes([kd[48], kd[49], kd[50], kd[51]]);
+                                            let rsrc2 = u32::from_le_bytes([kd[52], kd[53], kd[54], kd[55]]);
+                                            let _ = writeln!(
+                                                diag,
+                                                "      kd group_seg={group_seg} priv_seg={priv_seg} entry_off={entry_off} (0x{entry_off:x}) entry_va=0x{entry_va:x} rsrc1=0x{rsrc1:08x} rsrc2=0x{rsrc2:08x} words=[{}]",
+                                                kd_words.join(" ")
+                                            );
+                                            let _ = writeln!(diag, "      entry_alloc: {}", describe_gpu_va(entry_va));
+                                            if let Some((_, _, text_head)) = dump_gpu_bytes(entry_va, 32) {
+                                                let _ = writeln!(diag, "      entry_bytes[0..32]={text_head:02x?}");
+                                            }
+                                        }
+                                        let _ = writeln!(diag, "      karg_alloc: {}", describe_gpu_va(karg));
+                                        if let Some((_, _, ka)) = dump_gpu_bytes(karg, 112) {
+                                            let u64s: Vec<u64> = (0..6)
+                                                .map(|i| {
+                                                    let o = i * 8;
+                                                    u64::from_le_bytes([
+                                                        ka[o], ka[o + 1], ka[o + 2], ka[o + 3],
+                                                        ka[o + 4], ka[o + 5], ka[o + 6], ka[o + 7],
+                                                    ])
+                                                })
+                                                .collect();
+                                            let u32s: Vec<u32> = (0..16)
+                                                .map(|i| {
+                                                    let o = 48 + i * 4;
+                                                    u32::from_le_bytes([ka[o], ka[o + 1], ka[o + 2], ka[o + 3]])
+                                                })
+                                                .collect();
+                                            let _ = writeln!(
+                                                diag,
+                                                "      karg_ptrs vx=0x{:x} vy=0x{:x} dst=0x{:x} xb=0x{:x} gt=0x{:x} gb=0x{:x}",
+                                                u64s[0], u64s[1], u64s[2], u64s[3], u64s[4], u64s[5]
+                                            );
+                                            let _ = writeln!(
+                                                diag,
+                                                "      karg_u32 ncols_x={} nrows_dst={} stride_row_x={} stride_col_y={} stride_col_dst={} cr={} scx={} scy={} scd={} sr={} ssx={} ssy={} ssd={} glu_op={} glu_lim=0x{:08x} flags=0x{:08x}",
+                                                u32s[0], u32s[1], u32s[2], u32s[3], u32s[4],
+                                                u32s[5], u32s[6], u32s[7], u32s[8], u32s[9],
+                                                u32s[10], u32s[11], u32s[12], u32s[13], u32s[14], u32s[15]
+                                            );
+                                            let _ = writeln!(diag, "      vx_alloc:  {}", describe_gpu_va(u64s[0]));
+                                            let _ = writeln!(diag, "      vy_alloc:  {}", describe_gpu_va(u64s[1]));
+                                            let _ = writeln!(diag, "      dst_alloc: {}", describe_gpu_va(u64s[2]));
+                                        }
+                                    } else if ptype == 3 || ptype == 5 {
+                                        let mut deps = Vec::new();
+                                        for d in 0..5 {
+                                            let off = 8 + d * 8;
+                                            let dep = u64::from_le_bytes([
+                                                b[off],
+                                                b[off + 1],
+                                                b[off + 2],
+                                                b[off + 3],
+                                                b[off + 4],
+                                                b[off + 5],
+                                                b[off + 6],
+                                                b[off + 7],
+                                            ]);
+                                            if dep != 0 {
+                                                deps.push(sig_val_str(dep));
+                                            }
+                                        }
+                                        let _ = writeln!(
+                                            diag,
+                                            "    slot={slot} hdr=0x{hdr:04x}(ptype={ptype} bar={barrier} acq={acq} rel={rel}) Barrier deps=[{}] comp_sig={}",
+                                            deps.join(", "),
+                                            sig_val_str(comp_sig)
+                                        );
+                                    } else {
+                                        let _ = writeln!(
+                                            diag,
+                                            "    slot={slot} hdr=0x{hdr:04x}(ptype={ptype} bar={barrier} acq={acq} rel={rel}) raw={:02x?} comp_sig={}",
+                                            &b[..32],
+                                            sig_val_str(comp_sig)
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let _ = writeln!(diag, "  <queues lock unavailable>");
+                    }
+                    let _ = writeln!(
+                        diag,
+                        "  target_signal 0x{:x} found_as_comp_sig={:?}",
+                        signal.0, found_target_slots
+                    );
+                    eprintln!("{diag}");
                     return Err(HalError::ExecutionError(format!(
-                        "GPU watchdog timeout after {}ms waiting for signal 0x{:x} (observed {cur}, expected {expected})",
+                        "GPU watchdog timeout after {}ms waiting for signal 0x{:x} (observed {cur}, expected {expected})\n{diag}",
                         self.watchdog_ms, signal.0
                     )));
                 }
@@ -4449,6 +4879,14 @@ pub mod linux {
             }
             drop(kguard);
 
+            // Force posted PCIe BAR WC writes to .text/.rodata to land in HBM before dispatch.
+            fence(Ordering::SeqCst);
+            if layout.total_size > 0 {
+                unsafe {
+                    let _ = core::ptr::read_volatile(host_base as *const u8);
+                    let _ = core::ptr::read_volatile(host_base.add(layout.total_size - 1) as *const u8);
+                }
+            }
             fence(Ordering::SeqCst);
             let obj_id = self.next_handle();
             self.code_objects
@@ -4660,7 +5098,7 @@ pub mod linux {
             src: u64,
             len: usize,
         ) -> Result<(), HalError> {
-            self.check_device(dst_device)?;
+            let dst_rt = self.check_device(dst_device)?.clone();
             self.check_device(src_device)?;
             if len == 0 || (dst_device == src_device && dst == src) {
                 return Ok(());
@@ -4668,8 +5106,45 @@ pub mod linux {
             if dst_device == src_device {
                 return self.copy_dtod(dst_device, dst, src, len);
             }
-            if self.copy_dtod(dst_device, dst, src, len).is_ok() {
-                return Ok(());
+            if self.shared_va_alloc.is_some() {
+                let dst_gpu_id = dst_rt.gpu_id;
+                {
+                    let mut allocs = self.allocations.write().expect("allocations write lock");
+                    if let Some((&base, rec)) = allocs.range_mut(..=src).next_back() {
+                        let valid_bounds = (src - base)
+                            .checked_add(len as u64)
+                            .is_some_and(|end| end <= rec.map_len as u64);
+                        if valid_bounds && !rec.mapped_gpu_ids.contains(&dst_gpu_id) {
+                            let mut gids = [dst_gpu_id];
+                            let mut map_args = KfdIoctlMapMemoryToGpuArgs {
+                                handle: rec.kfd_handle,
+                                device_ids_array_ptr: gids.as_mut_ptr() as u64,
+                                n_devices: 1,
+                                n_success: 0,
+                            };
+                            let rc = unsafe {
+                                ioctl(
+                                    self.kfd_fd,
+                                    c_ulong::from(AMDKFD_IOC_MAP_MEMORY_TO_GPU),
+                                    &mut map_args as *mut KfdIoctlMapMemoryToGpuArgs as *mut c_void,
+                                )
+                            };
+                            if rc == 0 && map_args.n_success >= 1 {
+                                rec.mapped_gpu_ids.push(dst_gpu_id);
+                            }
+                        }
+                    }
+                }
+                if let (Ok(src_info), Ok(dst_info)) = (
+                    self.resolve_gpu_slice(src, len, dst_gpu_id),
+                    self.resolve_gpu_slice(dst, len, dst_gpu_id),
+                ) {
+                    if src_info.mapped_on_gpu && dst_info.mapped_on_gpu {
+                        if let Some(sdma_q) = self.ensure_sdma_queue(dst_device) {
+                            return self.sdma_copy_sync(&sdma_q, dst, src, len);
+                        }
+                    }
+                }
             }
             let mut staging = vec![0u8; len];
             self.copy_dtoh(src_device, &mut staging, src)?;
@@ -4708,6 +5183,14 @@ pub mod linux {
     impl DeviceBackend for SharedKfdBackend {
         fn devices(&self) -> &[DeviceInfo] {
             self.0.devices()
+        }
+
+        fn alloc_coherent_host_staging(
+            &self,
+            device: usize,
+            size: usize,
+        ) -> Result<Option<(u64, *mut u8)>, HalError> {
+            self.0.alloc_coherent_host_staging(device, size)
         }
 
         fn alloc_vram(&self, device: usize, size: usize, align: usize) -> Result<u64, HalError> {
@@ -4861,6 +5344,43 @@ pub mod linux {
             self.0.peer_interconnect_summary()
         }
     }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn filter_visible_devices(
+    mut discovered: Vec<(KfdNodeProps, DeviceInfo)>,
+) -> (Vec<(KfdNodeProps, DeviceInfo)>, HashMap<usize, usize>) {
+    let Ok(spec) = std::env::var("CUDA_VISIBLE_DEVICES") else {
+        let id_map = (0..discovered.len()).map(|i| (i, i)).collect();
+        return (discovered, id_map);
+    };
+    let trimmed = spec.trim();
+    if trimmed.is_empty() || trimmed == "-1" {
+        return (Vec::new(), HashMap::new());
+    }
+    let total = discovered.len();
+    let mut slots: Vec<Option<(KfdNodeProps, DeviceInfo)>> = discovered.drain(..).map(Some).collect();
+    let mut out = Vec::new();
+    let mut orig_to_new = HashMap::new();
+    for tok in trimmed.split(',') {
+        let t = tok.trim();
+        if t.is_empty() || t == "-1" {
+            break;
+        }
+        let Ok(orig_idx) = t.parse::<usize>() else {
+            break;
+        };
+        if orig_idx >= total || orig_to_new.contains_key(&orig_idx) {
+            continue;
+        }
+        if let Some((props, mut info)) = slots[orig_idx].take() {
+            let new_idx = out.len();
+            info.index = new_idx;
+            orig_to_new.insert(orig_idx, new_idx);
+            out.push((props, info));
+        }
+    }
+    (out, orig_to_new)
 }
 
 /// Probes `/sys/class/kfd/kfd/topology/nodes` and returns `(KfdNodeProps, DeviceInfo)` pairs

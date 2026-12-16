@@ -607,4 +607,38 @@ mod tests {
         assert_eq!(cuLibraryUnload(lib), CUresult::CUDA_SUCCESS);
         assert_eq!(cuCtxDestroy_v2(ctx), CUresult::CUDA_SUCCESS);
     }
+
+    #[test]
+    fn host_register_replaces_and_overlapping_pages_clean() {
+        assert_eq!(cuInit(0), CUresult::CUDA_SUCCESS);
+        let mut dev: CUdevice = 0;
+        assert_eq!(cuDeviceGet(&mut dev, 0), CUresult::CUDA_SUCCESS);
+        let mut ctx: CUcontext = core::ptr::null_mut();
+        assert_eq!(cuDevicePrimaryCtxRetain(&mut ctx, dev), CUresult::CUDA_SUCCESS);
+        assert_eq!(cuCtxSetCurrent(ctx), CUresult::CUDA_SUCCESS);
+
+        // 1. Non-Mapped (`Portable | ReadOnly = 0x01 | 0x08`) registration and replacement.
+        let mut buf = vec![1.0f32; 1024];
+        let p = buf.as_mut_ptr().cast::<c_void>();
+        assert_eq!(cudaHostRegister(p, 1024, 0x01 | 0x08), CudaErrorT::CudaSuccess);
+        assert_eq!(cudaHostRegister(p, 2048, 0x01 | 0x08), CudaErrorT::CudaSuccess);
+        assert_eq!(cudaHostUnregister(p), CudaErrorT::CudaSuccess);
+
+        // 2. Overlapping-page Mapped (`0x02`) slices sharing a 4 KiB host page.
+        let mut page = vec![0u8; 4096];
+        let s1 = page.as_mut_ptr().cast::<c_void>();
+        let s2 = unsafe { page.as_mut_ptr().add(256) }.cast::<c_void>();
+        assert_eq!(cudaHostRegister(s1, 128, 0x02), CudaErrorT::CudaSuccess);
+        assert_eq!(cudaHostRegister(s2, 128, 0x02), CudaErrorT::CudaSuccess);
+        let mut d1: *mut c_void = core::ptr::null_mut();
+        let mut d2: *mut c_void = core::ptr::null_mut();
+        assert_eq!(cudaHostGetDevicePointer(&mut d1, s1, 0), CudaErrorT::CudaSuccess);
+        assert_eq!(cudaHostGetDevicePointer(&mut d2, s2, 0), CudaErrorT::CudaSuccess);
+        assert!(!d1.is_null() && !d2.is_null());
+        assert_ne!(d1, d2);
+        assert_eq!(cudaHostUnregister(s1), CudaErrorT::CudaSuccess);
+        assert_eq!(cudaHostUnregister(s2), CudaErrorT::CudaSuccess);
+
+        assert_eq!(cuDevicePrimaryCtxRelease_v2(dev), CUresult::CUDA_SUCCESS);
+    }
 }

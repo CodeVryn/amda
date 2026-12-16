@@ -33,6 +33,7 @@ pub type CUdeviceptr = u64;
 
 const CUDA_SUCCESS: c_int = 0;
 const CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED: c_int = 704;
+const CUDA_MEMCPY_HOST_TO_DEVICE: c_int = 1;
 const CUDA_MEMCPY_DEVICE_TO_DEVICE: c_int = 3;
 
 #[derive(Clone, Copy)]
@@ -528,10 +529,13 @@ struct MultiThreadRound {
 }
 
 const XGMI_MODULE_REQUEST: &[u8] = b"; AMDA_NCCL_XGMI_MODULE v1\0";
-const XGMI_ONESHOT_WGS: u32 = 64;
+const XGMI_ONESHOT_WGS: u32 = 32;
 const XGMI_BLOCK_THREADS: u32 = 256;
-const XGMI_DEFAULT_TWOSHOT_WGS: u32 = 240;
 const XGMI_CTRL_BYTES: usize = 64 * 1024;
+const XGMI_STAGE_PTRS_BYTE_OFF: usize = 61440;
+const XGMI_STAGE_CHUNK_BYTES: usize = 16 * 1024 * 1024;
+const XGMI_STAGE_MID_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+const XGMI_STAGE_FALLBACK_CHUNK_BYTES: usize = 1024 * 1024;
 const XGMI_DEFAULT_ONESHOT_MAX_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
@@ -548,6 +552,7 @@ struct XgmiCliqueState {
     oneshot_max_bytes: usize,
     sym_ptrs: [u64; 8],
     ctrl_ptrs: [u64; 8],
+    stage_ptrs: [u64; 8],
     rank_fns: Vec<XgmiRankFuncs>,
 }
 
@@ -563,6 +568,9 @@ impl XgmiCliqueState {
             let _ = (api.cuda_set_device)(rf.cuda_dev);
             if rf.module != 0 {
                 let _ = (api.cu_module_unload)(rf.module as CUmodule);
+            }
+            if self.stage_ptrs[r] != 0 {
+                let _ = (api.cuda_free)(self.stage_ptrs[r] as *mut c_void);
             }
             if let Some(free_fn) = api.amda_free_coherent_peer_vram {
                 if self.sym_ptrs[r] != 0 {
@@ -945,17 +953,25 @@ fn xgmi_oneshot_max_bytes() -> usize {
         * 4096
 }
 
-fn xgmi_twoshot_wgs() -> u32 {
+fn xgmi_wgs_for(default_wgs: u32) -> u32 {
     std::env::var("AMDA_NCCL_TWOSHOT_WGS")
         .ok()
         .and_then(|v| v.trim().parse::<u32>().ok())
-        .map_or(XGMI_DEFAULT_TWOSHOT_WGS, |v| v.clamp(16, 512))
+        .map_or(default_wgs, |v| v.clamp(16, 512))
 }
 
 fn xgmi_twoshot_mode_flag() -> u32 {
     match std::env::var("AMDA_NCCL_TWOSHOT_MODE").as_deref() {
         Ok("1") => 2,
         _ => 0,
+    }
+}
+
+fn xgmi_reducescatter_mode_flag() -> u32 {
+    if std::env::var("AMDA_NCCL_RS_MODE").as_deref() == Ok("pull") {
+        4
+    } else {
+        0
     }
 }
 
@@ -1113,10 +1129,68 @@ fn ensure_xgmi_state(
 
     enable_clique_p2p(api, clique);
 
+    let mut stage_ptrs = [0u64; 8];
+    let mut stage_chunk_vec16: u64 = 0;
+    if nranks == 8 {
+        for chunk_bytes in [
+            XGMI_STAGE_CHUNK_BYTES,
+            XGMI_STAGE_MID_CHUNK_BYTES,
+            XGMI_STAGE_FALLBACK_CHUNK_BYTES,
+        ] {
+            let stage_alloc_bytes = chunk_bytes.saturating_mul(16); // 2 slots * 8 ranks * chunk_bytes
+            let mut tmp_ptrs = [0u64; 8];
+            let mut ok = true;
+            for (r, m) in members.iter().enumerate() {
+                if (api.cuda_set_device)(m.cuda_dev) != CUDA_SUCCESS {
+                    ok = false;
+                    break;
+                }
+                let mut p: *mut c_void = core::ptr::null_mut();
+                if (api.cuda_malloc)(&mut p, stage_alloc_bytes) != CUDA_SUCCESS || p.is_null() {
+                    ok = false;
+                    break;
+                }
+                tmp_ptrs[r] = p as u64;
+            }
+            if ok {
+                let checks: Vec<(u64, usize)> = tmp_ptrs[..nranks]
+                    .iter()
+                    .map(|&p| (p, stage_alloc_bytes))
+                    .collect();
+                if ensure_all_peers_mapped(api, members, &checks) {
+                    stage_ptrs = tmp_ptrs;
+                    stage_chunk_vec16 = (chunk_bytes / 16) as u64;
+                    break;
+                }
+            }
+            for (r, &ptr) in tmp_ptrs[..nranks].iter().enumerate() {
+                if ptr != 0 {
+                    let _ = (api.cuda_set_device)(members[r].cuda_dev);
+                    let _ = (api.cuda_free)(ptr as *mut c_void);
+                }
+            }
+        }
+    }
+
+    let mut stage_hdr = [0u64; 9];
+    stage_hdr[..8].copy_from_slice(&stage_ptrs);
+    stage_hdr[8] = stage_chunk_vec16;
+    for (r, m) in members.iter().enumerate() {
+        let _ = (api.cuda_set_device)(m.cuda_dev);
+        let dst = (ctrl_ptrs[r] + XGMI_STAGE_PTRS_BYTE_OFF as u64) as *mut c_void;
+        let _ = (api.cuda_memcpy)(
+            dst,
+            stage_hdr.as_ptr().cast(),
+            core::mem::size_of_val(&stage_hdr),
+            CUDA_MEMCPY_HOST_TO_DEVICE,
+        );
+    }
+
     let state = Arc::new(XgmiCliqueState {
         oneshot_max_bytes,
         sym_ptrs,
         ctrl_ptrs,
+        stage_ptrs,
         rank_fns,
     });
     let mut g = clique.xgmi.lock().expect("xgmi lock");
@@ -1255,7 +1329,7 @@ fn try_execute_xgmi_collective(
                 send_arr[r] = subs[r].send_ptr;
                 recv_arr[r] = subs[r].recv_ptr;
             }
-            let twoshot_wgs = xgmi_twoshot_wgs();
+            let twoshot_wgs = xgmi_wgs_for(24);
             let mut opf = is_avg_flag | xgmi_twoshot_mode_flag();
             let mut nr_u32 = nranks as u32;
             let mut nv = nvec16;
@@ -1336,7 +1410,7 @@ fn try_execute_xgmi_collective(
                 send_arr[r] = subs[r].send_ptr;
                 recv_arr[r] = subs[r].recv_ptr;
             }
-            let twoshot_wgs = xgmi_twoshot_wgs();
+            let twoshot_wgs = xgmi_wgs_for(48);
             let mut nr_u32 = nranks as u32;
             let mut slice_nv = nvec16;
             let mut opf = 0u32;
@@ -1422,10 +1496,16 @@ fn try_execute_xgmi_collective(
                 send_arr[r] = subs[r].send_ptr;
                 recv_arr[r] = subs[r].recv_ptr;
             }
-            let twoshot_wgs = xgmi_twoshot_wgs();
+            let rs_mode_flag = xgmi_reducescatter_mode_flag();
+            let default_wgs = if elem_bytes_total <= 2 * 1024 * 1024 || rs_mode_flag != 0 {
+                24
+            } else {
+                48
+            };
+            let twoshot_wgs = xgmi_wgs_for(default_wgs);
             let mut nr_u32 = nranks as u32;
             let mut slice_nv = nvec16;
-            let mut opf = u32::from(op == NcclRedOpT::ncclAvg);
+            let mut opf = u32::from(op == NcclRedOpT::ncclAvg) | rs_mode_flag;
             for (r, sub) in subs.iter().enumerate().take(nranks) {
                 let rf = &xgmi.rank_fns[r];
                 if (api.cuda_set_device)(rf.cuda_dev) != CUDA_SUCCESS {

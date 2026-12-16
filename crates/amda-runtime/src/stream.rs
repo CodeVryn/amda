@@ -17,10 +17,16 @@ pub const CU_EVENT_DISABLE_TIMING: u32 = 0x2;
 /// Event flag: interprocess event handle (requires `CU_EVENT_DISABLE_TIMING`).
 pub const CU_EVENT_INTERPROCESS: u32 = 0x4;
 
+#[derive(Debug)]
+pub(crate) struct RetiredSignal {
+    pub sig: SignalId,
+    pub waiter_done: Vec<SignalId>,
+}
+
 pub(crate) fn acquire_pooled_signal(
     backend: &dyn DeviceBackend,
     pool: Option<&Mutex<Vec<SignalId>>>,
-    retired: Option<&Mutex<Vec<SignalId>>>,
+    retired: Option<&Mutex<Vec<RetiredSignal>>>,
     initial_value: i64,
 ) -> Result<SignalId, RuntimeError> {
     if let Some(ret_lock) = retired {
@@ -29,9 +35,22 @@ pub(crate) fn acquire_pooled_signal(
             let mut ret = ret_lock.lock().expect("retired signals lock");
             let mut idx = 0usize;
             while idx < ret.len() {
-                let sig = ret[idx];
-                if backend.signal_load(sig).is_ok_and(|v| v <= 0) {
-                    reclaimed.push(ret.swap_remove(idx));
+                if !backend.signal_load(ret[idx].sig).is_ok_and(|v| v <= 0) {
+                    idx += 1;
+                    continue;
+                }
+                let mut w_idx = 0usize;
+                while w_idx < ret[idx].waiter_done.len() {
+                    let w = ret[idx].waiter_done[w_idx];
+                    if backend.signal_load(w).is_ok_and(|v| v <= 0) {
+                        reclaimed.push(ret[idx].waiter_done.swap_remove(w_idx));
+                    } else {
+                        w_idx += 1;
+                    }
+                }
+                if ret[idx].waiter_done.is_empty() {
+                    let entry = ret.swap_remove(idx);
+                    reclaimed.push(entry.sig);
                 } else {
                     idx += 1;
                 }
@@ -104,7 +123,7 @@ impl Stream {
             header: encode_aql_header(
                 AqlPacketType::BarrierAnd,
                 true,
-                FenceScope::System,
+                FenceScope::None,
                 FenceScope::System,
             ),
             reserved0: 0,
@@ -131,23 +150,62 @@ impl Stream {
 
     /// Enqueues a hardware barrier packet waiting for `event`'s signal before proceeding.
     pub fn wait_event(&self, backend: &dyn DeviceBackend, event: &Event) -> Result<(), RuntimeError> {
-        let Some(sig) = event.current_signal_id() else {
+        self.wait_event_with_pool(backend, event, None, None)
+    }
+
+    /// Enqueues a hardware barrier packet waiting for `event`'s signal using `pool`/`retired` to
+    /// track in-flight consumer waiters and prevent ABA reuse of the upstream event signal.
+    pub(crate) fn wait_event_with_pool(
+        &self,
+        backend: &dyn DeviceBackend,
+        event: &Event,
+        pool: Option<&Mutex<Vec<SignalId>>>,
+        retired: Option<&Mutex<Vec<RetiredSignal>>>,
+    ) -> Result<(), RuntimeError> {
+        let slot = event.signal_id.lock().expect("event signal lock");
+        let Some(sig) = *slot else {
             return Ok(());
         };
+        let mut waiter_done = event
+            .waiter_done_signals
+            .lock()
+            .expect("event waiter signals lock");
+        if backend.signal_load(sig)? <= 0 {
+            let pkt = BarrierAndPacket {
+                header: encode_aql_header(
+                    AqlPacketType::BarrierAnd,
+                    true,
+                    FenceScope::System,
+                    FenceScope::None,
+                ),
+                reserved0: 0,
+                reserved1: 0,
+                dep_signal: [0; 5],
+                reserved2: 0,
+                completion_signal: 0,
+            };
+            backend.submit_aql_packet(self.queue_id, &pkt.to_bytes())?;
+            return Ok(());
+        }
+        let done_sig = acquire_pooled_signal(backend, pool, retired, 1)?;
         let pkt = BarrierAndPacket {
             header: encode_aql_header(
                 AqlPacketType::BarrierAnd,
                 true,
                 FenceScope::System,
-                FenceScope::System,
+                FenceScope::None,
             ),
             reserved0: 0,
             reserved1: 0,
             dep_signal: [sig.0, 0, 0, 0, 0],
             reserved2: 0,
-            completion_signal: 0,
+            completion_signal: done_sig.0,
         };
-        backend.submit_aql_packet(self.queue_id, &pkt.to_bytes())?;
+        if let Err(err) = backend.submit_aql_packet(self.queue_id, &pkt.to_bytes()) {
+            release_pooled_signal(backend, pool, done_sig);
+            return Err(err.into());
+        }
+        waiter_done.push(done_sig);
         Ok(())
     }
 }
@@ -162,6 +220,7 @@ struct EventTimingState {
 /// Synchronization and timing event lazily backed by an HSA hardware signal.
 pub struct Event {
     pub signal_id: Mutex<Option<SignalId>>,
+    waiter_done_signals: Mutex<Vec<SignalId>>,
     pub flags: u32,
     timing: Mutex<EventTimingState>,
 }
@@ -171,6 +230,7 @@ impl Event {
     pub fn new_unrecorded(flags: u32) -> Self {
         Self {
             signal_id: Mutex::new(None),
+            waiter_done_signals: Mutex::new(Vec::new()),
             flags,
             timing: Mutex::new(EventTimingState::default()),
         }
@@ -180,6 +240,7 @@ impl Event {
     pub fn new(signal_id: SignalId, flags: u32) -> Self {
         Self {
             signal_id: Mutex::new(Some(signal_id)),
+            waiter_done_signals: Mutex::new(Vec::new()),
             flags,
             timing: Mutex::new(EventTimingState::default()),
         }
@@ -190,8 +251,13 @@ impl Event {
         *self.signal_id.lock().expect("event signal lock")
     }
 
-    pub(crate) fn take_signal_id(&self) -> Option<SignalId> {
-        self.signal_id.lock().expect("event signal lock").take()
+    pub(crate) fn take_signal_and_waiters(&self) -> (Option<SignalId>, Vec<SignalId>) {
+        let mut slot = self.signal_id.lock().expect("event signal lock");
+        let mut waiter_done = self
+            .waiter_done_signals
+            .lock()
+            .expect("event waiter signals lock");
+        (slot.take(), std::mem::take(&mut *waiter_done))
     }
 
     /// Records the event on `stream` by submitting an AQL barrier referencing its signal.
@@ -203,26 +269,56 @@ impl Event {
         self.record_with_pool(backend, stream, None, None)
     }
 
-    /// Records the event on `stream`, retiring any still-in-flight `SignalId` (`> 0`) into
-    /// `retired` and acquiring a fresh `SignalId(1)` from `pool`.
+    /// Records the event on `stream`, retiring any still-in-flight `SignalId` (`> 0`) or signal
+    /// with active consumer waiters into `retired` and acquiring a fresh `SignalId(1)` from `pool`.
     pub(crate) fn record_with_pool(
         &self,
         backend: &dyn DeviceBackend,
         stream: Stream,
         pool: Option<&Mutex<Vec<SignalId>>>,
-        retired: Option<&Mutex<Vec<SignalId>>>,
+        retired: Option<&Mutex<Vec<RetiredSignal>>>,
     ) -> Result<(), RuntimeError> {
         let active_sig = {
             let mut slot = self.signal_id.lock().expect("event signal lock");
+            let mut waiter_done = self
+                .waiter_done_signals
+                .lock()
+                .expect("event waiter signals lock");
+            let mut w_idx = 0usize;
+            while w_idx < waiter_done.len() {
+                let w = waiter_done[w_idx];
+                if backend.signal_load(w).is_ok_and(|v| v <= 0) {
+                    let done = waiter_done.swap_remove(w_idx);
+                    release_pooled_signal(backend, pool, done);
+                } else {
+                    w_idx += 1;
+                }
+            }
             match *slot {
                 Some(old_sig) => {
-                    if backend.signal_load(old_sig)? > 0 {
+                    let old_in_flight = backend.signal_load(old_sig)? > 0;
+                    if old_in_flight || !waiter_done.is_empty() {
                         if let Some(ret_lock) = retired {
-                            ret_lock.lock().expect("retired signals lock").push(old_sig);
+                            ret_lock.lock().expect("retired signals lock").push(
+                                RetiredSignal {
+                                    sig: old_sig,
+                                    waiter_done: std::mem::take(&mut *waiter_done),
+                                },
+                            );
+                            let fresh = acquire_pooled_signal(backend, pool, retired, 1)?;
+                            *slot = Some(fresh);
+                            fresh
+                        } else {
+                            if old_in_flight {
+                                backend.signal_wait(old_sig, 0)?;
+                            }
+                            for w in waiter_done.drain(..) {
+                                backend.signal_wait(w, 0)?;
+                                release_pooled_signal(backend, pool, w);
+                            }
+                            backend.signal_store(old_sig, 1)?;
+                            old_sig
                         }
-                        let fresh = acquire_pooled_signal(backend, pool, retired, 1)?;
-                        *slot = Some(fresh);
-                        fresh
                     } else {
                         backend.signal_store(old_sig, 1)?;
                         old_sig
@@ -247,7 +343,7 @@ impl Event {
             header: encode_aql_header(
                 AqlPacketType::BarrierAnd,
                 true,
-                FenceScope::System,
+                FenceScope::None,
                 FenceScope::System,
             ),
             reserved0: 0,

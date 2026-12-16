@@ -3,12 +3,12 @@
 use crate::error::RuntimeError;
 use amda_compiler::{
     fingerprint_ggml_fattn_tile, fingerprint_ggml_mmq, fingerprint_ggml_mmvq,
-    ggml_mmq_kernel_name, ggml_mmvq_kernel_name, ggml_mmvq_qkv3_kernel_name,
+    ggml_mmq_kernel_name, ggml_mmvq_glu_q8_1_kernel_name, ggml_mmvq_kernel_name, ggml_mmvq_qkv3_kernel_name,
     inspect_module_bytes_for_target, is_ggml_fattn_combine_symbol, is_ggml_mmq_fixup_symbol,
     scan_ptx_entries_fast, sha256, CompileTier, Compiler, ExtractedInput, GgmlMmQuantType,
     IrKernel, IrModule, MmqTileVariant, MmvqWaveWidth, ParsedGgmlFattnTileSymbol,
     ParsedGgmlMmqSymbol, ParsedGgmlMmvqSymbol, PtxModule, RegAllocSummary, TierPolicy,
-    GGML_FATTN_COMBINE_Q8_1_KERNEL_NAME, GGML_FATTN_MFMA_F16, GGML_MMVQ_GLU_Q8_1_KERNEL_NAME,
+    GGML_FATTN_COMBINE_Q8_1_KERNEL_NAME, GGML_FATTN_MFMA_F16,
     GGML_RMS_NORM_Q8_1_KERNEL_NAME, GGML_ROPE_QK_SET_ROWS_V_KERNEL_NAME, WARP_PACK64_SUFFIX,
 };
 use amda_elf::{parse_hsaco, IsaTarget, KernelMetadata};
@@ -33,7 +33,7 @@ pub struct MmvqNativeTable {
     pub qkv3: HashMap<(MmvqWaveWidth, GgmlMmQuantType), MmvqNativeEntry>,
     pub rms_norm_q8_1: MmvqNativeEntry,
     pub fattn_combine_q8_1: MmvqNativeEntry,
-    pub mmvq_glu_q8_1: MmvqNativeEntry,
+    pub mmvq_glu_q8_1: HashMap<GgmlMmQuantType, MmvqNativeEntry>,
     pub rope_qk_set_rows_v: MmvqNativeEntry,
 }
 
@@ -84,7 +84,11 @@ impl MmvqNativeTable {
         };
         let rms_norm_q8_1 = load_extra(GGML_RMS_NORM_Q8_1_KERNEL_NAME)?;
         let fattn_combine_q8_1 = load_extra(GGML_FATTN_COMBINE_Q8_1_KERNEL_NAME)?;
-        let mmvq_glu_q8_1 = load_extra(GGML_MMVQ_GLU_Q8_1_KERNEL_NAME)?;
+        let mut mmvq_glu_q8_1 = HashMap::with_capacity(GgmlMmQuantType::ALL.len());
+        for qtype in GgmlMmQuantType::ALL {
+            let kname = ggml_mmvq_glu_q8_1_kernel_name(qtype);
+            mmvq_glu_q8_1.insert(qtype, load_extra(&kname)?);
+        }
         let rope_qk_set_rows_v = load_extra(GGML_ROPE_QK_SET_ROWS_V_KERNEL_NAME)?;
         Ok(Self {
             code_object,
@@ -117,7 +121,7 @@ impl MmqNativeTable {
         let code_object = backend.load_code_object(device, &art.hsaco)?;
         let mut kernels = HashMap::with_capacity(amda_compiler::MMQ_KERNEL_COUNT);
         for variant in MmqTileVariant::ALL {
-            for qtype in GgmlMmQuantType::ALL {
+            for qtype in GgmlMmQuantType::MMQ_ALL {
                 let kname = ggml_mmq_kernel_name(variant, qtype);
                 match backend.get_kernel(code_object, &kname) {
                     Ok((handle, metadata)) => {
@@ -528,7 +532,11 @@ impl LoadedModule {
 
 /// Packs ordered argument byte slices into an AMDGPU `kernarg` segment buffer
 /// matching `meta.args` offsets and `meta.kernarg_segment_size`.
-pub fn pack_kernargs(meta: &KernelMetadata, arg_slices: &[&[u8]]) -> Result<Vec<u8>, RuntimeError> {
+pub fn pack_kernargs_into(
+    meta: &KernelMetadata,
+    arg_slices: &[&[u8]],
+    dst: &mut [u8],
+) -> Result<(), RuntimeError> {
     if arg_slices.len() < meta.args.len() {
         return Err(RuntimeError::InvalidArgument(format!(
             "kernel '{}' expects {} arguments, got {}",
@@ -537,20 +545,25 @@ pub fn pack_kernargs(meta: &KernelMetadata, arg_slices: &[&[u8]]) -> Result<Vec<
             arg_slices.len()
         )));
     }
-
-    let mut buf = vec![0u8; meta.kernarg_segment_size as usize];
+    dst.fill(0);
     for (arg_meta, bytes) in meta.args.iter().zip(arg_slices.iter()) {
         let start = arg_meta.offset as usize;
         let size = arg_meta.size as usize;
         let end = start + size;
-        if end > buf.len() {
+        if end > dst.len() {
             return Err(RuntimeError::InvalidArgument(format!(
                 "kernel '{}' argument '{}' exceeds kernarg segment size",
                 meta.name, arg_meta.name
             )));
         }
         let copy_len = bytes.len().min(size);
-        buf[start..start + copy_len].copy_from_slice(&bytes[..copy_len]);
+        dst[start..start + copy_len].copy_from_slice(&bytes[..copy_len]);
     }
+    Ok(())
+}
+
+pub fn pack_kernargs(meta: &KernelMetadata, arg_slices: &[&[u8]]) -> Result<Vec<u8>, RuntimeError> {
+    let mut buf = vec![0u8; meta.kernarg_segment_size as usize];
+    pack_kernargs_into(meta, arg_slices, &mut buf)?;
     Ok(buf)
 }

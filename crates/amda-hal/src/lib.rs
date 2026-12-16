@@ -339,6 +339,25 @@ marketing_name AMD Radeon 8060S Graphics
     }
 
     #[test]
+    fn kfd_va_allocator_alloc_fresh_skips_free_list() {
+        let mut fresh_bump = KfdGpuVaAllocator::new(0x10_0000, 0x20_0000);
+        let fb0 = fresh_bump.alloc_fresh(8192, 4096).unwrap();
+        fresh_bump.free(fb0, 8192);
+        let fb1 = fresh_bump.alloc_fresh(4096, 4096).unwrap();
+        assert!(fb1 >= fb0 + 8192);
+
+        let mut fresh_ranged = KfdGpuVaAllocator::from_ranges(&[(0x10_0000, 0x20_0000)]);
+        let d0 = fresh_ranged.alloc(8192, 4096).unwrap();
+        let _d1 = fresh_ranged.alloc(8192, 4096).unwrap();
+        fresh_ranged.free(d0, 8192);
+        let fr0 = fresh_ranged.alloc_fresh(4096, 4096).unwrap();
+        let fr1 = fresh_ranged.alloc_fresh(4096, 4096).unwrap();
+        assert_ne!(fr0, d0);
+        assert_ne!(fr1, d0);
+        assert!(fr1 + 4096 <= fr0);
+    }
+
+    #[test]
     fn mi300x_xcc_mem_banks_queue_sizes_and_entry_offset() {
         let mi300x_node = "\
 gpu_id 51200

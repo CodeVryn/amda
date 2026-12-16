@@ -1259,7 +1259,7 @@ fn m6_native_mmvq_and_qkv3_module_compiles_zero_spill_on_gfx942_and_gfx1100() {
             .unwrap_or_else(|e| panic!("compile_q4_gemv_module failed for {target}: {e}"));
         let parsed = amda_elf::parse_hsaco(&art.hsaco).expect("parse mmvq HSACO");
         assert_eq!(parsed.isa, target);
-        assert_eq!(parsed.kernels.len(), 25);
+        assert_eq!(parsed.kernels.len(), 39);
         for k in &parsed.kernels {
             assert_eq!(
                 k.private_segment_fixed_size, 0,

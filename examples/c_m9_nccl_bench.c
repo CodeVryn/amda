@@ -403,6 +403,24 @@ static int run_allreduce_bench(ncclComm_t comms[NRANKS], cudaStream_t streams[NR
                            bytes, dt->name, "graph-op",
                            glat_us, galgbw, gbusbw, g_err);
 
+                    if (bytes <= 2u * 1024u * 1024u || bytes >= 128u * 1024u * 1024u) {
+                        double pt0 = now_sec();
+                        for (int it = 0; it < iters; it++) {
+                            for (int r = 0; r < NRANKS; r++) {
+                                CHECK_CUDA(cudaSetDevice(r));
+                                CHECK_CUDA(cudaGraphLaunch(execs[r], streams[r]));
+                            }
+                        }
+                        sync_all_streams(streams);
+                        double pt1 = now_sec();
+                        double plat_us = ((pt1 - pt0) / (double)iters) * 1e6;
+                        double palgbw = ((double)bytes / (plat_us * 1e-6)) / 1e9;
+                        double pbusbw = palgbw * (2.0 * (double)(NRANKS - 1) / (double)NRANKS);
+                        printf("%-10zu %-6s %-10s %-10.2f %-10.2f %-10.2f %-10.2e\n",
+                               bytes, dt->name, "graph-pipe",
+                               plat_us, palgbw, pbusbw, g_err);
+                    }
+
                     for (int r = 0; r < NRANKS; r++) {
                         CHECK_CUDA(cudaSetDevice(r));
                         CHECK_CUDA(cudaGraphExecDestroy(execs[r]));
@@ -791,6 +809,21 @@ static int run_tp_decode_graph_bench(ncclComm_t comms[NRANKS], cudaStream_t stre
             snprintf(shape_buf, sizeof(shape_buf), "%dx%d", M, K_local);
             printf("%-12s %-6s %-10s %-10.2f %-10.2e\n",
                    shape_buf, dt->name, mode_label, lat_us, max_err);
+
+            double pt0 = now_sec();
+            for (int it = 0; it < iters; it++) {
+                for (int r = 0; r < NRANKS; r++) {
+                    CHECK_CUDA(cudaSetDevice(r));
+                    CHECK_CUDA(cudaGraphLaunch(execs[r], streams[r]));
+                }
+            }
+            sync_all_streams(streams);
+            double pt1 = now_sec();
+            double plat_us = ((pt1 - pt0) / (double)iters) * 1e6;
+            char pipe_label[32];
+            snprintf(pipe_label, sizeof(pipe_label), "%s-pipe", mode_label);
+            printf("%-12s %-6s %-10s %-10.2f %-10.2e\n",
+                   shape_buf, dt->name, pipe_label, plat_us, max_err);
 
             for (int r = 0; r < NRANKS; r++) {
                 CHECK_CUDA(cudaSetDevice(r));

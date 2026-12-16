@@ -80,7 +80,7 @@ const CUDA_CONTEXT_API_VERSION: c_uint = 12000;
 
 struct StoredFunction {
     ctx_id: usize,
-    func: KernelFunction,
+    func: Arc<KernelFunction>,
 }
 
 struct StoredModule {
@@ -205,7 +205,8 @@ fn deferred_fusion_map() -> &'static Mutex<HashMap<usize, DeferredStreamFusion>>
 }
 
 fn q4_cublas_fusion_enabled() -> bool {
-    std::env::var("AMDA_DISABLE_Q4_CUBLAS_FUSION").as_deref() != Ok("1")
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("AMDA_DISABLE_Q4_CUBLAS_FUSION").as_deref() != Ok("1"))
 }
 
 fn canonical_stream_key(hStream: CUstream) -> usize {
@@ -667,7 +668,13 @@ pub(crate) fn map_runtime_err(err: RuntimeError) -> CUresult {
             CUresult::CUDA_ERROR_PEER_ACCESS_NOT_ENABLED
         }
         RuntimeError::Hal(HalError::ExecutionError(_))
-        | RuntimeError::Hal(HalError::MemoryAccessFault { .. }) => CUresult::CUDA_ERROR_LAUNCH_FAILED,
+        | RuntimeError::Hal(HalError::MemoryAccessFault { .. }) => {
+            amda_runtime::trace_log(
+                "cuda-driver",
+                &format!("map_runtime_err -> LAUNCH_FAILED: {err}"),
+            );
+            CUresult::CUDA_ERROR_LAUNCH_FAILED
+        }
         RuntimeError::Compile(_) | RuntimeError::Elf(_) => CUresult::CUDA_ERROR_INVALID_IMAGE,
         RuntimeError::InvalidArgument(_) => CUresult::CUDA_ERROR_INVALID_VALUE,
         RuntimeError::InvalidHandle(_) => CUresult::CUDA_ERROR_INVALID_HANDLE,
@@ -760,21 +767,54 @@ pub(crate) fn get_device_info(dev: usize) -> Result<DeviceInfo, CUresult> {
         .ok_or(CUresult::CUDA_ERROR_INVALID_VALUE)
 }
 
+pub(crate) fn context_by_id(ctx_id: usize) -> Option<Arc<Context>> {
+    GLOBAL.get()?.lock().ok()?.contexts.get(&ctx_id).cloned()
+}
+
+pub(crate) fn synchronize_all_contexts() {
+    let contexts: Vec<Arc<Context>> = {
+        let Some(lock) = GLOBAL.get() else {
+            return;
+        };
+        let Ok(g) = lock.lock() else {
+            return;
+        };
+        g.contexts.values().cloned().collect()
+    };
+    for ctx in contexts {
+        let _ = ctx.synchronize();
+    }
+}
+
 pub(crate) fn is_device_ptr(ptr: u64) -> Option<(usize, usize)> {
     if ptr == 0 {
         return None;
     }
-    let managed_dev = crate::runtime::lookup_managed_device_ptr(ptr);
     let g = GLOBAL.get()?.lock().ok()?;
     for (&ctx_id, ctx) in &g.contexts {
-        if ctx.contains_device_ptr(ptr).is_some()
-            || ctx.vmm().contains_va(ptr)
-            || managed_dev == Some(ctx.device_index())
-        {
+        if ctx.contains_device_ptr(ptr).is_some() || ctx.vmm().contains_va(ptr) {
             return Some((ctx_id, ctx.device_index()));
         }
     }
-    managed_dev.map(|dev| (0, dev))
+    drop(g);
+    let managed_dev = crate::runtime::lookup_managed_device_ptr(ptr);
+    if let Some(dev) = managed_dev {
+        let g = GLOBAL.get()?.lock().ok()?;
+        if let Some(cur_id) = current_ctx_id() {
+            if let Some(ctx) = g.contexts.get(&cur_id) {
+                if ctx.device_index() == dev {
+                    return Some((cur_id, dev));
+                }
+            }
+        }
+        for (&ctx_id, ctx) in &g.contexts {
+            if ctx.device_index() == dev {
+                return Some((ctx_id, dev));
+            }
+        }
+        return Some((0, dev));
+    }
+    None
 }
 
 pub(crate) fn default_limit_value(limit: c_int) -> Result<usize, CUresult> {
@@ -1858,7 +1898,11 @@ pub extern "C" fn cuMemFree_v2(dptr: CUdeviceptr) -> CUresult {
             return Ok(());
         }
         flush_all_deferred_streams()?;
-        let (_, ctx) = current_context()?;
+        let owner_ctx = is_device_ptr(dptr).and_then(|(cid, _)| context_by_id(cid));
+        let ctx = match owner_ctx {
+            Some(c) => c,
+            None => current_context()?.1,
+        };
         if let Some(managed_res) = crate::runtime::try_free_managed_zero_copy(&ctx, dptr) {
             return managed_res;
         }
@@ -2035,7 +2079,10 @@ pub extern "C" fn cuMemFreeAsync(dptr: CUdeviceptr, hStream: CUstream) -> CUresu
     ffi_try(|| {
         flush_deferred_stream(hStream)?;
         let (ctx_for_capture, valid_ptr_for_capture) = if dptr != 0 {
-            let ctx = if is_default_stream(hStream) {
+            let owner_ctx = is_device_ptr(dptr).and_then(|(cid, _)| context_by_id(cid));
+            let ctx = if let Some(c) = owner_ctx {
+                c
+            } else if is_default_stream(hStream) {
                 current_context()?.1
             } else {
                 let g = global().lock().expect("global lock");
@@ -2048,7 +2095,9 @@ pub extern "C" fn cuMemFreeAsync(dptr: CUdeviceptr, hStream: CUstream) -> CUresu
                     .cloned()
                     .ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?
             };
-            let ok = ctx.contains_device_ptr(dptr).is_some() && !ctx.vmm().contains_va(dptr);
+            let ok = (ctx.contains_device_ptr(dptr).is_some()
+                || crate::runtime::lookup_managed_device_ptr(dptr).is_some())
+                && !ctx.vmm().contains_va(dptr);
             (Some(ctx), ok)
         } else {
             (None, true)
@@ -2158,6 +2207,22 @@ pub extern "C" fn cuMemcpyDtoD_v2(
         if dstDevice == 0 || srcDevice == 0 {
             return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
         }
+        if let (Some((d_cid, d_dev)), Some((s_cid, s_dev))) =
+            (is_device_ptr(dstDevice), is_device_ptr(srcDevice))
+        {
+            if d_dev != s_dev {
+                let rt = get_runtime()?;
+                if let Some(s_ctx) = context_by_id(s_cid) {
+                    s_ctx.synchronize().map_err(map_runtime_err)?;
+                }
+                if let Some(d_ctx) = context_by_id(d_cid) {
+                    d_ctx.synchronize().map_err(map_runtime_err)?;
+                }
+                return rt
+                    .copy_peer(d_dev, dstDevice, s_dev, srcDevice, byteCount)
+                    .map_err(map_runtime_err);
+            }
+        }
         let (_, ctx) = current_context()?;
         ctx.copy_dtod(dstDevice, srcDevice, byteCount)
             .map_err(map_runtime_err)
@@ -2178,7 +2243,10 @@ where
             if cap.invalidated {
                 return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED);
             }
-            record_fn(cap)?;
+            if let Err(err) = record_fn(cap) {
+                cap.invalidated = true;
+                return Err(err);
+            }
             return Ok(None);
         }
         Ok(Some(ctx))
@@ -2200,7 +2268,10 @@ where
                 if cap.invalidated {
                     return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED);
                 }
-                record_fn(cap)?;
+                if let Err(err) = record_fn(cap) {
+                    cap.invalidated = true;
+                    return Err(err);
+                }
                 return Ok(None);
             }
         }
@@ -2398,12 +2469,22 @@ pub extern "C" fn cuMemcpyDtoDAsync_v2(
 ) -> CUresult {
     ffi_try(|| {
         flush_deferred_stream(hStream)?;
+        let cross_dev_ptrs = (ByteCount > 0 && dstDevice != 0 && srcDevice != 0)
+            .then(|| (is_device_ptr(dstDevice), is_device_ptr(srcDevice)));
+        let is_cross_dev = matches!(
+            cross_dev_ptrs,
+            Some((Some((_, d_dev)), Some((_, s_dev)))) if d_dev != s_dev
+        );
         let maybe_ctx = try_capture_stream_op(hStream, |cap| {
             if ByteCount == 0 {
                 return Ok(());
             }
             if dstDevice == 0 || srcDevice == 0 {
                 return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+            }
+            if is_cross_dev {
+                cap.invalidated = true;
+                return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED);
             }
             let deps: Vec<usize> = cap.last_node.into_iter().collect();
             let node_idx = cap
@@ -2421,6 +2502,22 @@ pub extern "C" fn cuMemcpyDtoDAsync_v2(
         }
         if dstDevice == 0 || srcDevice == 0 {
             return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        if let (Some((d_cid, d_dev)), Some((s_cid, s_dev))) =
+            (is_device_ptr(dstDevice), is_device_ptr(srcDevice))
+        {
+            if d_dev != s_dev {
+                let rt = get_runtime()?;
+                if let Some(s_ctx) = context_by_id(s_cid) {
+                    s_ctx.synchronize().map_err(map_runtime_err)?;
+                }
+                if let Some(d_ctx) = context_by_id(d_cid) {
+                    d_ctx.synchronize().map_err(map_runtime_err)?;
+                }
+                return rt
+                    .copy_peer(d_dev, dstDevice, s_dev, srcDevice, ByteCount)
+                    .map_err(map_runtime_err);
+            }
         }
         let stream = if is_default_stream(hStream) {
             None
@@ -3021,6 +3118,7 @@ pub extern "C" fn cuModuleGetFunction(
             if let Some(ctx) = &ctx_opt {
                 if ctx.device_info().backend_name == "kfd" {
                     ctx.flush_dirty_queues().map_err(map_runtime_err)?;
+                    synchronize_all_contexts();
                 }
             }
         }
@@ -3039,7 +3137,13 @@ pub extern "C" fn cuModuleGetFunction(
             return Err(CUresult::CUDA_ERROR_INVALID_HANDLE);
         }
         let fid = g.alloc_handle();
-        g.functions.insert(fid, StoredFunction { ctx_id, func });
+        g.functions.insert(
+            fid,
+            StoredFunction {
+                ctx_id,
+                func: Arc::new(func),
+            },
+        );
         if let Some(m) = g.modules.get_mut(&mod_id) {
             m.func_handles.push(fid);
         }
@@ -3565,42 +3669,68 @@ pub extern "C" fn cuStreamWaitEvent(
             return Err(CUresult::CUDA_ERROR_INVALID_HANDLE);
         }
         flush_deferred_stream(hStream)?;
-        let g = global().lock().expect("global lock");
-        let ev = g
+        let default_ctx_id = if is_default_stream(hStream) {
+            Some(current_context()?.0)
+        } else {
+            None
+        };
+        let mut g = global().lock().expect("global lock");
+        let ev_ctx_id = g
             .events
             .get(&(hEvent as usize))
-            .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
-        let (ctx, stream) = if is_default_stream(hStream) {
-            if let Some(cap) = g.default_stream_captures.get(&ev.ctx_id) {
+            .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?
+            .ctx_id;
+        if let Some(cur_ctx_id) = default_ctx_id {
+            if let Some(cap) = g.default_stream_captures.get_mut(&cur_ctx_id) {
                 if cap.invalidated {
                     return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED);
+                }
+                if ev_ctx_id != cur_ctx_id {
+                    cap.invalidated = true;
+                    return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED);
                 }
                 return Ok(());
             }
             let ctx = g
                 .contexts
-                .get(&ev.ctx_id)
+                .get(&cur_ctx_id)
                 .ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?;
-            (ctx, None)
-        } else {
-            let st = g
-                .streams
-                .get(&(hStream as usize))
+            let ev = g
+                .events
+                .get(&(hEvent as usize))
                 .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
-            if let Some(cap) = st.capture.as_ref() {
-                if cap.invalidated {
-                    return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED);
+            ctx.stream_wait_event(None, &ev.event)
+                .map_err(map_runtime_err)
+        } else {
+            let st_key = hStream as usize;
+            let (st_ctx_id, st_stream) = {
+                let st = g
+                    .streams
+                    .get_mut(&st_key)
+                    .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+                if let Some(cap) = st.capture.as_mut() {
+                    if cap.invalidated {
+                        return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED);
+                    }
+                    if ev_ctx_id != st.ctx_id {
+                        cap.invalidated = true;
+                        return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED);
+                    }
+                    return Ok(());
                 }
-                return Ok(());
-            }
+                (st.ctx_id, st.stream)
+            };
             let ctx = g
                 .contexts
-                .get(&st.ctx_id)
+                .get(&st_ctx_id)
                 .ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?;
-            (ctx, Some(st.stream))
-        };
-        ctx.stream_wait_event(stream, &ev.event)
-            .map_err(map_runtime_err)
+            let ev = g
+                .events
+                .get(&(hEvent as usize))
+                .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+            ctx.stream_wait_event(Some(st_stream), &ev.event)
+                .map_err(map_runtime_err)
+        }
     })
 }
 
@@ -3656,23 +3786,25 @@ pub extern "C" fn cuEventRecord(hEvent: CUevent, hStream: CUstream) -> CUresult 
         }
         flush_deferred_stream(hStream)?;
         let g = global().lock().expect("global lock");
-        let ev = g
+        let ev_ctx_id = g
             .events
             .get(&(hEvent as usize))
-            .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
-        let ctx = g
-            .contexts
-            .get(&ev.ctx_id)
-            .ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?;
-        let stream = if is_default_stream(hStream) {
-            if let Some(cap) = g.default_stream_captures.get(&ev.ctx_id) {
+            .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?
+            .ctx_id;
+        let (target_ctx_id, stream) = if is_default_stream(hStream) {
+            let active_ctx_id = current_ctx_id().unwrap_or(ev_ctx_id);
+            if let Some(cap) = g.default_stream_captures.get(&active_ctx_id) {
                 if cap.invalidated {
                     return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED);
                 }
+                let ev = g
+                    .events
+                    .get(&(hEvent as usize))
+                    .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
                 ev.event.record_captured_noop();
                 return Ok(());
             }
-            None
+            (active_ctx_id, None)
         } else {
             let st = g
                 .streams
@@ -3682,11 +3814,23 @@ pub extern "C" fn cuEventRecord(hEvent: CUevent, hStream: CUstream) -> CUresult 
                 if cap.invalidated {
                     return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED);
                 }
+                let ev = g
+                    .events
+                    .get(&(hEvent as usize))
+                    .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
                 ev.event.record_captured_noop();
                 return Ok(());
             }
-            Some(st.stream)
+            (st.ctx_id, Some(st.stream))
         };
+        let ctx = g
+            .contexts
+            .get(&target_ctx_id)
+            .ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?;
+        let ev = g
+            .events
+            .get(&(hEvent as usize))
+            .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
         ctx.record_event(&ev.event, stream).map_err(map_runtime_err)
     })
 }
@@ -4729,6 +4873,7 @@ pub extern "C" fn cuMemcpyPeerAsync(
     hStream: CUstream,
 ) -> CUresult {
     ffi_try(|| {
+        flush_deferred_stream(hStream)?;
         if dstContext.is_null() || srcContext.is_null() {
             return Err(CUresult::CUDA_ERROR_INVALID_CONTEXT);
         }
@@ -4738,39 +4883,50 @@ pub extern "C" fn cuMemcpyPeerAsync(
         if dstDevice == 0 || srcDevice == 0 {
             return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
         }
-        let (rt, dst_ctx, src_ctx, stream_opt) = {
-            let g = global().lock().expect("global lock");
+        let (rt, dst_ctx, src_ctx, _stream_opt) = {
+            let mut g = global().lock().expect("global lock");
+            let dst_ctx_key = dstContext as usize;
+            let src_ctx_key = srcContext as usize;
             let rt = g
                 .runtime
                 .clone()
                 .ok_or(CUresult::CUDA_ERROR_NOT_INITIALIZED)?;
             let d_ctx = g
                 .contexts
-                .get(&(dstContext as usize))
+                .get(&dst_ctx_key)
                 .cloned()
                 .ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?;
             let s_ctx = g
                 .contexts
-                .get(&(srcContext as usize))
+                .get(&src_ctx_key)
                 .cloned()
                 .ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?;
-            let st = if hStream.is_null() || (hStream as usize) <= 2 {
+            let st = if is_default_stream(hStream) {
+                if let Some(cap) = g.default_stream_captures.get_mut(&dst_ctx_key) {
+                    if cap.invalidated {
+                        return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED);
+                    }
+                    cap.invalidated = true;
+                    return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED);
+                }
                 None
             } else {
-                Some(
-                    g.streams
-                        .get(&(hStream as usize))
-                        .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?
-                        .stream,
-                )
+                let st = g
+                    .streams
+                    .get_mut(&(hStream as usize))
+                    .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+                if let Some(cap) = st.capture.as_mut() {
+                    if cap.invalidated {
+                        return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED);
+                    }
+                    cap.invalidated = true;
+                    return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED);
+                }
+                Some(st.stream)
             };
             (rt, d_ctx, s_ctx, st)
         };
-        if let Some(st) = stream_opt {
-            src_ctx.synchronize_stream(st).map_err(map_runtime_err)?;
-        } else {
-            src_ctx.synchronize().map_err(map_runtime_err)?;
-        }
+        src_ctx.synchronize().map_err(map_runtime_err)?;
         dst_ctx.synchronize().map_err(map_runtime_err)?;
         rt.copy_peer(
             dst_ctx.device_index(),

@@ -32,6 +32,7 @@ pub const FAST_BLOCK_THREADS: u32 = 256;
 
 /// Kernel names exported by [`fast_gemm_kernels_ptx`].
 pub const TILED_F32: &str = "amda_gemm_tiled_f32";
+pub const TILED_F32_SPLITK: &str = "amda_gemm_tiled_f32_splitk";
 pub const TILED_F16: &str = "amda_gemm_tiled_f16";
 pub const TILED_BF16: &str = "amda_gemm_tiled_bf16";
 pub const GEMV_TN_F32: &str = "amda_gemv_tn_f32";
@@ -462,6 +463,128 @@ fn emit_tiled(out: &mut String, name: &str, a: LtElem, b: LtElem, mode: OutMode)
     out.push_str("    ret;\n}\n\n");
 }
 
+fn emit_tiled_f32_splitk(out: &mut String, name: &str) {
+    let _ = writeln!(
+        out,
+        ".visible .entry {name}(\n    \
+         .param .u64 A_ptr,\n    .param .u64 B_ptr,\n    .param .u64 WS_ptr,\n    \
+         .param .u32 m,\n    .param .u32 n,\n    .param .u32 k,\n    \
+         .param .u32 lda,\n    .param .u32 ldb,\n    \
+         .param .u32 trans_a,\n    .param .u32 trans_b,\n    .param .u32 split_k\n)\n{{"
+    );
+    let _ = writeln!(out, "    .shared .align 4 .b8 {name}_As[4160];");
+    let _ = writeln!(out, "    .shared .align 4 .b8 {name}_Bs[4160];");
+    out.push_str(REG_DECLS);
+    out.push_str(
+        "    ld.param.u64 %rd1, [A_ptr];\n    ld.param.u64 %rd2, [B_ptr];\n    \
+         ld.param.u64 %rd3, [WS_ptr];\n    ld.param.u32 %r1, [m];\n    ld.param.u32 %r2, [n];\n    \
+         ld.param.u32 %r3, [k];\n    ld.param.u32 %r4, [lda];\n    ld.param.u32 %r5, [ldb];\n    \
+         ld.param.u32 %r10, [trans_a];\n    ld.param.u32 %r11, [trans_b];\n    \
+         ld.param.u32 %r6, [split_k];\n    \
+         cvta.to.global.u64 %rd4, %rd1;\n    cvta.to.global.u64 %rd5, %rd2;\n    \
+         cvta.to.global.u64 %rd6, %rd3;\n    mov.u64 %rd15, 0;\n    mov.u64 %rd16, 0;\n    \
+         mov.u32 %r14, %ctaid.z;\n    mov.u32 %r15, %tid.x;\n    \
+         mov.u32 %r12, %ctaid.x;\n    shl.b32 %r12, %r12, 6;\n    \
+         mov.u32 %r13, %ctaid.y;\n    shl.b32 %r13, %r13, 6;\n    \
+         and.b32 %r16, %r15, 15;\n    shr.u32 %r17, %r15, 4;\n    \
+         setp.ne.u32 %p2, %r10, 0;\n    setp.ne.u32 %p3, %r11, 0;\n    \
+         add.u32 %r7, %r3, %r6;\n    sub.u32 %r7, %r7, 1;\n    div.u32 %r7, %r7, %r6;\n    \
+         add.u32 %r7, %r7, 15;\n    and.b32 %r7, %r7, 4294967280;\n    \
+         mul.lo.u32 %r20, %r14, %r7;\n    add.u32 %r8, %r20, %r7;\n    min.u32 %r8, %r8, %r3;\n",
+    );
+    let _ = writeln!(out, "    mov.u32 %r18, {name}_As;\n    mov.u32 %r19, {name}_Bs;");
+    for acc in 10..26 {
+        let _ = writeln!(out, "    mov.f32 %f{acc}, 0f00000000;");
+    }
+    out.push_str("$L_KT:\n    setp.ge.u32 %p1, %r20, %r8;\n    @%p1 bra $L_EPI;\n");
+
+    for e in 0..4u32 {
+        let _ = write!(
+            out,
+            "    add.u32 %r21, %r15, {off};\n    and.b32 %r22, %r21, 63;\n    shr.u32 %r23, %r21, 6;\n    \
+             shr.u32 %r24, %r21, 4;\n    and.b32 %r25, %r21, 15;\n    selp.u32 %r26, %r24, %r22, %p2;\n    \
+             selp.u32 %r27, %r25, %r23, %p2;\n    add.u32 %r28, %r12, %r26;\n    add.u32 %r29, %r20, %r27;\n    \
+             setp.lt.u32 %p4, %r28, %r1;\n    @%p4 setp.lt.u32 %p4, %r29, %r8;\n    \
+             mul.wide.u32 %rd20, %r29, %r4;\n    cvt.u64.u32 %rd21, %r28;\n    add.u64 %rd22, %rd20, %rd21;\n    \
+             mul.wide.u32 %rd23, %r28, %r4;\n    cvt.u64.u32 %rd24, %r29;\n    add.u64 %rd25, %rd23, %rd24;\n    \
+             selp.u64 %rd26, %rd25, %rd22, %p2;\n    add.u64 %rd26, %rd26, %rd15;\n    \
+             shl.b64 %rd26, %rd26, 2;\n    add.u64 %rd27, %rd4, %rd26;\n    mov.f32 %f5, 0f00000000;\n",
+            off = 256 * e
+        );
+        LtElem::F32.load(out, "@%p4 ", "%f5", "%rd27");
+        out.push_str(
+            "    mad.lo.u32 %r30, %r27, 65, %r26;\n    shl.b32 %r30, %r30, 2;\n    \
+             add.u32 %r30, %r30, %r18;\n    st.shared.f32 [%r30], %f5;\n",
+        );
+    }
+    for e in 0..4u32 {
+        let _ = write!(
+            out,
+            "    add.u32 %r21, %r15, {off};\n    and.b32 %r22, %r21, 15;\n    shr.u32 %r23, %r21, 4;\n    \
+             and.b32 %r24, %r21, 63;\n    shr.u32 %r25, %r21, 6;\n    selp.u32 %r26, %r24, %r23, %p3;\n    \
+             selp.u32 %r27, %r25, %r22, %p3;\n    add.u32 %r28, %r13, %r26;\n    add.u32 %r29, %r20, %r27;\n    \
+             setp.lt.u32 %p4, %r28, %r2;\n    @%p4 setp.lt.u32 %p4, %r29, %r8;\n    \
+             mul.wide.u32 %rd20, %r28, %r5;\n    cvt.u64.u32 %rd21, %r29;\n    add.u64 %rd22, %rd20, %rd21;\n    \
+             mul.wide.u32 %rd23, %r29, %r5;\n    cvt.u64.u32 %rd24, %r28;\n    add.u64 %rd25, %rd23, %rd24;\n    \
+             selp.u64 %rd26, %rd25, %rd22, %p3;\n    add.u64 %rd26, %rd26, %rd16;\n    \
+             shl.b64 %rd26, %rd26, 2;\n    add.u64 %rd27, %rd5, %rd26;\n    mov.f32 %f5, 0f00000000;\n",
+            off = 256 * e
+        );
+        LtElem::F32.load(out, "@%p4 ", "%f5", "%rd27");
+        out.push_str(
+            "    mad.lo.u32 %r30, %r27, 65, %r26;\n    shl.b32 %r30, %r30, 2;\n    \
+             add.u32 %r30, %r30, %r19;\n    st.shared.f32 [%r30], %f5;\n",
+        );
+    }
+    out.push_str(
+        "    bar.sync 0;\n    mov.u32 %r31, 0;\n    shl.b32 %r32, %r16, 2;\n    add.u32 %r32, %r32, %r18;\n    \
+         shl.b32 %r33, %r17, 2;\n    add.u32 %r33, %r33, %r19;\n$L_KK:\n",
+    );
+    for i in 0..4u32 {
+        let _ = writeln!(out, "    ld.shared.f32 %f{}, [%r32+{}];", 30 + i, 64 * i);
+    }
+    for j in 0..4u32 {
+        let _ = writeln!(out, "    ld.shared.f32 %f{}, [%r33+{}];", 34 + j, 64 * j);
+    }
+    for i in 0..4u32 {
+        for j in 0..4u32 {
+            let acc = 10 + 4 * i + j;
+            let _ = writeln!(
+                out,
+                "    fma.rn.f32 %f{acc}, %f{}, %f{}, %f{acc};",
+                30 + i,
+                34 + j
+            );
+        }
+    }
+    out.push_str(
+        "    add.u32 %r32, %r32, 260;\n    add.u32 %r33, %r33, 260;\n    add.u32 %r31, %r31, 1;\n    \
+         setp.lt.u32 %p6, %r31, 16;\n    @%p6 bra $L_KK;\n    bar.sync 0;\n    add.u32 %r20, %r20, 16;\n    \
+         bra $L_KT;\n$L_EPI:\n    mul.wide.u32 %rd17, %r1, %r2;\n    cvt.u64.u32 %rd7, %r14;\n    \
+         mul.lo.u64 %rd17, %rd7, %rd17;\n",
+    );
+    for i in 0..4u32 {
+        for j in 0..4u32 {
+            let acc = 10 + 4 * i + j;
+            let tag = format!("sk_{i}_{j}");
+            let _ = write!(
+                out,
+                "    add.u32 %r40, %r12, %r16;\n    add.u32 %r40, %r40, {ri};\n    \
+                 add.u32 %r41, %r13, %r17;\n    add.u32 %r41, %r41, {cj};\n    \
+                 setp.lt.u32 %p4, %r40, %r1;\n    @%p4 setp.lt.u32 %p4, %r41, %r2;\n    \
+                 @!%p4 bra $L_SKIP_{tag};\n    \
+                 mul.wide.u32 %rd30, %r41, %r1;\n    cvt.u64.u32 %rd31, %r40;\n    \
+                 add.u64 %rd30, %rd30, %rd31;\n    add.u64 %rd30, %rd30, %rd17;\n    \
+                 shl.b64 %rd32, %rd30, 2;\n    add.u64 %rd33, %rd6, %rd32;\n    \
+                 st.global.f32 [%rd33], %f{acc};\n$L_SKIP_{tag}:\n",
+                ri = 16 * i,
+                cj = 16 * j
+            );
+        }
+    }
+    out.push_str("    ret;\n}\n\n");
+}
+
 fn emit_gemv_tn(out: &mut String, name: &str, elem: LtElem, mode: OutMode) {
     let es = elem.elem_shift();
     emit_header(out, name, mode);
@@ -559,6 +682,7 @@ pub fn build_fast_gemm_kernels_ptx() -> String {
     ] {
         emit_tiled(&mut out, name, elem, elem, mode);
     }
+    emit_tiled_f32_splitk(&mut out, TILED_F32_SPLITK);
     for (name, elem, mode) in [
         (GEMV_TN_F32, LtElem::F32, OutMode::F32Only),
         (GEMV_TN_F16, LtElem::F16, OutMode::F16OrF32),

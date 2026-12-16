@@ -522,6 +522,32 @@ struct LtPreference {
     search_mode: u32,
 }
 
+#[derive(Clone, Copy, Default)]
+struct LtKernelSet {
+    fn256: usize,
+    fn_ps: usize,
+    fn_s128: usize,
+    fn_s64: usize,
+    fn_sk: usize,
+    fn128: usize,
+    fn64: usize,
+    fn_ptx: usize,
+}
+
+const fn lt_pair_index(a: fast_kernels::LtElem, b: fast_kernels::LtElem) -> Option<usize> {
+    use fast_kernels::LtElem;
+    match (a, b) {
+        (LtElem::F32, LtElem::F32) => Some(0),
+        (LtElem::F16, LtElem::F16) => Some(1),
+        (LtElem::Bf16, LtElem::Bf16) => Some(2),
+        (LtElem::E4m3, LtElem::E4m3) => Some(3),
+        (LtElem::E4m3, LtElem::E5m2) => Some(4),
+        (LtElem::E5m2, LtElem::E4m3) => Some(5),
+        (LtElem::E5m2, LtElem::E5m2) => Some(6),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy)]
 struct CachedKernels {
     module: usize,
@@ -533,6 +559,7 @@ struct CachedKernels {
     fn_bf16_batched_indirect: usize,
     fn_sgemv_strided: usize,
     fn_strsm_f32: usize,
+    cu_count: u32,
     /// Optional fast kernel module (`0` when unavailable; dispatch then uses baseline kernels).
     fast: FastKernels,
 }
@@ -541,6 +568,7 @@ struct CachedKernels {
 struct FastKernels {
     module: usize,
     tiled_f32: usize,
+    tiled_f32_splitk: usize,
     tiled_f16: usize,
     tiled_bf16: usize,
     gemv_tn_f32: usize,
@@ -567,6 +595,7 @@ struct FastKernels {
     splitk_reduce_lt: usize,
     splitk_reduce_flat: usize,
     asm_handles: [[usize; 6]; NUM_ASM_SHAPES],
+    lt_sets: [LtKernelSet; 7],
     tile_gemv_tn_f16: usize,
     tile_gemv_tn_bf16: usize,
     q4_0_f32_mfma: usize,
@@ -673,6 +702,62 @@ struct GemmKernelCaps {
 }
 
 const NUM_ASM_SHAPES: usize = 6;
+
+fn collect_gemm_candidates(
+    m: u32,
+    n: u32,
+    batch: u32,
+    caps: GemmKernelCaps,
+    include_tile64: bool,
+) -> Vec<GemmStrategy> {
+    let tiles_128x64 = m.div_ceil(SKINNY_128X64_M).saturating_mul(n.div_ceil(SKINNY_128X64_N));
+    let mut cands = Vec::with_capacity(13);
+    if caps.has_asm_256x256 && m >= 1024 && n >= 1024 {
+        cands.push(GemmStrategy::Asm256x256);
+    }
+    if caps.has_asm_256 && m >= 1024 && n >= 1024 {
+        cands.push(GemmStrategy::Asm256x224);
+    }
+    if caps.has_asm_256x128 {
+        cands.push(GemmStrategy::Asm256x128);
+    }
+    if caps.has_asm_128 {
+        cands.push(GemmStrategy::Asm128x128);
+    }
+    if caps.has_asm_128x64 {
+        cands.push(GemmStrategy::Asm128x64);
+    }
+    if caps.has_asm_64x64 {
+        cands.push(GemmStrategy::Asm64x64);
+    }
+    if caps.has_256 && m >= TILE256_M && n >= TILE256_N {
+        cands.push(GemmStrategy::Tile256);
+    }
+    if caps.has_persist_sk
+        && batch == 1
+        && m >= SKINNY_128X64_M
+        && n >= SKINNY_128X64_N
+        && tiles_128x64 <= PERSIST_SK_MAX_TILES
+    {
+        cands.push(GemmStrategy::PersistStreamK);
+    }
+    if caps.has_skinny_128x64 && m >= SKINNY_128X64_M && n >= SKINNY_128X64_N {
+        cands.push(GemmStrategy::Skinny128x64);
+    }
+    if caps.has_skinny_64x64 && m >= SKINNY_64X64_MN && n >= SKINNY_64X64_MN {
+        cands.push(GemmStrategy::Skinny64x64);
+    }
+    if caps.has_sk && batch == 1 && m >= 128 && n >= 128 {
+        cands.push(GemmStrategy::StreamK);
+    }
+    if caps.has_128 && m >= TILE128_MN && n >= TILE128_MN {
+        cands.push(GemmStrategy::Tile128);
+    }
+    if include_tile64 {
+        cands.push(GemmStrategy::Tile64);
+    }
+    cands
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AsmShapeIdx {
@@ -1366,9 +1451,45 @@ impl FastKernels {
                 let fk = Self::load_flash_attn(api);
                 let (q4_native_module, q4_native_fn, q4_ptx_module, q4_ptx_fn) =
                     Self::load_q4_gemv(api);
+                let get_from = |mod_handle: usize, kname: &str| -> usize {
+                    if mod_handle == 0 {
+                        return 0;
+                    }
+                    let Ok(tcname) = CString::new(kname) else {
+                        return 0;
+                    };
+                    let mut f: CUfunction = core::ptr::null_mut();
+                    if (api.cu_module_get_function)(&mut f, mod_handle as CUmodule, tcname.as_ptr())
+                        == CUDA_SUCCESS
+                    {
+                        f as usize
+                    } else {
+                        0
+                    }
+                };
+                let mut lt_sets = [LtKernelSet::default(); 7];
+                for (idx, &(ae, be)) in fast_kernels::LT_TYPE_PAIRS.iter().enumerate() {
+                    let base_lt = fast_kernels::lt_kernel_name(ae, be);
+                    let tile_fn = |prefix: &str| -> usize {
+                        let kname = base_lt.replacen("amda_gemm_lt_", prefix, 1);
+                        get_from(tk.module, &kname)
+                    };
+                    lt_sets[idx] = LtKernelSet {
+                        fn256: tile_fn("amda_tile256_gemm_lt_"),
+                        fn_ps: tile_fn("amda_tile_persist_sk_128x64_gemm_lt_"),
+                        fn_s128: tile_fn("amda_tile_skinny_128x64_gemm_lt_"),
+                        fn_s64: tile_fn("amda_tile_skinny_64x64_gemm_lt_"),
+                        fn_sk: tile_fn("amda_tile_streamk_gemm_lt_"),
+                        fn128: tile_fn("amda_tile128_gemm_lt_"),
+                        fn64: tile_fn("amda_tile_gemm_lt_"),
+                        fn_ptx: get_from(module as usize, &base_lt),
+                    };
+                }
+                let tiled_f32_splitk = get(fast_kernels::TILED_F32_SPLITK).unwrap_or(0);
                 Self {
                     module: module as usize,
                     tiled_f32,
+                    tiled_f32_splitk,
                     tiled_f16,
                     tiled_bf16,
                     gemv_tn_f32,
@@ -1394,6 +1515,7 @@ impl FastKernels {
                     splitk_reduce_lt: tk.splitk_reduce_lt,
                     splitk_reduce_flat: tk.splitk_reduce_flat,
                     asm_handles: tk.asm_handles,
+                    lt_sets,
                     tile_gemv_tn_f16: tk.gemv_f16,
                     tile_gemv_tn_bf16: tk.gemv_bf16,
                     q4_0_f32_mfma: tk.q4_0_f32_mfma,
@@ -1623,7 +1745,7 @@ struct HandleEntry {
 struct CublasState {
     next_id: usize,
     handles: HashMap<usize, HandleEntry>,
-    lt_handles: HashMap<usize, (usize, std::sync::Arc<Mutex<()>>)>,
+    lt_handles: HashMap<usize, usize>,
     lt_descs: HashMap<usize, LtMatmulDesc>,
     lt_layouts: HashMap<usize, LtMatrixLayout>,
     lt_prefs: HashMap<usize, LtPreference>,
@@ -2278,19 +2400,34 @@ where
 }
 
 fn load_gemm_kernels_if_needed(handle_id: usize) -> Result<(CachedKernels, CudaStreamT), CublasStatusT> {
-    let (cached, stream) = {
+    let (kernels, _sk_ws, stream) = load_gemm_kernels_for_stream(handle_id, None)?;
+    Ok((kernels, stream))
+}
+
+#[allow(clippy::type_complexity)]
+fn load_gemm_kernels_for_stream(
+    handle_id: usize,
+    stream_override: Option<CudaStreamT>,
+) -> Result<(CachedKernels, Option<(u64, u64, u32)>, CudaStreamT), CublasStatusT> {
+    let (cached, sk_ws, stream) = {
         let st = state().lock().expect("cublas state lock");
         let entry = st
             .handles
             .get(&handle_id)
             .ok_or(CublasStatusT::CUBLAS_STATUS_NOT_INITIALIZED)?;
-        (entry.kernels, entry.stream as CudaStreamT)
+        let sk_ws = (entry.sk_ws_num_wgs != 0
+            && entry.sk_ws_partials != 0
+            && entry.sk_ws_flags != 0)
+            .then_some((entry.sk_ws_partials, entry.sk_ws_flags, entry.sk_ws_num_wgs));
+        let effective_stream = stream_override.unwrap_or(entry.stream as CudaStreamT);
+        (entry.kernels, sk_ws, effective_stream)
     };
     if let Some(k) = cached {
-        return Ok((k, stream));
+        return Ok((k, sk_ws, stream));
     }
 
     let api = resolve_cuda_api()?;
+    let cu_count = device_cu_count(resolve_extended_cuda_api());
     let mut module: CUmodule = core::ptr::null_mut();
     let rc = (api.cu_module_load_data)(&mut module, GEMM_KERNELS_PTX.as_ptr() as *const c_void);
     if rc != CUDA_SUCCESS {
@@ -2335,6 +2472,7 @@ fn load_gemm_kernels_if_needed(handle_id: usize) -> Result<(CachedKernels, CudaS
             fn_bf16_batched_indirect,
             fn_sgemv_strided,
             fn_strsm_f32,
+            cu_count,
             fast: FastKernels::load(api),
         },
         _ => {
@@ -2366,7 +2504,7 @@ fn load_gemm_kernels_if_needed(handle_id: usize) -> Result<(CachedKernels, CudaS
     if chosen.fast.q4_0_splitk_reduce != 0 {
         let _ = ensure_q4_splitk_workspace(handle_id, resolve_extended_cuda_api());
     }
-    Ok((chosen, stream))
+    Ok((chosen, sk_ws, stream))
 }
 
 #[derive(Clone, Copy)]
@@ -2398,6 +2536,53 @@ fn dispatch_gemm(
     batch_count: c_int,
     prec: GemmPrecision,
 ) -> Result<(), CublasStatusT> {
+    dispatch_gemm_with_stream(
+        handle,
+        transa,
+        transb,
+        m,
+        n,
+        k,
+        alpha,
+        a_ptr,
+        lda,
+        stride_a,
+        b_ptr,
+        ldb,
+        stride_b,
+        beta,
+        c_ptr,
+        ldc,
+        stride_c,
+        batch_count,
+        prec,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_gemm_with_stream(
+    handle: CublasHandleT,
+    transa: CublasOperationT,
+    transb: CublasOperationT,
+    m: c_int,
+    n: c_int,
+    k: c_int,
+    alpha: f32,
+    a_ptr: *const c_void,
+    lda: c_int,
+    stride_a: c_longlong,
+    b_ptr: *const c_void,
+    ldb: c_int,
+    stride_b: c_longlong,
+    beta: f32,
+    c_ptr: *mut c_void,
+    ldc: c_int,
+    stride_c: c_longlong,
+    batch_count: c_int,
+    prec: GemmPrecision,
+    stream_override: Option<CudaStreamT>,
+) -> Result<(), CublasStatusT> {
     if handle.is_null() {
         return Err(CublasStatusT::CUBLAS_STATUS_NOT_INITIALIZED);
     }
@@ -2417,7 +2602,8 @@ fn dispatch_gemm(
         return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
     }
 
-    let (kernels, stream) = load_gemm_kernels_if_needed(handle as usize)?;
+    let (kernels, cached_sk_ws, stream) =
+        load_gemm_kernels_for_stream(handle as usize, stream_override)?;
     let ta_flag: u32 = u32::from(!matches!(transa, CublasOperationT::CUBLAS_OP_N));
     let tb_flag: u32 = u32::from(!matches!(transb, CublasOperationT::CUBLAS_OP_N));
 
@@ -2926,6 +3112,110 @@ fn dispatch_gemm(
                     )
                 }
                 _ => {
+                    if matches!(prec, GemmPrecision::F32)
+                        && beta == 0.0
+                        && gz == 1
+                        && (m as u32).is_multiple_of(4)
+                        && fast.tiled_f32_splitk != 0
+                        && fast.splitk_reduce_flat != 0
+                    {
+                        let n_tiles = (m as u32).div_ceil(64) * (n as u32).div_ceil(64);
+                        if n_tiles < (cu_count / 2).max(1) && (k as u32) >= 512 {
+                            if let Some((ws_p, _, nwgs)) = sk_ws {
+                                let ws_bytes = (nwgs as usize * STREAMK_PARTIAL_ELEMS * 4)
+                                    .max(ASM_SPLITK_WS_BYTES);
+                                let mn_bytes = (m as usize) * (n as usize) * 4;
+                                if mn_bytes > 0 {
+                                    let max_sk_ws = (ws_bytes / mn_bytes).min(32) as u32;
+                                    let split_k = (cu_count / n_tiles.max(1))
+                                        .min((k as u32) / 128)
+                                        .min(max_sk_ws)
+                                        .max(1);
+                                    if split_k > 1 {
+                                        let mut sk_ws_p = ws_p;
+                                        let mut sk_split_k = split_k;
+                                        let mut da_ptr = d_a as u64;
+                                        let mut db_ptr = d_b as u64;
+                                        let mut sk_m = m as u32;
+                                        let mut sk_n = n as u32;
+                                        let mut sk_k = k as u32;
+                                        let mut sk_lda = lda as u32;
+                                        let mut sk_ldb = ldb as u32;
+                                        let mut sk_ta = ta_flag;
+                                        let mut sk_tb = tb_flag;
+                                        let mut sk_params: [*mut c_void; 11] = [
+                                            (&mut da_ptr as *mut u64).cast(),
+                                            (&mut db_ptr as *mut u64).cast(),
+                                            (&mut sk_ws_p as *mut u64).cast(),
+                                            (&mut sk_m as *mut u32).cast(),
+                                            (&mut sk_n as *mut u32).cast(),
+                                            (&mut sk_k as *mut u32).cast(),
+                                            (&mut sk_lda as *mut u32).cast(),
+                                            (&mut sk_ldb as *mut u32).cast(),
+                                            (&mut sk_ta as *mut u32).cast(),
+                                            (&mut sk_tb as *mut u32).cast(),
+                                            (&mut sk_split_k as *mut u32).cast(),
+                                        ];
+                                        let rc1 = (api.cu_launch_kernel)(
+                                            fast.tiled_f32_splitk as CUfunction,
+                                            (m as u32).div_ceil(64),
+                                            (n as u32).div_ceil(64),
+                                            split_k,
+                                            fast_kernels::FAST_BLOCK_THREADS,
+                                            1,
+                                            1,
+                                            0,
+                                            stream as CUstream,
+                                            sk_params.as_mut_ptr(),
+                                            core::ptr::null_mut(),
+                                        );
+                                        if rc1 != CUDA_SUCCESS {
+                                            return Err(CublasStatusT::CUBLAS_STATUS_EXECUTION_FAILED);
+                                        }
+                                        let mut dc_ptr = d_c as u64;
+                                        let mut null_scale: u64 = 0;
+                                        let mut red_m = m as u32;
+                                        let mut red_n = n as u32;
+                                        let mut red_ldc = ldc as u32;
+                                        let mut red_split_k = split_k;
+                                        let mut red_alpha = alpha;
+                                        let mut red_out_kind: u32 = 1;
+                                        let red_gx = ((red_m / 4) * red_n).div_ceil(256).max(1);
+                                        let mut red_params: [*mut c_void; 10] = [
+                                            (&mut sk_ws_p as *mut u64).cast(),
+                                            (&mut dc_ptr as *mut u64).cast(),
+                                            (&mut null_scale as *mut u64).cast(),
+                                            (&mut null_scale as *mut u64).cast(),
+                                            (&mut red_m as *mut u32).cast(),
+                                            (&mut red_n as *mut u32).cast(),
+                                            (&mut red_ldc as *mut u32).cast(),
+                                            (&mut red_split_k as *mut u32).cast(),
+                                            (&mut red_alpha as *mut f32).cast(),
+                                            (&mut red_out_kind as *mut u32).cast(),
+                                        ];
+                                        let rc2 = (api.cu_launch_kernel)(
+                                            fast.splitk_reduce_flat as CUfunction,
+                                            red_gx,
+                                            1,
+                                            1,
+                                            256,
+                                            1,
+                                            1,
+                                            0,
+                                            stream as CUstream,
+                                            red_params.as_mut_ptr(),
+                                            core::ptr::null_mut(),
+                                        );
+                                        return if rc2 == CUDA_SUCCESS {
+                                            Ok(())
+                                        } else {
+                                            Err(CublasStatusT::CUBLAS_STATUS_EXECUTION_FAILED)
+                                        };
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let mfma64 = match prec {
                         GemmPrecision::F32 => 0,
                         GemmPrecision::F16 { .. } => fast.tile_f16,
@@ -3116,7 +3406,11 @@ fn dispatch_gemm(
             2u8,
         ),
     };
+    let allow_asm = std::env::var("AMDA_CUBLAS_ASM").as_deref() != Ok("0");
     let asm_elig = |shape: AsmShapeIdx| -> bool {
+        if !allow_asm {
+            return false;
+        }
         let Some((dt, _)) = asm_prec else {
             return false;
         };
@@ -3155,101 +3449,56 @@ fn dispatch_gemm(
         || has_asm_128
         || has_asm_128x64
         || has_asm_64x64;
-    let cu_count = if has_any_asm || fn256 != 0 || fn_sk != 0 || fn_ps != 0 {
-        device_cu_count(ext)
-    } else {
-        304
-    };
-    let has_ws_sk = (fn_sk != 0 || fn_ps != 0 || has_any_asm) && gz == 1;
+    let cu_count = kernels.cu_count;
+    let has_ws_sk = (fn_sk != 0
+        || fn_ps != 0
+        || has_any_asm
+        || (matches!(prec, GemmPrecision::F32)
+            && fast.tiled_f32_splitk != 0
+            && fast.splitk_reduce_flat != 0))
+        && gz == 1;
     let sk_ws = if has_ws_sk {
-        ensure_streamk_workspace(handle as usize, ext, cu_count)
+        cached_sk_ws.or_else(|| ensure_streamk_workspace(handle as usize, ext, cu_count))
     } else {
         None
     };
-    let strat = select_gemm_strategy(
-        m as u32,
-        n as u32,
-        k as u32,
-        gz,
-        cu_count,
-        GemmKernelCaps {
-            has_asm_256x256,
-            has_asm_256,
-            has_asm_256x128,
-            has_asm_128,
-            has_asm_128x64,
-            has_asm_64x64,
-            has_256: fn256 != 0,
-            has_persist_sk: fn_ps != 0 && sk_ws.is_some(),
-            has_skinny_128x64: fn_s128 != 0,
-            has_skinny_64x64: fn_s64 != 0,
-            has_sk: fn_sk != 0 && sk_ws.is_some(),
-            has_128: fn128 != 0,
-        },
-    );
-    let tiles_128x64_std =
-        (m as u32).div_ceil(SKINNY_128X64_M).saturating_mul((n as u32).div_ceil(SKINNY_128X64_N));
-    let mut cands = Vec::with_capacity(12);
-    if has_asm_256x256 && (m as u32) >= 1024 && (n as u32) >= 1024 {
-        cands.push(GemmStrategy::Asm256x256);
-    }
-    if has_asm_256 && (m as u32) >= 1024 && (n as u32) >= 1024 {
-        cands.push(GemmStrategy::Asm256x224);
-    }
-    if has_asm_256x128 {
-        cands.push(GemmStrategy::Asm256x128);
-    }
-    if has_asm_128 {
-        cands.push(GemmStrategy::Asm128x128);
-    }
-    if has_asm_128x64 {
-        cands.push(GemmStrategy::Asm128x64);
-    }
-    if has_asm_64x64 {
-        cands.push(GemmStrategy::Asm64x64);
-    }
-    if fn256 != 0 && (m as u32) >= TILE256_M && (n as u32) >= TILE256_N {
-        cands.push(GemmStrategy::Tile256);
-    }
-    if fn_ps != 0
-        && sk_ws.is_some()
-        && gz == 1
-        && (m as u32) >= SKINNY_128X64_M
-        && (n as u32) >= SKINNY_128X64_N
-        && tiles_128x64_std <= PERSIST_SK_MAX_TILES
-    {
-        cands.push(GemmStrategy::PersistStreamK);
-    }
-    if fn_s128 != 0 && (m as u32) >= SKINNY_128X64_M && (n as u32) >= SKINNY_128X64_N {
-        cands.push(GemmStrategy::Skinny128x64);
-    }
-    if fn_s64 != 0 && (m as u32) >= SKINNY_64X64_MN && (n as u32) >= SKINNY_64X64_MN {
-        cands.push(GemmStrategy::Skinny64x64);
-    }
-    if fn_sk != 0 && sk_ws.is_some() && gz == 1 && (m as u32) >= 128 && (n as u32) >= 128 {
-        cands.push(GemmStrategy::StreamK);
-    }
-    if fn128 != 0 && (m as u32) >= TILE128_MN && (n as u32) >= TILE128_MN {
-        cands.push(GemmStrategy::Tile128);
-    }
-    cands.push(GemmStrategy::Tile64);
-    let chosen = measure_or_cached_gemm_strategy(
-        AutotuneKey {
-            prec_tag,
-            m: m as u32,
-            n: n as u32,
-            k: k as u32,
-            ta: ta_flag,
-            tb: tb_flag,
-            batch: gz,
-        },
-        strat,
-        &cands,
-        ext,
-        stream as CUstream,
-        beta == 0.0,
-        |cand| launch_std(cand, sk_ws, cu_count),
-    );
+    let caps = GemmKernelCaps {
+        has_asm_256x256,
+        has_asm_256,
+        has_asm_256x128,
+        has_asm_128,
+        has_asm_128x64,
+        has_asm_64x64,
+        has_256: fn256 != 0,
+        has_persist_sk: fn_ps != 0 && sk_ws.is_some(),
+        has_skinny_128x64: fn_s128 != 0,
+        has_skinny_64x64: fn_s64 != 0,
+        has_sk: fn_sk != 0 && sk_ws.is_some(),
+        has_128: fn128 != 0,
+    };
+    let strat = select_gemm_strategy(m as u32, n as u32, k as u32, gz, cu_count, caps);
+    let chosen = if beta == 0.0 && std::env::var("AMDA_CUBLAS_AUTOTUNE").as_deref() == Ok("1") {
+        let cands = collect_gemm_candidates(m as u32, n as u32, gz, caps, true);
+        measure_or_cached_gemm_strategy(
+            AutotuneKey {
+                prec_tag,
+                m: m as u32,
+                n: n as u32,
+                k: k as u32,
+                ta: ta_flag,
+                tb: tb_flag,
+                batch: gz,
+            },
+            strat,
+            &cands,
+            ext,
+            stream as CUstream,
+            true,
+            |cand| launch_std(cand, sk_ws, cu_count),
+        )
+    } else {
+        strat
+    };
     launch_std(chosen, sk_ws, cu_count)
 }
 
@@ -4756,10 +5005,7 @@ pub extern "C" fn cublasLtCreate(lightHandle: *mut CublasLtHandleT) -> CublasSta
         }
         let mut st = state().lock().expect("cublas state lock");
         let lt_id = st.alloc_id();
-        st.lt_handles.insert(
-            lt_id,
-            (inner as usize, std::sync::Arc::new(Mutex::new(()))),
-        );
+        st.lt_handles.insert(lt_id, inner as usize);
         unsafe {
             *lightHandle = lt_id as CublasLtHandleT;
         }
@@ -4778,7 +5024,6 @@ pub extern "C" fn cublasLtDestroy(lightHandle: CublasLtHandleT) -> CublasStatusT
             st.lt_handles
                 .remove(&(lightHandle as usize))
                 .ok_or(CublasStatusT::CUBLAS_STATUS_NOT_INITIALIZED)?
-                .0
         };
         let rc = cublasDestroy_v2(inner as CublasHandleT);
         if rc != CublasStatusT::CUBLAS_STATUS_SUCCESS {
@@ -5268,13 +5513,20 @@ pub extern "C" fn cublasLtMatmul(
         {
             return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
         }
-        let ((cublas_id, lt_lock), desc, la, lb, lc, ld_out) = {
+        let (cublas_id, cached_kernels, cached_sk_ws, desc, la, lb, lc, ld_out) = {
             let st = state().lock().expect("cublas state lock");
-            let h = st
+            let cublas_id = *st
                 .lt_handles
                 .get(&(lightHandle as usize))
-                .ok_or(CublasStatusT::CUBLAS_STATUS_NOT_INITIALIZED)?
-                .clone();
+                .ok_or(CublasStatusT::CUBLAS_STATUS_NOT_INITIALIZED)?;
+            let entry = st
+                .handles
+                .get(&cublas_id)
+                .ok_or(CublasStatusT::CUBLAS_STATUS_NOT_INITIALIZED)?;
+            let sk_ws = (entry.sk_ws_num_wgs != 0
+                && entry.sk_ws_partials != 0
+                && entry.sk_ws_flags != 0)
+                .then_some((entry.sk_ws_partials, entry.sk_ws_flags, entry.sk_ws_num_wgs));
             let desc = *st
                 .lt_descs
                 .get(&(computeDesc as usize))
@@ -5295,7 +5547,7 @@ pub extern "C" fn cublasLtMatmul(
                 .lt_layouts
                 .get(&(Ddesc as usize))
                 .ok_or(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE)?;
-            (h, desc, la, lb, lc, ld_out)
+            (cublas_id, entry.kernels, sk_ws, desc, la, lb, lc, ld_out)
         };
 
         if lc.rows != ld_out.rows || lc.cols != ld_out.cols || lc.order != ld_out.order {
@@ -5588,18 +5840,7 @@ pub extern "C" fn cublasLtMatmul(
                 _ => return Err(CublasStatusT::CUBLAS_STATUS_NOT_SUPPORTED),
             };
 
-        let _guard = lt_lock.lock().expect("lt launch serializer lock");
-        let prev_stream = {
-            let mut st = state().lock().expect("cublas state lock");
-            let entry = st
-                .handles
-                .get_mut(&cublas_id)
-                .ok_or(CublasStatusT::CUBLAS_STATUS_NOT_INITIALIZED)?;
-            let prev = entry.stream;
-            entry.stream = stream as usize;
-            prev
-        };
-        let res = if needs_lt_kernel {
+        if needs_lt_kernel {
             let row_major = matches!(ld_out.order, CublasLtOrderT::CUBLASLT_ORDER_ROW);
             // Row-major layouts are computed as the transposed column-major product, which swaps
             // the operand roles (and their scales) and makes the per-D-row bias column-indexed.
@@ -5628,6 +5869,9 @@ pub extern "C" fn cublasLtMatmul(
             }
             dispatch_gemm_lt(
                 cublas_id as CublasHandleT,
+                stream,
+                cached_kernels,
+                cached_sk_ws,
                 LtGemmArgs {
                     transa,
                     transb,
@@ -5656,7 +5900,7 @@ pub extern "C" fn cublasLtMatmul(
                 },
             )
         } else {
-            dispatch_gemm(
+            dispatch_gemm_with_stream(
                 cublas_id as CublasHandleT,
                 transa,
                 transb,
@@ -5676,15 +5920,9 @@ pub extern "C" fn cublasLtMatmul(
                 stride_c,
                 batch_count,
                 prec,
+                Some(stream),
             )
-        };
-        {
-            let mut st = state().lock().expect("cublas state lock");
-            if let Some(entry) = st.handles.get_mut(&cublas_id) {
-                entry.stream = prev_stream;
-            }
         }
-        res
     })
 }
 
@@ -5761,7 +5999,13 @@ struct LtGemmArgs {
 }
 
 /// Launches Matrix-Core (`tile256`, `streamk`, `tile128`, `tile64`) or PTX `cublasLt` GEMM.
-fn dispatch_gemm_lt(handle: CublasHandleT, args: LtGemmArgs) -> Result<(), CublasStatusT> {
+fn dispatch_gemm_lt(
+    handle: CublasHandleT,
+    stream: CudaStreamT,
+    cached_kernels: Option<CachedKernels>,
+    cached_sk_ws: Option<(u64, u64, u32)>,
+    args: LtGemmArgs,
+) -> Result<(), CublasStatusT> {
     if handle.is_null() {
         return Err(CublasStatusT::CUBLAS_STATUS_NOT_INITIALIZED);
     }
@@ -5771,49 +6015,27 @@ fn dispatch_gemm_lt(handle: CublasHandleT, args: LtGemmArgs) -> Result<(), Cubla
     if args.m == 0 || args.n == 0 {
         return Ok(());
     }
-    let (kernels, stream) = load_gemm_kernels_if_needed(handle as usize)?;
+    let (kernels, cached_sk_ws, stream) = if let Some(k) = cached_kernels {
+        (k, cached_sk_ws, stream)
+    } else {
+        load_gemm_kernels_for_stream(handle as usize, Some(stream))?
+    };
     if kernels.fast.module == 0 {
         return Err(CublasStatusT::CUBLAS_STATUS_NOT_SUPPORTED);
     }
     let api = resolve_cuda_api()?;
     let ext = resolve_extended_cuda_api();
-    let get_lt_fn = |mod_handle: usize, prefix: &str, base_lt: &str| -> usize {
-        if mod_handle == 0 {
-            return 0;
-        }
-        let kname = base_lt.replacen("amda_gemm_lt_", prefix, 1);
-        let Ok(tcname) = CString::new(kname) else {
-            return 0;
-        };
-        let mut f: CUfunction = core::ptr::null_mut();
-        if (api.cu_module_get_function)(&mut f, mod_handle as CUmodule, tcname.as_ptr())
-            == CUDA_SUCCESS
-        {
-            f as usize
-        } else {
-            0
-        }
-    };
-    let base_lt = fast_kernels::lt_kernel_name(args.a_elem, args.b_elem);
-    let fn256 = get_lt_fn(kernels.fast.tile_module, "amda_tile256_gemm_lt_", &base_lt);
-    let fn_ps = get_lt_fn(kernels.fast.tile_module, "amda_tile_persist_sk_128x64_gemm_lt_", &base_lt);
-    let fn_s128 = get_lt_fn(kernels.fast.tile_module, "amda_tile_skinny_128x64_gemm_lt_", &base_lt);
-    let fn_s64 = get_lt_fn(kernels.fast.tile_module, "amda_tile_skinny_64x64_gemm_lt_", &base_lt);
-    let fn_sk = get_lt_fn(kernels.fast.tile_module, "amda_tile_streamk_gemm_lt_", &base_lt);
-    let fn128 = get_lt_fn(kernels.fast.tile_module, "amda_tile128_gemm_lt_", &base_lt);
-    let fn64 = get_lt_fn(kernels.fast.tile_module, "amda_tile_gemm_lt_", &base_lt);
-    let fn_ptx = {
-        let cname = CString::new(base_lt.as_str())
-            .map_err(|_| CublasStatusT::CUBLAS_STATUS_INTERNAL_ERROR)?;
-        let mut f: CUfunction = core::ptr::null_mut();
-        if (api.cu_module_get_function)(&mut f, kernels.fast.module as CUmodule, cname.as_ptr())
-            == CUDA_SUCCESS
-        {
-            f as usize
-        } else {
-            0
-        }
-    };
+    let lt_idx = lt_pair_index(args.a_elem, args.b_elem)
+        .ok_or(CublasStatusT::CUBLAS_STATUS_NOT_SUPPORTED)?;
+    let lt_set = kernels.fast.lt_sets[lt_idx];
+    let fn256 = lt_set.fn256;
+    let fn_ps = lt_set.fn_ps;
+    let fn_s128 = lt_set.fn_s128;
+    let fn_s64 = lt_set.fn_s64;
+    let fn_sk = lt_set.fn_sk;
+    let fn128 = lt_set.fn128;
+    let fn64 = lt_set.fn64;
+    let fn_ptx = lt_set.fn_ptx;
     if fn256 == 0
         && fn_ps == 0
         && fn_s128 == 0
@@ -5869,7 +6091,11 @@ fn dispatch_gemm_lt(handle: CublasHandleT, args: LtGemmArgs) -> Result<(), Cubla
         (fast_kernels::LtElem::E5m2, fast_kernels::LtElem::E5m2) => Some(AsmDtypeIdx::E5m2E5m2),
         _ => None,
     };
+    let allow_asm = std::env::var("AMDA_CUBLAS_ASM").as_deref() != Ok("0");
     let asm_lt_elig = |shape: AsmShapeIdx| -> bool {
+        if !allow_asm {
+            return false;
+        }
         let Some(dt) = asm_dt else {
             return false;
         };
@@ -5908,96 +6134,33 @@ fn dispatch_gemm_lt(handle: CublasHandleT, args: LtGemmArgs) -> Result<(), Cubla
         || has_asm_128
         || has_asm_128x64
         || has_asm_64x64;
-    let cu_count = if has_any_asm || fn256 != 0 || fn_sk != 0 || fn_ps != 0 {
-        device_cu_count(ext)
-    } else {
-        304
-    };
+    let cu_count = kernels.cu_count;
     let sk_ws = if (fn_sk != 0 || fn_ps != 0 || has_any_asm) && args.batch_count == 1 {
-        ensure_streamk_workspace(handle as usize, ext, cu_count)
+        cached_sk_ws.or_else(|| ensure_streamk_workspace(handle as usize, ext, cu_count))
     } else {
         None
     };
-    let tiles_128x64_lt =
-        m.div_ceil(SKINNY_128X64_M).saturating_mul(n.div_ceil(SKINNY_128X64_N));
 
-    let mut cands = Vec::with_capacity(12);
-    if has_asm_256x256 && m >= 1024 && n >= 1024 {
-        cands.push(GemmStrategy::Asm256x256);
-    }
-    if has_asm_256 && m >= 1024 && n >= 1024 {
-        cands.push(GemmStrategy::Asm256x224);
-    }
-    if has_asm_256x128 {
-        cands.push(GemmStrategy::Asm256x128);
-    }
-    if has_asm_128 {
-        cands.push(GemmStrategy::Asm128x128);
-    }
-    if has_asm_128x64 {
-        cands.push(GemmStrategy::Asm128x64);
-    }
-    if has_asm_64x64 {
-        cands.push(GemmStrategy::Asm64x64);
-    }
-    if fn256 != 0 && m >= TILE256_M && n >= TILE256_N {
-        cands.push(GemmStrategy::Tile256);
-    }
-    if fn_ps != 0
-        && sk_ws.is_some()
-        && args.batch_count == 1
-        && m >= SKINNY_128X64_M
-        && n >= SKINNY_128X64_N
-        && tiles_128x64_lt <= PERSIST_SK_MAX_TILES
-    {
-        cands.push(GemmStrategy::PersistStreamK);
-    }
-    if fn_s128 != 0 && m >= SKINNY_128X64_M && n >= SKINNY_128X64_N {
-        cands.push(GemmStrategy::Skinny128x64);
-    }
-    if fn_s64 != 0 && m >= SKINNY_64X64_MN && n >= SKINNY_64X64_MN {
-        cands.push(GemmStrategy::Skinny64x64);
-    }
-    if fn_sk != 0 && sk_ws.is_some() && args.batch_count == 1 && m >= 128 && n >= 128 {
-        cands.push(GemmStrategy::StreamK);
-    }
-    if fn128 != 0 && m >= TILE128_MN && n >= TILE128_MN {
-        cands.push(GemmStrategy::Tile128);
-    }
-    if fn64 != 0 || fn_ptx != 0 {
-        cands.push(GemmStrategy::Tile64);
-    }
-    let strat = select_gemm_strategy(
-        m,
-        n,
-        k,
-        args.batch_count as u32,
-        cu_count,
-        GemmKernelCaps {
-            has_asm_256x256,
-            has_asm_256,
-            has_asm_256x128,
-            has_asm_128,
-            has_asm_128x64,
-            has_asm_64x64,
-            has_256: fn256 != 0,
-            has_persist_sk: fn_ps != 0 && sk_ws.is_some(),
-            has_skinny_128x64: fn_s128 != 0,
-            has_skinny_64x64: fn_s64 != 0,
-            has_sk: fn_sk != 0 && sk_ws.is_some(),
-            has_128: fn128 != 0,
-        },
-    );
-    let prec_tag = 10u8 + (args.a_elem as u8) * 4 + (args.b_elem as u8);
-    let at_key = AutotuneKey {
-        prec_tag,
-        m,
-        n,
-        k,
-        ta,
-        tb,
-        batch: args.batch_count as u32,
+    let m_imm = m;
+    let n_imm = n;
+    let k_imm = k;
+    let ta_imm = ta;
+    let tb_imm = tb;
+    let caps = GemmKernelCaps {
+        has_asm_256x256,
+        has_asm_256,
+        has_asm_256x128,
+        has_asm_128,
+        has_asm_128x64,
+        has_asm_64x64,
+        has_256: fn256 != 0,
+        has_persist_sk: fn_ps != 0 && sk_ws.is_some(),
+        has_skinny_128x64: fn_s128 != 0,
+        has_skinny_64x64: fn_s64 != 0,
+        has_sk: fn_sk != 0 && sk_ws.is_some(),
+        has_128: fn128 != 0,
     };
+    let strat = select_gemm_strategy(m_imm, n_imm, k_imm, args.batch_count as u32, cu_count, caps);
 
     let mut launch_lt = |strat: GemmStrategy| -> Result<(), CublasStatusT> {
         if let Some(shape) = strat.as_asm_shape() {
@@ -6196,15 +6359,36 @@ fn dispatch_gemm_lt(handle: CublasHandleT, args: LtGemmArgs) -> Result<(), Cubla
         Ok(())
     };
 
-    let chosen = measure_or_cached_gemm_strategy(
-        at_key,
-        strat,
-        &cands,
-        ext,
-        stream as CUstream,
-        args.beta == 0.0,
-        &mut launch_lt,
-    );
+    let chosen = if args.beta == 0.0 && std::env::var("AMDA_CUBLAS_AUTOTUNE").as_deref() == Ok("1") {
+        let prec_tag = 10u8 + (args.a_elem as u8) * 4 + (args.b_elem as u8);
+        let at_key = AutotuneKey {
+            prec_tag,
+            m: m_imm,
+            n: n_imm,
+            k: k_imm,
+            ta: ta_imm,
+            tb: tb_imm,
+            batch: args.batch_count as u32,
+        };
+        let cands = collect_gemm_candidates(
+            m_imm,
+            n_imm,
+            args.batch_count as u32,
+            caps,
+            fn64 != 0 || fn_ptx != 0,
+        );
+        measure_or_cached_gemm_strategy(
+            at_key,
+            strat,
+            &cands,
+            ext,
+            stream as CUstream,
+            true,
+            &mut launch_lt,
+        )
+    } else {
+        strat
+    };
     launch_lt(chosen)
 }
 
@@ -7091,7 +7275,7 @@ mod tests {
     fn cublas_fast_kernels_compile_and_match_cpu_across_tiles_and_gemv() {
         let ptx_src = crate::fast_kernels::fast_gemm_kernels_ptx_source();
         let ptx_mod = parse_ptx(ptx_src).expect("fast PTX parse");
-        assert_eq!(ptx_mod.kernels.len(), 14);
+        assert_eq!(ptx_mod.kernels.len(), 15);
         let compiler = Compiler::with_cache_dir(None);
         let toolchain = LlvmToolchain::discover();
         for target in [IsaTarget::Gfx942, IsaTarget::Gfx1100] {
@@ -7350,6 +7534,84 @@ mod tests {
                 assert!(
                     (gpu_c[i] - cpu_c[i]).abs() < 1e-4,
                     "sgemm ({op_a:?},{op_b:?}) mismatch at {i}: gpu={} cpu={}",
+                    gpu_c[i],
+                    cpu_c[i]
+                );
+            }
+            assert_eq!(cudaFree(d_a), CudaErrorT::CudaSuccess);
+            assert_eq!(cudaFree(d_b), CudaErrorT::CudaSuccess);
+            assert_eq!(cudaFree(d_c), CudaErrorT::CudaSuccess);
+        }
+
+        // Split-K F32 skinny GEMM (`M=48, N=64, K=1024`, NN and TN, alpha=1.0, beta=0.0)
+        for (op_a, op_b) in [
+            (CublasOperationT::CUBLAS_OP_N, CublasOperationT::CUBLAS_OP_N),
+            (CublasOperationT::CUBLAS_OP_T, CublasOperationT::CUBLAS_OP_N),
+        ] {
+            let (sm, sn, sk) = (48usize, 64usize, 1024usize);
+            let ta = op_a != CublasOperationT::CUBLAS_OP_N;
+            let tb = op_b != CublasOperationT::CUBLAS_OP_N;
+            let (lda, a_cols) = if ta { (sk, sm) } else { (sm, sk) };
+            let (ldb, b_cols) = if tb { (sn, sk) } else { (sk, sn) };
+            let ldc = sm;
+            let ha: Vec<f32> = (0..(lda * a_cols))
+                .map(|i| ((i % 11) as f32) * 0.0625 - 0.3)
+                .collect();
+            let hb: Vec<f32> = (0..(ldb * b_cols))
+                .map(|i| ((i % 7) as f32) * 0.0625 - 0.1875)
+                .collect();
+            let mut cpu_c = vec![0.0f32; ldc * sn];
+            cpu_col_gemm_batch(
+                sm, sn, sk, ta, tb, 1.0, &ha, lda, 0, &hb, ldb, 0, 0.0, &mut cpu_c, ldc, 0, 1,
+            );
+            let (mut d_a, mut d_b, mut d_c) =
+                (core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut());
+            assert_eq!(cudaMalloc(&mut d_a, ha.len() * 4), CudaErrorT::CudaSuccess);
+            assert_eq!(cudaMalloc(&mut d_b, hb.len() * 4), CudaErrorT::CudaSuccess);
+            assert_eq!(cudaMalloc(&mut d_c, cpu_c.len() * 4), CudaErrorT::CudaSuccess);
+            assert_eq!(
+                cudaMemcpy(d_a, ha.as_ptr() as *const c_void, ha.len() * 4, CudaMemcpyKind::HostToDevice),
+                CudaErrorT::CudaSuccess
+            );
+            assert_eq!(
+                cudaMemcpy(d_b, hb.as_ptr() as *const c_void, hb.len() * 4, CudaMemcpyKind::HostToDevice),
+                CudaErrorT::CudaSuccess
+            );
+            let alpha = 1.0f32;
+            let beta = 0.0f32;
+            assert_eq!(
+                cublasSgemm_v2(
+                    handle,
+                    op_a,
+                    op_b,
+                    sm as c_int,
+                    sn as c_int,
+                    sk as c_int,
+                    &alpha,
+                    d_a as *const f32,
+                    lda as c_int,
+                    d_b as *const f32,
+                    ldb as c_int,
+                    &beta,
+                    d_c as *mut f32,
+                    ldc as c_int,
+                ),
+                CublasStatusT::CUBLAS_STATUS_SUCCESS
+            );
+            let mut gpu_c = vec![0.0f32; cpu_c.len()];
+            assert_eq!(
+                cudaMemcpy(
+                    gpu_c.as_mut_ptr() as *mut c_void,
+                    d_c,
+                    gpu_c.len() * 4,
+                    CudaMemcpyKind::DeviceToHost
+                ),
+                CudaErrorT::CudaSuccess
+            );
+            for i in 0..gpu_c.len() {
+                assert!(
+                    (gpu_c[i] - cpu_c[i]).abs() < 1e-3,
+                    "splitk sgemm ({op_a:?},{op_b:?}) mismatch at {i}: gpu={} cpu={}",
                     gpu_c[i],
                     cpu_c[i]
                 );

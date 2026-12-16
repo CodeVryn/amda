@@ -9,9 +9,12 @@ use crate::launch::{
 };
 use crate::memory::{MemoryPool, MemoryStats, VmmAccessProt, VmmRegistry, VMM_GRANULARITY};
 use crate::module::{
-    pack_kernargs, FattnNativeTable, KernelFunction, LoadedModule, MmqNativeTable, MmvqNativeTable,
+    pack_kernargs, pack_kernargs_into, FattnNativeTable, KernelFunction, LoadedModule,
+    MmqNativeTable, MmvqNativeTable,
 };
-use crate::stream::{acquire_pooled_signal, release_pooled_signal, Event, Stream};
+use crate::stream::{
+    acquire_pooled_signal, release_pooled_signal, Event, RetiredSignal, Stream,
+};
 use crate::trace::{
     format_hex_preview, profile_enabled, profile_now_us, record_profile_event, trace_enabled,
     trace_log,
@@ -240,8 +243,11 @@ impl Runtime {
             retired_signals: Mutex::new(Vec::new()),
             kernel_tiers: Mutex::new(HashMap::new()),
             promoted_kernels: Mutex::new(HashMap::new()),
+            has_promoted_kernels: AtomicBool::new(false),
             promote_threshold: AtomicU64::new(promote_threshold_from_env()),
             tier_stats: Mutex::new(TierStats::default()),
+            total_launches: AtomicU64::new(0),
+            warp_packed_launches: AtomicU64::new(0),
             kernarg_ring: Mutex::new(initial_ring),
             internal_module: Mutex::new(None),
             mmvq_table: Mutex::new(None),
@@ -254,16 +260,86 @@ impl Runtime {
             userptr_mappings: Mutex::new(HashMap::new()),
             dtoh_staging: Mutex::new(None),
             sync_launch: AtomicBool::new(!async_launch_enabled()),
+            needs_sys_acquire: AtomicBool::new(false),
         }))
     }
 }
 
-/// Coherent host-mapped `USERPTR` staging buffer for compute-blit `DtoH` transfers.
+/// Coherent host-mapped staging buffer (native GTT BO or `USERPTR` fallback) for compute-blit transfers.
 struct DtohStagingBuf {
     host_ptr: *mut u8,
-    layout: std::alloc::Layout,
+    layout: Option<std::alloc::Layout>,
     gpu_va: u64,
     size: usize,
+    is_gtt_bo: bool,
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn alloc_isolated_host_pages(bytes: usize) -> Option<(*mut u8, Option<std::alloc::Layout>)> {
+    const PROT_READ: i32 = 1;
+    const PROT_WRITE: i32 = 2;
+    const MAP_PRIVATE: i32 = 2;
+    const MAP_ANONYMOUS: i32 = 0x20;
+    extern "C" {
+        fn mmap(
+            addr: *mut core::ffi::c_void,
+            length: usize,
+            prot: i32,
+            flags: i32,
+            fd: i32,
+            offset: isize,
+        ) -> *mut core::ffi::c_void;
+    }
+    let ptr = unsafe {
+        mmap(
+            core::ptr::null_mut(),
+            bytes,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    if ptr as isize == -1 || ptr.is_null() {
+        None
+    } else {
+        Some((ptr.cast::<u8>(), None))
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+unsafe fn alloc_isolated_host_pages(bytes: usize) -> Option<(*mut u8, Option<std::alloc::Layout>)> {
+    let layout = std::alloc::Layout::from_size_align(bytes, 4096).ok()?;
+    let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+    if ptr.is_null() {
+        None
+    } else {
+        Some((ptr, Some(layout)))
+    }
+}
+
+unsafe fn free_isolated_host_pages(
+    host_ptr: *mut u8,
+    size: usize,
+    layout: Option<std::alloc::Layout>,
+) {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = layout;
+        extern "C" {
+            fn munmap(addr: *mut core::ffi::c_void, length: usize) -> i32;
+        }
+        unsafe {
+            let _ = munmap(host_ptr.cast::<core::ffi::c_void>(), size);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = size;
+        if let Some(l) = layout {
+            unsafe { std::alloc::dealloc(host_ptr, l) };
+        }
+    }
 }
 
 // SAFETY: Ownership of `host_ptr`/`layout` is guarded exclusively by `Context::dtoh_staging`.
@@ -286,11 +362,14 @@ pub struct Context {
     free_queues: Mutex<Vec<QueueId>>,
     dirty_queues: Arc<Mutex<HashSet<QueueId>>>,
     signal_pool: Arc<Mutex<Vec<SignalId>>>,
-    retired_signals: Mutex<Vec<SignalId>>,
+    retired_signals: Mutex<Vec<RetiredSignal>>,
     kernel_tiers: Mutex<HashMap<KernelHandle, (u64, CompileTier)>>,
     promoted_kernels: Mutex<HashMap<KernelHandle, PromotedKernel>>,
+    has_promoted_kernels: AtomicBool,
     promote_threshold: AtomicU64,
     tier_stats: Mutex<TierStats>,
+    total_launches: AtomicU64,
+    warp_packed_launches: AtomicU64,
     /// Lazily allocated VRAM ring backing asynchronous eager-launch kernarg blocks.
     kernarg_ring: Mutex<Option<KernargRing>>,
     /// Lazily compiled internal kernels (vectorized device-to-device copy).
@@ -315,6 +394,43 @@ pub struct Context {
     dtoh_staging: Mutex<Option<DtohStagingBuf>>,
     /// Forces the legacy blocking launch path (`AMDA_SYNC_LAUNCH=1` or [`Context::set_sync_launch`]).
     sync_launch: AtomicBool,
+    /// Tracks whether a newly loaded/promoted code object requires a System-scope AQL acquire fence.
+    needs_sys_acquire: AtomicBool,
+}
+
+fn disable_warp_pack_env() -> bool {
+    static VAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| std::env::var("AMDA_DISABLE_WARP_PACK").as_deref() == Ok("1"))
+}
+
+fn async_system_fence_env() -> bool {
+    static VAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| std::env::var_os("AMDA_ASYNC_SYSTEM_FENCE").is_some_and(|v| v == "1"))
+}
+
+fn disable_mmvq_fastpath_env() -> bool {
+    static VAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| std::env::var("AMDA_DISABLE_MMVQ_FASTPATH").as_deref() == Ok("1"))
+}
+
+fn force_mmvq_fastpath_env() -> bool {
+    static VAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| std::env::var("AMDA_FORCE_MMVQ_FASTPATH").as_deref() == Ok("1"))
+}
+
+fn disable_mmq_fastpath_env() -> bool {
+    static VAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| std::env::var("AMDA_DISABLE_MMQ_FASTPATH").as_deref() == Ok("1"))
+}
+
+fn force_mmq_fastpath_env() -> bool {
+    static VAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| std::env::var("AMDA_FORCE_MMQ_FASTPATH").as_deref() == Ok("1"))
+}
+
+fn disable_native_fattn_env() -> bool {
+    static VAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| std::env::var("AMDA_DISABLE_NATIVE_FATTN").as_deref() == Ok("1"))
 }
 
 impl Context {
@@ -373,12 +489,18 @@ impl Context {
     }
 
     /// Synchronizes every dirty queue except `keep`, preserving the implicit cross-stream
-    /// ordering that eager launches had when they were fully blocking.
-    fn flush_dirty_queues_except(&self, keep: QueueId) -> Result<(), RuntimeError> {
+    /// ordering that eager launches had when they were fully blocking, and returns whether `keep`
+    /// is already present in `dirty_queues`.
+    fn flush_dirty_queues_except(&self, keep: QueueId) -> Result<bool, RuntimeError> {
+        let keep_dirty: bool;
         let pending: Vec<QueueId> = {
             let mut dq = self.dirty_queues.lock().expect("dirty queues lock");
-            if dq.is_empty() || (dq.len() == 1 && dq.contains(&keep)) {
-                return Ok(());
+            if dq.is_empty() {
+                return Ok(false);
+            }
+            keep_dirty = dq.contains(&keep);
+            if dq.len() == 1 && keep_dirty {
+                return Ok(true);
             }
             let others: Vec<QueueId> = dq.iter().copied().filter(|q| *q != keep).collect();
             for q in &others {
@@ -400,7 +522,7 @@ impl Context {
                 return Err(e);
             }
         }
-        Ok(())
+        Ok(keep_dirty)
     }
 
     /// Selects blocking (`true`) or asynchronous (`false`, default) eager kernel launches.
@@ -414,18 +536,21 @@ impl Context {
     }
 
     fn mmvq_native_table(&self) -> Option<Arc<MmvqNativeTable>> {
-        if std::env::var("AMDA_DISABLE_MMVQ_FASTPATH").as_deref() == Ok("1") {
+        if disable_mmvq_fastpath_env() {
             return None;
         }
         let enabled = self.device_info.backend_name == "kfd"
             || self.force_mmvq_fastpath.load(Ordering::Relaxed)
-            || std::env::var("AMDA_FORCE_MMVQ_FASTPATH").as_deref() == Ok("1");
+            || force_mmvq_fastpath_env();
         if !enabled {
             return None;
         }
         let mut guard = self.mmvq_table.lock().expect("mmvq table lock");
         if let Some(cached) = guard.as_ref() {
             return cached.clone();
+        }
+        if self.device_info.backend_name == "kfd" {
+            let _ = self.flush_dirty_queues();
         }
         let loaded = MmvqNativeTable::load(
             &*self.backend,
@@ -435,6 +560,9 @@ impl Context {
         )
         .ok()
         .map(Arc::new);
+        if loaded.is_some() {
+            self.needs_sys_acquire.store(true, Ordering::Release);
+        }
         *guard = Some(loaded.clone());
         loaded
     }
@@ -445,20 +573,21 @@ impl Context {
     }
 
     fn mmq_native_table(&self) -> Option<Arc<MmqNativeTable>> {
-        if !mmq_matrix_supported(self.device_info.isa)
-            || std::env::var("AMDA_DISABLE_MMQ_FASTPATH").as_deref() == Ok("1")
-        {
+        if !mmq_matrix_supported(self.device_info.isa) || disable_mmq_fastpath_env() {
             return None;
         }
         let enabled = self.device_info.backend_name == "kfd"
             || self.force_mmq_fastpath.load(Ordering::Relaxed)
-            || std::env::var("AMDA_FORCE_MMQ_FASTPATH").as_deref() == Ok("1");
+            || force_mmq_fastpath_env();
         if !enabled {
             return None;
         }
         let mut guard = self.mmq_table.lock().expect("mmq table lock");
         if let Some(cached) = guard.as_ref() {
             return cached.clone();
+        }
+        if self.device_info.backend_name == "kfd" {
+            let _ = self.flush_dirty_queues();
         }
         let loaded = MmqNativeTable::load(
             &*self.backend,
@@ -468,25 +597,29 @@ impl Context {
         )
         .ok()
         .map(Arc::new);
+        if loaded.is_some() {
+            self.needs_sys_acquire.store(true, Ordering::Release);
+        }
         *guard = Some(loaded.clone());
         loaded
     }
 
     fn fattn_native_table(&self) -> Option<Arc<FattnNativeTable>> {
-        if !tile_mfma_supported(self.device_info.isa)
-            || std::env::var("AMDA_DISABLE_NATIVE_FATTN").as_deref() == Ok("1")
-        {
+        if !tile_mfma_supported(self.device_info.isa) || disable_native_fattn_env() {
             return None;
         }
         let enabled = self.device_info.backend_name == "kfd"
             || self.force_mmq_fastpath.load(Ordering::Relaxed)
-            || std::env::var("AMDA_FORCE_MMQ_FASTPATH").as_deref() == Ok("1");
+            || force_mmq_fastpath_env();
         if !enabled {
             return None;
         }
         let mut guard = self.fattn_table.lock().expect("fattn table lock");
         if let Some(cached) = guard.as_ref() {
             return cached.clone();
+        }
+        if self.device_info.backend_name == "kfd" {
+            let _ = self.flush_dirty_queues();
         }
         let loaded = FattnNativeTable::load(
             &*self.backend,
@@ -496,6 +629,9 @@ impl Context {
         )
         .ok()
         .map(Arc::new);
+        if loaded.is_some() {
+            self.needs_sys_acquire.store(true, Ordering::Release);
+        }
         *guard = Some(loaded.clone());
         loaded
     }
@@ -654,7 +790,10 @@ impl Context {
 
     /// Returns cumulative Tier 0/1 compilation and hot-promotion counters.
     pub fn tier_stats(&self) -> TierStats {
-        *self.tier_stats.lock().expect("tier stats lock")
+        let mut st = *self.tier_stats.lock().expect("tier stats lock");
+        st.total_launches = self.total_launches.load(Ordering::Relaxed);
+        st.warp_packed_launches = self.warp_packed_launches.load(Ordering::Relaxed);
+        st
     }
 
     /// Overrides the launch count threshold after which a Tier 0 kernel promotes to Tier 1.
@@ -845,7 +984,7 @@ impl Context {
             if let Some(staging) = self.ensure_dtoh_staging(&mut staging_guard) {
                 used_compute = true;
                 let target_q = stream.map_or(self.default_queue, |s| s.queue_id);
-                self.flush_dirty_queues_except(target_q)?;
+                let _ = self.flush_dirty_queues_except(target_q)?;
                 let bulk_total = src.len() & !15usize;
                 let mut offset = 0usize;
                 while offset < bulk_total {
@@ -924,12 +1063,22 @@ impl Context {
         guard: &'a mut Option<DtohStagingBuf>,
     ) -> Option<&'a DtohStagingBuf> {
         if guard.is_none() {
-            let layout = std::alloc::Layout::from_size_align(DTOH_STAGING_BYTES, 4096).ok()?;
-            // SAFETY: `layout` has non-zero size and page alignment.
-            let host_ptr = unsafe { std::alloc::alloc_zeroed(layout) };
-            if host_ptr.is_null() {
-                return None;
+            if let Ok(Some((gpu_va, host_ptr))) = self
+                .backend
+                .alloc_coherent_host_staging(self.device_index, DTOH_STAGING_BYTES)
+            {
+                *guard = Some(DtohStagingBuf {
+                    host_ptr,
+                    layout: None,
+                    gpu_va,
+                    size: DTOH_STAGING_BYTES,
+                    is_gtt_bo: true,
+                });
+                return guard.as_ref();
             }
+            // SAFETY: Allocates dedicated page-aligned host pages isolated from glibc heap
+            // arenas on Linux so unrelated `free()`/`madvise()` never evict KFD `USERPTR`s.
+            let (host_ptr, layout) = unsafe { alloc_isolated_host_pages(DTOH_STAGING_BYTES) }?;
             match self
                 .backend
                 .register_userptr(self.device_index, host_ptr, DTOH_STAGING_BYTES)
@@ -940,11 +1089,12 @@ impl Context {
                         layout,
                         gpu_va,
                         size: DTOH_STAGING_BYTES,
+                        is_gtt_bo: false,
                     });
                 }
                 Err(_) => {
-                    // SAFETY: `host_ptr` was allocated with `layout` and failed registration.
-                    unsafe { std::alloc::dealloc(host_ptr, layout) };
+                    // SAFETY: `host_ptr` was allocated by `alloc_isolated_host_pages`.
+                    unsafe { free_isolated_host_pages(host_ptr, DTOH_STAGING_BYTES, layout) };
                     return None;
                 }
             }
@@ -970,7 +1120,7 @@ impl Context {
             if let Some(staging) = self.ensure_dtoh_staging(&mut staging_guard) {
                 used_compute = true;
                 let target_q = stream.map_or(self.default_queue, |s| s.queue_id);
-                self.flush_dirty_queues_except(target_q)?;
+                let _ = self.flush_dirty_queues_except(target_q)?;
                 let bulk_total = dst.len() & !15usize;
                 let mut offset = 0usize;
                 while offset < bulk_total {
@@ -1128,6 +1278,9 @@ impl Context {
         if let Some(m) = guard.as_ref() {
             return Ok(Arc::clone(m));
         }
+        if self.device_info.backend_name == "kfd" {
+            let _ = self.flush_dirty_queues();
+        }
         let module = Arc::new(LoadedModule::load(
             &*self.backend,
             &self.compiler,
@@ -1135,6 +1288,7 @@ impl Context {
             self.device_info.isa,
             DTOD_KERNEL_PTX.as_bytes(),
         )?);
+        self.needs_sys_acquire.store(true, Ordering::Release);
         *guard = Some(Arc::clone(&module));
         Ok(module)
     }
@@ -1287,6 +1441,7 @@ impl Context {
             self.device_info.isa,
             data,
         )?;
+        self.needs_sys_acquire.store(true, Ordering::Release);
         {
             let mut kt = self.kernel_tiers.lock().expect("kernel tiers lock");
             for kf in module.kernels.values() {
@@ -1342,6 +1497,9 @@ impl Context {
                 if let Some(p) = pk.remove(&h) {
                     objs.push(p.code_object);
                 }
+            }
+            if pk.is_empty() {
+                self.has_promoted_kernels.store(false, Ordering::Release);
             }
             objs
         };
@@ -1412,19 +1570,30 @@ impl Context {
         Ok(Event::new_unrecorded(flags))
     }
 
-    /// Destroys an event, retiring any still-in-flight signal rather than freeing it under a live GPU.
+    /// Destroys an event, retiring any still-in-flight signal (or active consumer waiters)
+    /// rather than freeing it under a live GPU.
     pub fn destroy_event(&self, event: Event) -> Result<(), RuntimeError> {
-        if let Some(sig) = event.take_signal_id() {
-            match self.backend.signal_load(sig) {
-                Ok(v) if v > 0 => {
-                    self.retired_signals
-                        .lock()
-                        .expect("retired signals lock")
-                        .push(sig);
-                }
-                _ => {
-                    self.backend.destroy_signal(sig)?;
-                }
+        let (sig_opt, waiter_done) = event.take_signal_and_waiters();
+        let mut pending_waiters = Vec::new();
+        for w in waiter_done {
+            if self.backend.signal_load(w).is_ok_and(|v| v > 0) {
+                pending_waiters.push(w);
+            } else {
+                release_pooled_signal(&*self.backend, Some(&self.signal_pool), w);
+            }
+        }
+        if let Some(sig) = sig_opt {
+            let sig_in_flight = matches!(self.backend.signal_load(sig), Ok(v) if v > 0);
+            if sig_in_flight || !pending_waiters.is_empty() {
+                self.retired_signals
+                    .lock()
+                    .expect("retired signals lock")
+                    .push(RetiredSignal {
+                        sig,
+                        waiter_done: pending_waiters,
+                    });
+            } else {
+                self.backend.destroy_signal(sig)?;
             }
         }
         Ok(())
@@ -1432,12 +1601,18 @@ impl Context {
 
     /// Records `event` on `stream`.
     pub fn record_event(&self, event: &Event, stream: Option<Stream>) -> Result<(), RuntimeError> {
+        let target = stream.unwrap_or_else(|| self.default_stream());
         event.record_with_pool(
             &*self.backend,
-            stream.unwrap_or_else(|| self.default_stream()),
+            target,
             Some(&self.signal_pool),
             Some(&self.retired_signals),
-        )
+        )?;
+        self.dirty_queues
+            .lock()
+            .expect("dirty queues lock")
+            .insert(target.queue_id);
+        Ok(())
     }
 
     /// Waits for `event` completion.
@@ -1462,7 +1637,17 @@ impl Context {
         event: &Event,
     ) -> Result<(), RuntimeError> {
         let target = stream.unwrap_or_else(|| self.default_stream());
-        target.wait_event(&*self.backend, event)
+        target.wait_event_with_pool(
+            &*self.backend,
+            event,
+            Some(&self.signal_pool),
+            Some(&self.retired_signals),
+        )?;
+        self.dirty_queues
+            .lock()
+            .expect("dirty queues lock")
+            .insert(target.queue_id);
+        Ok(())
     }
 
     /// Launches a kernel onto `stream` (or the default stream), converting CUDA `grid_dim`
@@ -1484,12 +1669,15 @@ impl Context {
         }
 
         let target_stream = stream.unwrap_or_else(|| self.default_stream());
-        let promoted = self
-            .promoted_kernels
-            .lock()
-            .expect("promoted kernels lock")
-            .get(&func.handle)
-            .cloned();
+        let promoted = if self.has_promoted_kernels.load(Ordering::Acquire) {
+            self.promoted_kernels
+                .lock()
+                .expect("promoted kernels lock")
+                .get(&func.handle)
+                .cloned()
+        } else {
+            None
+        };
         let (base_handle, wp_candidate, wp_lds, active_meta) = match &promoted {
             Some(p) => (
                 p.handle,
@@ -1504,10 +1692,22 @@ impl Context {
                 &func.metadata,
             ),
         };
-        let raw_kernarg_bytes = pack_kernargs(active_meta, arg_slices)?;
+        const STACK_KERNARG_BYTES: usize = 512;
+        let mut stack_kernarg_buf = [0u8; STACK_KERNARG_BYTES];
+        let heap_kernarg_buf: Vec<u8>;
+        let raw_kernarg_bytes: &[u8] = {
+            let ka_len = active_meta.kernarg_segment_size as usize;
+            if ka_len <= STACK_KERNARG_BYTES {
+                pack_kernargs_into(active_meta, arg_slices, &mut stack_kernarg_buf[..ka_len])?;
+                &stack_kernarg_buf[..ka_len]
+            } else {
+                heap_kernarg_buf = pack_kernargs(active_meta, arg_slices)?;
+                &heap_kernarg_buf
+            }
+        };
         if func.is_mmq_fixup {
             if let Some((dst_ptr, tmp_ptr)) =
-                decode_ggml_mmq_fixup_ptrs(active_meta, &raw_kernarg_bytes)
+                decode_ggml_mmq_fixup_ptrs(active_meta, raw_kernarg_bytes)
             {
                 if self
                     .elided_mmq_fixups
@@ -1519,18 +1719,27 @@ impl Context {
                 }
             }
         }
-        let mmq_override = func.mmq_symbol.and_then(|parsed| {
-            let table = self.mmq_native_table()?;
-            let dec = decode_ggml_mmq_launch_for_target(
+        let mmq_table = if func.mmq_symbol.is_some() {
+            self.mmq_native_table()
+        } else {
+            None
+        };
+        let mmq_override = match (func.mmq_symbol, mmq_table.as_deref()) {
+            (Some(parsed), Some(table)) => decode_ggml_mmq_launch_for_target(
                 parsed,
                 active_meta,
-                &raw_kernarg_bytes,
+                raw_kernarg_bytes,
                 self.device_info.features.compute_units,
                 self.device_info.isa.is_cdna(),
-            )?;
-            let entry = table.kernels.get(&(dec.variant, dec.qtype))?.clone();
-            Some((entry, dec))
-        });
+            )
+            .and_then(|dec| {
+                table
+                    .kernels
+                    .get(&(dec.variant, dec.qtype))
+                    .map(|entry| (entry, dec))
+            }),
+            _ => None,
+        };
         if let Some((_, ref dec)) = mmq_override {
             if dec.split_k > 1 && dec.dst_clear_words > 0 {
                 self.memset_d32_on_stream(
@@ -1547,27 +1756,40 @@ impl Context {
                     .insert((target_stream.queue_id, dec.dst_ptr, dec.tmp_fixup_ptr));
             }
         }
-        let mmvq_override = if mmq_override.is_some() {
-            None
+        let mmvq_table = if mmq_override.is_none() && func.mmvq_symbol.is_some() {
+            self.mmvq_native_table()
         } else {
-            func.mmvq_symbol.and_then(|parsed| {
-                let table = self.mmvq_native_table()?;
-                let dec = decode_ggml_mmvq_launch(
-                    parsed,
-                    active_meta,
-                    grid_dim,
-                    block_dim,
-                    &raw_kernarg_bytes,
-                )?;
-                let entry = table.single.get(&(dec.width, dec.qtype))?.clone();
-                Some((entry, dec))
-            })
+            None
+        };
+        let mmvq_override = match (func.mmvq_symbol, mmvq_table.as_deref()) {
+            (Some(parsed), Some(table)) => decode_ggml_mmvq_launch(
+                parsed,
+                active_meta,
+                grid_dim,
+                block_dim,
+                raw_kernarg_bytes,
+            )
+            .and_then(|dec| {
+                table
+                    .single
+                    .get(&(dec.width, dec.qtype))
+                    .map(|entry| (entry, dec))
+            }),
+            _ => None,
+        };
+        let fattn_table = if mmq_override.is_none()
+            && mmvq_override.is_none()
+            && (func.is_fattn_combine || func.fattn_tile_symbol.is_some())
+        {
+            self.fattn_native_table()
+        } else {
+            None
         };
         let mut fattn_override = None;
-        if mmq_override.is_none() && mmvq_override.is_none() {
+        if let Some(table) = fattn_table.as_deref() {
             if func.is_fattn_combine {
                 if let Some((parts_ptr, meta_ptr, real_dst_ptr)) =
-                    decode_ggml_fattn_combine_ptrs(active_meta, &raw_kernarg_bytes)
+                    decode_ggml_fattn_combine_ptrs(active_meta, raw_kernarg_bytes)
                 {
                     if let Some(mut dec) = self
                         .pending_fattn_combines
@@ -1575,94 +1797,95 @@ impl Context {
                         .expect("pending fattn combines lock")
                         .remove(&(target_stream.queue_id, parts_ptr, meta_ptr))
                     {
-                        if let Some(table) = self.fattn_native_table() {
-                            patch_ggml_fattn_dst_ptr(&mut dec.kernarg, real_dst_ptr);
-                            fattn_override = Some((table.prefill.clone(), dec));
-                        }
+                        patch_ggml_fattn_dst_ptr(&mut dec.kernarg, real_dst_ptr);
+                        fattn_override = Some((&table.prefill, dec));
                     }
                 }
             } else if let Some(parsed) = func.fattn_tile_symbol {
-                if let Some(table) = self.fattn_native_table() {
-                    if let Some(dec) =
-                        decode_ggml_fattn_tile_launch(parsed, active_meta, &raw_kernarg_bytes)
-                    {
-                        if grid_dim[1] > 1 && dec.dst_meta_ptr != 0 {
-                            self.pending_fattn_combines
-                                .lock()
-                                .expect("pending fattn combines lock")
-                                .insert((target_stream.queue_id, dec.dst_ptr, dec.dst_meta_ptr), dec);
-                            return Ok(());
-                        }
-                        fattn_override = Some((table.prefill.clone(), dec));
+                if let Some(dec) =
+                    decode_ggml_fattn_tile_launch(parsed, active_meta, raw_kernarg_bytes)
+                {
+                    if grid_dim[1] > 1 && dec.dst_meta_ptr != 0 {
+                        self.pending_fattn_combines
+                            .lock()
+                            .expect("pending fattn combines lock")
+                            .insert((target_stream.queue_id, dec.dst_ptr, dec.dst_meta_ptr), dec);
+                        return Ok(());
                     }
+                    fattn_override = Some((&table.prefill, dec));
                 }
             }
         }
 
-        let (active_handle, active_meta, grid_dim, block_dim, shared_mem, was_warp_packed, kernarg_bytes) =
-            if let Some((ref entry, ref dec)) = mmq_override {
-                (
-                    entry.handle,
-                    &entry.metadata,
-                    dec.grid_dim,
-                    dec.block_dim,
-                    0,
-                    false,
-                    dec.kernarg.to_vec(),
-                )
-            } else if let Some((ref entry, ref dec)) = mmvq_override {
-                (
-                    entry.handle,
-                    &entry.metadata,
-                    dec.grid_dim,
-                    dec.block_dim,
-                    0,
-                    false,
-                    dec.kernarg.to_vec(),
-                )
-            } else if let Some((ref entry, ref dec)) = fattn_override {
-                (
-                    entry.handle,
-                    &entry.metadata,
-                    dec.grid_dim,
-                    dec.block_dim,
-                    0,
-                    false,
-                    dec.kernarg.to_vec(),
-                )
-            } else if let Some(wp_handle) = wp_candidate.filter(|_| {
-                self.device_info.isa.native_wave_size() == 64
-                    && self.device_info.backend_name != "mock-virtual-gpu"
-                    && shared_mem == 0
-                    && block_dim == [32, 1, 1]
-                    && grid_dim[0] >= 2
-                    && grid_dim[0].is_multiple_of(2)
-                    && std::env::var("AMDA_DISABLE_WARP_PACK").as_deref() != Ok("1")
-            }) {
-                (
-                    wp_handle,
-                    active_meta,
-                    [grid_dim[0] / 2, grid_dim[1], grid_dim[2]],
-                    [64, 1, 1],
-                    wp_lds,
-                    true,
-                    raw_kernarg_bytes,
-                )
-            } else {
-                (
-                    base_handle,
-                    active_meta,
-                    grid_dim,
-                    block_dim,
-                    shared_mem,
-                    false,
-                    raw_kernarg_bytes,
-                )
-            };
+        let (active_handle, active_meta, grid_dim, block_dim, shared_mem, was_warp_packed, kernarg_bytes): (
+            KernelHandle,
+            &KernelMetadata,
+            [u32; 3],
+            [u32; 3],
+            u32,
+            bool,
+            &[u8],
+        ) = if let Some((entry, ref dec)) = mmq_override {
+            (
+                entry.handle,
+                &entry.metadata,
+                dec.grid_dim,
+                dec.block_dim,
+                0,
+                false,
+                &dec.kernarg,
+            )
+        } else if let Some((entry, ref dec)) = mmvq_override {
+            (
+                entry.handle,
+                &entry.metadata,
+                dec.grid_dim,
+                dec.block_dim,
+                0,
+                false,
+                &dec.kernarg,
+            )
+        } else if let Some((entry, ref dec)) = fattn_override {
+            (
+                entry.handle,
+                &entry.metadata,
+                dec.grid_dim,
+                dec.block_dim,
+                0,
+                false,
+                &dec.kernarg,
+            )
+        } else if let Some(wp_handle) = wp_candidate.filter(|_| {
+            self.device_info.isa.native_wave_size() == 64
+                && self.device_info.backend_name != "mock-virtual-gpu"
+                && shared_mem == 0
+                && block_dim == [32, 1, 1]
+                && grid_dim[0] >= 2
+                && grid_dim[0].is_multiple_of(2)
+                && !disable_warp_pack_env()
+        }) {
+            (
+                wp_handle,
+                active_meta,
+                [grid_dim[0] / 2, grid_dim[1], grid_dim[2]],
+                [64, 1, 1],
+                wp_lds,
+                true,
+                raw_kernarg_bytes,
+            )
+        } else {
+            (
+                base_handle,
+                active_meta,
+                grid_dim,
+                block_dim,
+                shared_mem,
+                false,
+                raw_kernarg_bytes,
+            )
+        };
         if was_warp_packed {
-            if let Ok(mut st) = self.tier_stats.lock() {
-                st.warp_packed_launches += 1;
-            }
+            self.warp_packed_launches.fetch_add(1, Ordering::Relaxed);
         }
         let setup_dims = if grid_dim[2] > 1 || block_dim[2] > 1 {
             3
@@ -1682,7 +1905,7 @@ impl Context {
                 setup_dims,
                 shared_mem,
                 target_stream,
-                &kernarg_bytes,
+                kernarg_bytes,
             )?
         {
             self.record_launch_and_maybe_promote(func)?;
@@ -1696,7 +1919,7 @@ impl Context {
                 active_meta.kernarg_segment_size as usize,
                 64,
             )?;
-            if let Err(e) = self.backend.copy_htod(self.device_index, ptr, &kernarg_bytes) {
+            if let Err(e) = self.backend.copy_htod(self.device_index, ptr, kernarg_bytes) {
                 let _ = self.memory.free(&*self.backend, self.device_index, ptr);
                 return Err(e.into());
             }
@@ -1800,7 +2023,7 @@ impl Context {
                     grid_dim,
                     block_dim,
                     pkt.group_segment_size,
-                    format_hex_preview(&kernarg_bytes, 24),
+                    format_hex_preview(kernarg_bytes, 24),
                     start.elapsed().as_micros()
                 ),
             );
@@ -1861,7 +2084,7 @@ impl Context {
 
         // Preserve the old implicit cross-stream ordering: eager launches used to block, so work
         // on another queue was always complete before a launch on this queue started.
-        self.flush_dirty_queues_except(target_stream.queue_id)?;
+        let already_dirty = self.flush_dirty_queues_except(target_stream.queue_id)?;
 
         let t0 = trace_enabled().then(Instant::now);
         let mut ring_guard = self.kernarg_ring.lock().expect("kernarg ring lock");
@@ -1894,13 +2117,9 @@ impl Context {
             pkt.kernarg_address = ptr;
         }
 
-        let force_sys = std::env::var_os("AMDA_ASYNC_SYSTEM_FENCE").is_some_and(|v| v == "1");
-        let already_dirty = self
-            .dirty_queues
-            .lock()
-            .expect("dirty queues lock")
-            .contains(&target_stream.queue_id);
-        let acquire_scope = if force_sys || !already_dirty || ring_wrapped {
+        let force_sys = async_system_fence_env();
+        let need_sys_acquire = self.needs_sys_acquire.swap(false, Ordering::AcqRel);
+        let acquire_scope = if force_sys || !already_dirty || ring_wrapped || need_sys_acquire {
             FenceScope::System
         } else {
             FenceScope::Agent
@@ -1945,6 +2164,10 @@ impl Context {
     }
 
     fn record_launch_and_maybe_promote(&self, func: &KernelFunction) -> Result<(), RuntimeError> {
+        self.total_launches.fetch_add(1, Ordering::Relaxed);
+        if func.tier != CompileTier::Tier0Fast {
+            return Ok(());
+        }
         let threshold = self.promote_threshold.load(Ordering::Relaxed);
         let should_promote = {
             let mut kt = self.kernel_tiers.lock().expect("kernel tiers lock");
@@ -1952,11 +2175,6 @@ impl Context {
             entry.0 += 1;
             entry.1 == CompileTier::Tier0Fast && entry.0 >= threshold
         };
-
-        {
-            let mut st = self.tier_stats.lock().expect("tier stats lock");
-            st.total_launches += 1;
-        }
 
         if should_promote {
             if let Some(ir_kernel) = &func.ir_kernel {
@@ -1968,6 +2186,9 @@ impl Context {
                 {
                     return Ok(());
                 }
+                if self.device_info.backend_name == "kfd" {
+                    self.flush_dirty_queues()?;
+                }
                 let single_mod = IrModule {
                     target: self.device_info.isa,
                     kernels: vec![(**ir_kernel).clone()],
@@ -1977,9 +2198,6 @@ impl Context {
                     self.device_info.isa,
                     CompileTier::Tier1Optimizing,
                 )?;
-                if self.device_info.backend_name == "kfd" {
-                    self.flush_dirty_queues()?;
-                }
                 let code_obj = self
                     .backend
                     .load_code_object(self.device_index, &promoted.hsaco)?;
@@ -2022,6 +2240,8 @@ impl Context {
                     let _ = self.backend.unload_code_object(code_obj);
                     return Ok(());
                 }
+                self.has_promoted_kernels.store(true, Ordering::Release);
+                self.needs_sys_acquire.store(true, Ordering::Release);
 
                 let mut st = self.tier_stats.lock().expect("tier stats lock");
                 st.hot_promotions += 1;
@@ -2081,6 +2301,10 @@ impl Context {
                 if !needs_promo {
                     continue;
                 }
+                if !flushed_for_promo && self.device_info.backend_name == "kfd" {
+                    self.flush_dirty_queues()?;
+                    flushed_for_promo = true;
+                }
                 let single_mod = IrModule {
                     target: self.device_info.isa,
                     kernels: vec![(*ir_k).clone()],
@@ -2093,10 +2317,6 @@ impl Context {
                     // External LLVM unavailable (Core-Only mode): keep Tier 0 handle seamlessly.
                     break;
                 };
-                if !flushed_for_promo && self.device_info.backend_name == "kfd" {
-                    self.flush_dirty_queues()?;
-                    flushed_for_promo = true;
-                }
                 if let Ok(code_obj) = self
                     .backend
                     .load_code_object(self.device_index, &promoted.hsaco)
@@ -2123,6 +2343,7 @@ impl Context {
                                 .or_insert((1, CompileTier::Tier1Optimizing));
                             drop(kt);
                             drop(pk);
+                            self.has_promoted_kernels.store(true, Ordering::Release);
                             let mut st = self.tier_stats.lock().expect("tier stats lock");
                             st.tier1_compiles += 1;
                         } else {
@@ -2221,7 +2442,7 @@ impl Context {
 
 impl Drop for Context {
     fn drop(&mut self) {
-        let _ = self.flush_dirty_queues();
+        let _ = self.synchronize();
         if let Ok(mut ring) = self.kernarg_ring.lock() {
             if let Some(mut r) = ring.take() {
                 r.drain(&*self.backend, &self.signal_pool);
@@ -2278,11 +2499,17 @@ impl Drop for Context {
         }
         if let Ok(mut ds) = self.dtoh_staging.lock() {
             if let Some(staging) = ds.take() {
-                let _ = self
-                    .backend
-                    .unregister_userptr(self.device_index, staging.gpu_va);
-                // SAFETY: `staging.host_ptr` was allocated with `staging.layout` and just unregistered.
-                unsafe { std::alloc::dealloc(staging.host_ptr, staging.layout) };
+                if staging.is_gtt_bo {
+                    let _ = self.backend.free_vram(self.device_index, staging.gpu_va);
+                } else {
+                    let _ = self
+                        .backend
+                        .unregister_userptr(self.device_index, staging.gpu_va);
+                    // SAFETY: `staging.host_ptr` was allocated with `alloc_isolated_host_pages` and just unregistered.
+                    unsafe {
+                        free_isolated_host_pages(staging.host_ptr, staging.size, staging.layout)
+                    };
+                }
             }
         }
         if let Ok(mut umap) = self.userptr_mappings.lock() {
@@ -2297,9 +2524,17 @@ impl Drop for Context {
             }
         }
         if let Ok(mut ret) = self.retired_signals.lock() {
-            for sig in ret.drain(..) {
-                if self.backend.signal_load(sig).is_ok_and(|v| v <= 0) {
-                    let _ = self.backend.destroy_signal(sig);
+            for entry in ret.drain(..) {
+                let mut all_waiters_done = true;
+                for w in entry.waiter_done {
+                    if self.backend.signal_load(w).is_ok_and(|v| v <= 0) {
+                        let _ = self.backend.destroy_signal(w);
+                    } else {
+                        all_waiters_done = false;
+                    }
+                }
+                if all_waiters_done && self.backend.signal_load(entry.sig).is_ok_and(|v| v <= 0) {
+                    let _ = self.backend.destroy_signal(entry.sig);
                 }
             }
         }

@@ -18,7 +18,7 @@ use amda_compiler::{
     pack_ggml_mmvq_glu_q8_1_kernargs, pack_ggml_mmvq_qkv3_kernargs,
     pack_ggml_rms_norm_q8_1_kernargs, pack_ggml_rope_qk_set_rows_v_kernargs,
     patch_ggml_fattn_dst_ptr, CompileTier, Compiler, DecodedGgmlMmqLaunch,
-    DecodedGgmlMmvqLaunch, FusionCandidate, GgmlMmQuantType, IrKernel, IrModule, IrType,
+    DecodedGgmlMmvqLaunch, FusionCandidate, IrKernel, IrModule, IrType,
     MmqTileVariant, MmvqWaveWidth, ParsedGgmlFattnTileSymbol, ParsedGgmlMmqSymbol,
     ParsedGgmlMmvqSymbol,
 };
@@ -920,6 +920,8 @@ impl ExecutionGraph {
         };
         if *shared_mem != 0
             || first_ir.shared_bytes != 0
+            || self.nodes.len() > 32
+            || std::env::var("AMDA_DISABLE_CHAIN_FUSION").as_deref() == Ok("1")
             || mmvq_symbol.is_some()
             || mmq_symbol.is_some()
             || *is_mmq_fixup
@@ -2278,7 +2280,9 @@ impl ExecutionGraph {
         }
         let dst_iv = ByteInterval::from_base_len(dec.dst_ptr, u64::from(dec.nrows_dst).saturating_mul(4));
         let skip_dst_f32 = self.is_f32_temp_dead_after(topo, pos + 2, dst_iv, &[]);
-        let entry = &mmvq_table.mmvq_glu_q8_1;
+        let Some(entry) = mmvq_table.mmvq_glu_q8_1.get(&dec.qtype) else {
+            return Ok(None);
+        };
         if !mmvq_glu_vy_aliases_inputs(&dec, &q0) {
             let ka = pack_ggml_mmvq_glu_q8_1_kernargs(
                 dec.vx_ptr,
@@ -7444,14 +7448,17 @@ fn validate_mmvq_glu_quantize_pair(
     dec: &DecodedGgmlMmvqLaunch,
     q0: &DecodedQuantizeQ8_1,
 ) -> bool {
-    if dec.qtype != GgmlMmQuantType::Q4_0
+    // 256-weight superblock GLU kernels (`step_blocks = 2`, `wg = 512`) stall on simultaneous
+    // dual-matrix L2 pressure (`~108 us` on `Q5_K` vs `~58 us` for separate `w256`); restrict
+    // fused `mmvq_glu_q8_1` to 32-weight blocks (`Q4_0`, `Q4_1`, `Q8_0`).
+    if dec.qtype.qk() != 32
         || dec.gate_ptr == 0
         || dec.x_bias_ptr != 0
         || dec.gate_bias_ptr != 0
         || dec.grid_dim[1] != 1
         || dec.grid_dim[2] != 1
         || !dec.nrows_dst.is_multiple_of(32)
-        || !dec.ncols_x.is_multiple_of(32)
+        || !dec.ncols_x.is_multiple_of(dec.qtype.qk())
         || q0.x_ptr != dec.dst_ptr
         || q0.ne00 != dec.nrows_dst
         || q0.ne0 < u64::from(dec.nrows_dst)
@@ -8738,6 +8745,16 @@ pub struct ExecutableGraph {
     pub fusion_candidates: Vec<FusionCandidate>,
 }
 
+fn disable_graph_inplace_update_env() -> bool {
+    static VAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| std::env::var("AMDA_DISABLE_GRAPH_INPLACE_UPDATE").as_deref() == Ok("1"))
+}
+
+fn profile_graph_env() -> bool {
+    static VAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| std::env::var("AMDA_PROFILE_GRAPH").as_deref() == Ok("1"))
+}
+
 impl ExecutableGraph {
     /// Returns the number of pre-baked execution steps.
     pub fn step_count(&self) -> usize {
@@ -8834,7 +8851,7 @@ impl ExecutableGraph {
         new_graph: &ExecutionGraph,
         mut lookup_promoted: impl FnMut(KernelHandle) -> Option<KernelHandle>,
     ) -> bool {
-        if std::env::var("AMDA_DISABLE_GRAPH_INPLACE_UPDATE").as_deref() == Ok("1") {
+        if disable_graph_inplace_update_env() {
             return false;
         }
         if self.has_transients
@@ -8874,7 +8891,7 @@ impl ExecutableGraph {
             &self.mmq_table,
             &self.fattn_table,
         );
-        if std::env::var("AMDA_DISABLE_GRAPH_INPLACE_UPDATE").as_deref() == Ok("1") {
+        if disable_graph_inplace_update_env() {
             return Ok(Some(false));
         }
         if self.has_transients
@@ -10607,9 +10624,7 @@ impl ExecutableGraph {
             guard.launches += 1;
             let launch_no = guard.launches;
             if guard.steps.len() == 1 && matches!(&guard.steps[0], BakedStep::AqlBatch(_)) {
-                let prof_on =
-                    (launch_no == 5 || launch_no == 6)
-                        && std::env::var("AMDA_PROFILE_GRAPH").as_deref() == Ok("1");
+                let prof_on = (launch_no == 5 || launch_no == 6) && profile_graph_env();
                 if prof_on {
                     let batch_copy = match &guard.steps[0] {
                         BakedStep::AqlBatch(b) => b.clone(),

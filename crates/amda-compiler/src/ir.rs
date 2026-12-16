@@ -815,6 +815,7 @@ pub(crate) enum LlvmCustomOp {
         src: IrOperand,
         round_int: Option<FloatRoundIntMode>,
         sat: bool,
+        satfinite: bool,
     },
     ReadCycleCounter {
         dst: u32,
@@ -1816,10 +1817,7 @@ fn lower_instruction(
             let dst_name = expect_reg_operand(&inst.operands, 0, "binop dst")?;
             let is_wide = inst.opcode == "mul" && inst.modifiers.iter().any(|m| m == "wide");
             let dst_ty = if is_wide {
-                match inst_ty {
-                    IrType::I32 => IrType::I64,
-                    _ => IrType::U64,
-                }
+                mul_wide_dst_spec(inst_ty).0
             } else {
                 inst_ty
             };
@@ -3046,6 +3044,17 @@ fn emit_load_maybe_widen(
     }
 }
 
+const fn mul_wide_dst_spec(src_ty: IrType) -> (IrType, &'static str) {
+    match src_ty {
+        IrType::I8 => (IrType::I16, "sext"),
+        IrType::U8 => (IrType::U16, "zext"),
+        IrType::I16 => (IrType::I32, "sext"),
+        IrType::U16 => (IrType::U32, "zext"),
+        IrType::I32 => (IrType::I64, "sext"),
+        _ => (IrType::U64, "zext"),
+    }
+}
+
 fn operand_is_const_sym(op: &PtxOperand, const_offsets: &HashMap<String, u32>) -> bool {
     match op {
         PtxOperand::Ident(sym) | PtxOperand::SymbolOffset { sym, .. } => {
@@ -3808,6 +3817,7 @@ fn lower_cvt_round_or_sat(
                 src,
                 round_int,
                 sat,
+                satfinite,
             },
         });
     }
@@ -7321,20 +7331,17 @@ impl<'a> LlvmEmitter<'a> {
                 rhs,
             } => {
                 if *op == BinOp::MulWide {
-                    let l32 = self.eval_operand(lhs, *ty);
-                    let r32 = self.eval_operand(rhs, *ty);
-                    let ext_op = if *ty == IrType::I32 { "sext" } else { "zext" };
-                    let dst_ty = if *ty == IrType::I32 {
-                        IrType::I64
-                    } else {
-                        IrType::U64
-                    };
-                    let l64 = self.next_tmp();
-                    let r64 = self.next_tmp();
+                    let l_in = self.eval_operand(lhs, *ty);
+                    let r_in = self.eval_operand(rhs, *ty);
+                    let src_llvm = ty.llvm_ty();
+                    let (dst_ty, ext_op) = mul_wide_dst_spec(*ty);
+                    let dst_llvm = dst_ty.llvm_ty();
+                    let lw = self.next_tmp();
+                    let rw = self.next_tmp();
                     let res = self.next_tmp();
-                    let _ = writeln!(self.out, "  {l64} = {ext_op} i32 {l32} to i64");
-                    let _ = writeln!(self.out, "  {r64} = {ext_op} i32 {r32} to i64");
-                    let _ = writeln!(self.out, "  {res} = mul i64 {l64}, {r64}");
+                    let _ = writeln!(self.out, "  {lw} = {ext_op} {src_llvm} {l_in} to {dst_llvm}");
+                    let _ = writeln!(self.out, "  {rw} = {ext_op} {src_llvm} {r_in} to {dst_llvm}");
+                    let _ = writeln!(self.out, "  {res} = mul {dst_llvm} {lw}, {rw}");
                     self.store_reg(*dst, &res, dst_ty);
                     return;
                 }
@@ -9234,6 +9241,7 @@ impl<'a> LlvmEmitter<'a> {
                 src,
                 round_int,
                 sat,
+                satfinite,
             } => {
                 let mut cur_val = self.eval_operand(src, *src_ty);
                 let mut cur_ty = *src_ty;
@@ -9262,17 +9270,28 @@ impl<'a> LlvmEmitter<'a> {
                         cur_ty = work_ty;
                     }
                 }
-                if *sat && dst_ty.is_float_ty() {
+                if (*sat || *satfinite) && dst_ty.is_float_ty() {
                     let f32_v = self.emit_cvt(IrType::F32, cur_ty, &cur_val);
+                    let (lo, hi) = if *satfinite {
+                        match dst_ty {
+                            IrType::F16 => (-65504.0_f32, 65504.0_f32),
+                            IrType::Bf16 => (-3.389_531_3e38_f32, 3.389_531_3e38_f32),
+                            _ => (-f32::MAX, f32::MAX),
+                        }
+                    } else {
+                        (0.0_f32, 1.0_f32)
+                    };
                     let c0 = self.next_tmp();
                     let c1 = self.next_tmp();
                     let _ = writeln!(
                         self.out,
-                        "  {c0} = call float @llvm.maxnum.f32(float {f32_v}, float 0.0)"
+                        "  {c0} = call float @llvm.maxnum.f32(float {f32_v}, float {})",
+                        format_llvm_f32(lo)
                     );
                     let _ = writeln!(
                         self.out,
-                        "  {c1} = call float @llvm.minnum.f32(float {c0}, float 1.0)"
+                        "  {c1} = call float @llvm.minnum.f32(float {c0}, float {})",
+                        format_llvm_f32(hi)
                     );
                     cur_val = c1;
                     cur_ty = IrType::F32;
@@ -10375,6 +10394,7 @@ fn write_custom_op(w: &mut BinWriter, op: &LlvmCustomOp) {
             src,
             round_int,
             sat,
+            satfinite,
         } => {
             w.u8(5);
             w.u32(*dst);
@@ -10382,7 +10402,7 @@ fn write_custom_op(w: &mut BinWriter, op: &LlvmCustomOp) {
             w.u8(*src_ty as u8);
             write_operand(w, src);
             w.u8(round_int.map_or(0, |m| m as u8));
-            w.u8(u8::from(*sat));
+            w.u8(u8::from(*sat) | (u8::from(*satfinite) << 1));
         }
         LlvmCustomOp::ReadCycleCounter { dst, is_64 } => {
             w.u8(6);
@@ -10472,7 +10492,9 @@ fn read_custom_op(r: &mut BinReader<'_>) -> Result<LlvmCustomOp, CompileError> {
             } else {
                 Some(FloatRoundIntMode::from_tag(rm_tag)?)
             };
-            let sat = r.u8()? != 0;
+            let flags = r.u8()?;
+            let sat = (flags & 1) != 0;
+            let satfinite = (flags & 2) != 0;
             Ok(LlvmCustomOp::CvtRound {
                 dst,
                 dst_ty,
@@ -10480,6 +10502,7 @@ fn read_custom_op(r: &mut BinReader<'_>) -> Result<LlvmCustomOp, CompileError> {
                 src,
                 round_int,
                 sat,
+                satfinite,
             })
         }
         6 => Ok(LlvmCustomOp::ReadCycleCounter {

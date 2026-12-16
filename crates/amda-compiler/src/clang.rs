@@ -165,7 +165,19 @@ impl ClangWorkspace {
             "#pragma once\n#include \"amda_cuda_device.h\"\n",
         )?;
         write_hdr(
+            "cuda_bf16.h",
+            "#pragma once\n#include \"amda_cuda_device.h\"\n",
+        )?;
+        write_hdr(
+            "cuda_fp8.h",
+            "#pragma once\n#include \"amda_cuda_device.h\"\n",
+        )?;
+        write_hdr(
             "cublas_v2.h",
+            "#pragma once\n#include \"amda_cublas.h\"\n",
+        )?;
+        write_hdr(
+            "cublasLt.h",
             "#pragma once\n#include \"amda_cublas.h\"\n",
         )?;
 
