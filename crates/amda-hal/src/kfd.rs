@@ -642,7 +642,8 @@ pub fn decode_gfx_target_version(ver: u32) -> Result<IsaTarget, HalError> {
         110003 | 110004 => Ok(IsaTarget::Gfx1103),
         110500 => Ok(IsaTarget::Gfx1150),
         110501..=110503 => Ok(IsaTarget::Gfx1151),
-        120000..=120009 => Ok(IsaTarget::Gfx1200),
+        120000 => Ok(IsaTarget::Gfx1200),
+        120001..=120009 => Ok(IsaTarget::Gfx1201),
         120100..=120109 => Ok(IsaTarget::Gfx1201),
         other => Err(HalError::KfdError(format!(
             "unrecognized KFD gfx_target_version {other}"
