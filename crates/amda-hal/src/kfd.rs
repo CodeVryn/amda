@@ -143,6 +143,13 @@ pub struct KfdIoctlCreateQueueArgs {
     pub ctx_save_restore_address: u64,
     pub ctx_save_restore_size: u32,
     pub ctl_stack_size: u32,
+    /// `sdma_engine_id` (only meaningful for SDMA queues).
+    pub sdma_engine_id: u32,
+    /// Trailing field of `kfd_ioctl_create_queue_args` in current UAPI headers (`pad` on older
+    /// kernels). Must be present so the ioctl argument size matches the kernel's: with an 88-byte
+    /// struct, `amdkfd` copied only 88 bytes and then read `sdma_engine_id` from uninitialized
+    /// kernel memory.
+    pub metadata_ring_size: u32,
 }
 
 /// `kfd_ioctl_destroy_queue_args`
@@ -391,6 +398,8 @@ pub const fn build_kfd_sdma_create_queue_args(
         ctx_save_restore_address: 0,
         ctx_save_restore_size: 0,
         ctl_stack_size: 0,
+        sdma_engine_id: 0,
+        metadata_ring_size: 0,
     }
 }
 
@@ -3938,6 +3947,8 @@ pub mod linux {
                 ctx_save_restore_address: ctx_alloc.gpu_va,
                 ctx_save_restore_size: rt.per_xcc_cwsr_size,
                 ctl_stack_size: q_sizes.ctl_stack_bytes as u32,
+                sdma_engine_id: 0,
+                metadata_ring_size: 0,
             };
 
             let mut rc = unsafe {
