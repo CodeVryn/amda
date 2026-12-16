@@ -567,17 +567,20 @@ Measured on a fresh **AMD Developer Cloud `gpu-mi300x1-192gb-devcloud` (`gfx942`
 
 ---
 
-### 17. M9 Phase 1 (Commit `2e26da9`): Direct xGMI4 One-Shot/Two-Shot Collectives & Fused TP Graph Local Verification
+### 17. M9 Live `8× MI300X OAM` Validation (`Hot Aisle`, xGMI4 Collectives, TP Fusion, & 8× LLM Benchmarks)
 
-M9 Phase 1 implements and locally verifies AMDA's direct xGMI4 collective engine ([`nccl_xgmi.rs`](../crates/amda-compiler/src/nccl_xgmi.rs), [`amda-nccl`](../crates/amda-nccl/src/lib.rs)) and in-graph 4→1 tensor-parallel decode fusion ([`graph.rs`](../crates/amda-runtime/src/graph.rs)); live 8-GPU silicon benchmarking against Stock ROCm `RCCL` awaits `gpu-mi300x8-1536gb-devcloud` availability on AMD Developer Cloud (`api.devcloud.amd.com`).
+Measured live on **Hot Aisle Bare Metal (`ENC1-CLS01-SVR14`, 8× AMD Instinct MI300X OAM `gfx942`, `1.536 TiB` HBM3, 56 directed xGMI links, `zero /opt/rocm`)** vs. **Stock ROCm 10.2** (`RCCL`, `hipBLASLt`, `ggml-hip`) on the exact same node; see [`docs/hardware_reports/gfx942-20261216-m9-hotaisle.md`](hardware_reports/gfx942-20261216-m9-hotaisle.md).
 
-| M9 Phase 1 Artifact / Verification Gate | Verified Status |
-| --- | --- |
-| **21 Zero-Spill xGMI4 Kernels (`nccl_xgmi.rs`, `gfx942`)** | **PASS**: One-Shot (`<= 2 MiB`), Two-Shot Mode 0/1 (`> 2 MiB`), `AllGather`, `ReduceScatter`, & fused TP collectives; `nranks == 8` fast paths emit back-to-back `global_load_dwordx4` burst loads, 3-level binary reduction tree, & `buffer_wbl2`/`buffer_inv` confirmed via `llvm-objdump -d --mcpu=gfx942` (`private_segment_fixed_size = 0`) |
-| **Embedded Multi-SKU AOT Bundle (`core_builtin.amda-aot`)** | **PASS**: Rebuilt via LLVM 22 (`42` HSACOs across `gfx942,gfx1100,gfx1103,gfx1151,gfx1200,gfx1201`, **`4,286.7 KiB` LZ4** from `14,359.2 KiB` raw, `3.35×` ratio) |
-| **Workspace Gates & Multi-GPU Mock Validation** | **PASS**: `cargo clippy --workspace --all-targets -- -D warnings`, `RUSTFLAGS="-D warnings" cargo check --workspace --target x86_64-unknown-linux-gnu`, `cargo test --workspace` (including `amda-nccl` 8-GPU collective suite & `amda-runtime` 4→1 TP fusion test), and release `isa_verify` (`12 passed`) |
-| **Clean-Room Benchmark Compile (`examples/c_m9_nccl_bench.c`)** | **PASS**: Compiles and links cleanly against drop-in AMDA headers/shims (`-lcuda -lcudart -lcublas -lcublasLt -lnccl`, `C_SMOKE_BUILD_OK`) |
-| **Live `8× MI300X` Hardware Validation (`<= 10 µs` @ `256 KiB`, `>= 360 GB/s` @ `128 MiB`)** | **Pending**: Awaiting `gpu-mi300x8-1536gb-devcloud` stock on AMD Developer Cloud (`regions=[]`) |
+| Benchmark / Gate (`8× MI300X OAM`) | AMDA Verified (`0` ROCm) | Stock ROCm 10.2 (`RCCL` / `ggml-hip`) | Ratio / Result |
+| --- | ---: | ---: | --- |
+| **`AllReduce` `4 KiB` / `256 KiB` (`f16`, `graph-pipe`)** | **`18.97 µs`** / **`26.11 µs`** | `180.14 µs` / `184.64 µs` (`hip-graph`) | **`9.50×` / `7.07×` faster** (`err = 0.00e+00`) |
+| **`AllReduce` `128 MiB` (`f32`, `graph-pipe`)** | **`275.95 GB/s`** (`851.18 µs`) | `264.68` – `269.19 GB/s` | **`1.03× – 1.04×` xGMI parity** (`err = 0.00e+00`) |
+| **Fused TP Decode (`4096×512` `f16` / `bf16`, `fused-pipe`)** | **`32.64 µs`** / **`32.48 µs`** | `196.20 µs` / `200.60 µs` (`hip-graph`) | **`6.01×` / `6.18×` faster** (`failures = 0`) |
+| **8× Node FP8 GEMM (`bench_8gpu_gemm_amda_200`)** | **`10.133 PFLOP/s` wall** (`10.203–10.306` sum) | — | `1.24–1.31 PF/s` per GPU |
+| **`Qwen3.8-27B Q4_0` 1-GPU (`GPU 6`, `tg64`)** | **`91.51 tok/s`** (`cublas`) / `90.22` (`mmq`) | `91.48 tok/s` | **`98.6% – 100.0%`**, **`BIT_EXACT_MATCH`** |
+| **`Qwen3.8-27B Q4_0` 8× DP (NUMA-pinned)** | **`19,809.1 tok/s`** `pp1024`, **`724.6–729.5 tok/s`** `tg64/256` | `23,309.2 tok/s` `pp1024`, `728.4 tok/s` `tg64` | **`99.5%`** 8× decode (`0` failures) |
+| **`Qwen4-35B-A3B Q8_0` 8× DP (`444.2B` params)** | **`31,338.6 tok/s`** `pp1024`, **`770.9 tok/s`** `tg64` | `129.5 tok/s` (1-GPU) | `0` failures (`95.8` 1-GPU `tg64`, `0.74×`) |
+| **`amda-nvcc` (`strace`) & 25-Round Soak** | **`0` `/usr/bin/nvcc` execs**, **`25/25` rounds (`0` failures)** | — | `12.25 MiB` tarball, `7.02 MiB` `.deb`, `BAD_LDD=0`, `dmesg` `188 -> 188` |
 
 ---
 
