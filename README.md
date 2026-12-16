@@ -73,6 +73,14 @@ clang -std=c99 -Wall -Wextra -Werror \
   -Wl,-rpath,$(pwd)/dist/lib -o /tmp/amda_c_llama_mvp && /tmp/amda_c_llama_mvp
 ```
 
+## Special Thanks
+
+<a href="https://hotaisle.xyz">
+  <img src="https://console.hotaisle.app/favicon.svg" alt="Hot Aisle" width="56" />
+</a>
+
+Special thanks to **[Hot Aisle](https://hotaisle.xyz)** ([hotaisle.xyz](https://hotaisle.xyz)) for generously providing **$250 in bare-metal AMD Instinct compute credits** to test and benchmark AMDA's **8× MI300X (`gfx942`)** direct xGMI4 collectives (`amda-nccl`) and fused tensor-parallel decode graphs.
+
 ## License & Contributing
 
 AMDA's open-core crates are licensed under the [Apache License, Version 2.0](LICENSE) (see also [NOTICE](NOTICE)). Please review [CONTRIBUTING.md](CONTRIBUTING.md) for our clean-room policy, contributor certification / CLA notice, and pre-PR verification checks.
