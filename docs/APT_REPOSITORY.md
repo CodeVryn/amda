@@ -1,14 +1,12 @@
-# AMDA APT Repository (`apt install amda`)
+# AMDA APT repository (`apt install amda`)
 
-AMDA publishes signed `amd64` `.deb` packages for Debian and Ubuntu via GitHub Pages at **`https://cleett.github.io/amda/apt`**.
+AMDA publishes signed `amd64` `.deb` packages for Debian and Ubuntu on GitHub Pages at `https://cleett.github.io/amda/apt`.
 
-Supported targets: **Ubuntu 22.04 / 24.04 / 26.04+** and **Debian 12 / 13 / sid** (`x86_64` / `amd64`, baseline `libc6 >= 2.35`, `xz`-compressed `.deb`).
+Supported distros: Ubuntu 22.04 / 24.04 / 26.04+ and Debian 12 / 13 / sid (`x86_64` / `amd64`, `libc6 >= 2.35`, `xz`-compressed `.deb`).
 
----
+## Install with `apt`
 
-## Install via `apt` (End Users)
-
-Add the signing key and DEB822 source file (`amda.sources`), then install `amda`:
+Add the repository signing key and DEB822 source file (`amda.sources`), then install `amda`:
 
 ```bash
 sudo install -d -m 0755 /usr/share/keyrings
@@ -28,7 +26,7 @@ sudo apt-get update
 sudo apt-get install -y amda
 ```
 
-Verify installation:
+Check the install:
 
 ```bash
 dpkg --verify amda
@@ -36,17 +34,15 @@ amda doctor
 amda-run <your-cuda-binary> [args...]
 ```
 
----
+## One-time maintainer setup
 
-## Maintainer One-Time Setup
+[`.github/workflows/release-apt.yml`](../.github/workflows/release-apt.yml) rebuilds and publishes the signed APT repository whenever a GitHub Release goes out (and can also be triggered manually via `workflow_dispatch`).
 
-The [`.github/workflows/release-apt.yml`](../.github/workflows/release-apt.yml) workflow automatically rebuilds and publishes the signed APT repository whenever a GitHub Release is published (and supports manual `workflow_dispatch` runs).
+Run these three steps once before the first workflow run:
 
-Complete these three steps once before the first workflow run:
+### 1. Generate an APT signing key
 
-### 1. Generate a Dedicated APT Signing Key
-
-Use a dedicated RSA-4096 (or Ed25519) signing key solely for the APT repository:
+Create a dedicated RSA-4096 (or Ed25519) key used only for signing the APT repository:
 
 ```bash
 GNUPGHOME="$(mktemp -d)"
@@ -58,11 +54,11 @@ gpg --batch --passphrase "" --quick-generate-key \
 KEY_FP="$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr:/ { print $10; exit }')"
 gpg --batch --passphrase "" --quick-add-key "${KEY_FP}" rsa4096 sign 3y
 
-# Export private key for GitHub Actions secret (back this up offline too)
+# Export private key for GitHub Actions secret (keep an offline backup too)
 gpg --armor --export-secret-keys "${KEY_FP}" > /tmp/amda-apt-private.asc
 ```
 
-### 2. Add the Signing Key to GitHub Secrets
+### 2. Add the signing key to GitHub Secrets
 
 ```bash
 gh secret set APT_GPG_PRIVATE_KEY --repo cleett/amda < /tmp/amda-apt-private.asc
@@ -70,27 +66,25 @@ rm -f /tmp/amda-apt-private.asc
 rm -rf "${GNUPGHOME}"
 ```
 
-*(If you protect the private key with a passphrase, also set `APT_GPG_PASSPHRASE` via `gh secret set APT_GPG_PASSPHRASE --repo cleett/amda`.)*
+If you put a passphrase on the private key, set `APT_GPG_PASSPHRASE` as well (`gh secret set APT_GPG_PASSPHRASE --repo cleett/amda`).
 
-### 3. Enable GitHub Pages (GitHub Actions Source)
+### 3. Enable GitHub Pages (GitHub Actions source)
 
-1. Open **Repository Settings -> Pages** on `cleett/amda`.
-2. Set **Source** to **GitHub Actions**.
-3. Trigger the workflow once to backfill existing releases (such as `261216.42`):
+1. Open Repository Settings -> Pages on `cleett/amda`.
+2. Set Source to GitHub Actions.
+3. Run the workflow once to backfill existing releases (such as `261216.42`):
    ```bash
    gh workflow run release-apt.yml --repo cleett/amda
    ```
 
-Subsequent releases (`gh release create ...` or publishing a release in the GitHub UI) automatically:
-- Ensure `amda_<version>_amd64.deb` is built (on `ubuntu-22.04`) and attached to the GitHub Release if missing,
-- Rebuild `pool/main/a/amda/` and `dists/stable/` (keeping the newest 10 releases by default),
-- Sign `Release` -> `Release.gpg` + `InRelease` and export `amda.gpg` / `amda.asc`,
+From then on, creating a release (`gh release create ...` or publishing through the GitHub UI) will:
+- Build `amda_<version>_amd64.deb` on `ubuntu-22.04` and attach it to the GitHub Release if one is not already attached,
+- Rebuild `pool/main/a/amda/` and `dists/stable/` (retaining the newest 10 releases by default),
+- Sign `Release` into `Release.gpg` and `InRelease` and export `amda.gpg` / `amda.asc`,
 - Smoke-test `apt-get update && apt-get install -y amda && dpkg --verify amda` against the staged repo, and
-- Deploy to GitHub Pages (`https://cleett.github.io/amda/apt`).
+- Publish to GitHub Pages (`https://cleett.github.io/amda/apt`).
 
----
-
-## Building the `.deb` & APT Repo Locally
+## Building the `.deb` and APT repository locally
 
 ```bash
 # 1. Build Layer 1 core tarball (< 20 MiB gate)
@@ -106,12 +100,10 @@ Subsequent releases (`gh release create ...` or publishing a release in the GitH
   --gpg-key "<YOUR_GPG_KEY_ID>"
 ```
 
----
+## What official Debian / Ubuntu archive inclusion would take
 
-## Path to Official Debian / Ubuntu Archive (`apt install amda` Without Adding Sources)
+Hosting on GitHub Pages gives Debian and Ubuntu users `apt install amda` right after adding `amda.sources` and `amda-archive-keyring.gpg`. Getting `amda` into official Debian `main` and Ubuntu Universe (so no extra source file is needed) would require three things:
 
-Self-hosting on GitHub Pages gives any Debian/Ubuntu user `apt install amda` once they add `amda.sources` + `amda-archive-keyring.gpg`. Getting `amda` directly into official Ubuntu Universe / Debian `main` without a custom source requires:
-
-1. Creating an upstream Debian source package (`debian/control`, `debian/rules`, `debian/copyright`, `debian/changelog`).
-2. Replacing any prebuilt/vendored binary blobs (currently the embedded LLVM-compiled `.amda-aot` kernels in `crates/amda-compiler`) with pure from-source builds using Debian-packaged tools so the package meets DFSG rules, plus vendored Rust crates via `dh-cargo`.
+1. An upstream Debian source package (`debian/control`, `debian/rules`, `debian/copyright`, `debian/changelog`).
+2. Building the embedded `.amda-aot` kernels in `crates/amda-compiler` from source during the Debian build using Debian-packaged LLVM tools rather than checking in a prebuilt `.amda-aot` blob (required by DFSG), alongside `dh-cargo` packaging.
 3. Filing an Intent to Package (ITP) bug with Debian and finding a Debian Developer (DD) sponsor to upload to `ftp-master`.

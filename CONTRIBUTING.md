@@ -1,24 +1,22 @@
 # Contributing to AMDA
 
-Thank you for your interest in contributing to **AMDA**.
+## Clean-room policy
 
-## Clean-Room Policy
+AMDA is built under clean-room engineering practices (without claiming formal third-party legal certification) to keep users and contributors on solid ground. Contributors must not copy, decompile, or derive code from proprietary NVIDIA CUDA, cuBLAS, cuBLASLt, NVML, or other closed-source vendor headers, binaries, or internal docs.
 
-To protect users and contributors, AMDA is developed under clean-room engineering practices (without claiming formal third-party legal certification). Contributors **must never** copy, decompile, or derive code from proprietary NVIDIA CUDA, cuBLAS, cuBLASLt, NVML, or closed-source vendor headers, binaries, or internal documentation.
+Write interfaces, lowering passes, kernel descriptors, and runtime shims from scratch using public specifications: the PTX ISA manual, ELF64 and AMDHSA specs, Linux `/dev/kfd` UAPI headers, public open-source compiler ABI conventions (such as LLVM and Clang), and AMDA's own C headers under `crates/*/include/`.
 
-All interfaces, lowering passes, kernel descriptors, and runtime shims must be original implementations derived strictly from public specifications (PTX ISA documentation, ELF64/AMDHSA specifications, Linux `/dev/kfd` UAPI headers), publicly documented open-source compiler ABI conventions (such as LLVM/Clang), and AMDA's own clean-room C headers in `crates/*/include/`.
+## Licensing and contributor rights
 
-## Licensing & Contributor Rights (CLA Notice)
+AMDA's open-core workspace crates use the Apache License, Version 2.0 (see [LICENSE](LICENSE) and [NOTICE](NOTICE)).
 
-AMDA's open-core workspace crates are licensed under the **Apache License, Version 2.0** (see [LICENSE](LICENSE) and [NOTICE](NOTICE)).
+When you open a pull request, you confirm that:
+1. The work is original (or properly attributed under compatible open-source terms that respect our clean-room policy) and you have the legal right to submit it under Apache-2.0.
+2. Commercial or enterprise licensing of AMDA may require a Contributor License Agreement (CLA) before merging external changes.
 
-By submitting a pull request, you certify that:
-1. Your contribution is original work (or properly attributed under compatible open-source terms in compliance with our clean-room policy) that you have the legal right to submit under the Apache License, Version 2.0.
-2. You understand and acknowledge that commercial or enterprise licensing of AMDA may require signing a Contributor License Agreement (CLA) prior to merging external contributions.
+## Pre-PR checks
 
-## Pre-PR Verification
-
-Before opening a pull request, please ensure the full workspace builds and passes with zero warnings:
+Make sure workspace tests, the Linux cross-check, and Clippy pass with zero warnings before opening a pull request:
 
 ```bash
 RUSTFLAGS="-D warnings" cargo test --workspace
@@ -26,19 +24,19 @@ RUSTFLAGS="-D warnings" cargo check --workspace --target x86_64-unknown-linux-gn
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-## Hardware Test Reports
+## Hardware test reports
 
-If your PR touches the compiler, HAL, runtime, or any crate that affects GPU execution, please attach a hardware report generated on real AMD silicon (or `MockBackend` if physical hardware isn't available):
+If your change touches the compiler, HAL, runtime, or any crate in the GPU execution path, attach a hardware report from real AMD silicon (or `MockBackend` if you don't have an AMD GPU handy):
 
 ```bash
 ./scripts/hardware_report.sh [--iters 50] [--target gfxXXXX]
 ```
 
-The script auto-detects your GPU from `/dev/kfd`, runs `cargo test --workspace` and `amda bench`, then writes a Markdown report to `docs/hardware_reports/<gpu>-<date>-<sha>.md`. Add it to your PR commit:
+The script detects your GPU from `/dev/kfd`, runs `cargo test --workspace` and `amda bench`, and writes `docs/hardware_reports/<gpu>-<date>-<sha>.md`. Commit that file with your branch:
 
 ```bash
 git add docs/hardware_reports/gfx1100-20260101-abc1234.md
 git commit -m "hardware: add gfx1100 test report"
 ```
 
-Reports from GPUs not yet covered in `docs/hardware_reports/` are especially welcome. See [docs/hardware_reports/README.md](docs/hardware_reports/README.md) for the priority GPU list and [docs/HARDWARE_TESTING.md](docs/HARDWARE_TESTING.md) for hardware recommendations and cloud rental options (~$2/hr AMD Instinct MI300X on AMD Developer Cloud).
+We especially need reports from GPUs not yet represented in `docs/hardware_reports/`. Check [docs/hardware_reports/README.md](docs/hardware_reports/README.md) for the list of untested targets and [docs/HARDWARE_TESTING.md](docs/HARDWARE_TESTING.md) for local hardware notes and cloud rental options (around $2/hr for an MI300X VM on AMD Developer Cloud).

@@ -1,52 +1,41 @@
-# Hardware Test Reports
+# Hardware test reports
 
-This directory contains structured hardware test reports submitted by contributors for various AMD GPU models.
+This directory holds hardware test reports recorded across AMD GPU targets.
 
-Each report captures:
-- GPU ISA target, VRAM, SIMD/XCC count
-- Backend (kfd or mock)
-- Commit hash
-- System info (OS, kernel, Rust toolchain, LLVM tools)
-- `cargo test --workspace` status
-- `amda bench` results (all benchmark sections)
-- `amda info` output
+Each report logs:
+- GPU ISA target, VRAM size, and SIMD/XCC counts
+- Active backend (`kfd` or `mock`) and git commit hash
+- Host OS, kernel version, Rust toolchain, and LLVM binaries
+- `cargo test --workspace` pass/fail status
+- `amda bench` timings and `amda info` output
 
-## Contributing a Hardware Report
+## Submitting a report
 
-If you have access to an AMD GPU that isn't yet covered in this directory, please run:
+If you have an AMD GPU that isn't covered here yet, run:
 
 ```bash
 ./scripts/hardware_report.sh [--iters 50] [--target gfxXXXX]
 ```
 
-The script will:
-1. Auto-detect your GPU from `/dev/kfd` topology (Linux) or use `MockBackend` (macOS)
-2. Run the full workspace test suite
-3. Run the benchmark suite (`amda bench`)
-4. Write a Markdown report to `docs/hardware_reports/<gpu>-<date>-<sha>.md`
-
-Add the generated file to your PR:
+The script checks `/dev/kfd` on Linux (or falls back to `MockBackend` on macOS), runs `cargo test --workspace` and `amda bench`, and writes a Markdown report to `docs/hardware_reports/<gpu>-<date>-<sha>.md`. Commit the generated file in your PR:
 
 ```bash
 git add docs/hardware_reports/gfx1100-20260101-abc1234.md
 git commit -m "hardware: add gfx1100 test report on RX 7900 XTX"
 ```
 
-## Naming Convention
+## File naming
 
-Files follow the pattern: `<gfx_target>-<YYYYMMDD>-<short_sha>.md`
+Report filenames use `<gfx_target>-<YYYYMMDD>-<short_sha>.md`, for example:
+- `gfx1100-20260310-a1b2c3d.md` (RDNA3, RX 7900 series)
+- `gfx942-20260310-a1b2c3d.md` (CDNA3, MI300X / MI325X)
+- `gfx1200-20260310-a1b2c3d.md` (RDNA4, RX 9000 series)
 
-Examples:
-- `gfx1100-20260310-a1b2c3d.md` — RDNA3 (RX 7900 series)
-- `gfx942-20260310-a1b2c3d.md` — CDNA3 (MI300X/MI325X)
-- `gfx1200-20260310-a1b2c3d.md` — RDNA4 (RX 9000 series)
+## GPUs we need tested
 
-## Priority GPUs
+Right now live `/dev/kfd` coverage is heavily concentrated on `gfx942`. Reports from any of the targets below help close that gap:
+- RDNA3 and RDNA3.5: `gfx1100`, `gfx1101`, `gfx1102`, `gfx1103`, `gfx1150`, `gfx1151` (RX 7000 cards, Radeon 780M/890M, 128 GB Strix Halo Radeon 8060S)
+- RDNA4: `gfx1200`, `gfx1201` (RX 9060 XT, RX 9070 XT)
+- CDNA1, CDNA2, and CDNA4: `gfx908`, `gfx90a`, `gfx950` (Instinct MI100, MI210/MI250X, MI350X)
 
-We're especially interested in reports from:
-- **RDNA3 & RDNA3.5**: `gfx1100`, `gfx1101`, `gfx1102`, `gfx1103`, `gfx1150`, `gfx1151` (RX 7000 series, Radeon 780M/890M, **128 GB Strix Halo** Radeon 8060S)
-- **RDNA4**: `gfx1200`, `gfx1201` (RX 9060 XT, RX 9070 XT)
-- **CDNA1–4**: `gfx908`, `gfx90a`, `gfx942`, `gfx950` (Instinct MI100, MI210/MI250X, MI300X/MI325X, MI350X)
-- **Consumer & Unified-Memory Systems with `/dev/kfd`**: RX 7600, RX 7800 XT, RX 9060 XT, RX 9070 XT, Ryzen AI Max+ 395 (Strix Halo)
-
-See [HARDWARE_TESTING.md](../HARDWARE_TESTING.md) for hardware recommendations.
+See [HARDWARE_TESTING.md](../HARDWARE_TESTING.md) for local card notes and cloud options.

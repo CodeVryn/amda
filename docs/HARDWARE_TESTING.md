@@ -1,84 +1,77 @@
-# AMD GPU Testing & Local LLM Hardware Guide
+# AMD GPU testing and local LLM hardware guide
 
-Because AMDA supports two distinct AMD GPU families in [elf64.rs](../crates/amda-elf/src/elf64.rs)—**RDNA3/4 (Wave32 + WMMA)** and **CDNA (Wave64 + MFMA)**—and consumer RX 7900 cloud listings fluctuate, our standardized physical bringup path is:
+AMDA supports two AMD GPU families in [elf64.rs](../crates/amda-elf/src/elf64.rs): RDNA3/4 (Wave32 + WMMA) and CDNA (Wave64 + MFMA). Consumer Radeon cloud instances come and go, so our regular workflow keeps daily development on macOS or Linux using `MockBackend` and LLVM Stage 0 checks, and rents a single-GPU AMD Instinct MI300X (192 GB HBM3) or MI325X (256 GB HBM3E) VM (`gfx942`, roughly `$1.99–$3.80 / GPU-hr` on AMD Developer Cloud) for Stage 1+ `/dev/kfd` silicon verification.
 
-> **Use a single-GPU AMD Instinct MI300X (192 GB HBM3) or MI325X (256 GB HBM3E) Droplet (`gfx942`) on AMD Developer Cloud (`~$1.99–$3.80 / GPU-hr`) for all Stage 1+ physical hardware verification, keeping macOS + LLVM (`Stage 0`) and `MockBackend` free for fast daily iteration.**
+macOS hosts don't have `/dev/kfd`, so local runs there exercise AMDA's in-process `MockBackend` alongside `llc`, `ld.lld`, and `llvm-objdump` HSACO verification. Real hardware queues require Linux with `/dev/kfd` and `/dev/dri/renderD*`.
 
-*(Note: macOS hosts lack `/dev/kfd` and use AMDA's in-process `MockBackend` plus Stage 0 real-LLVM `llc`/`ld.lld`/`llvm-objdump` HSACO verification. Stage 1 physical execution runs on Linux with `/dev/kfd` + `/dev/dri/renderD*`.)*
+## 1. Local AMD GPUs for `/dev/kfd` and RDNA testing
 
----
-
-## 1. Local AMD GPUs for Daily `/dev/kfd` & RDNA Testing
-
-| GPU | ISA Target | VRAM | Bus / Bandwidth | Approx. Price | Features | Verdict |
+| GPU | ISA target | VRAM | Bus / bandwidth | Approx. price | Features | Notes |
 | :--- | :--- | :---: | :--- | :---: | :--- | :--- |
-| **Radeon RX 7600** | `gfx1102` (RDNA3) | 8 GB | 128-bit / ~288 GB/s | **~$260–$300** *(cheaper used)* | Wave32, WMMA, BF16 | **Cheapest entry point.** Full GFX11 ISA + Linux `/dev/kfd` for driver, AQL, and Tier 0 bringup. Verify recent kernel/ROCm `gfx1102` support. |
-| **Radeon RX 9060 XT (16GB)** | `gfx1200` (RDNA4) | 16 GB | 128-bit / ~322 GB/s | **~$450–$500** | Wave32, WMMA, BF16, **FP8** | **Best new-card sweet spot.** First-class RDNA4 KFD/ROCm support, native FP8, and 16 GB VRAM. |
-| **Radeon RX 7800 XT** *(used)* | `gfx1101` (RDNA3) | 16 GB | 256-bit / ~624 GB/s | **~$400–$450** | Wave32, WMMA, BF16 | Roughly **2× memory bandwidth** vs. RX 9060 XT at similar price for faster memory-bound kernels/LLMs. |
-| **Radeon RX 9070 XT** | `gfx1201` (RDNA4) | 16 GB | 256-bit / ~640–645 GB/s | **~$700–$950+** | Wave32, WMMA, BF16, **FP8** | High-bandwidth RDNA4 + FP8; overkill solely for basic KFD tests unless high throughput is needed. |
-| **Radeon RX 7900 XT / XTX** *(used)* | `gfx1100` (RDNA3) | **20–24 GB** | 320–384-bit / **800–960 GB/s** | **~$550–$750** | Wave32, WMMA, BF16 | **Best dual-purpose RDNA3 card** if running larger local LLMs alongside `gfx1100` kernel development. |
-| **Radeon 780M / 890M APU** *(Phoenix / Strix Point)* | `gfx1103` / `gfx1150` | **~16–48 GB** *(shared)* | LPDDR5X / ~102–136 GB/s | **All-in-one Mini-PC** | Wave32, WMMA, BF16, **Unified Mem** | **Compact zero-copy APU dev box** (`unified_memory = true`, zero `HSA_OVERRIDE_GFX_VERSION`). |
-| **Ryzen AI Max+ 395 (Strix Halo)** | `gfx1151` (RDNA3.5 APU) | **Up to 96–112 GB** *(of 128 GB)* | 256-bit LPDDR5X / **~256 GB/s** | **~$1,800–$2,300** | 40 CUs, Wave32, WMMA, BF16, **Zero-Copy Unified Mem** | **Best single-box local 70B+ / MoE host.** AMDA discovers unified GTT capacity (`mem_info_gtt_total` / `mem_banks` `heap_type 0`) and maps `cudaMallocHost`/`cudaMallocManaged` zero-copy via `USERPTR`. |
+| Radeon RX 7600 | `gfx1102` (RDNA3) | 8 GB | 128-bit / ~288 GB/s | ~$260–$300 (less used) | Wave32, WMMA, BF16 | Lowest-cost entry card. Covers GFX11 ISA and Linux `/dev/kfd` for driver, AQL, and Tier 0 bringup. Check recent kernel `gfx1102` support. |
+| Radeon RX 9060 XT (16 GB) | `gfx1200` (RDNA4) | 16 GB | 128-bit / ~322 GB/s | ~$450–$500 | Wave32, WMMA, BF16, FP8 | Good new-card sweet spot with mainline RDNA4 KFD support, hardware FP8, and 16 GB VRAM. |
+| Radeon RX 7800 XT (used) | `gfx1101` (RDNA3) | 16 GB | 256-bit / ~624 GB/s | ~$400–$450 | Wave32, WMMA, BF16 | Roughly twice the memory bandwidth of the RX 9060 XT at a similar price, which helps memory-bound LLM decode. |
+| Radeon RX 9070 XT | `gfx1201` (RDNA4) | 16 GB | 256-bit / ~640–645 GB/s | ~$700–$950+ | Wave32, WMMA, BF16, FP8 | High-bandwidth RDNA4 + FP8; more card than you need if you only want basic KFD queue tests. |
+| Radeon RX 7900 XT / XTX (used) | `gfx1100` (RDNA3) | 20–24 GB | 320–384-bit / 800–960 GB/s | ~$550–$750 | Wave32, WMMA, BF16 | Strong choice if you want to run 27B–32B local LLMs on the same box you use for `gfx1100` kernel work. |
+| Radeon 780M / 890M APU (Phoenix / Strix Point) | `gfx1103` / `gfx1150` | ~16–48 GB (shared) | LPDDR5X / ~102–136 GB/s | Mini-PC | Wave32, WMMA, BF16, unified memory | Quiet SSH test box for `unified_memory = true` paths without needing `HSA_OVERRIDE_GFX_VERSION`. |
+| Ryzen AI Max+ 395 (Strix Halo) | `gfx1151` (RDNA3.5 APU) | Up to 96–112 GB (of 128 GB) | 256-bit LPDDR5X / ~256 GB/s | ~$1,800–$2,300 | 40 CUs, Wave32, WMMA, BF16, zero-copy unified memory | Single-box host for 70B+ and large MoE models. AMDA reads unified GTT size (`mem_info_gtt_total` / `mem_banks` `heap_type 0`) and maps `cudaMallocHost`/`cudaMallocManaged` zero-copy via `USERPTR`. |
 
----
+## 2. Cloud testing on MI300X and MI325X (`gfx942`)
 
-## 2. Primary Physical Test Target: MI300X / MI325X Droplet (`gfx942`) on AMD Developer Cloud
+For datacenter CDNA3 runs, spin up an MI300X (`gpu-mi300x1-192gb-devcloud` or `gpu-mi300x8-1536gb-devcloud`, `$1.99` / `$15.92/hr` on `api.devcloud.amd.com`) or MI325X (`gpu-mi325x1-256gb`, 256 GB HBM3E) Droplet (`gfx942`, Wave64, MFMA, FP8, 304 CUs, 8 XCCs). That lets you test AMDA back-to-back against Stock ROCm 10.2 on the exact same machine.
 
-For all physical hardware tests, provision a **MI300X (`gpu-mi300x1-192gb-devcloud` or `gpu-mi300x8-1536gb-devcloud`, `$1.99`/`$15.92`/hr on `api.devcloud.amd.com`) or MI325X (`gpu-mi325x1-256gb`, 256 GB HBM3E) Droplet** (`gfx942`, Wave64, MFMA, FP8, 304 CUs, 8 XCCs) on **AMD Developer Cloud** to benchmark head-to-head against **Stock ROCm 10.2** (and track TCO/`$/token` against **NVIDIA CUDA 13.5**). On live **MI325X (`M8.7`)** and **DevCloud MI300X (`M8.8`, `5/5` stress runs, `0` `dmesg` faults)** over direct `/dev/kfd` with zero `/opt/rocm` dependencies, AMDA hits **`834.11 TFLOP/s` (`1.01×` ROCm)** / **`747.49 TFLOP/s` (`0.98×`)** `4096³` BF16/FP16, **`1,488.50` / `1,365.62 TFLOP/s` (`0.98–0.99×`)** FP8 `E4M3×E5M2`, **`248.18 TFLOP/s` (`1.02×`)** `1024³`, and beats Stock ROCm on `llama.cpp` across **`Qwen2.5-0.5B` (`1,007.30 tok/s` `tg128` `1.28×`, `20,214 tok/s` `pp128` `1.25×`)** and **`Qwen2.5-7B` (`14,970–17,594 tok/s` `pp512` `1.19–1.28×`, `337.33 tok/s` `tg64` `1.12×`)** (see [BENCHMARKS.md](BENCHMARKS.md), [gfx942-20261215-m88.md](hardware_reports/gfx942-20261215-m88.md), and [gfx942-20261215-m87.md](hardware_reports/gfx942-20261215-m87.md)). Once SSHed into the Droplet:
+On live MI325X (`M8.7`) and DevCloud MI300X (`M8.8`, `5/5` stress runs, `0` `dmesg` faults) over direct `/dev/kfd` with no `/opt/rocm` libraries loaded, AMDA reaches `834.11 TFLOP/s` (`1.01×` ROCm) on MI325X `4096³` BF16, `747.49 TFLOP/s` (`0.98×`) on MI300X `4096³` FP16, `1,488.50` / `1,365.62 TFLOP/s` (`0.98–0.99×`) on FP8 `E4M3×E5M2`, and `248.18 TFLOP/s` (`1.02×`) on `1024³`. On `llama.cpp`, it beats Stock ROCm across `Qwen2.5-0.5B` (`1,007.30 tok/s` `tg128` `1.28×`, `20,214 tok/s` `pp128` `1.25×`) and `Qwen2.5-7B` (`14,970–17,594 tok/s` `pp512` `1.19–1.28×`, `337.33 tok/s` `tg64` `1.12×`); see [BENCHMARKS.md](BENCHMARKS.md), [gfx942-20261215-m88.md](hardware_reports/gfx942-20261215-m88.md), and [gfx942-20261215-m87.md](hardware_reports/gfx942-20261215-m87.md).
+
+Once you SSH into the VM:
 
 ```bash
-# Ensure your user can access /dev/kfd and /dev/dri/renderD* (re-login if updated)
+# Make sure your user is in render/video for /dev/kfd and /dev/dri/renderD* (re-login if changed)
 groups | grep -qE '\b(render|video)\b' || sudo usermod -aG render,video "$USER"
 
-# Run Stage 1 end-to-end MI300X hardware bringup
+# Run Stage 1 MI300X hardware bringup
 ./scripts/mi300x_stage1.sh
 ```
 
-[mi300x_stage1.sh](../scripts/mi300x_stage1.sh) automatically checks `/dev/kfd`, `/dev/dri/renderD*`, `num_xcc`, and `mem_banks`, discovers `opt` / `llc` / `ld.lld` / `llvm-objdump` (`/opt/rocm/llvm/bin` or Rust `ld.lld`), runs `cargo test --workspace`, builds release drop-in CUDA 12 (`1032`B `cudaDeviceProp`) / `cublas` / `cublasLt` / KFD-aligned `nvml` (`drm_render_minor` + real `PCI_SLOT_NAME` BDF) shims into `dist/lib`, probes live hardware via `amda info`, progressively validates `c_vector_add` (both `AMDA_TIER=1` and `AMDA_TIER=0`), `c_nvcc_abi`, and `c_llama_mvp`, and completes with `amda demo` (including interrupt-driven `AMDKFD_IOC_WAIT_EVENTS` synchronization and live Tier 0 -> Tier 1 code-object hot-swap) against `AMDA_BACKEND=kfd`.
+[mi300x_stage1.sh](../scripts/mi300x_stage1.sh) checks `/dev/kfd`, `/dev/dri/renderD*`, `num_xcc`, and `mem_banks`, then locates `opt`, `llc`, `ld.lld`, and `llvm-objdump` (from system paths, `/opt/rocm/llvm/bin`, or Rust's bundled `ld.lld`). From there it runs `cargo test --workspace`, builds the release CUDA/cuBLAS/cuBLASLt/NVML shims into `dist/lib`, inspects the GPU with `amda info`, and runs `c_vector_add` (at both `AMDA_TIER=1` and `AMDA_TIER=0`), `c_nvcc_abi`, `c_llama_mvp`, and `amda demo` (`AMDKFD_IOC_WAIT_EVENTS` interrupts and live Tier 0 -> Tier 1 code-object hot-swap) against `AMDA_BACKEND=kfd`.
 
-Other cloud providers with intermittent MI300X capacity for comparison:
+Other providers with on-demand MI300X instances:
 
-| Cloud Provider | Approx. MI300X Rate | Notes |
+| Cloud provider | Approx. MI300X rate | Notes |
 | :--- | :---: | :--- |
-| **AMD Developer Cloud** | **~$1.99–$2.59 / GPU-hr** | **Primary target** — 1x MI300X Droplets for Stage 1 AMDA hardware verification. |
-| **Vultr (Spot)** | **~$1.85 / GPU-hr** *(~$3.99 on-demand)* | Lowest burst price when preemptible instances are acceptable. |
-| **RunPod** | **~$2.39 / GPU-hr** | Low self-serve on-demand rate (console stock fluctuates). |
-| **Hot Aisle** | **~$2.99 / GPU-hr** | Minute-metered bare-metal/VM nodes without enterprise sales friction. |
+| AMD Developer Cloud | ~$1.99–$2.59 / GPU-hr | Default pick for 1× MI300X and MI325X Droplets. |
+| Vultr (Spot) | ~$1.85 / GPU-hr (~$3.99 on-demand) | Cheapest burst rate if preemptible VMs are fine. |
+| RunPod | ~$2.39 / GPU-hr | Self-serve on-demand instances (availability varies). |
+| Hot Aisle | ~$2.99 / GPU-hr | Minute-billed bare-metal and VM nodes (`8× MI300X OAM` tested in M9). |
 
----
+## 3. Hardware to skip for bringup
 
-## 3. Hardware to Avoid for AMDA Bringup
+- Radeon RX 6000 (`gfx1030`, RDNA2) uses older GFX10 instruction encodings (`s_endpgm = 0xBF810000` vs. `0xBFB00000` on GFX11+) and has no WMMA, BF16, or FP8 hardware.
+- Instinct MI50 and Radeon VII (`gfx906`) predate MFMA matrix instructions (introduced in `gfx908`) and were dropped from recent ROCm driver branches.
+- macOS and eGPU setups cannot open Linux `/dev/kfd` or map user-mode AQL rings.
 
-- **Radeon RX 6000 (`gfx1030`, RDNA2)**: Uses older GFX10 instruction encodings (`s_endpgm = 0xBF810000` vs. `0xBFB00000` on GFX11+) and lacks WMMA, BF16, and FP8.
-- **Instinct MI50 / Radeon VII (`gfx906`)**: Lacks MFMA matrix instructions (introduced in `gfx908`) and is dropped from modern ROCm stacks.
-- **macOS / eGPU hosts**: Cannot exercise `/dev/kfd` or AQL user-mode queues directly.
+## 4. Running local LLMs on consumer cards and APUs
 
----
-
-## 4. Are These Local GPUs Sufficient for Local LLMs?
-
-**Yes**—for **7B to 32B quantized (Q4 / FP8) local LLMs**, depending on VRAM capacity and memory bus bandwidth.
-
-Single-user LLM token generation (decode) is memory-bandwidth bound, roughly following:
+Consumer Radeon GPUs and Ryzen APUs handle 7B to 32B quantized (`Q4` / `FP8`) local LLMs well, subject to VRAM capacity and memory bandwidth. Single-stream token decode is mostly memory-bandwidth bound:
 
 $$\text{tok/s} \approx 0.75 \times \frac{\text{Memory Bandwidth (GB/s)}}{\text{Active Model Weights (GB)}}$$
 
-| GPU | VRAM | Bandwidth | Comfortable Q4 Models | Estimated Decode Speed (Q4) |
+| GPU | VRAM | Bandwidth | Practical Q4 models | Typical decode speed (Q4) |
 | :--- | :---: | :---: | :--- | :--- |
-| **RX 7600** | 8 GB | 288 GB/s | **7B–8B** (short/medium context) | ~40–45 tok/s (8B) |
-| **RX 9060 XT 16GB** | 16 GB | ~322 GB/s | **8B–14B** comfortably, **20B–24B** tight | ~45 tok/s (8B) / ~25 tok/s (14B) |
-| **RX 7800 XT** *(used)* | 16 GB | 624 GB/s | **8B–14B** comfortably, **20B–24B** tight | ~85 tok/s (8B) / ~50 tok/s (14B) |
-| **RX 9070 XT** | 16 GB | ~640 GB/s | **8B–14B** + **FP8** models | ~90 tok/s (8B) / ~55 tok/s (14B) |
-| **RX 7900 XT / XTX** *(used)* | 20–24 GB | 800–960 GB/s | **27B–32B dense** & **30B MoE** (long context) | ~35–45 tok/s (32B dense) / **100+ tok/s (30B-A3B MoE)** |
-| **Ryzen AI Max+ 395 (`gfx1151`, 128 GB Strix Halo)** | **96–112 GB GTT** | ~256 GB/s | **70B Q4/Q8 dense** & **100B–235B MoE** | ~12–16 tok/s (70B Q4) / **40–65 tok/s (MoE)** |
+| RX 7600 | 8 GB | 288 GB/s | 7B–8B (short/medium context) | ~40–45 tok/s (8B) |
+| RX 9060 XT 16 GB | 16 GB | ~322 GB/s | 8B–14B with headroom, 20B–24B tight | ~45 tok/s (8B) / ~25 tok/s (14B) |
+| RX 7800 XT (used) | 16 GB | 624 GB/s | 8B–14B with headroom, 20B–24B tight | ~85 tok/s (8B) / ~50 tok/s (14B) |
+| RX 9070 XT | 16 GB | ~640 GB/s | 8B–14B + FP8 models | ~90 tok/s (8B) / ~55 tok/s (14B) |
+| RX 7900 XT / XTX (used) | 20–24 GB | 800–960 GB/s | 27B–32B dense & 30B MoE (long context) | ~35–45 tok/s (32B dense) / 100+ tok/s (30B-A3B MoE) |
+| Ryzen AI Max+ 395 (`gfx1151`, 128 GB Strix Halo) | 96–112 GB GTT | ~256 GB/s | 70B Q4/Q8 dense & 100B–235B MoE | ~12–16 tok/s (70B Q4) / 40–65 tok/s (MoE) |
 
-### Key Trade-Offs for Local LLM Testing
-- **8 GB (`RX 7600`)**: Adequate for running 7B–8B models and validating AMDA's inference kernels (`llama.cpp` / `vLLM`), but long context KV caches quickly exhaust 8 GB.
-- **16 GB (`RX 9060 XT 16GB` vs. used `RX 7800 XT`)**: Both fit 14B Q4 models with generous KV cache; the **RX 9060 XT** adds RDNA4 + native **FP8** testing, while a **used RX 7800 XT** delivers roughly **2× higher tokens/sec** due to its 256-bit memory bus.
-- **20–24 GB (`RX 7900 XT/XTX`)**: Unlocks **27B–32B dense models** and fast **30B MoE** models in VRAM alongside broad `gfx1100` tooling support.
-- **70B+ Dense Models**: Do not fit in single-GPU 8–24 GB VRAM (~40+ GB at Q4). Running 70B+ locally requires multi-GPU VRAM or high-capacity unified memory (e.g., 128 GB Ryzen AI Max / Strix Halo APUs, which trade higher capacity for lower ~250 GB/s memory bandwidth).
+### Trade-offs by VRAM tier
 
-### RDNA3 APU / Mini-PC (`gfx1103` — Radeon 780M, e.g. Picopulse R7H 24GB)
-- **Why it works well for AMDA development**: If you don't already own a Linux desktop with a PCIe x16 slot, a Ryzen 7 Phoenix/Hawk Point mini-PC (`gfx1103`, 12 CUs) gives full GFX11 ISA parity (`s_endpgm = 0xBFB00000`, Wave32, WMMA, BF16), mainline Linux `/dev/kfd` queues, and **coherent `unified_memory = true`** testing in one quiet box over SSH (plus USB4 for future eGPU testing). Unlike stock ROCm (which historically required `HSA_OVERRIDE_GFX_VERSION=11.0.0`), AMDA supports `gfx1103` natively with no SKU allowlist.
-- **Linux memory tuning**: Upstream `amdgpu`/TTM defaults cap iGPU GTT allocation at ~50% of system RAM (~12 GB on a 24 GB machine). Raising `ttm.pages_limit` / `amdgpu.gttsize` kernel parameters unlocks **~16–20 GB** of unified GPU memory out of 24 GB soldered LPDDR5.
-- **Local LLM expectations**: Bandwidth (~102–120 GB/s dual-channel LPDDR5) and 12 CUs limit decode throughput compared to discrete cards—expect **~14–18 tok/s** on 7B–8B Q4 models and **~8–10 tok/s** on 14B Q4 models. (For comfortable 30B MoE local inference on an APU, 32 GB+ system RAM is recommended so weights + KV cache + OS don't swap.)
+8 GB cards (`RX 7600`) fit 7B–8B models and are plenty for testing AMDA's `llama.cpp` or `vLLM` kernels, though long-context KV caches fill 8 GB quickly. At 16 GB, both the `RX 9060 XT` and a used `RX 7800 XT` hold 14B Q4 models with comfortable KV cache headroom: pick the 9060 XT if you want RDNA4 and native FP8 testing, or the 7800 XT if you want roughly double the `tok/s` from its 256-bit bus.
+
+Moving up to 20–24 GB (`RX 7900 XT/XTX`) fits 27B–32B dense models and fast 30B MoE models in VRAM. Dense 70B+ models (~40+ GB at Q4) won't fit on a single 24 GB card; you either need multiple discrete GPUs or a high-RAM unified-memory box like a 128 GB Strix Halo APU, trading decode bandwidth (~256 GB/s) for memory capacity.
+
+### RDNA3 mini-PCs (`gfx1103`, Radeon 780M)
+
+If you don't have a Linux desktop with a free PCIe x16 slot, a Ryzen 7 Phoenix or Hawk Point mini-PC (`gfx1103`, 12 CUs, e.g. a 24 GB unit) gives you real GFX11 ISA execution (`s_endpgm = 0xBFB00000`, Wave32, WMMA, BF16), mainline Linux `/dev/kfd` queues, and coherent `unified_memory = true` testing in a quiet box over SSH. Stock ROCm has historically needed `HSA_OVERRIDE_GFX_VERSION=11.0.0` on `gfx1103`; AMDA targets `gfx1103` directly without overrides.
+
+By default, upstream `amdgpu`/TTM caps iGPU GTT allocations at half of system RAM (~12 GB on a 24 GB box). Raising the `ttm.pages_limit` and `amdgpu.gttsize` kernel parameters opens up ~16–20 GB of unified GPU memory on 24 GB of soldered LPDDR5. Dual-channel LPDDR5 bandwidth (~102–120 GB/s) and 12 CUs keep decode around `14–18 tok/s` on 7B–8B Q4 models and `8–10 tok/s` on 14B Q4 models; if you plan to run 30B MoE models on an APU, get 32 GB+ of RAM so weights, KV cache, and the OS do not swap.
