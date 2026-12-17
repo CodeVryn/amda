@@ -3,7 +3,8 @@
 #
 # Usage:
 #   ./scripts/package_linux.sh [--from-tarball dist/amda-core-linux-x86_64.tar.gz] \
-#                              [--version 261216.42] [--dist-dir dist]
+#                              [--version 261216.42] [--depends "libc6 (>= 2.35)"] \
+#                              [--dist-dir dist]
 
 set -euo pipefail
 
@@ -14,14 +15,16 @@ cd "${REPO_ROOT}"
 DIST_DIR="${REPO_ROOT}/dist"
 TARBALL=""
 VERSION=""
+DEPENDS="libc6 (>= 2.35)"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --from-tarball) TARBALL="$2"; shift 2 ;;
         --version)      VERSION="$2"; shift 2 ;;
+        --depends)      DEPENDS="$2"; shift 2 ;;
         --dist-dir)     DIST_DIR="$2"; shift 2 ;;
         -h|--help)
-            echo "Usage: $0 [--from-tarball PATH] [--version CALVER.COUNT] [--dist-dir DIR]"
+            echo "Usage: $0 [--from-tarball PATH] [--version CALVER.COUNT] [--depends DEPS] [--dist-dir DIR]"
             exit 0
             ;;
         *) echo "Unknown option: $1" >&2; exit 1 ;;
@@ -55,10 +58,31 @@ ln -sf /opt/amda/bin/amda      "${ROOT_DIR}/usr/bin/amda"
 ln -sf /opt/amda/bin/amda-nvcc "${ROOT_DIR}/usr/bin/amda-nvcc"
 ln -sf /opt/amda/bin/amda-run  "${ROOT_DIR}/usr/bin/amda-run"
 
-mkdir -p "${ROOT_DIR}/opt/amda/share/amda"
+mkdir -p "${ROOT_DIR}/opt/amda/share/amda" "${ROOT_DIR}/usr/share/doc/amda"
 printf '/opt/amda/lib\n' > "${ROOT_DIR}/opt/amda/share/amda/amda.ld.so.conf"
 
-INSTALLED_KB="$(du -sk "${ROOT_DIR}/opt/amda" | awk '{print $1}')"
+{
+    cat <<'EOF'
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: amda
+Source: https://github.com/cleett/amda
+
+Files: *
+Copyright: 2026 AMDA Contributors
+License: Apache-2.0
+EOF
+    if [[ -f "${REPO_ROOT}/NOTICE" ]]; then
+        printf '\n'
+        sed 's/^/ /; s/^ $/ ./' "${REPO_ROOT}/NOTICE"
+    fi
+    if [[ -f "${REPO_ROOT}/LICENSE" ]]; then
+        printf '\n'
+        sed 's/^/ /; s/^ $/ ./' "${REPO_ROOT}/LICENSE"
+    fi
+} > "${ROOT_DIR}/usr/share/doc/amda/copyright"
+chmod 0644 "${ROOT_DIR}/usr/share/doc/amda/copyright"
+
+INSTALLED_KB="$(du -sk "${ROOT_DIR}/opt" "${ROOT_DIR}/usr" | awk '{s += $1} END {print s}')"
 
 cat > "${CTRL_DIR}/control" <<EOF
 Package: amda
@@ -68,7 +92,7 @@ Priority: optional
 Architecture: amd64
 Maintainer: AMDA Maintainers <maintainers@amda.dev>
 Installed-Size: ${INSTALLED_KB}
-Depends: libc6
+Depends: ${DEPENDS}
 Homepage: https://github.com/cleett/amda
 Description: Zero-ROCm Rust CUDA runtime & compiler for AMD GPUs
  AMDA runs unmodified CUDA/cuBLAS/cuBLASLt/NCCL/NVML binaries directly over
@@ -85,12 +109,25 @@ echo "  Run CUDA   : amda-run <your-cuda-binary> [args...]"
 EOF
 chmod 0755 "${CTRL_DIR}/postinst"
 
+# Generate DEBIAN/md5sums for dpkg --verify compatibility
+(
+    cd "${ROOT_DIR}"
+    if command -v md5sum >/dev/null 2>&1; then
+        find . -path ./DEBIAN -prune -o -type f -print | sed 's|^\./||' | LC_ALL=C sort | xargs -r md5sum > "${CTRL_DIR}/md5sums"
+    elif command -v md5 >/dev/null 2>&1; then
+        find . -path ./DEBIAN -prune -o -type f -print | sed 's|^\./||' | LC_ALL=C sort | while IFS= read -r f; do
+            printf '%s  %s\n' "$(md5 -q "${f}")" "${f}"
+        done > "${CTRL_DIR}/md5sums"
+    fi
+)
+[[ ! -f "${CTRL_DIR}/md5sums" ]] || chmod 0644 "${CTRL_DIR}/md5sums"
+
 mkdir -p "${DIST_DIR}"
 DEB_OUT="${DIST_DIR}/amda_${DEB_VERSION}_amd64.deb"
 rm -f "${DEB_OUT}"
 
 if command -v dpkg-deb >/dev/null 2>&1; then
-    dpkg-deb --build --root-owner-group "${ROOT_DIR}" "${DEB_OUT}"
+    dpkg-deb -Zxz --build --root-owner-group "${ROOT_DIR}" "${DEB_OUT}"
 else
     # Portable ar + gzip fallback when building on macOS/non-Debian hosts
     AR_DIR="${WORK_DIR}/ar"

@@ -1,0 +1,238 @@
+name: Publish APT Repository
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional GitHub Release tag to build/upload .deb if missing (defaults to collecting existing releases)"
+        required: false
+        default: ""
+        type: string
+      keep_versions:
+        description: "Maximum number of recent releases to keep in the APT pool"
+        required: false
+        default: "10"
+        type: string
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build-and-stage:
+    name: Build & Stage APT Repo
+    # Use ubuntu-22.04 so compiled binaries match the `libc6 (>= 2.35)` baseline
+    # across Ubuntu 22.04/24.04 and Debian 12/13.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Determine target release tag
+        id: target
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "release" ]]; then
+            TAG="${{ github.event.release.tag_name }}"
+          else
+            TAG="${{ inputs.release_tag }}"
+          fi
+          KEEP="${{ inputs.keep_versions }}"
+          KEEP="${KEEP:-10}"
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "keep_versions=${KEEP}" >> "${GITHUB_OUTPUT}"
+
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.target.outputs.tag != '' && format('refs/tags/{0}', steps.target.outputs.tag) || github.ref }}
+          fetch-depth: 0
+
+      - name: Check whether target release needs .deb build
+        id: check_release
+        if: steps.target.outputs.tag != ''
+        shell: bash
+        run: |
+          TAG="${{ steps.target.outputs.tag }}"
+          ASSETS="$(gh release view "${TAG}" --repo "${{ github.repository }}" --json assets -q '.assets[].name')"
+          if grep -qE '^amda_.*_amd64\.deb$' <<< "${ASSETS}"; then
+            echo "needs_deb=false" >> "${GITHUB_OUTPUT}"
+          else
+            echo "needs_deb=true" >> "${GITHUB_OUTPUT}"
+          fi
+          if grep -qx 'amda-core-linux-x86_64.tar.gz' <<< "${ASSETS}"; then
+            echo "has_tarball=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "has_tarball=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Setup Rust toolchain (only when .deb asset is missing)
+        if: steps.target.outputs.tag != '' && steps.check_release.outputs.needs_deb == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore Cargo cache
+        if: steps.target.outputs.tag != '' && steps.check_release.outputs.needs_deb == 'true'
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build and upload missing .deb asset for target release
+        if: steps.target.outputs.tag != '' && steps.check_release.outputs.needs_deb == 'true'
+        shell: bash
+        run: |
+          TAG="${{ steps.target.outputs.tag }}"
+          DEB_VER="${TAG#v}"
+          mkdir -p dist/upload
+
+          if [[ "${{ steps.check_release.outputs.has_tarball }}" == "true" ]]; then
+            gh release download "${TAG}" --repo "${{ github.repository }}" \
+              -p 'amda-core-linux-x86_64.tar.gz' -D dist
+          else
+            ./scripts/package_release.sh --core-only --dist-dir dist
+            cp -f dist/amda-core-linux-x86_64.tar.gz dist/upload/
+          fi
+
+          ./scripts/package_linux.sh \
+            --from-tarball dist/amda-core-linux-x86_64.tar.gz \
+            --version "${DEB_VER}" \
+            --dist-dir dist/upload
+
+          # Preserve/refresh SHA256SUMS.txt across release artifacts
+          rm -rf dist/sums && mkdir -p dist/sums
+          gh release download "${TAG}" --repo "${{ github.repository }}" -D dist/sums || true
+          cp -f dist/upload/* dist/sums/
+          (
+            cd dist/sums
+            rm -f SHA256SUMS.txt
+            find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' | LC_ALL=C sort | xargs sha256sum > SHA256SUMS.txt
+          )
+          cp -f dist/sums/SHA256SUMS.txt dist/upload/SHA256SUMS.txt
+
+          gh release upload "${TAG}" --repo "${{ github.repository }}" --clobber dist/upload/*
+
+      - name: Install APT packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dpkg-dev apt-utils gnupg ca-certificates
+
+      - name: Download .deb assets from published GitHub Releases
+        shell: bash
+        run: |
+          mkdir -p dist/debs
+          KEEP="${{ steps.target.outputs.keep_versions }}"
+          COUNT=0
+          TAGS="$(gh release list --repo "${{ github.repository }}" --exclude-drafts --exclude-pre-releases --limit 30 --json tagName -q '.[].tagName')"
+          for tag in ${TAGS}; do
+            TMP_DL="$(mktemp -d)"
+            if gh release download "${tag}" --repo "${{ github.repository }}" -p 'amda_*_amd64.deb' -D "${TMP_DL}" 2>/dev/null; then
+              for deb in "${TMP_DL}"/*.deb; do
+                [[ -f "${deb}" ]] || continue
+                cp -f "${deb}" dist/debs/
+                COUNT=$((COUNT + 1))
+              done
+            fi
+            rm -rf "${TMP_DL}"
+            if [[ "${KEEP}" -gt 0 && "${COUNT}" -ge "${KEEP}" ]]; then
+              break
+            fi
+          done
+          ls -la dist/debs
+          [[ "${COUNT}" -gt 0 ]] || {
+            echo "ERROR: no amda_*_amd64.deb assets found in published GitHub Releases." >&2
+            exit 1
+          }
+
+      - name: Import GPG key and build signed APT repository
+        env:
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+          APT_GPG_PASSPHRASE: ${{ secrets.APT_GPG_PASSPHRASE }}
+        shell: bash
+        run: |
+          if [[ -z "${APT_GPG_PRIVATE_KEY}" ]]; then
+            echo "ERROR: GitHub Actions secret APT_GPG_PRIVATE_KEY is not set." >&2
+            echo "See docs/APT_REPOSITORY.md for key generation and secret setup instructions." >&2
+            exit 1
+          fi
+
+          GNUPG_DIR="$(mktemp -d)"
+          chmod 700 "${GNUPG_DIR}"
+          export GNUPGHOME="${GNUPG_DIR}"
+
+          if [[ -n "${APT_GPG_PASSPHRASE}" ]]; then
+            printf '%s\n' "${APT_GPG_PRIVATE_KEY}" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 3 3< <(printf '%s\n' "${APT_GPG_PASSPHRASE}") --import
+          else
+            printf '%s\n' "${APT_GPG_PRIVATE_KEY}" | gpg --batch --yes --import
+          fi
+
+          KEY_FP="$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr:/ { print $10; exit }')"
+          [[ -n "${KEY_FP}" ]] || { echo "ERROR: failed to read GPG secret key fingerprint." >&2; exit 1; }
+
+          ./scripts/build_apt_repo.sh \
+            --deb-dir dist/debs \
+            --keep-versions "${{ steps.target.outputs.keep_versions }}" \
+            --out-dir dist/site/apt \
+            --gpg-key "${KEY_FP}"
+
+          rm -rf "${GNUPG_DIR}"
+
+          touch dist/site/.nojekyll
+          cat > dist/site/index.html <<'EOF'
+          <!doctype html>
+          <html lang="en">
+          <head>
+            <meta charset="utf-8">
+            <meta http-equiv="refresh" content="0; url=apt/">
+            <title>AMDA Packages</title>
+          </head>
+          <body>
+            <p>Redirecting to <a href="apt/">AMDA APT Repository</a>…</p>
+          </body>
+          </html>
+          EOF
+
+      - name: Smoke-test signed APT repository with apt-get
+        shell: bash
+        run: |
+          REPO_PATH="$(pwd)/dist/site/apt"
+          sudo install -m 0644 "${REPO_PATH}/amda.gpg" /usr/share/keyrings/amda-archive-keyring.gpg
+          cat <<EOF | sudo tee /etc/apt/sources.list.d/amda.sources >/dev/null
+          Types: deb
+          URIs: file://${REPO_PATH}
+          Suites: stable
+          Components: main
+          Architectures: amd64
+          Signed-By: /usr/share/keyrings/amda-archive-keyring.gpg
+          EOF
+          sudo apt-get update
+          apt-cache show amda
+          sudo apt-get install -y amda
+          dpkg --verify amda
+          amda-run --help >/dev/null
+          sudo apt-get remove -y amda
+          sudo rm -f /etc/apt/sources.list.d/amda.sources /usr/share/keyrings/amda-archive-keyring.gpg
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist/site
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build-and-stage
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy GitHub Pages site
+        id: deployment
+        uses: actions/deploy-pages@v4

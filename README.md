@@ -63,9 +63,22 @@ No GPU allowlists — AMDA targets datacenter CDNA, consumer RDNA, and unified-m
 
 ### Option 1: Install Linux Package (Recommended, Zero ROCm)
 
-Download from [GitHub Releases](https://github.com/cleett/amda/releases):
+Download from [GitHub Releases](https://github.com/cleett/amda/releases) or install via APT:
 
-- **Debian / Ubuntu (`.deb`):**
+- **Debian / Ubuntu APT repository (recommended for upgrades, Ubuntu 22.04+ / Debian 12+):**
+  ```bash
+  curl -fsSL https://cleett.github.io/amda/apt/amda.gpg | sudo tee /usr/share/keyrings/amda-archive-keyring.gpg >/dev/null
+  cat <<'EOF' | sudo tee /etc/apt/sources.list.d/amda.sources >/dev/null
+  Types: deb
+  URIs: https://cleett.github.io/amda/apt
+  Suites: stable
+  Components: main
+  Architectures: amd64
+  Signed-By: /usr/share/keyrings/amda-archive-keyring.gpg
+  EOF
+  sudo apt-get update && sudo apt-get install -y amda
+  ```
+- **Debian / Ubuntu direct `.deb`:**
   ```bash
   curl -LO https://github.com/cleett/amda/releases/download/261216.42/amda_261216.42_amd64.deb
   sudo apt install ./amda_261216.42_amd64.deb
@@ -134,7 +147,7 @@ cargo build --release --workspace
 - [Roadmap](docs/ROADMAP.md) — Completed milestones `M0–M9` and quantitative exit gates
 - [Benchmarks](docs/BENCHMARKS.md) — Reproducible Tier 0/1, AQL Graph, `cublasLt`, `MMQ`, and `llama.cpp` data
 - [M9 8× MI300X Report](docs/hardware_reports/gfx942-20261216-m9-hotaisle.md) — Full bare-metal 8-GPU xGMI4 & LLM verification report
-- [Comparison](docs/COMPARISON.md) · [Open Core](docs/OPEN_CORE.md) · [Hardware Guide](docs/HARDWARE_TESTING.md)
+- [Comparison](docs/COMPARISON.md) · [Open Core](docs/OPEN_CORE.md) · [Hardware Guide](docs/HARDWARE_TESTING.md) · [APT Repository](docs/APT_REPOSITORY.md)
 
 ---
 
