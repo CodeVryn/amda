@@ -436,6 +436,15 @@ pub const fn compute_amd_queue_tmpring_size(
     (wavesize << 12) | waves
 }
 
+/// Returns the Pass 1 -> Pass 2 `AMDKFD_IOC_ACQUIRE_VM` settle wait in milliseconds.
+pub const fn compute_kfd_vm_acquire_settle_ms(has_apu: bool) -> u64 {
+    if has_apu {
+        50
+    } else {
+        15
+    }
+}
+
 /// Builds the 4-dword `SQ_BUF_RSRC` descriptor (`amd_queue_t.scratch_resource_descriptor`)
 /// for pre-gfx940 wavefront-swizzled private scratch (`SWIZZLE_ENABLE = 1`, `ADD_TID_ENABLE = 1`,
 /// `INDEX_STRIDE = 64`, `ELEMENT_SIZE = 4B`).
@@ -1565,6 +1574,7 @@ pub mod linux {
     const MAP_ANONYMOUS: c_int = 0x20;
     const MAP_FIXED_NOREPLACE: c_int = 0x10_0000;
     const MAP_FAILED: usize = usize::MAX;
+    const MADV_DONTFORK: c_int = 10;
     const ENOMEM: i32 = 12;
     const EBUSY: i32 = 16;
     const EEXIST: i32 = 17;
@@ -1585,6 +1595,16 @@ pub mod linux {
             offset: c_long,
         ) -> *mut c_void;
         fn munmap(addr: *mut c_void, length: usize) -> c_int;
+        fn madvise(addr: *mut c_void, length: usize, advice: c_int) -> c_int;
+    }
+
+    #[inline]
+    fn mark_dontfork(addr: *mut c_void, len: usize) {
+        if len > 0 && addr as usize != MAP_FAILED {
+            unsafe {
+                let _ = madvise(addr, len, MADV_DONTFORK);
+            }
+        }
     }
 
     #[derive(Clone)]
@@ -1828,7 +1848,10 @@ pub mod linux {
             }
 
             if pending_fds.iter().any(|p| p.needs_acquire) {
-                std::thread::sleep(Duration::from_millis(15));
+                let has_apu = devices.iter().any(|d| d.features.unified_memory);
+                std::thread::sleep(Duration::from_millis(
+                    super::compute_kfd_vm_acquire_settle_ms(has_apu),
+                ));
             }
 
             // Pass 2: Bind KFD VM context (`AMDKFD_IOC_ACQUIRE_VM`) after DRM VM clears settle.
@@ -2232,6 +2255,7 @@ pub mod linux {
                     )
                 };
                 if noreplace as usize == gpu_va as usize {
+                    mark_dontfork(noreplace, va_reserve_len);
                     return Ok(gpu_va);
                 }
                 if noreplace as usize != MAP_FAILED {
@@ -2270,6 +2294,7 @@ pub mod linux {
                         "mmap(PROT_NONE) reservation failed for GPUVM ({err})"
                     )));
                 }
+                mark_dontfork(fixed, va_reserve_len);
                 return Ok(gpu_va);
             }
             Err(HalError::OutOfMemory(
@@ -2357,6 +2382,7 @@ pub mod linux {
             let host_addr = if host_ptr as usize == MAP_FAILED {
                 0
             } else {
+                mark_dontfork(host_ptr, map_len);
                 host_ptr as usize
             };
 
@@ -2917,6 +2943,7 @@ pub mod linux {
                     "mmap for KFD doorbell failed ({err})"
                 )));
             }
+            mark_dontfork(db_ptr, doorbell_mmap_len);
             Ok((db_ptr as usize, doorbell_mmap_len, in_page_off))
         }
 
@@ -4174,6 +4201,8 @@ pub mod linux {
                     "mmap for KFD doorbell failed ({err})"
                 )));
             }
+
+            mark_dontfork(db_ptr, doorbell_mmap_len);
 
             let id = self.next_handle();
             self.queues.write().expect("queues write lock").insert(

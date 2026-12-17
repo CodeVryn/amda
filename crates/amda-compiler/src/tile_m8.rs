@@ -2089,10 +2089,10 @@ fn emit_slow_global_to_lds(
              \x20 %se_{op}_next = add i32 %se_{op}, 1\n\
              \x20 br label %sl_{op}_e_latch_{kname}\n\
              sl_{op}_e_latch_{kname}:\n\
-             \x20 br label %sl_{op}_e_{kname}\n\
+             \x20 br label %sl_{op}_e_{kname}, !llvm.loop !0\n\
              sl_{op}_c_end_{kname}:\n\
              \x20 %sc_{op}_next = add i32 %sc_{op}, 1\n\
-             \x20 br label %sl_{op}_c_{kname}\n\
+             \x20 br label %sl_{op}_c_{kname}, !llvm.loop !0\n\
              sl_{op}_done_{kname}:\n"
         );
     }
@@ -4132,6 +4132,39 @@ mod tests {
         for nib in 0u16..16u16 {
             let f = f16_bits_to_f32(0x6400 | nib);
             assert_eq!(f + m1032, (nib as i32 - 8) as f32);
+        }
+    }
+
+    #[test]
+    fn slow_global_to_lds_tail_loops_disable_unrolling() {
+        let cfg = super::M8KernelCfg {
+            name: "test_k",
+            a_elem: super::GlobalElem::F16,
+            b_elem: super::GlobalElem::F16,
+            mfma: super::MfmaKind::F16,
+            is_fp8: false,
+            sanitize_fnuz: false,
+            bm: 64,
+            bn: 64,
+            a_chunks: 2,
+            b_chunks: 2,
+            step_rows: 32,
+            m_subtiles: 2,
+            n_subtiles: 2,
+            acc_slots: 4,
+            lds_stride_i64: super::M8_LDS_STRIDE_I64,
+        };
+        let mut ir = String::new();
+        super::emit_slow_global_to_lds(&cfg, &mut ir, "i16", 2, "i16", 2, 8, 3, 5, "%kt0");
+        for op in ["a", "b"] {
+            assert!(
+                ir.contains(&format!("br label %sl_{op}_e_test_k, !llvm.loop !0")),
+                "inner tail loop backedge for {op} must attach !llvm.loop !0"
+            );
+            assert!(
+                ir.contains(&format!("br label %sl_{op}_c_test_k, !llvm.loop !0")),
+                "outer tail loop backedge for {op} must attach !llvm.loop !0"
+            );
         }
     }
 }

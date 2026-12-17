@@ -310,6 +310,10 @@ marketing_name AMD Radeon 8060S Graphics
         assert_ne!(dgpu_ctrl_flags & kfd::KFD_IOC_ALLOC_MEM_FLAGS_COHERENT, 0);
         assert_eq!(dgpu_ctrl_flags & kfd::KFD_IOC_ALLOC_MEM_FLAGS_VRAM, 0);
 
+        let dgpu_exec_flags = select_kfd_alloc_flags(false, true, false);
+        assert_ne!(dgpu_exec_flags & kfd::KFD_IOC_ALLOC_MEM_FLAGS_VRAM, 0);
+        assert_ne!(dgpu_exec_flags & kfd::KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE, 0);
+
         // AQL ring wrap backpressure (`read_dispatch_id` vs `write_idx`)
         assert!(aql_ring_has_space(0, 0, 64));
         assert!(aql_ring_has_space(63, 0, 64));
@@ -1298,6 +1302,8 @@ flags 0
             cluster.disable_peer_access(0, 7),
             Err(HalError::PeerAccessNotEnabled)
         );
+        assert_eq!(kfd::compute_kfd_vm_acquire_settle_ms(false), 15);
+        assert_eq!(kfd::compute_kfd_vm_acquire_settle_ms(true), 50);
     }
 
     #[test]
