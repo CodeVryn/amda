@@ -32,16 +32,20 @@ Numbers below come from back-to-back runs on the same hardware against Stock ROC
 
 ## Tested hardware
 
-AMDA has no GPU allowlists and generates code for datacenter CDNA, consumer RDNA, and unified-memory APUs. Be aware of what has actually run on silicon: so far, only CDNA3 (`gfx942`: MI300X and MI325X) is verified on live `/dev/kfd` hardware.
+AMDA has no GPU allowlists and generates code for datacenter CDNA, consumer RDNA, and unified-memory APUs. Here is what has actually run on silicon: CDNA3 (`gfx942`: MI300X and MI325X) is verified by us on live `/dev/kfd` hardware, and community testers have verified RDNA3/3.5 (`gfx1102`, `gfx1103`, `gfx1151`) on their own machines.
 
 | GPU family | Targets | Verification status | Results |
 | --- | --- | --- | --- |
 | 8× AMD Instinct MI300X OAM (`gfx942`, `1.536 TiB` HBM3, `56` xGMI links) | `gfx942` | Live `/dev/kfd` bare metal ([Hot Aisle](https://hotaisle.xyz)) | `10.13 PF/s` FP8, `18.97 µs` 4 KiB AllReduce, `724.6 tok/s` 8× 27B Q4_0 (`delta=0` `dmesg` faults) |
 | 1× AMD Instinct MI300X VF (`gfx942`, `192 GiB` HBM3) | `gfx942` | Live `/dev/kfd` cloud VM (AMD DevCloud) | `1.28×` ROCm on 0.5B decode, `1.19×` on 7B prefill, `248.2 TF/s` `1024³` FP16; unmodified `PyTorch 2.16` + `Triton 3.9` + `vLLM 0.35` V1 ([`m10-1x`](docs/hardware_reports/gfx942-20261217-m10-1x.md)) |
 | 1× AMD Instinct MI325X (`gfx942`, `256 GiB` HBM3E) | `gfx942` | Live `/dev/kfd` cloud VM (AMD DevCloud) | `834.1 TF/s` `4096³` BF16 (`1.01×` ROCm), `1,488.5 TF/s` FP8, `264.9 TF/s` GQA FA2 |
-| CDNA1/2/4 & RDNA2/3/3.5/4 (`MI100`, `MI250X`, `RX 7900 XTX`, `Radeon 780M`, `128 GB Strix Halo`, `RX 9070 XT`) | `gfx908`, `gfx90a`, `gfx950`, `gfx1030`, `gfx1100`–`1103`, `gfx1150`–`1151`, `gfx1200`–`1201` | Not verified on live hardware (offline only: embedded AOT, `MockBackend`, `isa_verify`) | Offline compilation and `0`-spill `v_wmma` / `v_mfma` ISA checks pass, but live `/dev/kfd` execution is untested (see [hardware guide](docs/HARDWARE_TESTING.md)) |
+| Ryzen AI Max "Strix Halo" APU (`gfx1151`) | `gfx1151` | Community-verified on live `/dev/kfd` ([#1](https://github.com/cleett/amda/issues/1)) | `cargo test --workspace` 164 passed / 0 failed, `amda demo` 3/3, no kernel faults |
+| RDNA3 dGPU and APU (`gfx1102`, `gfx1103`) | `gfx1102`, `gfx1103` | Community-verified on live `/dev/kfd` ([#2](https://github.com/cleett/amda/issues/2)) | Workspace tests and `amda bench` pass with no kernel faults on both |
+| RDNA4 (`gfx1201`: RX 9070 XT, Radeon AI PRO R9700) | `gfx1200`, `gfx1201` | In progress: fixes waiting on hardware testing ([#13](https://github.com/cleett/amda/pull/13)) | `amda demo` passes, but `llama.cpp` output is still wrong ([#7](https://github.com/cleett/amda/issues/7)) |
+| RDNA2 (`gfx1030`: RX 6800 XT) | `gfx1030` | In progress: fix waiting on hardware testing ([#14](https://github.com/cleett/amda/pull/14)) | Tier 0 encoder fix verified against `llvm-objdump`; live run pending ([#12](https://github.com/cleett/amda/issues/12)) |
+| CDNA1/2/4 and other RDNA3/3.5 (`MI100`, `MI250X`, `MI350X`, `RX 7900 XTX`, `Radeon 890M`) | `gfx908`, `gfx90a`, `gfx950`, `gfx1100`, `gfx1101`, `gfx1150` | Not verified on live hardware (offline only: embedded AOT, `MockBackend`, `isa_verify`) | Offline compilation and `0`-spill `v_wmma` / `v_mfma` ISA checks pass, but live `/dev/kfd` execution is untested (see [hardware guide](docs/HARDWARE_TESTING.md)) |
 
-> If you have a CDNA1/2/4 card, an RDNA2/3/3.5/4 GPU, or a Ryzen APU, hardware test reports and fixes are very welcome. Run `./scripts/hardware_report.sh` and open an issue or pull request with what worked or broke. See the [hardware guide](docs/HARDWARE_TESTING.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
+> If you have a CDNA1/2/4 card, an RDNA2/3/3.5/4 GPU, or a Ryzen APU, hardware test reports and fixes are very welcome. gfx1201 and gfx1030 owners can help right now by testing [#13](https://github.com/cleett/amda/pull/13) and [#14](https://github.com/cleett/amda/pull/14). Run `./scripts/hardware_report.sh` and open an issue or pull request with what worked or broke. See the [hardware guide](docs/HARDWARE_TESTING.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## What runs end to end
 
@@ -76,8 +80,8 @@ You can also install a standalone `.deb`, run the installer script on any `x86_6
 
 ```bash
 # Direct .deb on Debian / Ubuntu
-curl -LO https://github.com/cleett/amda/releases/download/261216.42/amda_261216.42_amd64.deb
-sudo apt install ./amda_261216.42_amd64.deb
+curl -LO https://github.com/cleett/amda/releases/download/261217.64/amda_261217.64_amd64.deb
+sudo apt install ./amda_261217.64_amd64.deb
 
 # Generic Linux x86_64 installer
 curl -fsSL https://raw.githubusercontent.com/cleett/amda/main/scripts/install.sh | bash
