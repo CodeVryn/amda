@@ -3002,6 +3002,7 @@ mod tests {
 
     #[test]
     fn nccl_xgmi_ir_compiles_with_zero_scratch_on_gfx942() {
+        let _env_lock = crate::llvm_toolchain::read_external_llvm_env_lock();
         let ir = emit_nccl_xgmi_llvm_ir(IsaTarget::Gfx942);
         assert!(ir.contains("amda_nccl_xgmi_oneshot_f16"));
         assert!(ir.contains("amda_nccl_xgmi_twoshot_bf16"));

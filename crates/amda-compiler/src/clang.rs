@@ -739,6 +739,7 @@ mod tests {
 
     #[test]
     fn clang_cu_frontend_compiles_zero_nvcc_amdgpu_hsaco_and_hybrid_fatbin() {
+        let _env_lock = crate::llvm_toolchain::read_external_llvm_env_lock();
         let tc = LlvmToolchain::discover();
         if !tc.has_clang_cu_frontend() {
             return;

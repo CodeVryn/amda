@@ -1040,7 +1040,7 @@ pub fn compute_kfd_queue_sizes_from_props(props: &KfdNodeProps) -> (KfdQueueBuff
                 || matches!(gfxv, 90_008 | 90_010 | 90_500)
             {
                 0x80_000usize
-            } else if matches!(gfxv, 110_000 | 110_001 | 120_000 | 120_001) {
+            } else if matches!(gfxv, 110_000 | 110_001 | 110_501 | 120_000 | 120_001) {
                 0x60_000usize
             } else {
                 0x40_000usize

@@ -1591,6 +1591,7 @@ mod tests {
 
     #[test]
     fn cdna3_asm_gemm_module_assembles_and_disassembles_zero_spill() {
+        let _env_lock = crate::llvm_toolchain::read_external_llvm_env_lock();
         let tc = LlvmToolchain::discover();
         if std::env::var("AMDA_DISABLE_EXTERNAL_LLVM").as_deref() == Ok("1")
             || !tc.has_codegen_tools()

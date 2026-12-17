@@ -7,8 +7,55 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+static EXTERNAL_LLVM_ENV_LOCK: RwLock<()> = RwLock::new(());
+
+/// Acquires a shared read lock around `AMDA_DISABLE_EXTERNAL_LLVM` environment reads
+/// so parallel tests cannot race with [`DisableExternalLlvmGuard`].
+pub fn read_external_llvm_env_lock() -> RwLockReadGuard<'static, ()> {
+    EXTERNAL_LLVM_ENV_LOCK
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// RAII test guard that exclusively holds `EXTERNAL_LLVM_ENV_LOCK`, sets
+/// `AMDA_DISABLE_EXTERNAL_LLVM=1`, and restores the previous environment value on drop.
+pub struct DisableExternalLlvmGuard {
+    _lock: RwLockWriteGuard<'static, ()>,
+    prev_disable: Option<std::ffi::OsString>,
+}
+
+impl DisableExternalLlvmGuard {
+    /// Enters an isolated scope with `AMDA_DISABLE_EXTERNAL_LLVM=1`.
+    pub fn new() -> Self {
+        let lock = EXTERNAL_LLVM_ENV_LOCK
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let prev_disable = env::var_os("AMDA_DISABLE_EXTERNAL_LLVM");
+        env::set_var("AMDA_DISABLE_EXTERNAL_LLVM", "1");
+        Self {
+            _lock: lock,
+            prev_disable,
+        }
+    }
+}
+
+impl Default for DisableExternalLlvmGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for DisableExternalLlvmGuard {
+    fn drop(&mut self) {
+        match self.prev_disable.take() {
+            Some(v) => env::set_var("AMDA_DISABLE_EXTERNAL_LLVM", v),
+            None => env::remove_var("AMDA_DISABLE_EXTERNAL_LLVM"),
+        }
+    }
+}
 
 /// Discovered external LLVM binary paths (`clang++`, `opt`, `llc`, `ld.lld`, `llvm-objdump`, `llvm-mc`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -351,10 +398,39 @@ pub fn disassemble_hsaco_with_objdump(
     fs::write(&hsaco_path, hsaco)
         .map_err(|e| CompileError::CacheIo(format!("write temp HSACO: {e}")))?;
 
+    let text = run_objdump(&objdump, &hsaco_path, target, &[])?;
+    if disassembly_is_valid(&text) {
+        return Ok(Some(text));
+    }
+    if target.is_gfx11_family() || target.is_gfx12_family() {
+        if let Ok(true16_text) =
+            run_objdump(&objdump, &hsaco_path, target, &["--mattr=+real-true16"])
+        {
+            if disassembly_is_valid(&true16_text) {
+                return Ok(Some(true16_text));
+            }
+            return Err(CompileError::LoweringError(format_objdump_failure(
+                target,
+                &true16_text,
+            )));
+        }
+    }
+    Err(CompileError::LoweringError(format_objdump_failure(
+        target, &text,
+    )))
+}
+
+fn run_objdump(
+    objdump: &Path,
+    hsaco_path: &Path,
+    target: IsaTarget,
+    extra_args: &[&str],
+) -> Result<String, CompileError> {
     let mcpu = format!("--mcpu={}", target.as_str());
-    let out = Command::new(&objdump)
+    let out = Command::new(objdump)
         .args(["-d", "--triple=amdgcn-amd-amdhsa", &mcpu])
-        .arg(&hsaco_path)
+        .args(extra_args)
+        .arg(hsaco_path)
         .output()
         .map_err(|e| CompileError::LoweringError(format!("failed to execute llvm-objdump: {e}")))?;
     if !out.status.success() {
@@ -364,18 +440,42 @@ pub fn disassemble_hsaco_with_objdump(
             String::from_utf8_lossy(&out.stderr)
         )));
     }
-    let text = String::from_utf8_lossy(&out.stdout).into_owned();
-    if !text.contains("Disassembly of section .text:")
-        || text.contains("<invalid>")
-        || text.contains("invalid instruction")
-        || text.contains(".long 0x")
-        || text.contains("v_illegal")
-    {
-        return Err(CompileError::LoweringError(format!(
-            "llvm-objdump reported invalid or undecodable machine instruction:\n{text}"
-        )));
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn disassembly_is_valid(text: &str) -> bool {
+    text.contains("Disassembly of section .text:")
+        && !text.contains("<invalid>")
+        && !text.contains("invalid instruction")
+        && !text.contains(".long 0x")
+        && !text.contains("v_illegal")
+}
+
+fn format_objdump_failure(target: IsaTarget, text: &str) -> String {
+    let mut interesting: Vec<&str> = text
+        .lines()
+        .filter(|line| {
+            line.contains("<invalid>")
+                || line.contains("invalid instruction")
+                || line.contains(".long 0x")
+                || line.contains("v_illegal")
+        })
+        .take(8)
+        .collect();
+    if !text.contains("Disassembly of section .text:") && interesting.is_empty() {
+        interesting = text.lines().take(8).collect();
     }
-    Ok(Some(text))
+    if interesting.is_empty() {
+        format!(
+            "llvm-objdump reported invalid or undecodable machine instruction on {target}:\n{text}"
+        )
+    } else {
+        format!(
+            "llvm-objdump reported invalid or undecodable machine instruction on {target} (missing_text={}):\n{}",
+            !text.contains("Disassembly of section .text:"),
+            interesting.join("\n")
+        )
+    }
 }
 
 fn find_clang_tool(llc: Option<&std::path::Path>) -> Option<PathBuf> {
@@ -593,7 +693,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn objdump_validation_and_failure_summary_handle_true16_and_missing_text() {
+        assert!(disassembly_is_valid(
+            "Disassembly of section .text:\n0000000000000000 <k>:\n\ts_endpgm\n"
+        ));
+        assert!(!disassembly_is_valid("no text section header\n\ts_endpgm\n"));
+        assert!(!disassembly_is_valid(
+            "Disassembly of section .text:\n\t<invalid>\n"
+        ));
+        assert!(!disassembly_is_valid(
+            "Disassembly of section .text:\n\t.long 0x12345678\n"
+        ));
+        assert!(!disassembly_is_valid(
+            "Disassembly of section .text:\n\tv_illegal\n"
+        ));
+
+        let missing_msg = format_objdump_failure(IsaTarget::Gfx1100, "empty output\n");
+        assert!(missing_msg.contains("gfx1100"));
+        assert!(missing_msg.contains("missing_text=true"));
+
+        let invalid_msg = format_objdump_failure(
+            IsaTarget::Gfx1201,
+            "Disassembly of section .text:\n\t.long 0xdeadbeef\n\tv_illegal\n",
+        );
+        assert!(invalid_msg.contains("gfx1201"));
+        assert!(invalid_msg.contains("missing_text=false"));
+        assert!(invalid_msg.contains(".long 0xdeadbeef"));
+        assert!(invalid_msg.contains("v_illegal"));
+    }
+
+    #[test]
     fn links_llvm_ir_and_amdgpu_asm_into_single_hsaco() {
+        let _env_lock = read_external_llvm_env_lock();
         let tc = LlvmToolchain::discover();
         if std::env::var("AMDA_DISABLE_EXTERNAL_LLVM").as_deref() == Ok("1")
             || !tc.has_codegen_tools()

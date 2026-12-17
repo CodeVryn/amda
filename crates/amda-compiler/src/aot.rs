@@ -565,9 +565,8 @@ mod tests {
         let idx = embedded_aot().expect("embedded core_builtin.amda-aot must parse");
         assert!(idx.len() >= 24, "expected >= 24 embedded AOT entries, got {}", idx.len());
 
-        let prev_disable = env::var_os("AMDA_DISABLE_EXTERNAL_LLVM");
+        let _guard = crate::llvm_toolchain::DisableExternalLlvmGuard::new();
         let prev_disable_aot = env::var_os("AMDA_DISABLE_AOT");
-        env::set_var("AMDA_DISABLE_EXTERNAL_LLVM", "1");
         env::remove_var("AMDA_DISABLE_AOT");
 
         let compiler = crate::Compiler::with_cache_dir(None);
@@ -620,10 +619,6 @@ mod tests {
             assert_eq!(parsed_mmq.kernels.len(), crate::MMQ_KERNEL_COUNT);
         }
 
-        match prev_disable {
-            Some(v) => env::set_var("AMDA_DISABLE_EXTERNAL_LLVM", v),
-            None => env::remove_var("AMDA_DISABLE_EXTERNAL_LLVM"),
-        }
         match prev_disable_aot {
             Some(v) => env::set_var("AMDA_DISABLE_AOT", v),
             None => env::remove_var("AMDA_DISABLE_AOT"),

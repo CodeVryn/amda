@@ -1860,6 +1860,7 @@ mod tests {
 
     #[test]
     fn compile_tier0_and_tier1_with_isolated_cache_keys() {
+        let _env_lock = crate::llvm_toolchain::read_external_llvm_env_lock();
         let compiler = Compiler::with_cache_dir(None);
 
         // Auto policy starts cold simple kernel at Tier 0 (zero-LLVM)
@@ -2045,6 +2046,7 @@ mod tests {
 
     #[test]
     fn tier1_and_warm_cache_bypass_tier0_regalloc_cap() {
+        let _env_lock = crate::llvm_toolchain::read_external_llvm_env_lock();
         let high_sgpr_ptx = build_high_sgpr_pressure_ptx();
         let compiler = Compiler::with_cache_dir(None);
 
@@ -2219,8 +2221,7 @@ mod tests {
 
     #[test]
     fn tier1_fallback_without_llvm_omits_wp64_metadata() {
-        let prev = std::env::var_os("AMDA_DISABLE_EXTERNAL_LLVM");
-        std::env::set_var("AMDA_DISABLE_EXTERNAL_LLVM", "1");
+        let _guard = crate::llvm_toolchain::DisableExternalLlvmGuard::new();
 
         const WP_ELIGIBLE_PTX: &str = r#"
             .version 7.8
@@ -2256,11 +2257,6 @@ mod tests {
             !names.iter().any(|n| n.ends_with(WARP_PACK64_SUFFIX)),
             "Tier 0 fallback must not expose dangling wp64 kernel metadata: {names:?}"
         );
-
-        match prev {
-            Some(v) => std::env::set_var("AMDA_DISABLE_EXTERNAL_LLVM", v),
-            None => std::env::remove_var("AMDA_DISABLE_EXTERNAL_LLVM"),
-        }
     }
 
     #[test]
