@@ -30,6 +30,10 @@ pub enum HwMmaSyncShape {
     F32F16M16N8K16,
     F32Bf16M16N8K16,
     S32S8M16N8K32,
+    F32E4m3E4m3M16N8K32,
+    F32E4m3E5m2M16N8K32,
+    F32E5m2E4m3M16N8K32,
+    F32E5m2E5m2M16N8K32,
 }
 
 /// Returns the hardware-lowerable shape when `inst` is a supported unpredicated `mma.sync`.
@@ -64,7 +68,28 @@ pub fn classify_hw_mma_sync(inst: &PtxInstruction) -> Option<HwMmaSyncShape> {
             .collect();
         match itypes.as_slice() {
             ["s32", "s8", "s8", "s32"] => Some(HwMmaSyncShape::S32S8M16N8K32),
-            _ => None,
+            _ => {
+                let fp8_types: Vec<&str> = mods
+                    .iter()
+                    .copied()
+                    .filter(|m| matches!(*m, "f32" | "e4m3" | "e5m2"))
+                    .collect();
+                match fp8_types.as_slice() {
+                    ["f32", "e4m3", "e4m3", "f32"] => {
+                        Some(HwMmaSyncShape::F32E4m3E4m3M16N8K32)
+                    }
+                    ["f32", "e4m3", "e5m2", "f32"] => {
+                        Some(HwMmaSyncShape::F32E4m3E5m2M16N8K32)
+                    }
+                    ["f32", "e5m2", "e4m3", "f32"] => {
+                        Some(HwMmaSyncShape::F32E5m2E4m3M16N8K32)
+                    }
+                    ["f32", "e5m2", "e5m2", "f32"] => {
+                        Some(HwMmaSyncShape::F32E5m2E5m2M16N8K32)
+                    }
+                    _ => None,
+                }
+            }
         }
     } else {
         None
@@ -268,6 +293,11 @@ impl<'a> Builder<'a> {
     }
 
     fn expand_cp_async(&mut self, inst: &PtxInstruction) -> Result<(), CompileError> {
+        if inst.modifiers.iter().any(|m| m == "bulk") {
+            return Err(CompileError::LoweringError(
+                "Hopper TMA cp.async.bulk* is not supported on AMDA CDNA/RDNA targets".to_owned(),
+            ));
+        }
         let sub = inst.modifiers.get(1).map(String::as_str).unwrap_or("");
         if matches!(sub, "commit_group" | "wait_group" | "wait_all")
             || inst.modifiers.iter().any(|m| m.starts_with("mbarrier"))

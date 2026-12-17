@@ -25,7 +25,7 @@ extern "C" {
 #define NCCL_MAJOR 2
 #define NCCL_MINOR 21
 #define NCCL_PATCH 5
-#define NCCL_VERSION_CODE 22105
+#define NCCL_VERSION_CODE 22602
 #define NCCL_VERSION(X, Y, Z) (((X) <= 2 && (Y) <= 8) ? ((X) * 1000 + (Y) * 100 + (Z)) : ((X) * 10000 + (Y) * 100 + (Z)))
 
 #define NCCL_UNIQUE_ID_BYTES 128

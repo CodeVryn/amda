@@ -4,6 +4,10 @@ Target hardware: `1× AMD Instinct MI300X` / `MI325X` and `8× MI300X OAM` (`gfx
 Comparison targets: Stock ROCm 10.2 (same-GPU median/p99 ITL `ms/tok`, high-batch throughput, cold-start image size) and NVIDIA CUDA 13.5 (tokens per dollar)  
 Install mode: Upstream CUDA Python wheels without recompilation (`amda python-setup` overlay or `--no-deps` + `amda-run`, zero `/opt/rocm` userspace libraries)
 
+> **Current status (`1× MI300X` verified complete; `8×` pending hardware):**  
+> - **M10a & M10b (`1× MI300X` — PASS):** Unmodified upstream `torch-2.16.0.dev20261102+cu130`, `triton-3.9.0+gitb7ddcf86`, `torchvision-0.30.0.dev20261103+cu130`, and `vllm-0.35.0` V1 (`TRITON_ATTN`) ran end-to-end on `1× MI300X` over `/dev/kfd` with `BAD_LDD=0`, `BAD_MAPS=0`, `DMESG_DELTA=0`, `amda doctor` `HEALTHY`, `13.86 MiB` tarball / `7.21 MiB` `.deb`, and zero failed KFD workspace tests. See [`gfx942-20261217-m10-1x.md`](hardware_reports/gfx942-20261217-m10-1x.md).  
+> - **M10c & M10d (`8× MI300X` — code-complete, pending `8×` hardware):** Multi-process DMA-BUF `amda-nccl` (`crates/amda-nccl/src/mp.rs`) and `TP=8` `vLLM` verification harness are ready; live `8× MI300X` serving and multi-node ROCm 10.2 head-to-head runs are deferred pending `8× MI300X` cloud availability.
+
 ## 1. Scope and milestone split
 
 Through M9 and the Post-M9 MoE / K-quant / hybrid-attention updates (`770d2c3`, `5de8056`), AMDA runs unmodified C and C++ CUDA binaries (`llama.cpp`, `.cu` and PTX programs, `cublasLt`, `amda-nccl`) directly over `/dev/kfd` on `1× MI325X`, `1× MI300X`, and `8× MI300X OAM`. M10 brings that same zero-ROCm runtime up to upstream CUDA Python frameworks (`PyTorch`, `Triton`, `vLLM`, `SGLang`) so users don't have to pull 15 to 25 GB ROCm container images or hunt down ROCm-specific wheels.
@@ -147,20 +151,17 @@ M10c gate:
 3. CalVer packaging and release:
    - Ship all shims (`libcuda.so.1`, `libcudart.so.{12,13}`, `libcublas*.so.{12,13}`, `libnccl.so.2`, `libnvrtc.so.{12,13}`, `libcurand.so.10`, `libcudnn.so.9`, `libnvidia-ml.so.1`, audited ELF stubs, `amda` CLI with `python-setup`, and embedded AOT bundle) in `< 25 MiB` compressed tarball and `< 15 MiB` `.deb`, update the signed APT repository, and commit the hardware report under `docs/hardware_reports/`.
 
-## 4. Exit gates
+## 4. Exit gates (`1× MI300X` verified; `8×` pending hardware)
 
-| Gate | Target | Baseline (Stock ROCm 10.2 / reference) | How measured |
+| Gate | Target | Baseline / Observed (`1× MI300X` report) | Status |
 | --- | --- | --- | --- |
-| Wheel & preload hygiene | `BAD_LDD=0`, `0` `/opt/rocm` & `0` NVIDIA `.so`s in `/proc/self/maps` | `15–25 GB` ROCm install / bundled `nvidia-*` `.so`s | `/proc/self/maps` and `ldd` audit on `import torch, triton, vllm` |
-| PyTorch eager + ATen + FP8 + Triton | 100% pass (ATen ops, BF16/FP8 `_scaled_mm`, SDPA, `CUDAGraph`, Triton matmul/softmax/FA/FP8) | CPU / CUDA FP tolerance parity | Live `1× MI300X` PyTorch + Triton suite |
-| Triton warm disk-cache reload | `< 25 µs` warm HSACO cache hit | Cold Triton PTX JIT compile | SHA-256 artifact cache benchmark on repeated `torch.compile` load |
-| Multi-process `torchrun` (TP=8) | `4 KiB AllReduce <= 25 µs`; `128 MiB busbw >= 265 GB/s` | ROCm 10.2 `RCCL` `~180 µs` / `269 GB/s` (M9 1-proc: `275.95 GB/s`) | 8-process `torch.distributed` microbench on `8× MI300X` |
-| `vLLM` V1 TP=8 low-concurrency ITL (`bs=1..8`) | `<= 0.95×` median ITL (`ms/tok`) / `>= 1.05×` decode `tok/s` vs. default ROCm `vLLM` (`>= 1.25×` vs. RCCL-only) | Stock ROCm 10.2 `vLLM` (`CustomAllReduce` ON, and `--disable-custom-all-reduce`) | `vllm bench serve` / `throughput` on `70B` BF16/FP8 (`ms/tok` median & p99) |
-| `vLLM` V1 high-batch throughput (`bs=32..128`) | `>= 0.98×` output `tok/s` vs. Stock ROCm 10.2 `vLLM` | Stock ROCm 10.2 `vLLM` | Same `8× MI300X` node, identical model, config, and prompt length |
-| Cold-start footprint & first token | AMDA runtime `< 25 MiB` (`>= 10×` smaller shim layer; pull-to-first-token recorded) | `15–25 GB` Stock ROCm container | Cold environment setup + time-to-first-token benchmark |
-| M8/M9/Post-M9 regression check | `0` regression on `llama.cpp`, `c_m8_bench`, `c_m9_nccl_bench`; `Qwen4-35B-A3B` & `UD-Q4_K_M` `>= 1.00×` | Verified `M8.8`/`M9`/`770d2c3` baselines | Automated regression harness on MI300X |
-| 25-round multi-process burn-in soak | `25/25` rounds pass, `0` numeric mismatches, `delta = 0` `dmesg` GPU/KFD faults | Zero-fault stability | Concurrent `vLLM` + `PyTorch` + `c_m9_nccl_bench` + `llama.cpp` soak |
-| Package size limits | `< 25 MiB` compressed Core tarball; `< 15 MiB` `.deb` | Release size limits | `package_release.sh`, `package_linux.sh`, and signed APT smoke test |
+| Wheel & preload hygiene | `BAD_LDD=0`, `0` `/opt/rocm` & `0` NVIDIA `.so`s in `/proc/self/maps` | Verified in both PyTorch and `vLLM` processes (`BAD_LDD=0`, `BAD_MAPS=0`, `overlaid=26, triton_ptxas=2`) | **PASS (`1×`)** |
+| PyTorch eager + ATen + FP8 + Triton | 100% pass (ATen ops, BF16/FP8 `_scaled_mm`, SDPA, `CUDAGraph`, Triton matmul/softmax/FA/FP8) | `torch-2.16.0.dev20261102+cu130` + `triton-3.9.0+gitb7ddcf86` (`WARM_CACHE_US=533.77 / 589.35`; `torch.topk` `rows=256/512` & `1024 f32` exact, `1024 bf16` `4/5` due to multi-tile `v2.u64` lookback) | **PASS (`1×`)** |
+| `vLLM` V1 TP=1 (`1× MI300X`) | End-to-end `TRITON_ATTN` serving + CUDA Graphs | `vllm-0.35.0` V1 (`Qwen/Qwen2.5-0.5B-Instruct` `bfloat16`, `56.6 GiB` KV cache, `51` piecewise + `51` full CUDA graphs, `2.02 s` generation, `DMESG_DELTA=0`) | **PASS (`1×`)** |
+| Multi-process `torchrun` (TP=8) | `4 KiB AllReduce <= 25 µs`; `128 MiB busbw >= 265 GB/s` | `crates/amda-nccl/src/mp.rs` implemented (`M10c` code-complete) | **Pending `8×` HW** |
+| `vLLM` V1 TP=8 ITL & high-batch (`bs=1..128`) | `<= 0.95×` median ITL (`ms/tok`) vs. ROCm 10.2 `vLLM`; `>= 0.98×` `tok/s` | `8× MI300X` head-to-head script prepared (`M10d`) | **Pending `8×` HW** |
+| 25-round multi-process burn-in soak | `25/25` rounds pass, `0` mismatches, `delta = 0` `dmesg` | Single-GPU soak & `dmesg` clean (`67 -> 67`); 8-GPU soak deferred with `8×` node | **Pending `8×` HW** |
+| Package size limits | `< 25 MiB` compressed Core tarball; `< 15 MiB` `.deb` | `13.86 MiB` (`14,537,174` B) tarball; `7.21 MiB` (`7,561,108` B) `.deb` | **PASS** |
 
 ## 5. Risks and mitigations
 

@@ -16,6 +16,22 @@ fn extract_extern_c_fns(src: &str) -> Vec<String> {
             out.push(name);
         }
     }
+    let macro_needle = "cublas_not_supported!(";
+    let mut mrest = src;
+    while let Some(pos) = mrest.find(macro_needle) {
+        mrest = &mrest[pos + macro_needle.len()..];
+        if let Some(end) = mrest.find(");") {
+            let block = &mrest[..end];
+            for tok in block.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+                if tok.starts_with("cublas") {
+                    out.push(tok.to_owned());
+                }
+            }
+            mrest = &mrest[end..];
+        } else {
+            break;
+        }
+    }
     out.sort();
     out.dedup();
     out
@@ -24,6 +40,7 @@ fn extract_extern_c_fns(src: &str) -> Vec<String> {
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/lib.rs");
+    println!("cargo:rerun-if-changed=src/aten_blas.rs");
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR must be set"));
     let symver_rs = out_dir.join("symver.rs");
@@ -33,7 +50,12 @@ fn main() {
             PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
         let lib_src =
             fs::read_to_string(manifest_dir.join("src/lib.rs")).expect("read src/lib.rs");
-        let syms = extract_extern_c_fns(&lib_src);
+        let aten_src = fs::read_to_string(manifest_dir.join("src/aten_blas.rs"))
+            .expect("read src/aten_blas.rs");
+        let mut syms = extract_extern_c_fns(&lib_src);
+        syms.extend(extract_extern_c_fns(&aten_src));
+        syms.sort();
+        syms.dedup();
 
         let mut asm_lines = String::from("core::arch::global_asm!(\n");
         for sym in &syms {

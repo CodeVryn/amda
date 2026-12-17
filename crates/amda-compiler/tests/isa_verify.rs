@@ -1467,3 +1467,475 @@ fn m7_ptx_mma_sync_lowers_to_hardware_mfma_and_wmma() {
         "AMDA_DISABLE_HW_MMA_SYNC=1 must lower via legalize_sm80 fallback"
     );
 }
+
+#[test]
+fn m10b_aten_compute_120_and_triton_sm89_fp8_compile_and_reject_hopper() {
+    let aten_ptx = r#"
+.version 9.0
+.target compute_120
+.address_size 64
+
+.visible .entry m10b_aten_sm120_ops(
+    .param .u64 in_ptr,
+    .param .u64 out_ptr,
+    .param .u64 red_ptr
+)
+{
+    .shared .align 4 .b32 s_acc;
+    .reg .f32 %f<10>;
+    .reg .b32 %r<12>;
+    .reg .b64 %rd<8>;
+
+    ld.param.u64 %rd0, [in_ptr];
+    ld.param.u64 %rd1, [out_ptr];
+    ld.param.u64 %rd2, [red_ptr];
+    cvta.to.global.u64 %rd3, %rd0;
+    cvta.to.global.u64 %rd4, %rd1;
+    cvta.to.global.u64 %rd5, %rd2;
+
+    mov.u32 %r0, %tid.x;
+    st.shared.u32 [s_acc], %r0;
+    bar.sync 0;
+    atom.shared.add.u32 %r1, [s_acc], 1;
+
+    ld.global.nc.L1::evict_first.v4.b32 {%r2, %r3, %r4, %r5}, [%rd3];
+    st.global.L2::128B.v4.b32 [%rd4], {%r2, %r3, %r4, %r5};
+
+    mov.f32 %f0, 0f3f800000;
+    mov.f32 %f1, 0f40000000;
+    cvt.rn.bf16x2.f32 %r6, %f0, %f1;
+    st.global.u32 [%rd4+16], %r6;
+
+    shfl.sync.bfly.b32 %f2, %f0, 1, 31, 0xffffffff;
+    red.relaxed.gpu.global.add.f32 [%rd5], %f2;
+    ret;
+}
+"#;
+    let parsed_aten = parse_ptx(aten_ptx).expect("parse ATen compute_120 PTX");
+    let ir_aten = lower_ptx_to_ir(&parsed_aten, IsaTarget::Gfx942).expect("lower ATen compute_120");
+    let llvm_aten = amda_compiler::emit_llvm_ir(&ir_aten, IsaTarget::Gfx942);
+    validate_llvm_ir(&llvm_aten).expect("validate ATen compute_120 LLVM IR");
+    assert!(
+        llvm_aten.contains("__amda_wp64"),
+        "expected 1-warp companion kernel emission for ATen kernel"
+    );
+    assert!(
+        llvm_aten.contains("atomicrmw fadd ptr addrspace(1)"),
+        "expected global float atomicrmw fadd in LLVM IR"
+    );
+    assert!(
+        llvm_aten.contains("fptrunc float"),
+        "expected bf16 fptrunc in LLVM IR"
+    );
+
+    let triton_fp8_ptx = r#"
+.version 8.5
+.target sm_89
+.address_size 64
+
+.visible .entry m10b_triton_sm89_fp8(
+    .param .u64 out_ptr
+)
+{
+    .reg .f32 %f<12>;
+    .reg .b16 %h<4>;
+    .reg .b32 %r<16>;
+    .reg .b64 %rd<4>;
+
+    ld.param.u64 %rd0, [out_ptr];
+    cvta.to.global.u64 %rd1, %rd0;
+
+    mov.f32 %f0, 0f3f800000;
+    mov.f32 %f1, 0f40000000;
+    cvt.rn.satfinite.e4m3x2.f32 %h0, %f0, %f1;
+    cvt.rn.satfinite.e5m2x2.f32 %h1, %f0, %f1;
+    cvt.rn.f16x2.e4m3x2 %r14, %h0;
+    st.global.u32 [%rd1+16], %r14;
+
+    mov.u32 %r0, 100992003;
+    mov.u32 %r1, 0;
+    mov.u32 %r2, 0;
+    mov.u32 %r3, 0;
+    mov.u32 %r4, 100992003;
+    mov.u32 %r5, 0;
+    mov.f32 %f4, 0f00000000;
+    mov.f32 %f5, 0f00000000;
+    mov.f32 %f6, 0f00000000;
+    mov.f32 %f7, 0f00000000;
+
+    cp.async.commit_group;
+    cp.async.wait_group 0;
+
+    mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%f8,%f9,%f10,%f11}, {%r0,%r1,%r2,%r3}, {%r4,%r5}, {%f4,%f5,%f6,%f7};
+    mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e5m2.f32 {%f8,%f9,%f10,%f11}, {%r0,%r1,%r2,%r3}, {%r4,%r5}, {%f8,%f9,%f10,%f11};
+    mma.sync.aligned.m16n8k32.row.col.f32.e5m2.e4m3.f32 {%f8,%f9,%f10,%f11}, {%r0,%r1,%r2,%r3}, {%r4,%r5}, {%f8,%f9,%f10,%f11};
+    mma.sync.aligned.m16n8k32.row.col.f32.e5m2.e5m2.f32 {%f8,%f9,%f10,%f11}, {%r0,%r1,%r2,%r3}, {%r4,%r5}, {%f8,%f9,%f10,%f11};
+
+    st.global.f32 [%rd1], %f8;
+    ret;
+}
+"#;
+    let parsed_fp8 = parse_ptx(triton_fp8_ptx).expect("parse Triton sm_89 FP8 PTX");
+    let llvm_fp8 = {
+        let ir = amda_compiler::IrModule {
+            target: IsaTarget::Gfx942,
+            ..lower_ptx_to_ir(&parsed_fp8, IsaTarget::Gfx942).expect("lower Triton sm_89 FP8")
+        };
+        amda_compiler::emit_llvm_ir(&ir, IsaTarget::Gfx942)
+    };
+    validate_llvm_ir(&llvm_fp8).expect("validate Triton sm_89 FP8 LLVM IR");
+    for pat in [
+        "@__amda_f32_to_e4m3",
+        "@__amda_f32_to_e5m2",
+        "@__amda_e4m3_to_f16",
+        "@__amda_fp8_sanitize_negzero_i64",
+        "@llvm.amdgcn.mfma.f32.16x16x32.fp8.fp8",
+        "@llvm.amdgcn.mfma.f32.16x16x32.fp8.bf8",
+        "@llvm.amdgcn.mfma.f32.16x16x32.bf8.fp8",
+        "@llvm.amdgcn.mfma.f32.16x16x32.bf8.bf8",
+    ] {
+        assert!(llvm_fp8.contains(pat), "missing {pat} in Triton sm_89 LLVM IR");
+    }
+
+    if LlvmToolchain::discover().has_codegen_tools() {
+        let compiler = Compiler::with_cache_dir(None);
+        let art = compiler
+            .compile_ptx_with_policy(triton_fp8_ptx, IsaTarget::Gfx942, TierPolicy::Auto)
+            .expect("compile Triton sm_89 FP8 to gfx942 HSACO");
+        assert_eq!(art.tier, CompileTier::Tier1Optimizing);
+        let parsed_elf = amda_elf::parse_hsaco(&art.hsaco).expect("parse sm_89 HSACO");
+        assert!(
+            parsed_elf.kernels.iter().all(|k| k.private_segment_fixed_size == 0),
+            "Triton sm_89 FP8 kernel spilled to scratch"
+        );
+        let art_aten = compiler
+            .compile_ptx_with_policy(aten_ptx, IsaTarget::Gfx942, TierPolicy::Auto)
+            .expect("compile ATen compute_120 to gfx942 HSACO");
+        let _ = amda_elf::parse_hsaco(&art_aten.hsaco).expect("parse ATen HSACO");
+    }
+
+    let hopper_wgmma = r#"
+.version 8.5
+.target sm_90a
+.address_size 64
+.visible .entry bad_wgmma() {
+    wgmma.fence.sync.aligned;
+    ret;
+}
+"#;
+    let parsed_wg = parse_ptx(hopper_wgmma).expect("parse wgmma PTX");
+    let err_wg = lower_ptx_to_ir(&parsed_wg, IsaTarget::Gfx942).expect_err("wgmma must error");
+    assert!(
+        err_wg.to_string().contains("wgmma"),
+        "expected wgmma error, got: {err_wg}"
+    );
+
+    let hopper_tma = r#"
+.version 8.5
+.target sm_90
+.address_size 64
+.visible .entry bad_tma(.param .u64 p) {
+    .shared .align 16 .b8 smem[64];
+    .reg .b64 %rd0;
+    ld.param.u64 %rd0, [p];
+    cp.async.bulk.tensor.2d.shared::cluster.global.tile::cta [smem], [%rd0], 0;
+    ret;
+}
+"#;
+    if let Ok(parsed_tma) = parse_ptx(hopper_tma) {
+        let err_tma =
+            lower_ptx_to_ir(&parsed_tma, IsaTarget::Gfx942).expect_err("cp.async.bulk must error");
+        assert!(
+            matches!(err_tma, amda_compiler::CompileError::LoweringError(_)),
+            "expected LoweringError for cp.async.bulk, got: {err_tma}"
+        );
+    }
+}
+
+#[test]
+fn m10_byte_array_param_byref_and_extern_shared_lds_lowering() {
+    let fill_bool_ptx = r#"
+.version 8.5
+.target sm_89
+.address_size 64
+.visible .entry fill_bool(
+    .param .u32 p0,
+    .param .align 1 .b8 p1[1],
+    .param .align 8 .b8 p2[8]
+) {
+    .reg .pred %p<2>;
+    .reg .b16 %rs<2>;
+    .reg .b32 %r<4>;
+    .reg .b64 %rd<6>;
+    ld.param.u64 %rd2, [p2];
+    ld.param.u32 %r1, [p0];
+    ld.param.u8 %rs1, [p1];
+    cvta.to.global.u64 %rd1, %rd2;
+    mov.u32 %r2, %tid.x;
+    setp.ge.s32 %p1, %r2, %r1;
+    @%p1 bra $L_DONE;
+    cvt.u64.u32 %rd3, %r2;
+    add.s64 %rd4, %rd1, %rd3;
+    st.global.u8 [%rd4], %rs1;
+$L_DONE:
+    ret;
+}
+"#;
+    let parsed_fill = parse_ptx(fill_bool_ptx).expect("parse fill_bool PTX");
+    let ir_fill = lower_ptx_to_ir(&parsed_fill, IsaTarget::Gfx942).expect("lower fill_bool");
+    assert!(
+        !ir_fill.kernels[0].params[2].is_global_ptr,
+        "byte-array param .b8 p2[8] must remain byref rather than ptr addrspace(1)"
+    );
+    let llvm_fill = amda_compiler::emit_llvm_ir(&ir_fill, IsaTarget::Gfx942);
+    assert!(
+        llvm_fill.contains("ptr addrspace(4) byref([8 x i8]) align 8 %arg_p2"),
+        "expected byref([8 x i8]) signature in LLVM IR:\n{llvm_fill}"
+    );
+
+    let ext_smem_ptx = r#"
+.version 8.5
+.target sm_89
+.address_size 64
+.extern .shared .align 8 .b8 smem[];
+.visible .entry ext_reduce(.param .u64 out) {
+    .reg .b32 %r<4>;
+    .reg .b64 %rd<4>;
+    ld.param.u64 %rd1, [out];
+    mov.u32 %r1, %tid.x;
+    shl.b32 %r2, %r1, 2;
+    add.u32 %r3, %r2, smem;
+    st.shared.u32 [%r3], %r1;
+    bar.sync 0;
+    ld.shared.u32 %r3, [smem+16];
+    st.global.u32 [%rd1], %r3;
+    ret;
+}
+"#;
+    let parsed_ext = parse_ptx(ext_smem_ptx).expect("parse ext_reduce");
+    let ir_ext = lower_ptx_to_ir(&parsed_ext, IsaTarget::Gfx942).expect("lower ext_reduce");
+    assert_eq!(ir_ext.kernels[0].shared_bytes, 0);
+    let llvm_ext = amda_compiler::emit_llvm_ir(&ir_ext, IsaTarget::Gfx942);
+    assert!(
+        llvm_ext.contains(
+            "@__amda_lds_ext_reduce = external hidden addrspace(3) global [0 x i8], align 16"
+        ),
+        "expected unsized external hidden LDS symbol in LLVM IR:\n{llvm_ext}"
+    );
+    assert!(
+        llvm_ext.contains("ptrtoint ptr addrspace(3) @__amda_lds_ext_reduce to i32"),
+        "expected ptrtoint/inttoptr addressing on non-warp-packed LDS:\n{llvm_ext}"
+    );
+}
+
+#[test]
+fn m10_set_scalar_and_f16x2_lowering() {
+    let set_ptx = r#"
+.version 8.5
+.target sm_89
+.address_size 64
+.visible .entry test_set_variants(
+    .param .u64 out_u32,
+    .param .u64 out_f32
+) {
+    .reg .b32 %r<8>;
+    .reg .f32 %f<4>;
+    .reg .b64 %rd<4>;
+    ld.param.u64 %rd1, [out_u32];
+    ld.param.u64 %rd2, [out_f32];
+    mov.b32 %r1, 0x3c000000; // {1.0h, 0.0h}
+    mov.b32 %r2, 0x3c003c00; // {1.0h, 1.0h}
+    set.le.u32.f16x2 %r3, %r1, %r2;
+    mov.f32 %f1, 0f40000000;
+    mov.f32 %f2, 0f3f800000;
+    set.gt.u32.f32 %r4, %f1, %f2;
+    and.b32 %r5, %r3, %r4;
+    st.global.u32 [%rd1], %r5;
+    set.lt.f32.f32 %f3, %f2, %f1;
+    st.global.f32 [%rd2], %f3;
+    createpolicy.fractional.L2::evict_last.b64 %rd2, 1.0;
+    ld.global.L1::evict_last.L2::cache_hint.b32 { %r5 }, [ %rd1 + 0 ], %rd2;
+    shf.l.wrap.b32 %r6, %r5, %r3, 2;
+    shf.r.clamp.b32 %r7, %r6, %r5, 33;
+    st.global.u32 [%rd1], %r7;
+    ret;
+}
+"#;
+    let parsed = parse_ptx(set_ptx).expect("parse set_variants PTX");
+    let ir = lower_ptx_to_ir(&parsed, IsaTarget::Gfx942).expect("lower set_variants");
+    let llvm = amda_compiler::emit_llvm_ir(&ir, IsaTarget::Gfx942);
+    assert!(llvm.contains("fcmp"), "expected fcmp in LLVM IR:\n{llvm}");
+    assert!(
+        llvm.contains("select i1"),
+        "expected select i1 in LLVM IR:\n{llvm}"
+    );
+    if LlvmToolchain::discover().has_codegen_tools() {
+        let compiler = Compiler::with_cache_dir(None);
+        let art = compiler
+            .compile_ptx_with_policy(set_ptx, IsaTarget::Gfx942, TierPolicy::Auto)
+            .expect("compile set_variants to gfx942 HSACO");
+        let _ = amda_elf::parse_hsaco(&art.hsaco).expect("parse set_variants HSACO");
+    }
+}
+
+#[test]
+fn m10_ptx_ptr_align1_kernarg_abi_alignment() {
+    let ptx = r#"
+.version 8.8
+.target sm_90
+.address_size 64
+.visible .entry align_test(
+    .param .u64 .ptr .global .align 1 p0,
+    .param .u32 p1,
+    .param .u64 .ptr .global .align 1 p2,
+    .param .u32 p3,
+    .param .u64 .ptr .global .align 1 p4
+) {
+    .reg .u64 %rd<4>;
+    .reg .u32 %r<4>;
+    ld.param.u64 %rd1, [p0];
+    ld.param.u32 %r1, [p1];
+    ld.param.u64 %rd2, [p2];
+    ld.param.u32 %r2, [p3];
+    ld.param.u64 %rd3, [p4];
+    add.u32 %r3, %r1, %r2;
+    st.global.u32 [%rd1], %r3;
+    st.global.u32 [%rd2], %r1;
+    st.global.u32 [%rd3], %r2;
+    ret;
+}
+"#;
+    let parsed = parse_ptx(ptx).expect("parse align_test");
+    let ir = lower_ptx_to_ir(&parsed, IsaTarget::Gfx942).expect("lower align_test");
+    let offsets: Vec<u32> = ir.kernels[0].metadata.args.iter().map(|a| a.offset).collect();
+    assert_eq!(offsets, vec![0, 8, 16, 24, 32]);
+    assert_eq!(ir.kernels[0].metadata.kernarg_segment_size, 40);
+}
+
+#[test]
+fn m10_relaxed_acquire_release_vector_volatile_lowering() {
+    let ptx = r#"
+.version 8.8
+.target sm_90
+.address_size 64
+.visible .entry mem_order_test(
+    .param .u64 .ptr .global .align 16 state_ptr,
+    .param .u64 .ptr .global .align 4 flag_ptr
+) {
+    .reg .pred %p<2>;
+    .reg .u32 %r<4>;
+    .reg .u64 %rd<6>;
+    ld.param.u64 %rd1, [state_ptr];
+    ld.param.u64 %rd2, [flag_ptr];
+    mov.u64 %rd3, 100;
+    mov.u64 %rd4, 42;
+    st.relaxed.gpu.v2.u64 [%rd1], {%rd3, %rd4};
+    mov.u32 %r1, 1;
+    st.release.gpu.u32 [%rd2], %r1;
+$L_spin:
+    ld.relaxed.gpu.v2.u64 {%rd3, %rd4}, [%rd1];
+    setp.eq.u64 %p0, %rd3, 99;
+    @%p0 bra $L_spin;
+    ld.acquire.gpu.u32 %r2, [%rd2];
+    setp.ne.u32 %p1, %r2, 0;
+    @%p1 ld.relaxed.gpu.u32 %r3, [%rd2];
+    ret;
+}
+"#;
+    let parsed = parse_ptx(ptx).expect("parse mem_order_test");
+    let ir = lower_ptx_to_ir(&parsed, IsaTarget::Gfx942).expect("lower mem_order_test");
+    let rt = amda_compiler::ir::IrModule::from_bytes(&ir.to_bytes()).expect("IR roundtrip");
+    let llvm = amda_compiler::emit_llvm_ir(&rt, IsaTarget::Gfx942);
+    assert!(
+        llvm.contains("store volatile <2 x i64>"),
+        "expected store volatile <2 x i64> in LLVM IR:\n{llvm}"
+    );
+    assert!(
+        llvm.contains("load volatile <2 x i64>"),
+        "expected load volatile <2 x i64> in LLVM IR:\n{llvm}"
+    );
+    assert!(
+        llvm.contains("load volatile i32"),
+        "expected load volatile i32 in LLVM IR:\n{llvm}"
+    );
+    assert!(
+        llvm.contains("store volatile i32"),
+        "expected store volatile i32 in LLVM IR:\n{llvm}"
+    );
+    assert!(
+        llvm.contains("fence syncscope(\"agent\") seq_cst"),
+        "expected agent fence in LLVM IR:\n{llvm}"
+    );
+    if LlvmToolchain::discover().has_codegen_tools() {
+        let compiler = Compiler::with_cache_dir(None);
+        let art = compiler
+            .compile_ptx_with_policy(ptx, IsaTarget::Gfx942, TierPolicy::Auto)
+            .expect("compile mem_order_test to gfx942 HSACO");
+        let _ = amda_elf::parse_hsaco(&art.hsaco).expect("parse mem_order_test HSACO");
+    }
+}
+
+#[test]
+fn m10_barrier_emits_workgroup_fences_and_warp_sync_avoids_cta_barrier() {
+    let cta_bar_ptx = r#"
+.version 8.8
+.target sm_90
+.address_size 64
+.visible .entry cta_bar_test(.param .u64 out_ptr) {
+    .shared .align 4 .b32 smem[64];
+    .reg .u32 %r<4>;
+    .reg .u64 %rd<2>;
+    ld.param.u64 %rd1, [out_ptr];
+    mov.u32 %r1, %tid.x;
+    st.shared.u32 [smem], %r1;
+    bar.sync 0;
+    ld.shared.u32 %r2, [smem];
+    st.global.u32 [%rd1], %r2;
+    ret;
+}
+"#;
+    let parsed_cta = parse_ptx(cta_bar_ptx).expect("parse cta_bar_test");
+    let ir_cta = lower_ptx_to_ir(&parsed_cta, IsaTarget::Gfx942).expect("lower cta_bar_test");
+    let llvm_cta = amda_compiler::emit_llvm_ir(&ir_cta, IsaTarget::Gfx942);
+    assert!(
+        llvm_cta.contains("fence syncscope(\"workgroup\") release"),
+        "expected workgroup release fence before barrier:\n{llvm_cta}"
+    );
+    assert!(
+        llvm_cta.contains("call void @llvm.amdgcn.s.barrier()"),
+        "expected s.barrier() in cta_bar_test:\n{llvm_cta}"
+    );
+    assert!(
+        llvm_cta.contains("fence syncscope(\"workgroup\") acquire"),
+        "expected workgroup acquire fence after barrier:\n{llvm_cta}"
+    );
+
+    let warp_bar_ptx = r#"
+.version 8.8
+.target sm_90
+.address_size 64
+.visible .entry warp_bar_test(.param .u64 out_ptr) {
+    .shared .align 4 .b32 smem[64];
+    .reg .u32 %r<4>;
+    .reg .u64 %rd<2>;
+    ld.param.u64 %rd1, [out_ptr];
+    mov.u32 %r1, %tid.x;
+    st.shared.u32 [smem], %r1;
+    bar.warp.sync -1;
+    ld.shared.u32 %r2, [smem];
+    st.global.u32 [%rd1], %r2;
+    ret;
+}
+"#;
+    let parsed_warp = parse_ptx(warp_bar_ptx).expect("parse warp_bar_test");
+    let ir_warp = lower_ptx_to_ir(&parsed_warp, IsaTarget::Gfx942).expect("lower warp_bar_test");
+    let llvm_warp = amda_compiler::emit_llvm_ir(&ir_warp, IsaTarget::Gfx942);
+    assert!(
+        llvm_warp.contains("fence syncscope(\"agent\") seq_cst"),
+        "expected agent fence for bar.warp.sync:\n{llvm_warp}"
+    );
+    assert!(
+        !llvm_warp.contains("call void @llvm.amdgcn.s.barrier()"),
+        "bar.warp.sync must not emit full-CTA s.barrier():\n{llvm_warp}"
+    );
+}

@@ -15,6 +15,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "amda-compat"
+version = "0.1.0"
+
+[[package]]
 name = "amda-compiler"
 version = "0.1.0"
 dependencies = [
@@ -68,6 +72,14 @@ version = "0.1.0"
 dependencies = [
  "amda-elf",
  "amda-hal",
+]
+
+[[package]]
+name = "amda-nvrtc"
+version = "0.1.0"
+dependencies = [
+ "amda-compiler",
+ "amda-elf",
 ]
 
 [[package]]

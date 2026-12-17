@@ -239,9 +239,14 @@ pub fn compile_llvm_ir_and_asm_to_hsaco(
     fs::write(&ll_path, llvm_ir)
         .map_err(|e| CompileError::CacheIo(format!("write temp LLVM IR: {e}")))?;
 
+    let opt_flag = if llvm_ir.len() > 4 * 1024 * 1024 {
+        "-O1"
+    } else {
+        "-O2"
+    };
     let llc_input = if let Some(opt) = tools.opt {
         let opt_out = Command::new(&opt)
-            .args(["-O2"])
+            .args([opt_flag])
             .arg(&ll_path)
             .arg("-o")
             .arg(&opt_bc_path)
@@ -261,7 +266,7 @@ pub fn compile_llvm_ir_and_asm_to_hsaco(
 
     let mcpu = format!("-mcpu={}", target.as_str());
     let llc_out = Command::new(&llc)
-        .args(["-march=amdgcn", &mcpu, "-filetype=obj", "-O2"])
+        .args(["-march=amdgcn", &mcpu, "-filetype=obj", opt_flag])
         .arg(&llc_input)
         .arg("-o")
         .arg(&ir_obj_path)
@@ -327,9 +332,14 @@ pub fn compile_llvm_ir_to_hsaco(llvm_ir: &str, target: IsaTarget) -> Result<Vec<
     fs::write(&ll_path, llvm_ir)
         .map_err(|e| CompileError::CacheIo(format!("write temp LLVM IR: {e}")))?;
 
+    let opt_flag = if llvm_ir.len() > 4 * 1024 * 1024 {
+        "-O1"
+    } else {
+        "-O2"
+    };
     let llc_input = if let Some(opt) = tools.opt {
         let opt_out = Command::new(&opt)
-            .args(["-O2"])
+            .args([opt_flag])
             .arg(&ll_path)
             .arg("-o")
             .arg(&opt_bc_path)
@@ -349,7 +359,7 @@ pub fn compile_llvm_ir_to_hsaco(llvm_ir: &str, target: IsaTarget) -> Result<Vec<
 
     let mcpu = format!("-mcpu={}", target.as_str());
     let llc_out = Command::new(&llc)
-        .args(["-march=amdgcn", &mcpu, "-filetype=obj", "-O2"])
+        .args(["-march=amdgcn", &mcpu, "-filetype=obj", opt_flag])
         .arg(&llc_input)
         .arg("-o")
         .arg(&obj_path)

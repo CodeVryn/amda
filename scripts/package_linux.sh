@@ -142,11 +142,11 @@ fi
 
 DEB_BYTES="$(wc -c < "${DEB_OUT}" | tr -d ' ')"
 DEB_MIB="$(awk -v b="${DEB_BYTES}" 'BEGIN { printf "%.2f", b / (1024.0 * 1024.0) }')"
-MAX_BYTES=$((20 * 1024 * 1024))
+MAX_BYTES=$((15 * 1024 * 1024))
 
 echo "==> Debian Package: ${DEB_OUT} (${DEB_BYTES} bytes, ${DEB_MIB} MiB)"
 if [[ "${DEB_BYTES}" -ge "${MAX_BYTES}" ]]; then
-    echo "ERROR: .deb (${DEB_BYTES} B) exceeds 20 MiB gate (${MAX_BYTES} B)!" >&2
+    echo "ERROR: .deb (${DEB_BYTES} B) exceeds 15 MiB gate (${MAX_BYTES} B)!" >&2
     exit 1
 fi
-echo "    [<20 MiB .deb Gate : PASS]"
+echo "    [<15 MiB .deb Gate : PASS]"

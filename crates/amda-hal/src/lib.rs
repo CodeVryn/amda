@@ -13,7 +13,7 @@ pub use aql::{
     decode_aql_header, encode_aql_header, AqlPacketType, AqlRingBuffer, BarrierAndPacket,
     FenceScope, KernelDispatchPacket,
 };
-pub use backend::{CodeObjectId, DeviceBackend, KernelHandle, QueueId, SignalId};
+pub use backend::{CodeObjectId, DeviceBackend, ExportedDmabuf, KernelHandle, QueueId, SignalId};
 pub use device::{DeviceInfo, HardwareFeatures};
 pub use error::HalError;
 pub use kfd::{
@@ -25,8 +25,9 @@ pub use kfd::{
     patch_kernel_descriptor_entry_offset, resolve_hsaco_kernel_symbols,
     resolve_kernel_text_entry_offset, select_kfd_alloc_flags, try_open_kfd_backend,
     HsacoLoadLayout, HsaSignalStruct, KfdEventData, KfdGpuVaAllocator, KfdIoLink,
-    KfdIoctlCreateEventArgs, KfdNodeProps, KfdQueueBufferSizes, ResolvedKernelSymbol,
-    AMD_QUEUE_PROPERTIES_ENABLE_PROFILING, AMD_QUEUE_PROPERTIES_IS_PTR64,
+    KfdIoctlCreateEventArgs, KfdIoctlExportDmabufArgs, KfdIoctlImportDmabufArgs, KfdNodeProps,
+    KfdQueueBufferSizes, ResolvedKernelSymbol, AMDKFD_IOC_EXPORT_DMABUF,
+    AMDKFD_IOC_IMPORT_DMABUF, AMD_QUEUE_PROPERTIES_ENABLE_PROFILING, AMD_QUEUE_PROPERTIES_IS_PTR64,
     AMD_QUEUE_PROPERTIES_OFFSET, AMD_QUEUE_READ_DISPATCH_ID_OFFSET,
     AMD_QUEUE_WRITE_DISPATCH_ID_OFFSET, KFD_DOORBELL_PROCESS_SLICE, KFD_IOC_EVENT_SIGNAL,
     KFD_IOLINK_TYPE_PCIE, KFD_IOLINK_TYPE_XGMI, KFD_SDMA_RING_RPTR_OFFSET,

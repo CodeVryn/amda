@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # package_release.sh — Build AMDA's Two-Layer Distribution:
-#   Layer 1: dist/amda-core-<os>-<arch>.tar.gz  (hard gate: < 20 MiB compressed)
-#            Contains stripped drop-in CUDA/cuBLAS/cuBLASLt/NVML shims, `amda` CLI,
+#   Layer 1: dist/amda-core-<os>-<arch>.tar.gz  (hard gate: < 25 MiB compressed)
+#            Contains stripped drop-in CUDA/cuBLAS/cuBLASLt/NCCL/NVML/NVRTC/compat shims, `amda` CLI,
 #            embedded multi-SKU LZ4 AOT HSACO bundle, Tier 0 native ISA JIT, and headers.
 #            Requires ZERO `/opt/rocm` userspace and ZERO host LLVM (`llc` / `ld.lld`).
 #   Layer 2: dist/amda-llvm-sidecar-<os>-<arch>.tar.gz  (optional Tier 1 LLVM Sidecar)
@@ -69,12 +69,12 @@ else
     LIB_EXT="so"
 fi
 
-for crate_lib in libamda_cuda libamda_cublas libamda_nccl libamda_nvml; do
+for crate_lib in libamda_cuda libamda_cublas libamda_nccl libamda_nvml libamda_nvrtc libamda_compat; do
     cp "${REPO_ROOT}/target/release/${crate_lib}.${LIB_EXT}" "${CORE_STAGE}/lib/${crate_lib}.${LIB_EXT}"
     strip_bin "${CORE_STAGE}/lib/${crate_lib}.${LIB_EXT}"
 done
 
-# Drop-in NVIDIA CUDA 12 & NCCL 2 SONAME symlinks
+# Drop-in NVIDIA CUDA 12/13, NCCL 2, NVRTC, & companion SONAME symlinks
 (
     cd "${CORE_STAGE}/lib"
     if [[ "${OS_NAME}" == "darwin" ]]; then
@@ -85,6 +85,14 @@ done
         ln -sf libamda_nccl.dylib libnccl.dylib
         ln -sf libamda_nccl.dylib libnccl.2.dylib
         ln -sf libamda_nvml.dylib libnvidia-ml.dylib
+        ln -sf libamda_nvrtc.dylib libnvrtc.dylib
+        ln -sf libamda_nvrtc.dylib libnvrtc.12.dylib
+        ln -sf libamda_nvrtc.dylib libnvrtc.13.dylib
+        ln -sf libamda_compat.dylib libcurand.dylib
+        ln -sf libamda_compat.dylib libcudnn.dylib
+        ln -sf libamda_compat.dylib libcusparse.dylib
+        ln -sf libamda_compat.dylib libcusolver.dylib
+        ln -sf libamda_compat.dylib libcufft.dylib
     else
         ln -sf libamda_cuda.so libcuda.so.1
         ln -sf libcuda.so.1 libcuda.so
@@ -101,6 +109,24 @@ done
         ln -sf libnccl.so.2 libnccl.so
         ln -sf libamda_nvml.so libnvidia-ml.so.1
         ln -sf libnvidia-ml.so.1 libnvidia-ml.so
+        ln -sf libamda_nvrtc.so libnvrtc.so.12
+        ln -sf libamda_nvrtc.so libnvrtc.so.13
+        ln -sf libnvrtc.so.12 libnvrtc.so
+        ln -sf libamda_nvrtc.so libnvrtc-builtins.so
+        for soname in \
+            libcurand.so libcurand.so.10 \
+            libcudnn.so libcudnn.so.9 \
+            libcusparse.so libcusparse.so.12 \
+            libcusparseLt.so libcusparseLt.so.0 \
+            libcusolver.so libcusolver.so.11 libcusolver.so.12 \
+            libcufft.so libcufft.so.11 libcufft.so.12 \
+            libnvJitLink.so libnvJitLink.so.12 libnvJitLink.so.13 \
+            libcufile.so libcufile.so.0 \
+            libcupti.so libcupti.so.12 libcupti.so.13 \
+            libnvToolsExt.so libnvToolsExt.so.1 \
+            libnvshmem_host.so libnvshmem_host.so.3; do
+            ln -sf libamda_compat.so "${soname}"
+        done
     fi
 )
 
@@ -127,17 +153,17 @@ tar -C "${DIST_DIR}" -czf "${CORE_TAR}" "${CORE_NAME}"
 CORE_BYTES="$(wc -c < "${CORE_TAR}" | tr -d ' ')"
 CORE_MIB="$(awk -v b="${CORE_BYTES}" 'BEGIN { printf "%.2f", b / (1024.0 * 1024.0) }')"
 CORE_UNCOMP_KB="$(du -sk "${CORE_STAGE}" | awk '{print $1}')"
-MAX_CORE_BYTES=$((20 * 1024 * 1024))
+MAX_CORE_BYTES=$((25 * 1024 * 1024))
 
 echo "==> Layer 1 Core Package: ${CORE_TAR}"
 echo "    Unpacked directory : ${CORE_UNCOMP_KB} KiB"
 echo "    Compressed tarball : ${CORE_BYTES} bytes (${CORE_MIB} MiB)"
 
 if [[ "${CORE_BYTES}" -ge "${MAX_CORE_BYTES}" ]]; then
-    echo "ERROR: Core package (${CORE_BYTES} B) exceeds 20 MiB gate (${MAX_CORE_BYTES} B)!" >&2
+    echo "ERROR: Core package (${CORE_BYTES} B) exceeds 25 MiB gate (${MAX_CORE_BYTES} B)!" >&2
     exit 1
 fi
-echo "    [<20 MiB Core Gate : PASS]"
+echo "    [<25 MiB Core Gate : PASS]"
 
 if [[ "${CORE_ONLY}" -eq 1 ]]; then
     exit 0

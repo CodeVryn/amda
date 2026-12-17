@@ -13,9 +13,7 @@
 
 use crate::error::CompileError;
 use crate::fatbin::{build_hybrid_fatbin, build_lz4_ptx_fatbin};
-use crate::llvm_toolchain::{
-    compile_llvm_ir_to_hsaco, discover_amda_install_prefixes, LlvmToolchain,
-};
+use crate::llvm_toolchain::{discover_amda_install_prefixes, LlvmToolchain};
 use amda_elf::{parse_hsaco, IsaTarget};
 use std::env;
 use std::fs;
@@ -281,9 +279,58 @@ pub fn compile_cu_to_hsaco(
         )));
     }
 
-    let llvm_ir = fs::read_to_string(&ll_out)
-        .map_err(|e| CompileError::CacheIo(format!("read Clang AMDGPU LLVM IR: {e}")))?;
-    compile_llvm_ir_to_hsaco(&llvm_ir, target)
+    let obj_out = ws.root.join(format!("device_{}.o", target.as_str()));
+    let hsaco_out = ws.root.join(format!("device_{}.hsaco", target.as_str()));
+    let mcpu_flag = format!("-mcpu={}", target.as_str());
+    let obj_res = Command::new(&clang)
+        .args([
+            "-target",
+            "amdgcn-amd-amdhsa",
+            &mcpu_flag,
+            "-mcode-object-version=5",
+            &opt_flag,
+            "-nogpulib",
+            "-c",
+        ])
+        .arg(&ll_out)
+        .arg("-o")
+        .arg(&obj_out)
+        .output()
+        .map_err(|e| CompileError::LoweringError(format!("failed to execute {}: {e}", clang.display())))?;
+    if !obj_res.status.success() {
+        return Err(CompileError::LoweringError(format!(
+            "clang++ AMDGPU object compile failed for {} ({}):\n{}",
+            target,
+            obj_res.status,
+            String::from_utf8_lossy(&obj_res.stderr)
+        )));
+    }
+
+    let sibling_lld = clang.with_file_name("ld.lld");
+    let lld = if sibling_lld.is_file() {
+        sibling_lld
+    } else {
+        LlvmToolchain::discover().lld.ok_or_else(|| {
+            CompileError::LoweringError("ld.lld not found in AMDA_LLD or PATH".to_owned())
+        })?
+    };
+    let link_res = Command::new(&lld)
+        .args(["-shared"])
+        .arg(&obj_out)
+        .arg("-o")
+        .arg(&hsaco_out)
+        .output()
+        .map_err(|e| CompileError::LoweringError(format!("failed to execute ld.lld: {e}")))?;
+    if !link_res.status.success() {
+        return Err(CompileError::LoweringError(format!(
+            "ld.lld failed ({}): {}",
+            link_res.status,
+            String::from_utf8_lossy(&link_res.stderr)
+        )));
+    }
+
+    fs::read(&hsaco_out)
+        .map_err(|e| CompileError::CacheIo(format!("read Clang AMDGPU HSACO: {e}")))
 }
 
 /// Compiles a `.cu` source file to portable `sm_80` PTX assembly via upstream

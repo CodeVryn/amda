@@ -150,7 +150,9 @@ pub fn analyze_divergence(kernel: &IrKernel) -> Vec<Divergence> {
                     );
                     (Some(*dst), d)
                 }
-                IrOp::WarpShuffle { dst, .. } | IrOp::WarpVote { dst, .. } => {
+                IrOp::WarpShuffle { dst, .. }
+                | IrOp::WarpVote { dst, .. }
+                | IrOp::CvtFp8x2 { dst, .. } => {
                     (Some(*dst), Divergence::Divergent)
                 }
                 IrOp::MmaSync { dsts, .. } => {
@@ -339,6 +341,13 @@ pub fn allocate_registers(
             IrOp::MmaSync { dsts, a, b, c, .. } => {
                 for &r in dsts.iter().chain(a.iter()).chain(b.iter()).chain(c.iter()) {
                     record(r, pc);
+                }
+            }
+            IrOp::CvtFp8x2 { dst, a, b, .. } => {
+                record(*dst, pc);
+                record_op(a, pc, &mut record);
+                if let Some(op_b) = b {
+                    record_op(op_b, pc, &mut record);
                 }
             }
             IrOp::Branch(lbl) => {

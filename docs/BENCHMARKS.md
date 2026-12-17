@@ -579,6 +579,18 @@ Measured on AMD Developer Cloud MI300X VF (`gfx942`, `196,288 MiB` HBM3, 304 CUs
   - Hybrid attention and conversions (`hybrid_ops.rs`): `amda_ggml_gdn_f32_d128` (`64`-thread `4`-col/WG grid `[H, n_seqs, 32]`), `amda_ggml_bf16_gemv_w64`, `amda_ggml_topk_moe_w64`, coalesced `amda_ggml_concat_non_cont_u32` (power-of-2 bitshift lane mapping + aligned `u32`/`vec4` copy), `amda_ggml_unary_gated_q8_1`, `16`-block/`256`-thread `amda_ggml_dequant_{q4_k,q5_k,iq4_xs}_f16`, and `4`-vec4/thread `amda_ggml_cvt_{f32_to_f16,f16_to_f32}_v4`.
   - K-quant and MoE MMVQ (`q4_gemv.rs`): `16` lanes/super-block `4`-superblock/Wave64 `<4 x i32>` `sdot4` loops for `Q4_K`, `Q5_K`, and `IQ4_XS` (`v_perm` LUT), plus `W256` (`4`-row/WG) Wave64 routed+shared MoE kernels (`nrows_dst >= 512`), multi-row `rms_norm_q8_1`, and `d=256` FlashAttention-2 (`attention.rs`).
 
+### 19. M10 `1× MI300X` (`gfx942`): Unmodified PyTorch 2.16, Triton 3.9.0, & vLLM 0.35.0 V1
+
+Measured on AMD Developer Cloud `1× MI300X` (`gfx942`, `196,288 MiB` HBM3, `304` CUs, `/dev/kfd`) running unmodified upstream CUDA wheels (`torch-2.16.0.dev20261102+cu130`, `triton-3.9.0+gitb7ddcf86`, `torchvision-0.30.0.dev20261103+cu130`, `vllm-0.35.0`, `pynvml-13.0.1`) overlaid with `amda python-setup` (`overlaid=26, triton_ptxas=2`, `535` fatbins / `477` PTX entries ready in `torch/lib/libtorch_cuda.so`); see [`docs/hardware_reports/gfx942-20261217-m10-1x.md`](hardware_reports/gfx942-20261217-m10-1x.md). (`8× MI300X` `TP=8` `vLLM` benchmarks deferred pending `8×` availability.)
+
+| Workload / Check | Observed Result on `1× MI300X` |
+| --- | --- |
+| Package & cleanroom audit | `13.86 MiB` (`14,537,174` B) tarball, `7.21 MiB` (`7,561,108` B) `.deb`, `42` AOT HSACOs (`5,984.6 KiB`), `BAD_LDD=0`, `BAD_MAPS=0` (PyTorch & `vLLM`), `DMESG_DELTA=0` (`67 -> 67`) |
+| KFD workspace tests & diagnostics | `0` failed across all workspace crates (`amda-cublas` 15, `amda-cuda` 6 + 17 integration, `amda-runtime` 39, `amda-compiler` 48, `amda-hal` 16, etc.); `amda doctor`: `HEALTHY` (`AMDA_WATCHDOG_MS=30000`) |
+| `torch.cuda` / `pynvml` / VMM / IPC / Graphs / `libnvrtc` | `capability=(8, 9)` (`AMDA_CUDA_ARCH=80\|90` verified), `191 GiB` / `42C` / `155.0W`, VMM `expandable_segments`, cross-process `cudaIpc*` bit-exact, `CUDAGraph` replay bit-exact, `libnvrtc.so.13` `v12.8` (`4369B`), warm cache load `533.77–589.35 µs` |
+| ATen & Triton `3.9.0` kernels | FP32/FP16/BF16/FP64 matmul, `_scaled_mm` FP8, SDPA, SiLU/softmax, `curand`, Triton `vector_add`/RMSNorm/FP8 `tl.dot` GEMM/causal FA2 bit-exact (`torch.topk` `rows=256/512` & `1024 f32` exact; `1024 bf16` `4/5`) |
+| `vLLM 0.35.0` V1 (`TRITON_ATTN`, `Qwen/Qwen2.5-0.5B-Instruct`, `bf16`) | `attention \| 24 \| TRITON_ATTN`, `torch.compile` `14.84 s`, `56.6 GiB` KV cache (`77,248` blocks), `51` piecewise + `51` full CUDA graphs (`22 s`, `0.03 GiB`), init `99.07 s`, generation in `2.02 s` (`BAD_MAPS=0`) |
+
 ## Notes on the `amda bench` sections
 
 ### [1] Tiered JIT compile latency

@@ -37,10 +37,27 @@ fn main() {
 
         let mut asm_lines = String::from("core::arch::global_asm!(\n");
         for sym in &syms {
-            asm_lines.push_str(&format!(
-                "    \".symver {sym}, {sym}@libcudart.so.13\",\n\
-                 \x20   \".symver {sym}, {sym}@@libcudart.so.12, remove\",\n"
-            ));
+            match sym.as_str() {
+                "cudaGetDeviceProperties_v13" | "cudaGetDeviceProperties_v2_v13" => {}
+                "cudaGetDeviceProperties" => {
+                    asm_lines.push_str(
+                        "    \".symver cudaGetDeviceProperties_v13, cudaGetDeviceProperties@libcudart.so.13\",\n\
+                         \x20   \".symver cudaGetDeviceProperties, cudaGetDeviceProperties@@libcudart.so.12, remove\",\n",
+                    );
+                }
+                "cudaGetDeviceProperties_v2" => {
+                    asm_lines.push_str(
+                        "    \".symver cudaGetDeviceProperties_v2_v13, cudaGetDeviceProperties_v2@libcudart.so.13\",\n\
+                         \x20   \".symver cudaGetDeviceProperties_v2, cudaGetDeviceProperties_v2@@libcudart.so.12, remove\",\n",
+                    );
+                }
+                _ => {
+                    asm_lines.push_str(&format!(
+                        "    \".symver {sym}, {sym}@libcudart.so.13\",\n\
+                         \x20   \".symver {sym}, {sym}@@libcudart.so.12, remove\",\n"
+                    ));
+                }
+            }
         }
         asm_lines.push_str(");\n");
         fs::write(&symver_rs, asm_lines).expect("write symver.rs");

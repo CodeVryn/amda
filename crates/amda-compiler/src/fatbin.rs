@@ -603,3 +603,20 @@ fn read_u64_le(data: &[u8], off: usize) -> Result<u64, CompileError> {
         slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
     ]))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn m10b_nightly_cu130_zstd_flags_0x8011_compute_120_ptx_unpacks() {
+        let ptx = ".version 9.0\n.target compute_120\n.address_size 64\n.visible .entry aten_k() { ret; }\n";
+        let mut raw = ptx.as_bytes().to_vec();
+        raw.push(0);
+        let compressed = zstd_dec::compress_zstd(&raw);
+        let fatbin = build_compressed_ptx_fatbin_from_payload(&compressed, 0x8011, raw.len());
+        let extracted = unpack_fatbin(&fatbin).expect("flags=0x8011 ZSTD fatbin unpacks");
+        assert!(extracted.contains(".target compute_120"));
+        assert!(extracted.contains("aten_k"));
+    }
+}

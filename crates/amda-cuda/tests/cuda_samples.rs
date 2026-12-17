@@ -9,7 +9,8 @@ use amda_cuda::{
     cudaDeviceSynchronize, cudaDriverGetVersion, cudaEventCreate, cudaEventCreateWithFlags,
     cudaEventDestroy, cudaEventElapsedTime, cudaEventQuery, cudaEventRecord,
     cudaEventSynchronize, cudaFree, cudaFreeHost, cudaGetDevice, cudaGetDeviceCount,
-    cudaGetDeviceProperties, cudaHostAlloc, cudaLaunchKernel, cudaMalloc, cudaMallocHost,
+    cudaGetDeviceProperties, cudaHostAlloc, cudaHostGetDevicePointer, cudaLaunchKernel, cudaMalloc,
+    cudaMallocHost,
     cudaMemGetInfo, cudaMemcpy, cudaMemcpyAsync, cudaOccupancyMaxActiveBlocksPerMultiprocessor,
     cudaOccupancyMaxPotentialBlockSize, cudaRuntimeGetVersion, cudaSetDevice, cudaStreamCreate,
     cudaStreamDestroy, cudaStreamSynchronize, cudaStreamWaitEvent, __cudaPopCallConfiguration,
@@ -904,9 +905,26 @@ fn driver_and_runtime_api_sprint2_surface() {
     );
     assert_eq!(attr_mem, CU_MEMORYTYPE_HOST);
     assert_eq!(attr_host, h_pinned);
-    assert_eq!(attr_dev, 0);
+    assert_ne!(attr_dev, 0);
     assert_eq!(attr_ord, -2);
     assert!(!attr_ctx.is_null());
+
+    let mut mapped_dev: *mut c_void = core::ptr::null_mut();
+    assert_eq!(
+        cudaHostGetDevicePointer(&mut mapped_dev, h_pinned, 0),
+        CudaErrorT::CudaSuccess
+    );
+    assert_eq!(mapped_dev as CUdeviceptr, attr_dev);
+    let mut roundtrip_dev: CUdeviceptr = 0;
+    assert_eq!(
+        cuPointerGetAttribute(
+            (&mut roundtrip_dev as *mut CUdeviceptr) as *mut c_void,
+            CU_POINTER_ATTRIBUTE_DEVICE_POINTER,
+            attr_dev,
+        ),
+        CUresult::CUDA_SUCCESS
+    );
+    assert_eq!(roundtrip_dev, attr_dev);
 
     // cuMemsetD8_v2 / cuMemsetD32_v2 + Default memcpy + async driver memcpy
     assert_eq!(cuMemsetD8_v2(d_ptr, 0x5A, 64), CUresult::CUDA_SUCCESS);

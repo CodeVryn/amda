@@ -6,7 +6,7 @@ Run unmodified NVIDIA CUDA binaries on AMD GPUs without ROCm, `nvcc`, or externa
 
 AMDA is a clean-room GPU runtime and compiler written in `std`-only Rust. Point `LD_LIBRARY_PATH` at it (or wrap a command with `amda-run`) and unmodified CUDA, cuBLAS, cuBLASLt, NCCL, and NVML binaries talk straight to the Linux kernel through `/dev/kfd`, 64-byte HSA AQL queues, and xGMI or PCIe peer mappings.
 
-You don't need a 10 to 25 GB `/opt/rocm` install. The standalone core runtime is `12.25 MiB` as a tarball (`amda-core-linux-x86_64.tar.gz`) or `7.02 MiB` as a Debian/Ubuntu `.deb`, with `42` pre-compiled multi-SKU AMDGPU HSACO modules embedded inside. Existing `sm_61` through `sm_90` CUDA builds (`llama.cpp`, custom `.cu` and PTX binaries) run without recompilation against drop-in `libcuda.so.1`, `libcudart.so.12`/`.13`, `libcublas.so.12`/`.13`, `libcublasLt.so.12`/`.13`, `libnccl.so.2`, and `libnvidia-ml.so.1` shims. When you do want to build `.cu` files from source, `amda cc` and [`scripts/amda-nvcc`](scripts/amda-nvcc) compile directly to AMDGPU ELF64 with upstream Clang instead of `nvcc`.
+You don't need a 10 to 25 GB `/opt/rocm` install. The standalone core runtime is `13.86 MiB` as a tarball (`amda-core-linux-x86_64.tar.gz`) or `7.21 MiB` as a Debian/Ubuntu `.deb`, with `42` pre-compiled multi-SKU AMDGPU HSACO modules embedded inside. Existing `sm_61` through `sm_90` CUDA binaries and upstream wheels (`PyTorch 2.16` `cu130`, `Triton 3.9`, `vLLM 0.35` V1, `llama.cpp`, and custom `.cu`/PTX apps) run without recompilation against drop-in `libcuda.so.1`, `libcudart.so.12`/`.13`, `libcublas.so.12`/`.13`, `libcublasLt.so.12`/`.13`, `libnccl.so.2`, `libnvrtc.so.12`/`.13`, `libcurand.so.10`, `libcudnn.so.9`, and `libnvidia-ml.so.1` shims. When you do want to build `.cu` files from source, `amda cc` and [`scripts/amda-nvcc`](scripts/amda-nvcc) compile directly to AMDGPU ELF64 with upstream Clang instead of `nvcc`.
 
 Cold kernel compilation goes through a pure-Rust Tier 0 native ISA JIT in `54–134 µs`, and pre-baked single-doorbell AQL graphs dispatch in roughly `4.8 µs`. Heavy math paths use hand-scheduled CDNA3 `.s` (`SIA3`) GEMMs, INT8-MFMA `MMQ` kernels, whole-layer LLM graph fusion, and direct 8-rank xGMI4 collectives.
 
@@ -37,7 +37,7 @@ AMDA has no GPU allowlists and generates code for datacenter CDNA, consumer RDNA
 | GPU family | Targets | Verification status | Results |
 | --- | --- | --- | --- |
 | 8× AMD Instinct MI300X OAM (`gfx942`, `1.536 TiB` HBM3, `56` xGMI links) | `gfx942` | Live `/dev/kfd` bare metal ([Hot Aisle](https://hotaisle.xyz)) | `10.13 PF/s` FP8, `18.97 µs` 4 KiB AllReduce, `724.6 tok/s` 8× 27B Q4_0 (`delta=0` `dmesg` faults) |
-| 1× AMD Instinct MI300X VF (`gfx942`, `192 GiB` HBM3) | `gfx942` | Live `/dev/kfd` cloud VM (AMD DevCloud) | `1.28×` ROCm on 0.5B decode, `1.19×` on 7B prefill, `248.2 TF/s` `1024³` FP16 |
+| 1× AMD Instinct MI300X VF (`gfx942`, `192 GiB` HBM3) | `gfx942` | Live `/dev/kfd` cloud VM (AMD DevCloud) | `1.28×` ROCm on 0.5B decode, `1.19×` on 7B prefill, `248.2 TF/s` `1024³` FP16; unmodified `PyTorch 2.16` + `Triton 3.9` + `vLLM 0.35` V1 ([`m10-1x`](docs/hardware_reports/gfx942-20261217-m10-1x.md)) |
 | 1× AMD Instinct MI325X (`gfx942`, `256 GiB` HBM3E) | `gfx942` | Live `/dev/kfd` cloud VM (AMD DevCloud) | `834.1 TF/s` `4096³` BF16 (`1.01×` ROCm), `1,488.5 TF/s` FP8, `264.9 TF/s` GQA FA2 |
 | CDNA1/2/4 & RDNA2/3/3.5/4 (`MI100`, `MI250X`, `RX 7900 XTX`, `Radeon 780M`, `128 GB Strix Halo`, `RX 9070 XT`) | `gfx908`, `gfx90a`, `gfx950`, `gfx1030`, `gfx1100`–`1103`, `gfx1150`–`1151`, `gfx1200`–`1201` | Not verified on live hardware (offline only: embedded AOT, `MockBackend`, `isa_verify`) | Offline compilation and `0`-spill `v_wmma` / `v_mfma` ISA checks pass, but live `/dev/kfd` execution is untested (see [hardware guide](docs/HARDWARE_TESTING.md)) |
 
@@ -45,6 +45,7 @@ AMDA has no GPU allowlists and generates code for datacenter CDNA, consumer RDNA
 
 ## What runs end to end
 
+- Unmodified upstream CUDA Python stacks (`torch-2.16.0.dev20261102+cu130`, `triton-3.9.0`, `vllm-0.35.0` V1 `TRITON_ATTN`) run on `1× MI300X` after `amda python-setup`, passing ATen BF16/FP8 `_scaled_mm`, SDPA, `curand`, cross-process `cudaIpc*`, `expandable_segments`, Triton FP8 GEMM & causal FlashAttention-2, and `Qwen2.5-0.5B-Instruct` serving with `51` piecewise + `51` full CUDA graphs (`BAD_MAPS=0`, `DMESG_DELTA=0`; `8× MI300X` `TP=8` benchmarks pending multi-GPU availability).
 - Unmodified `llama.cpp` (`sm_61` CUDA builds) runs `Qwen2.5-0.5B`, `Qwen2.5-7B`, `Qwen3.8-27B` (`Q4_0`, `UD-Q4_K_M`, `Q8_0`), `Qwen4-35B-A3B` (`Q8_0`), and 8-GPU layer-split `DeepSeek-V4.1-Flash-1214`, matching CPU greedy output bit-for-bit (`BIT_EXACT_MATCH`) on dense 27B models and running up to 32K context (`pp32768`) without OOMs.
 - `c_m9_nccl_bench` passes 8-GPU `AllReduce`, `AllGather`, `ReduceScatter`, and fused tensor-parallel decode layer sweeps across `f16`, `bf16`, and `f32` (`SUMMARY: failures=0`).
 - `amda-nvcc` compiles multi-kernel C++17 `.cu` builds with relocatable object linking while making zero `/usr/bin/nvcc` calls under `strace`.
@@ -93,6 +94,10 @@ amda doctor
 
 # Run an unmodified CUDA binary (e.g., llama.cpp built for sm_61 / CUDA 12 / 13.5)
 amda-run ./llama-bench -m Qwen3.8-27B-Q4_0.gguf -p 1024 -n 64 -ngl 99
+
+# Overlay a PyTorch / Triton / vLLM virtualenv onto AMDA shims (zero /opt/rocm or NVIDIA libs loaded)
+amda python-setup --venv /path/to/venv
+VLLM_ATTENTION_BACKEND=TRITON_ATTN amda-run /path/to/venv/bin/python -c "import torch, vllm; print(torch.cuda.get_device_name(0))"
 ```
 
 On dual-socket servers (`2× Xeon` or `2× EPYC`), pin multi-GPU processes to each GPU's local NUMA socket (`numactl --cpunodebind=$NUMA --membind=$NUMA`) to avoid cross-socket launch jitter (`724.6–729.5 tok/s` aggregate across 8× MI300X).
@@ -132,12 +137,13 @@ cargo build --release --workspace
 
 ## Workspace and documentation
 
-The workspace is split across 9 `std`-only crates: [`amda-elf`](crates/amda-elf), [`amda-compiler`](crates/amda-compiler), [`amda-hal`](crates/amda-hal), [`amda-runtime`](crates/amda-runtime), [`amda-cuda`](crates/amda-cuda), [`amda-cublas`](crates/amda-cublas), [`amda-nccl`](crates/amda-nccl), [`amda-nvml`](crates/amda-nvml), and [`amda-cli`](crates/amda-cli).
+The workspace is split across 11 `std`-only crates: [`amda-elf`](crates/amda-elf), [`amda-compiler`](crates/amda-compiler), [`amda-hal`](crates/amda-hal), [`amda-runtime`](crates/amda-runtime), [`amda-cuda`](crates/amda-cuda), [`amda-cublas`](crates/amda-cublas), [`amda-nccl`](crates/amda-nccl), [`amda-nvml`](crates/amda-nvml), [`amda-nvrtc`](crates/amda-nvrtc), [`amda-compat`](crates/amda-compat), and [`amda-cli`](crates/amda-cli).
 
 - [Architecture](docs/ARCHITECTURE.md): 5-layer stack, Tier 0/1 JIT, cross-kernel IR fusion, and KFD AQL rings
-- [Roadmap](docs/ROADMAP.md): completed milestones `M0–M9` and Post-M9, community `M9.5` bringup, and `M10`
-- [M10 plan](docs/M10_PLAN.md): unmodified PyTorch, Triton, and vLLM / SGLang serving on `1×` and `8× MI300X`
-- [Benchmarks](docs/BENCHMARKS.md): reproducible Tier 0/1, AQL graph, `cublasLt`, `MMQ`, and `llama.cpp` measurements
+- [Roadmap](docs/ROADMAP.md): completed milestones `M0–M9` and Post-M9, `M10` `1× MI300X` verification (`8×` pending), and community `M9.5` bringup
+- [M10 plan](docs/M10_PLAN.md): unmodified PyTorch, Triton, and vLLM serving (`1× MI300X` verified; `8×` pending hardware)
+- [Benchmarks](docs/BENCHMARKS.md): reproducible Tier 0/1, AQL graph, `cublasLt`, `MMQ`, `llama.cpp`, and PyTorch/vLLM measurements
+- [M10 1× MI300X report](docs/hardware_reports/gfx942-20261217-m10-1x.md): unmodified PyTorch 2.16, Triton 3.9, and vLLM 0.35.0 V1 verification data
 - [M9 8× MI300X report](docs/hardware_reports/gfx942-20261216-m9-hotaisle.md): bare-metal 8-GPU xGMI4 and LLM verification data
 - [Comparison](docs/COMPARISON.md) · [Open core](docs/OPEN_CORE.md) · [Hardware guide](docs/HARDWARE_TESTING.md) · [APT repository](docs/APT_REPOSITORY.md)
 

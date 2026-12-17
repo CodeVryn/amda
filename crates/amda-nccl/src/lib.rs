@@ -12,6 +12,7 @@
 #![allow(non_camel_case_types, non_snake_case, clippy::not_unsafe_ptr_arg_deref)]
 
 pub mod kernels;
+mod mp;
 
 use core::ffi::{c_char, c_int, c_uint, c_void, CStr};
 use std::cell::{Cell, RefCell};
@@ -21,8 +22,14 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
-pub const NCCL_VERSION_CODE: c_int = 22105;
+pub const NCCL_VERSION_CODE: c_int = 22602;
 pub const NCCL_UNIQUE_ID_BYTES: usize = 128;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NcclIpcMemHandle {
+    pub bytes: [u8; 64],
+}
 
 pub type NcclCommT = *mut c_void;
 pub type CUmodule = *mut c_void;
@@ -191,6 +198,11 @@ pub struct NcclCudaDispatchTable {
     pub amda_free_coherent_peer_vram: Option<extern "C" fn(*mut c_void) -> c_int>,
     pub amda_ensure_peer_mapped: Option<extern "C" fn(*const c_void, usize, *mut c_int) -> c_int>,
     pub amda_is_hardware_backend: Option<extern "C" fn(*mut c_int) -> c_int>,
+    pub cuda_memcpy_async:
+        Option<extern "C" fn(*mut c_void, *const c_void, usize, c_int, CudaStreamT) -> c_int>,
+    pub cu_ipc_get_mem_handle: Option<extern "C" fn(*mut NcclIpcMemHandle, u64) -> c_int>,
+    pub cu_ipc_open_mem_handle: Option<extern "C" fn(*mut u64, NcclIpcMemHandle, c_uint) -> c_int>,
+    pub cu_ipc_close_mem_handle: Option<extern "C" fn(u64) -> c_int>,
 }
 
 static NCCL_CUDA_DISPATCH: OnceLock<NcclCudaDispatchTable> = OnceLock::new();
@@ -317,6 +329,18 @@ fn resolve_cuda() -> Result<&'static NcclCudaDispatchTable, NcclResultT> {
                 amda_is_hardware_backend: resolve_dyn_symbol::<
                     extern "C" fn(*mut c_int) -> c_int,
                 >(c"amda_is_hardware_backend"),
+                cuda_memcpy_async: resolve_dyn_symbol::<
+                    extern "C" fn(*mut c_void, *const c_void, usize, c_int, CudaStreamT) -> c_int,
+                >(c"cudaMemcpyAsync"),
+                cu_ipc_get_mem_handle: resolve_dyn_symbol::<
+                    extern "C" fn(*mut NcclIpcMemHandle, u64) -> c_int,
+                >(c"cuIpcGetMemHandle"),
+                cu_ipc_open_mem_handle: resolve_dyn_symbol::<
+                    extern "C" fn(*mut u64, NcclIpcMemHandle, c_uint) -> c_int,
+                >(c"cuIpcOpenMemHandle"),
+                cu_ipc_close_mem_handle: resolve_dyn_symbol::<extern "C" fn(u64) -> c_int>(
+                    c"cuIpcCloseMemHandle",
+                ),
             });
             return NCCL_CUDA_DISPATCH
                 .get()
@@ -415,6 +439,47 @@ fn resolve_cuda() -> Result<&'static NcclCudaDispatchTable, NcclResultT> {
         extern "C" fn w_is_hw(out: *mut c_int) -> c_int {
             amda_cuda::amda_is_hardware_backend(out)
         }
+        extern "C" fn w_mcpy_async(
+            d: *mut c_void,
+            s: *const c_void,
+            n: usize,
+            k: c_int,
+            st: CudaStreamT,
+        ) -> c_int {
+            let kind = match k {
+                0 => amda_cuda::CudaMemcpyKind::HostToHost,
+                1 => amda_cuda::CudaMemcpyKind::HostToDevice,
+                2 => amda_cuda::CudaMemcpyKind::DeviceToHost,
+                3 => amda_cuda::CudaMemcpyKind::DeviceToDevice,
+                _ => amda_cuda::CudaMemcpyKind::Default,
+            };
+            amda_cuda::cudaMemcpyAsync(d, s, n, kind, st) as c_int
+        }
+        extern "C" fn w_ipc_get(h: *mut NcclIpcMemHandle, ptr: u64) -> c_int {
+            if h.is_null() {
+                return 1;
+            }
+            let mut drv = amda_cuda::CUipcMemHandle { reserved: [0; 64] };
+            let rc = amda_cuda::cuIpcGetMemHandle(&mut drv, ptr) as c_int;
+            if rc == 0 {
+                unsafe {
+                    for (dst, &src) in (*h).bytes.iter_mut().zip(drv.reserved.iter()) {
+                        *dst = src as u8;
+                    }
+                }
+            }
+            rc
+        }
+        extern "C" fn w_ipc_open(ptr: *mut u64, h: NcclIpcMemHandle, flags: c_uint) -> c_int {
+            let mut drv = amda_cuda::CUipcMemHandle { reserved: [0; 64] };
+            for (dst, &src) in drv.reserved.iter_mut().zip(h.bytes.iter()) {
+                *dst = src as c_char;
+            }
+            amda_cuda::cuIpcOpenMemHandle(ptr, drv, flags) as c_int
+        }
+        extern "C" fn w_ipc_close(ptr: u64) -> c_int {
+            amda_cuda::cuIpcCloseMemHandle(ptr) as c_int
+        }
         let _ = NCCL_CUDA_DISPATCH.set(NcclCudaDispatchTable {
             cuda_get_device_count: w_cnt,
             cuda_get_device: w_gdev,
@@ -435,6 +500,10 @@ fn resolve_cuda() -> Result<&'static NcclCudaDispatchTable, NcclResultT> {
             amda_free_coherent_peer_vram: Some(w_free_coh),
             amda_ensure_peer_mapped: Some(w_ensure_peer),
             amda_is_hardware_backend: Some(w_is_hw),
+            cuda_memcpy_async: Some(w_mcpy_async),
+            cu_ipc_get_mem_handle: Some(w_ipc_get),
+            cu_ipc_open_mem_handle: Some(w_ipc_open),
+            cu_ipc_close_mem_handle: Some(w_ipc_close),
         });
         NCCL_CUDA_DISPATCH
             .get()
@@ -507,6 +576,20 @@ enum CollectiveKind {
     Broadcast { root: usize },
     AllGather,
     ReduceScatter { op: NcclRedOpT },
+    AlltoAll,
+    Gather { root: usize },
+}
+
+fn to_mp_kind(k: CollectiveKind) -> mp::MpCollectiveKind {
+    match k {
+        CollectiveKind::AllReduce { op } => mp::MpCollectiveKind::AllReduce { op },
+        CollectiveKind::Reduce { op, root } => mp::MpCollectiveKind::Reduce { op, root },
+        CollectiveKind::Broadcast { root } => mp::MpCollectiveKind::Broadcast { root },
+        CollectiveKind::AllGather => mp::MpCollectiveKind::AllGather,
+        CollectiveKind::ReduceScatter { op } => mp::MpCollectiveKind::ReduceScatter { op },
+        CollectiveKind::AlltoAll => mp::MpCollectiveKind::AlltoAll,
+        CollectiveKind::Gather { root } => mp::MpCollectiveKind::Gather { root },
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -584,20 +667,32 @@ impl XgmiCliqueState {
     }
 }
 
+struct SplitRound {
+    epoch: u64,
+    entries: Vec<Option<(c_int, c_int)>>,
+    arrived: usize,
+    completed_epoch: u64,
+    results: Vec<Option<(NcclUniqueId, usize, usize)>>,
+}
+
 struct Clique {
+    key: [u8; 32],
     nranks: usize,
     members: Mutex<Vec<Option<Arc<CliqueMember>>>>,
     init_cv: Condvar,
     mt_round: Mutex<MultiThreadRound>,
     mt_cv: Condvar,
+    split_round: Mutex<SplitRound>,
+    split_cv: Condvar,
     xgmi: Mutex<Option<XgmiStateSlot>>,
 }
 
 impl Clique {
-    fn new(nranks: usize) -> Arc<Self> {
+    fn new(key: [u8; 32], nranks: usize) -> Arc<Self> {
         let mut init_members = Vec::with_capacity(nranks);
         init_members.resize_with(nranks, || None);
         Arc::new(Self {
+            key,
             nranks,
             members: Mutex::new(init_members),
             init_cv: Condvar::new(),
@@ -609,6 +704,14 @@ impl Clique {
                 last_status: NcclResultT::ncclSuccess,
             }),
             mt_cv: Condvar::new(),
+            split_round: Mutex::new(SplitRound {
+                epoch: 1,
+                entries: vec![None; nranks],
+                arrived: 0,
+                completed_epoch: 0,
+                results: vec![None; nranks],
+            }),
+            split_cv: Condvar::new(),
             xgmi: Mutex::new(None),
         })
     }
@@ -624,6 +727,7 @@ impl Clique {
 struct CommEntry {
     clique_key: [u8; 32],
     clique: Arc<Clique>,
+    mp: Option<Arc<mp::MpCommState>>,
     rank: usize,
     nranks: usize,
     cuda_dev: c_int,
@@ -634,6 +738,10 @@ struct GlobalNcclState {
     next_comm_handle: usize,
     comms: HashMap<usize, CommEntry>,
     pending_cliques: HashMap<[u8; 32], Arc<Clique>>,
+    reg_buffs: HashMap<usize, (usize, usize)>,
+    reg_wins: HashMap<usize, usize>,
+    custom_redops: HashMap<c_int, u64>,
+    next_redop_id: c_int,
 }
 
 impl GlobalNcclState {
@@ -642,6 +750,10 @@ impl GlobalNcclState {
             next_comm_handle: 0x9001,
             comms: HashMap::new(),
             pending_cliques: HashMap::new(),
+            reg_buffs: HashMap::new(),
+            reg_wins: HashMap::new(),
+            custom_redops: HashMap::new(),
+            next_redop_id: 100,
         }
     }
 
@@ -1869,6 +1981,35 @@ fn execute_collective_batch(
                 }
             }
         }
+        CollectiveKind::AlltoAll => {
+            for dst_r in 0..nranks {
+                for src_r in 0..nranks {
+                    copy_gpu_any(
+                        api,
+                        members[dst_r].cuda_dev,
+                        subs[dst_r].recv_ptr + (src_r * elem_bytes_total) as u64,
+                        members[src_r].cuda_dev,
+                        subs[src_r].send_ptr + (dst_r * elem_bytes_total) as u64,
+                        elem_bytes_total,
+                    )?;
+                }
+            }
+        }
+        CollectiveKind::Gather { root } => {
+            if root >= nranks {
+                return Err(NcclResultT::ncclInvalidArgument);
+            }
+            for src_r in 0..nranks {
+                copy_gpu_any(
+                    api,
+                    members[root].cuda_dev,
+                    subs[root].recv_ptr + (src_r * elem_bytes_total) as u64,
+                    members[src_r].cuda_dev,
+                    subs[src_r].send_ptr,
+                    elem_bytes_total,
+                )?;
+            }
+        }
     }
 
     Ok(())
@@ -1887,13 +2028,18 @@ fn submit_collective_op(
         return Err(NcclResultT::ncclInvalidArgument);
     }
     let comm_handle = comm as usize;
-    let (clique, rank, nranks) = {
+    let (clique, mp, rank, nranks) = {
         let st = nccl_state().lock().expect("nccl state lock");
         let entry = st
             .comms
             .get(&comm_handle)
             .ok_or(NcclResultT::ncclInvalidArgument)?;
-        (Arc::clone(&entry.clique), entry.rank, entry.nranks)
+        (
+            Arc::clone(&entry.clique),
+            entry.mp.clone(),
+            entry.rank,
+            entry.nranks,
+        )
     };
 
     let sub = RankSubmission {
@@ -1914,6 +2060,17 @@ fn submit_collective_op(
     }
 
     let api = resolve_cuda()?;
+    if let Some(mp_st) = mp {
+        return mp_st.execute_collective(
+            api,
+            send_ptr,
+            recv_ptr,
+            count,
+            dtype,
+            stream,
+            to_mp_kind(kind),
+        );
+    }
     if nranks == 1 {
         return execute_collective_batch(api, &clique, &[sub]);
     }
@@ -1962,6 +2119,47 @@ fn submit_collective_op(
     }
 }
 
+fn register_rank_in_clique_or_mp(
+    api: &NcclCudaDispatchTable,
+    out_comm: *mut NcclCommT,
+    nranks: usize,
+    key: [u8; 32],
+    rank: usize,
+    cuda_dev: c_int,
+    wait_for_peers: bool,
+) -> Result<(), NcclResultT> {
+    match mp::rendezvous_init(api, key, nranks, rank, cuda_dev)? {
+        mp::RendezvousResult::InProcess => {
+            register_rank_in_clique(api, out_comm, nranks, key, rank, cuda_dev, wait_for_peers)
+        }
+        mp::RendezvousResult::MultiProcess(mp_state) => {
+            let mp_arc: Arc<mp::MpCommState> = Arc::from(mp_state);
+            let dummy_clique = Clique::new(key, nranks);
+            let comm_handle = {
+                let mut st = nccl_state().lock().expect("nccl state lock");
+                let h = st.alloc_handle();
+                st.comms.insert(
+                    h,
+                    CommEntry {
+                        clique_key: key,
+                        clique: dummy_clique,
+                        mp: Some(mp_arc),
+                        rank,
+                        nranks,
+                        cuda_dev,
+                        async_err: NcclResultT::ncclSuccess,
+                    },
+                );
+                h
+            };
+            unsafe {
+                *out_comm = comm_handle as NcclCommT;
+            }
+            Ok(())
+        }
+    }
+}
+
 fn register_rank_in_clique(
     api: &NcclCudaDispatchTable,
     out_comm: *mut NcclCommT,
@@ -1976,7 +2174,7 @@ fn register_rank_in_clique(
         let clique = st
             .pending_cliques
             .entry(key)
-            .or_insert_with(|| Clique::new(nranks))
+            .or_insert_with(|| Clique::new(key, nranks))
             .clone();
         if clique.nranks != nranks {
             return Err(NcclResultT::ncclInvalidArgument);
@@ -2004,6 +2202,7 @@ fn register_rank_in_clique(
             CommEntry {
                 clique_key: key,
                 clique: Arc::clone(&clique),
+                mp: None,
                 rank,
                 nranks,
                 cuda_dev,
@@ -2037,11 +2236,19 @@ fn flush_grouped_ops() -> Result<(), NcclResultT> {
     }
     let api = resolve_cuda()?;
 
+    let mut init_counts: HashMap<[u8; 32], usize> = HashMap::new();
+    for op in &ops {
+        if let GroupedOp::InitRank { key, .. } = op {
+            *init_counts.entry(*key).or_insert(0) += 1;
+        }
+    }
+
     let mut init_keys = Vec::new();
     let mut collective_batches: Vec<(usize, Vec<Option<RankSubmission>>, Arc<Clique>)> =
         Vec::new();
     let mut sends = Vec::new();
     let mut recvs = Vec::new();
+    let mut mp_p2p: HashMap<usize, (Arc<mp::MpCommState>, Vec<mp::MpP2pItem>)> = HashMap::new();
 
     for op in ops {
         match op {
@@ -2052,28 +2259,54 @@ fn flush_grouped_ops() -> Result<(), NcclResultT> {
                 rank,
                 cuda_dev,
             } => {
-                register_rank_in_clique(
-                    api,
-                    out_comm as *mut NcclCommT,
-                    nranks,
-                    key,
-                    rank,
-                    cuda_dev,
-                    false,
-                )?;
-                if !init_keys.contains(&key) {
-                    init_keys.push(key);
+                let all_local = init_counts.get(&key).copied().unwrap_or(0) == nranks
+                    && std::env::var("AMDA_NCCL_FORCE_MP").as_deref() != Ok("1");
+                if all_local {
+                    register_rank_in_clique(
+                        api,
+                        out_comm as *mut NcclCommT,
+                        nranks,
+                        key,
+                        rank,
+                        cuda_dev,
+                        false,
+                    )?;
+                    if !init_keys.contains(&key) {
+                        init_keys.push(key);
+                    }
+                } else {
+                    register_rank_in_clique_or_mp(
+                        api,
+                        out_comm as *mut NcclCommT,
+                        nranks,
+                        key,
+                        rank,
+                        cuda_dev,
+                        true,
+                    )?;
                 }
             }
             GroupedOp::Collective { comm_handle, sub } => {
-                let clique = {
+                let (clique, mp_opt) = {
                     let st = nccl_state().lock().expect("nccl state lock");
                     let entry = st
                         .comms
                         .get(&comm_handle)
                         .ok_or(NcclResultT::ncclInvalidArgument)?;
-                    Arc::clone(&entry.clique)
+                    (Arc::clone(&entry.clique), entry.mp.clone())
                 };
+                if let Some(mp_st) = mp_opt {
+                    mp_st.execute_collective(
+                        api,
+                        sub.send_ptr,
+                        sub.recv_ptr,
+                        sub.count,
+                        sub.dtype,
+                        sub.stream as CudaStreamT,
+                        to_mp_kind(sub.kind),
+                    )?;
+                    continue;
+                }
                 let clique_id = Arc::as_ptr(&clique) as usize;
                 let pos = collective_batches
                     .iter()
@@ -2093,15 +2326,59 @@ fn flush_grouped_ops() -> Result<(), NcclResultT> {
                 bytes,
                 peer,
                 stream,
-            } => sends.push((comm_handle, send_ptr, bytes, peer, stream)),
+            } => {
+                let mp_opt = {
+                    let st = nccl_state().lock().expect("nccl state lock");
+                    st.comms.get(&comm_handle).and_then(|e| e.mp.clone())
+                };
+                if let Some(mp_st) = mp_opt {
+                    mp_p2p
+                        .entry(comm_handle)
+                        .or_insert_with(|| (mp_st, Vec::new()))
+                        .1
+                        .push(mp::MpP2pItem {
+                            is_send: true,
+                            ptr: send_ptr,
+                            bytes,
+                            peer,
+                            stream,
+                        });
+                } else {
+                    sends.push((comm_handle, send_ptr, bytes, peer, stream));
+                }
+            }
             GroupedOp::Recv {
                 comm_handle,
                 recv_ptr,
                 bytes,
                 peer,
                 stream,
-            } => recvs.push((comm_handle, recv_ptr, bytes, peer, stream)),
+            } => {
+                let mp_opt = {
+                    let st = nccl_state().lock().expect("nccl state lock");
+                    st.comms.get(&comm_handle).and_then(|e| e.mp.clone())
+                };
+                if let Some(mp_st) = mp_opt {
+                    mp_p2p
+                        .entry(comm_handle)
+                        .or_insert_with(|| (mp_st, Vec::new()))
+                        .1
+                        .push(mp::MpP2pItem {
+                            is_send: false,
+                            ptr: recv_ptr,
+                            bytes,
+                            peer,
+                            stream,
+                        });
+                } else {
+                    recvs.push((comm_handle, recv_ptr, bytes, peer, stream));
+                }
+            }
         }
+    }
+
+    for (_, (mp_st, items)) in mp_p2p {
+        mp_st.execute_p2p_batch(api, &items)?;
     }
 
     // Verify any grouped `ncclCommInitRank` cliques are complete and enable xGMI/PCIe P2P.
@@ -2245,7 +2522,7 @@ pub extern "C" fn ncclCommInitRank(
             });
             return Ok(());
         }
-        register_rank_in_clique(
+        register_rank_in_clique_or_mp(
             api,
             comm,
             nranks as usize,
@@ -2335,7 +2612,11 @@ pub extern "C" fn ncclCommDestroy(comm: NcclCommT) -> NcclResultT {
             (removed, !still_used)
         };
 
-        if let Ok(api) = resolve_cuda() {
+        let api = resolve_cuda().ok();
+        if let Some(mp_st) = removed.mp.as_ref() {
+            mp_st.shutdown(api);
+        }
+        if let Some(api) = api {
             let _dev_guard = SavedDeviceGuard::capture(api);
             if teardown_xgmi {
                 if let Some(XgmiStateSlot::Ready(xg)) = removed.clique.xgmi.lock().expect("xgmi lock").take() {
@@ -2684,17 +2965,31 @@ pub extern "C" fn ncclSend(
         if bytes > 0 && sendbuff.is_null() {
             return Err(NcclResultT::ncclInvalidArgument);
         }
-        let nranks = {
+        let (nranks, mp_opt) = {
             let st = nccl_state().lock().expect("nccl state lock");
-            st.comms
+            let e = st
+                .comms
                 .get(&(comm as usize))
-                .ok_or(NcclResultT::ncclInvalidArgument)?
-                .nranks
+                .ok_or(NcclResultT::ncclInvalidArgument)?;
+            (e.nranks, e.mp.clone())
         };
         if (peer as usize) >= nranks {
             return Err(NcclResultT::ncclInvalidArgument);
         }
         if GROUP_DEPTH.with(Cell::get) == 0 {
+            if let Some(mp_st) = mp_opt {
+                let api = resolve_cuda()?;
+                return mp_st.execute_p2p_batch(
+                    api,
+                    &[mp::MpP2pItem {
+                        is_send: true,
+                        ptr: sendbuff as u64,
+                        bytes,
+                        peer: peer as usize,
+                        stream: stream as usize,
+                    }],
+                );
+            }
             return Err(NcclResultT::ncclInvalidUsage);
         }
         GROUP_QUEUE.with(|q| {
@@ -2730,17 +3025,31 @@ pub extern "C" fn ncclRecv(
         if bytes > 0 && recvbuff.is_null() {
             return Err(NcclResultT::ncclInvalidArgument);
         }
-        let nranks = {
+        let (nranks, mp_opt) = {
             let st = nccl_state().lock().expect("nccl state lock");
-            st.comms
+            let e = st
+                .comms
                 .get(&(comm as usize))
-                .ok_or(NcclResultT::ncclInvalidArgument)?
-                .nranks
+                .ok_or(NcclResultT::ncclInvalidArgument)?;
+            (e.nranks, e.mp.clone())
         };
         if (peer as usize) >= nranks {
             return Err(NcclResultT::ncclInvalidArgument);
         }
         if GROUP_DEPTH.with(Cell::get) == 0 {
+            if let Some(mp_st) = mp_opt {
+                let api = resolve_cuda()?;
+                return mp_st.execute_p2p_batch(
+                    api,
+                    &[mp::MpP2pItem {
+                        is_send: false,
+                        ptr: recvbuff as u64,
+                        bytes,
+                        peer: peer as usize,
+                        stream: stream as usize,
+                    }],
+                );
+            }
             return Err(NcclResultT::ncclInvalidUsage);
         }
         GROUP_QUEUE.with(|q| {
@@ -2754,6 +3063,557 @@ pub extern "C" fn ncclRecv(
         });
         Ok(())
     })
+}
+
+// ============================================================================
+// Audited NCCL 2.21+ / 2.26+ PyTorch & vLLM C-ABI Exports
+// ============================================================================
+
+#[no_mangle]
+pub extern "C" fn ncclCommInitRankConfig(
+    comm: *mut NcclCommT,
+    nranks: c_int,
+    commId: NcclUniqueId,
+    rank: c_int,
+    _config: *const c_void,
+) -> NcclResultT {
+    ncclCommInitRank(comm, nranks, commId, rank)
+}
+
+#[no_mangle]
+pub extern "C" fn ncclCommInitRankScalable(
+    newcomm: *mut NcclCommT,
+    nranks: c_int,
+    myrank: c_int,
+    nId: c_int,
+    commIds: *const NcclUniqueId,
+    _config: *const c_void,
+) -> NcclResultT {
+    if commIds.is_null() || nId <= 0 {
+        return NcclResultT::ncclInvalidArgument;
+    }
+    let first = unsafe { *commIds };
+    ncclCommInitRank(newcomm, nranks, first, myrank)
+}
+
+#[no_mangle]
+pub extern "C" fn ncclCommGetUniqueId(comm: NcclCommT, uniqueId: *mut NcclUniqueId) -> NcclResultT {
+    nccl_try(|| {
+        if uniqueId.is_null() {
+            return Err(NcclResultT::ncclInvalidArgument);
+        }
+        if !comm.is_null() {
+            let st = nccl_state().lock().expect("nccl state lock");
+            if let Some(e) = st.comms.get(&(comm as usize)) {
+                unsafe {
+                    for (i, dst) in (*uniqueId).internal.iter_mut().enumerate() {
+                        *dst = if i < e.clique_key.len() {
+                            e.clique_key[i] as c_char
+                        } else {
+                            0
+                        };
+                    }
+                }
+                return Ok(());
+            }
+        }
+            let _ = ncclGetUniqueId(uniqueId);
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn ncclCommSplit(
+    comm: NcclCommT,
+    color: c_int,
+    key: c_int,
+    newcomm: *mut NcclCommT,
+    _config: *const c_void,
+) -> NcclResultT {
+    if newcomm.is_null() {
+        return NcclResultT::ncclInvalidArgument;
+    }
+    unsafe {
+        *newcomm = core::ptr::null_mut();
+    }
+    let (clique, mp_opt, rank, nranks) = {
+        let st = nccl_state().lock().expect("nccl state lock");
+        let Some(e) = st.comms.get(&(comm as usize)) else {
+            return NcclResultT::ncclInvalidArgument;
+        };
+        (
+            Arc::clone(&e.clique),
+            e.mp.clone(),
+            e.rank,
+            e.nranks,
+        )
+    };
+
+    let split_target = if let Some(mp_st) = mp_opt {
+        match mp_st.exchange_split(color, key) {
+            Ok(v) => v,
+            Err(e) => return e,
+        }
+    } else if nranks <= 1 {
+        if color < 0 {
+            None
+        } else {
+            let mut uid = NcclUniqueId::default();
+            if ncclGetUniqueId(&mut uid) != NcclResultT::ncclSuccess {
+                return NcclResultT::ncclInternalError;
+            }
+            Some((uid, 0usize, 1usize))
+        }
+    } else {
+        let mut round = clique.split_round.lock().expect("split_round lock");
+        let my_epoch = round.epoch;
+        round.entries[rank] = Some((color, key));
+        round.arrived += 1;
+        if round.arrived < nranks {
+            while round.completed_epoch < my_epoch {
+                round = clique.split_cv.wait(round).expect("split_cv wait");
+            }
+            round.results[rank].take()
+        } else {
+            let mut infos = Vec::with_capacity(nranks);
+            for r in 0..nranks {
+                infos.push((r, round.entries[r].take().unwrap_or((-1, 0))));
+            }
+            for r in 0..nranks {
+                let c = infos[r].1 .0;
+                if c < 0 {
+                    round.results[r] = None;
+                    continue;
+                }
+                let mut grp: Vec<(c_int, usize)> = infos
+                    .iter()
+                    .filter(|(_, (col, _))| *col == c)
+                    .map(|&(rk, (_, ky))| (ky, rk))
+                    .collect();
+                grp.sort();
+                let sub_rank = grp.iter().position(|(_, rk)| *rk == r).unwrap_or(0);
+                let sub_nranks = grp.len();
+                let mut uid = NcclUniqueId::default();
+                let mut raw = [0u8; NCCL_UNIQUE_ID_BYTES];
+                raw[0..8].copy_from_slice(b"AMDAINSP");
+                raw[8..24].copy_from_slice(&clique.key[0..16]);
+                raw[24..28].copy_from_slice(&(my_epoch as u32).to_le_bytes());
+                raw[28..32].copy_from_slice(&(c as u32).to_le_bytes());
+                for (dst, &b) in uid.internal.iter_mut().zip(raw.iter()) {
+                    *dst = b as c_char;
+                }
+                round.results[r] = Some((uid, sub_rank, sub_nranks));
+            }
+            round.arrived = 0;
+            round.epoch += 1;
+            round.completed_epoch = my_epoch;
+            let res = round.results[rank].take();
+            clique.split_cv.notify_all();
+            res
+        }
+    };
+
+    let Some((uid, sub_rank, sub_nranks)) = split_target else {
+        return NcclResultT::ncclSuccess;
+    };
+    ncclCommInitRank(newcomm, sub_nranks as c_int, uid, sub_rank as c_int)
+}
+
+#[no_mangle]
+pub extern "C" fn ncclCommRegister(
+    comm: NcclCommT,
+    buff: *mut c_void,
+    size: usize,
+    handle: *mut *mut c_void,
+) -> NcclResultT {
+    nccl_try(|| {
+        if comm.is_null() || handle.is_null() {
+            return Err(NcclResultT::ncclInvalidArgument);
+        }
+        let mut st = nccl_state().lock().expect("nccl state lock");
+        if !st.comms.contains_key(&(comm as usize)) {
+            return Err(NcclResultT::ncclInvalidArgument);
+        }
+        let h = st.alloc_handle();
+        st.reg_buffs.insert(h, (buff as usize, size));
+        unsafe {
+            *handle = h as *mut c_void;
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn ncclCommDeregister(comm: NcclCommT, handle: *mut c_void) -> NcclResultT {
+    nccl_try(|| {
+        if comm.is_null() {
+            return Err(NcclResultT::ncclInvalidArgument);
+        }
+        let mut st = nccl_state().lock().expect("nccl state lock");
+        if !st.comms.contains_key(&(comm as usize)) {
+            return Err(NcclResultT::ncclInvalidArgument);
+        }
+        st.reg_buffs.remove(&(handle as usize));
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn ncclMemAlloc(ptr: *mut *mut c_void, size: usize) -> NcclResultT {
+    nccl_try(|| {
+        if ptr.is_null() {
+            return Err(NcclResultT::ncclInvalidArgument);
+        }
+        let api = resolve_cuda()?;
+        if size == 0 {
+            unsafe {
+                *ptr = core::ptr::null_mut();
+            }
+            return Ok(());
+        }
+        if (api.cuda_malloc)(ptr, size) != CUDA_SUCCESS {
+            return Err(NcclResultT::ncclUnhandledCudaError);
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn ncclMemFree(ptr: *mut c_void) -> NcclResultT {
+    nccl_try(|| {
+        if ptr.is_null() {
+            return Ok(());
+        }
+        let api = resolve_cuda()?;
+        if (api.cuda_free)(ptr) != CUDA_SUCCESS {
+            return Err(NcclResultT::ncclUnhandledCudaError);
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn ncclCommWindowRegister(
+    comm: NcclCommT,
+    buff: *mut c_void,
+    _size: usize,
+    win: *mut *mut c_void,
+    _winFlags: c_int,
+) -> NcclResultT {
+    nccl_try(|| {
+        if comm.is_null() || win.is_null() {
+            return Err(NcclResultT::ncclInvalidArgument);
+        }
+        let mut st = nccl_state().lock().expect("nccl state lock");
+        if !st.comms.contains_key(&(comm as usize)) {
+            return Err(NcclResultT::ncclInvalidArgument);
+        }
+        let w = st.alloc_handle();
+        st.reg_wins.insert(w, buff as usize);
+        unsafe {
+            *win = w as *mut c_void;
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn ncclCommWindowDeregister(comm: NcclCommT, win: *mut c_void) -> NcclResultT {
+    nccl_try(|| {
+        if comm.is_null() {
+            return Err(NcclResultT::ncclInvalidArgument);
+        }
+        let mut st = nccl_state().lock().expect("nccl state lock");
+        if !st.comms.contains_key(&(comm as usize)) {
+            return Err(NcclResultT::ncclInvalidArgument);
+        }
+        st.reg_wins.remove(&(win as usize));
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn ncclWinGetUserPtr(
+    _comm: NcclCommT,
+    win: *mut c_void,
+    outUserPtr: *mut *mut c_void,
+) -> NcclResultT {
+    nccl_try(|| {
+        if outUserPtr.is_null() {
+            return Err(NcclResultT::ncclInvalidArgument);
+        }
+        let st = nccl_state().lock().expect("nccl state lock");
+        let p = st.reg_wins.get(&(win as usize)).copied().unwrap_or(0);
+        unsafe {
+            *outUserPtr = p as *mut c_void;
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn ncclRedOpCreatePreMulSum(
+    op: *mut c_int,
+    scalar: *const c_void,
+    _datatype: c_int,
+    _residence: c_int,
+    comm: NcclCommT,
+) -> NcclResultT {
+    nccl_try(|| {
+        if op.is_null() || comm.is_null() {
+            return Err(NcclResultT::ncclInvalidArgument);
+        }
+        let mut st = nccl_state().lock().expect("nccl state lock");
+        if !st.comms.contains_key(&(comm as usize)) {
+            return Err(NcclResultT::ncclInvalidArgument);
+        }
+        let id = st.next_redop_id;
+        st.next_redop_id = st.next_redop_id.wrapping_add(1).max(100);
+        st.custom_redops.insert(id, scalar as usize as u64);
+        unsafe {
+            *op = id;
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn ncclRedOpDestroy(op: c_int, _comm: NcclCommT) -> NcclResultT {
+    let mut st = nccl_state().lock().expect("nccl state lock");
+    st.custom_redops.remove(&op);
+    NcclResultT::ncclSuccess
+}
+
+#[no_mangle]
+pub extern "C" fn ncclAlltoAll(
+    sendbuff: *const c_void,
+    recvbuff: *mut c_void,
+    count: usize,
+    datatype: c_int,
+    comm: NcclCommT,
+    stream: CudaStreamT,
+) -> NcclResultT {
+    nccl_try(|| {
+        let dt = NcclDataTypeT::from_raw(datatype).ok_or(NcclResultT::ncclInvalidArgument)?;
+        if count > 0 && (sendbuff.is_null() || recvbuff.is_null()) {
+            return Err(NcclResultT::ncclInvalidArgument);
+        }
+        submit_collective_op(
+            comm,
+            sendbuff as u64,
+            recvbuff as u64,
+            count,
+            dt,
+            stream,
+            CollectiveKind::AlltoAll,
+        )
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn ncclGather(
+    sendbuff: *const c_void,
+    recvbuff: *mut c_void,
+    sendcount: usize,
+    datatype: c_int,
+    root: c_int,
+    comm: NcclCommT,
+    stream: CudaStreamT,
+) -> NcclResultT {
+    nccl_try(|| {
+        if root < 0 {
+            return Err(NcclResultT::ncclInvalidArgument);
+        }
+        let dt = NcclDataTypeT::from_raw(datatype).ok_or(NcclResultT::ncclInvalidArgument)?;
+        submit_collective_op(
+            comm,
+            sendbuff as u64,
+            recvbuff as u64,
+            sendcount,
+            dt,
+            stream,
+            CollectiveKind::Gather {
+                root: root as usize,
+            },
+        )
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn ncclAllReduceConfig(
+    sendbuff: *const c_void,
+    recvbuff: *mut c_void,
+    count: usize,
+    datatype: c_int,
+    op: c_int,
+    comm: NcclCommT,
+    stream: CudaStreamT,
+    _config: *const c_void,
+) -> NcclResultT {
+    ncclAllReduce(sendbuff, recvbuff, count, datatype, op, comm, stream)
+}
+
+#[no_mangle]
+pub extern "C" fn ncclAllGatherConfig(
+    sendbuff: *const c_void,
+    recvbuff: *mut c_void,
+    sendcount: usize,
+    datatype: c_int,
+    comm: NcclCommT,
+    stream: CudaStreamT,
+    _config: *const c_void,
+) -> NcclResultT {
+    ncclAllGather(sendbuff, recvbuff, sendcount, datatype, comm, stream)
+}
+
+#[no_mangle]
+pub extern "C" fn ncclReduceScatterConfig(
+    sendbuff: *const c_void,
+    recvbuff: *mut c_void,
+    recvcount: usize,
+    datatype: c_int,
+    op: c_int,
+    comm: NcclCommT,
+    stream: CudaStreamT,
+    _config: *const c_void,
+) -> NcclResultT {
+    ncclReduceScatter(sendbuff, recvbuff, recvcount, datatype, op, comm, stream)
+}
+
+#[no_mangle]
+pub extern "C" fn ncclBroadcastConfig(
+    sendbuff: *const c_void,
+    recvbuff: *mut c_void,
+    count: usize,
+    datatype: c_int,
+    root: c_int,
+    comm: NcclCommT,
+    stream: CudaStreamT,
+    _config: *const c_void,
+) -> NcclResultT {
+    ncclBroadcast(sendbuff, recvbuff, count, datatype, root, comm, stream)
+}
+
+#[no_mangle]
+pub extern "C" fn ncclReduceConfig(
+    sendbuff: *const c_void,
+    recvbuff: *mut c_void,
+    count: usize,
+    datatype: c_int,
+    op: c_int,
+    root: c_int,
+    comm: NcclCommT,
+    stream: CudaStreamT,
+    _config: *const c_void,
+) -> NcclResultT {
+    ncclReduce(sendbuff, recvbuff, count, datatype, op, root, comm, stream)
+}
+
+#[no_mangle]
+pub extern "C" fn ncclAlltoAllConfig(
+    sendbuff: *const c_void,
+    recvbuff: *mut c_void,
+    count: usize,
+    datatype: c_int,
+    comm: NcclCommT,
+    stream: CudaStreamT,
+    _config: *const c_void,
+) -> NcclResultT {
+    ncclAlltoAll(sendbuff, recvbuff, count, datatype, comm, stream)
+}
+
+#[no_mangle]
+pub extern "C" fn ncclGatherConfig(
+    sendbuff: *const c_void,
+    recvbuff: *mut c_void,
+    sendcount: usize,
+    datatype: c_int,
+    root: c_int,
+    comm: NcclCommT,
+    stream: CudaStreamT,
+    _config: *const c_void,
+) -> NcclResultT {
+    ncclGather(sendbuff, recvbuff, sendcount, datatype, root, comm, stream)
+}
+
+#[no_mangle]
+pub extern "C" fn ncclGroupSimulateEnd(_simInfo: *mut c_void) -> NcclResultT {
+    ncclGroupEnd()
+}
+
+#[no_mangle]
+pub extern "C" fn ncclCommGrow() -> NcclResultT {
+    NcclResultT::ncclInvalidUsage
+}
+
+#[no_mangle]
+pub extern "C" fn ncclCommShrink() -> NcclResultT {
+    NcclResultT::ncclInvalidUsage
+}
+
+#[no_mangle]
+pub extern "C" fn ncclCommSuspend(_comm: NcclCommT) -> NcclResultT {
+    NcclResultT::ncclSuccess
+}
+
+#[no_mangle]
+pub extern "C" fn ncclCommResume(_comm: NcclCommT) -> NcclResultT {
+    NcclResultT::ncclSuccess
+}
+
+#[no_mangle]
+pub extern "C" fn ncclCommRevoke(_comm: NcclCommT, _revokeFlags: c_int) -> NcclResultT {
+    NcclResultT::ncclSuccess
+}
+
+#[no_mangle]
+pub extern "C" fn ncclCommMemStats() -> NcclResultT {
+    NcclResultT::ncclInvalidUsage
+}
+
+#[no_mangle]
+pub extern "C" fn ncclDevCommCreate() -> NcclResultT {
+    NcclResultT::ncclInvalidUsage
+}
+
+#[no_mangle]
+pub extern "C" fn ncclDevCommDestroy() -> NcclResultT {
+    NcclResultT::ncclSuccess
+}
+
+#[no_mangle]
+pub extern "C" fn ncclGetLsaMultimemDevicePointer() -> NcclResultT {
+    NcclResultT::ncclInvalidUsage
+}
+
+#[no_mangle]
+pub extern "C" fn ncclGetMultimemDeviceLeInfo() -> NcclResultT {
+    NcclResultT::ncclInvalidUsage
+}
+
+#[no_mangle]
+pub extern "C" fn ncclGetPeerDeviceLeInfo() -> NcclResultT {
+    NcclResultT::ncclInvalidUsage
+}
+
+#[no_mangle]
+pub extern "C" fn ncclGetPeerDevicePointer() -> NcclResultT {
+    NcclResultT::ncclInvalidUsage
+}
+
+#[no_mangle]
+pub extern "C" fn ncclPutSignal() -> NcclResultT {
+    NcclResultT::ncclInvalidUsage
+}
+
+#[no_mangle]
+pub extern "C" fn ncclSignal() -> NcclResultT {
+    NcclResultT::ncclInvalidUsage
+}
+
+#[no_mangle]
+pub extern "C" fn ncclWaitSignal() -> NcclResultT {
+    NcclResultT::ncclInvalidUsage
 }
 
 #[cfg(test)]
@@ -3227,6 +4087,163 @@ mod tests {
             let _ = ncclCommDestroy(comms[r]);
         }
         install_cuda_runtime_override(None);
+    }
+
+    #[test]
+    fn mp_two_process_ipc_collectives_and_split() {
+        if let Ok(role_str) = std::env::var("AMDA_NCCL_MP_TEST_ROLE") {
+            let rank: usize = role_str.parse().expect("rank");
+            let id_file = std::env::var("AMDA_NCCL_MP_TEST_ID_FILE").expect("id file");
+            let raw = std::fs::read(&id_file).expect("read uid file");
+            let mut uid = NcclUniqueId::default();
+            for (dst, &b) in uid.internal.iter_mut().zip(raw.iter()) {
+                *dst = b as c_char;
+            }
+
+            let backend = Arc::new(MockBackend::with_device_count(2, IsaTarget::Gfx942));
+            let rt = Arc::new(Runtime::with_backend(backend));
+            install_cuda_runtime_override(Some(rt));
+
+            assert_eq!(cudaSetDevice(rank as c_int), CudaErrorT::CudaSuccess);
+            let mut comm: NcclCommT = core::ptr::null_mut();
+            assert_eq!(
+                ncclCommInitRank(&mut comm, 2, uid, rank as c_int),
+                NcclResultT::ncclSuccess
+            );
+
+            // 1. AllReduce Sum (f32) across 2 separate OS processes
+            let mut d_in: *mut c_void = core::ptr::null_mut();
+            let mut d_out: *mut c_void = core::ptr::null_mut();
+            assert_eq!(cudaMalloc(&mut d_in, 32), CudaErrorT::CudaSuccess);
+            assert_eq!(cudaMalloc(&mut d_out, 32), CudaErrorT::CudaSuccess);
+
+            let h_in: Vec<f32> = vec![10.0 * (rank as f32 + 1.0); 4];
+            assert_eq!(
+                cudaMemcpy(d_in, h_in.as_ptr().cast(), 16, CudaMemcpyKind::HostToDevice),
+                CudaErrorT::CudaSuccess
+            );
+            assert_eq!(
+                ncclAllReduce(
+                    d_in,
+                    d_out,
+                    4,
+                    NcclDataTypeT::ncclFloat32 as c_int,
+                    NcclRedOpT::ncclSum as c_int,
+                    comm,
+                    core::ptr::null_mut()
+                ),
+                NcclResultT::ncclSuccess
+            );
+            let mut h_out = vec![0.0f32; 4];
+            assert_eq!(
+                cudaMemcpy(h_out.as_mut_ptr().cast(), d_out, 16, CudaMemcpyKind::DeviceToHost),
+                CudaErrorT::CudaSuccess
+            );
+            assert_eq!(h_out, vec![30.0; 4]);
+
+            // 2. Broadcast from rank 0
+            let h_bcast: Vec<f32> = if rank == 0 {
+                vec![7.5, -2.5, 42.0, 99.0]
+            } else {
+                vec![0.0; 4]
+            };
+            assert_eq!(
+                cudaMemcpy(d_in, h_bcast.as_ptr().cast(), 16, CudaMemcpyKind::HostToDevice),
+                CudaErrorT::CudaSuccess
+            );
+            assert_eq!(
+                ncclBroadcast(
+                    d_in,
+                    d_out,
+                    4,
+                    NcclDataTypeT::ncclFloat32 as c_int,
+                    0,
+                    comm,
+                    core::ptr::null_mut()
+                ),
+                NcclResultT::ncclSuccess
+            );
+            assert_eq!(
+                cudaMemcpy(h_out.as_mut_ptr().cast(), d_out, 16, CudaMemcpyKind::DeviceToHost),
+                CudaErrorT::CudaSuccess
+            );
+            assert_eq!(h_out, vec![7.5, -2.5, 42.0, 99.0]);
+
+            // 3. AllGather + ReduceScatter
+            let ag_in: Vec<f32> = vec![100.0 + rank as f32, 200.0 + rank as f32];
+            assert_eq!(
+                cudaMemcpy(d_in, ag_in.as_ptr().cast(), 8, CudaMemcpyKind::HostToDevice),
+                CudaErrorT::CudaSuccess
+            );
+            assert_eq!(
+                ncclAllGather(
+                    d_in,
+                    d_out,
+                    2,
+                    NcclDataTypeT::ncclFloat32 as c_int,
+                    comm,
+                    core::ptr::null_mut()
+                ),
+                NcclResultT::ncclSuccess
+            );
+            assert_eq!(
+                cudaMemcpy(h_out.as_mut_ptr().cast(), d_out, 16, CudaMemcpyKind::DeviceToHost),
+                CudaErrorT::CudaSuccess
+            );
+            assert_eq!(h_out, vec![100.0, 200.0, 101.0, 201.0]);
+
+            // 4. Multi-process ncclCommSplit (reversed rank keys)
+            let mut split_comm: NcclCommT = core::ptr::null_mut();
+            assert_eq!(
+                ncclCommSplit(comm, 1, (1 - rank) as c_int, &mut split_comm, core::ptr::null()),
+                NcclResultT::ncclSuccess
+            );
+            let mut new_rank: c_int = -1;
+            assert_eq!(ncclCommUserRank(split_comm, &mut new_rank), NcclResultT::ncclSuccess);
+            assert_eq!(new_rank, (1 - rank) as c_int);
+            assert_eq!(ncclCommDestroy(split_comm), NcclResultT::ncclSuccess);
+
+            let _ = cudaFree(d_in);
+            let _ = cudaFree(d_out);
+            assert_eq!(ncclCommDestroy(comm), NcclResultT::ncclSuccess);
+            install_cuda_runtime_override(None);
+            return;
+        }
+
+        let _guard = NCCL_TEST_LOCK.lock().expect("nccl test lock");
+        let mut ver: c_int = 0;
+        assert_eq!(ncclGetVersion(&mut ver), NcclResultT::ncclSuccess);
+        assert_eq!(ver, 22602);
+
+        let mut uid = NcclUniqueId::default();
+        assert_eq!(ncclGetUniqueId(&mut uid), NcclResultT::ncclSuccess);
+        let id_path = std::env::temp_dir().join(format!(
+            "amda_nccl_mp_test_{}_{}.bin",
+            std::process::id(),
+            UNIQUE_ID_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let raw_bytes: Vec<u8> = uid.internal.iter().map(|&c| c as u8).collect();
+        std::fs::write(&id_path, &raw_bytes).expect("write uid temp file");
+
+        let exe = std::env::current_exe().expect("current_exe");
+        let mut c0 = std::process::Command::new(&exe)
+            .args(["--exact", "tests::mp_two_process_ipc_collectives_and_split", "--nocapture"])
+            .env("AMDA_NCCL_MP_TEST_ROLE", "0")
+            .env("AMDA_NCCL_MP_TEST_ID_FILE", &id_path)
+            .spawn()
+            .expect("spawn rank 0");
+        let mut c1 = std::process::Command::new(&exe)
+            .args(["--exact", "tests::mp_two_process_ipc_collectives_and_split", "--nocapture"])
+            .env("AMDA_NCCL_MP_TEST_ROLE", "1")
+            .env("AMDA_NCCL_MP_TEST_ID_FILE", &id_path)
+            .spawn()
+            .expect("spawn rank 1");
+
+        let s0 = c0.wait().expect("wait rank 0");
+        let s1 = c1.wait().expect("wait rank 1");
+        let _ = std::fs::remove_file(&id_path);
+        assert!(s0.success(), "rank 0 worker failed: {s0}");
+        assert!(s1.success(), "rank 1 worker failed: {s1}");
     }
 }
 

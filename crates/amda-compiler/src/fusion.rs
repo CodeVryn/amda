@@ -362,7 +362,8 @@ fn analyze_kernel_accesses(kernel: &IrKernel) -> KernelAccessSummary {
             | IrOp::Atomic { .. }
             | IrOp::WarpShuffle { .. }
             | IrOp::WarpVote { .. }
-            | IrOp::MmaSync { .. } => {
+            | IrOp::MmaSync { .. }
+            | IrOp::CvtFp8x2 { .. } => {
                 disallowed_ops = true;
             }
             IrOp::CvtaToShared { dst, .. } => {
@@ -811,6 +812,12 @@ fn remap_inst(
             a: a.map(|r| r + reg_offset),
             b: b.map(|r| r + reg_offset),
             c: c.map(|r| r + reg_offset),
+        },
+        IrOp::CvtFp8x2 { op, dst, a, b } => IrOp::CvtFp8x2 {
+            op: *op,
+            dst: *dst + reg_offset,
+            a: shift_operand_regs(a, reg_offset, param_remap),
+            b: b.as_ref().map(|x| shift_operand_regs(x, reg_offset, param_remap)),
         },
         IrOp::Return => IrOp::Branch(return_target.to_owned()),
     };

@@ -650,6 +650,11 @@ impl ExecutionGraph {
         &self.nodes
     }
 
+    /// Returns directed dependency edges `(from_idx, to_idx)` between staged nodes.
+    pub fn edges(&self) -> &[(usize, usize)] {
+        &self.edges
+    }
+
     /// Inspects consecutive kernel launches for cross-kernel JIT fusion opportunities.
     pub fn analyze_fusion_opportunities(&self) -> Vec<FusionCandidate> {
         let ir_refs: Vec<&IrKernel> = self
@@ -8820,7 +8825,10 @@ fn encode_kernel_dispatch_packet_no_ka(
         grid_size_y: grid_dim[1].saturating_mul(block_dim[1]),
         grid_size_z: grid_dim[2].saturating_mul(block_dim[2]),
         private_segment_size: metadata.private_segment_fixed_size,
-        group_segment_size: shared_mem.max(metadata.group_segment_fixed_size),
+        group_segment_size: crate::module::effective_group_segment_size(
+            metadata.group_segment_fixed_size,
+            shared_mem,
+        ),
         kernel_object: kernel_handle.0,
         kernarg_address: 0,
         reserved2: 0,
@@ -8854,7 +8862,10 @@ fn patch_packet_geometry_and_ka(
     let gx = grid_dim[0].saturating_mul(block_dim[0]);
     let gy = grid_dim[1].saturating_mul(block_dim[1]);
     let gz = grid_dim[2].saturating_mul(block_dim[2]);
-    let group_bytes = shared_mem.max(metadata.group_segment_fixed_size);
+    let group_bytes = crate::module::effective_group_segment_size(
+        metadata.group_segment_fixed_size,
+        shared_mem,
+    );
 
     pkt[2..4].copy_from_slice(&setup.to_le_bytes());
     pkt[4..6].copy_from_slice(&wx.to_le_bytes());

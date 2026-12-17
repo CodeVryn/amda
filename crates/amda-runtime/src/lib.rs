@@ -4,6 +4,7 @@ pub mod context;
 pub mod diff;
 pub mod error;
 pub mod graph;
+pub mod ipc;
 pub(crate) mod launch;
 pub mod memory;
 pub mod module;
@@ -17,6 +18,10 @@ pub use diff::{
 };
 pub use error::RuntimeError;
 pub use graph::{ExecutableGraph, ExecutionGraph, GraphNode, GraphNodeKind};
+pub use ipc::{
+    close_ipc_mem_handle, export_ipc_mem_handle, open_ipc_mem_handle, AmdaIpcEventWireHandle,
+    AmdaIpcMemWireHandle, IPC_HANDLE_BYTES,
+};
 pub use memory::{
     align_up_alias, plan_activation_aliasing, ActivationAliasPlan, AliasStats,
     AliasedBufferPlacement, LivenessInterval, MemoryPool, MemoryStats, TransientAlloc,
@@ -5518,5 +5523,69 @@ mod tests {
         ctx.destroy_event(ev).unwrap();
         ctx.destroy_stream(stream_b).unwrap();
         ctx.destroy_stream(stream_a).unwrap();
+    }
+
+    #[test]
+    fn m10_fill_bool_byte_store_and_effective_group_segment_size() {
+        assert_eq!(crate::module::effective_group_segment_size(64, 0), 64);
+        assert_eq!(crate::module::effective_group_segment_size(64, 512), 576);
+        assert_eq!(crate::module::effective_group_segment_size(8, 512), 528);
+
+        let fill_bool_ptx = concat!(
+            ".version 8.5\n",
+            ".target sm_89\n",
+            ".address_size 64\n",
+            ".visible .entry fill_bool(\n",
+            "    .param .u32 p0,\n",
+            "    .param .align 1 .b8 p1[1],\n",
+            "    .param .align 8 .b8 p2[8]\n",
+            ") {\n",
+            "    .reg .pred %p<2>;\n",
+            "    .reg .b16 %rs<2>;\n",
+            "    .reg .b32 %r<4>;\n",
+            "    .reg .b64 %rd<6>;\n",
+            "    ld.param.u64 %rd2, [p2];\n",
+            "    ld.param.u32 %r1, [p0];\n",
+            "    ld.param.u8 %rs1, [p1];\n",
+            "    cvta.to.global.u64 %rd1, %rd2;\n",
+            "    mov.u32 %r2, %tid.x;\n",
+            "    setp.ge.s32 %p1, %r2, %r1;\n",
+            "    @%p1 bra $L_DONE;\n",
+            "    cvt.u64.u32 %rd3, %r2;\n",
+            "    add.s64 %rd4, %rd1, %rd3;\n",
+            "    st.global.u8 [%rd4], %rs1;\n",
+            "$L_DONE:\n",
+            "    ret;\n",
+            "}\n",
+        );
+
+        let rt = Runtime::with_backend(Arc::new(MockBackend::with_isa(IsaTarget::Gfx942)));
+        let ctx = rt.create_context(0).unwrap();
+        let d_out = ctx.alloc(16).unwrap();
+        ctx.copy_htod(d_out, &[0xAAu8; 16]).unwrap();
+
+        let module = ctx.load_module(fill_bool_ptx.as_bytes()).unwrap();
+        let func = module.get_function("fill_bool").unwrap();
+        let n_arg = 7u32.to_le_bytes();
+        let val_arg = [1u8];
+        let ptr_arg = d_out.to_le_bytes();
+        ctx.launch_kernel(
+            &func,
+            [1, 1, 1],
+            [32, 1, 1],
+            0,
+            None,
+            &[&n_arg, &val_arg, &ptr_arg],
+        )
+        .unwrap();
+        ctx.synchronize().unwrap();
+
+        let mut host = [0u8; 16];
+        ctx.copy_dtoh(&mut host, d_out).unwrap();
+        assert_eq!(&host[..7], &[1u8; 7]);
+        assert_eq!(&host[7..], &[0xAAu8; 9]);
+
+        ctx.free(d_out).unwrap();
+        ctx.unload_module(module).unwrap();
     }
 }

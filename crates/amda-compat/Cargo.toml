@@ -1,0 +1,12 @@
+[package]
+name = "amda-compat"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Clean-room companion inference shims (curand, cudnn SDPA, cusparse, cusolver, cufft, nvJitLink, cupti, cufile, nvtx, nvshmem)"
+
+[lib]
+name = "amda_compat"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]

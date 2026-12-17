@@ -4,7 +4,9 @@
 use crate::aql::{
     decode_aql_header, AqlPacketType, AqlRingBuffer, BarrierAndPacket, KernelDispatchPacket,
 };
-use crate::backend::{CodeObjectId, DeviceBackend, KernelHandle, QueueId, SignalId};
+use crate::backend::{
+    CodeObjectId, DeviceBackend, ExportedDmabuf, KernelHandle, QueueId, SignalId,
+};
 use crate::device::{DeviceInfo, HardwareFeatures};
 use crate::error::HalError;
 use amda_compiler::{
@@ -1271,6 +1273,7 @@ impl MockBackend {
             | IrOp::WarpShuffle { .. }
             | IrOp::WarpVote { .. }
             | IrOp::MmaSync { .. }
+            | IrOp::CvtFp8x2 { .. }
             | IrOp::Return => {}
         }
         Ok(next_pc)
@@ -2375,4 +2378,111 @@ impl DeviceBackend for MockBackend {
         }
         out
     }
+
+    fn export_dmabuf(&self, device: usize, ptr: u64) -> Result<ExportedDmabuf, HalError> {
+        self.check_device(device)?;
+        let mmu = self.mmu.read().expect("mmu read lock");
+        let (&base_va, region) = mmu
+            .regions
+            .range(..=ptr)
+            .next_back()
+            .filter(|(&b, r)| (ptr - b) < r.len() as u64)
+            .ok_or(HalError::InvalidHandle("mock allocation for DMA-BUF export"))?;
+        let offset = (ptr - base_va) as usize;
+        let bo_size = region.len();
+        let data = region.clone();
+        drop(mmu);
+
+        let token = MOCK_DMABUF_SEQ.fetch_add(1, Ordering::Relaxed);
+        mock_dmabuf_registry()
+            .lock()
+            .expect("mock dmabuf registry")
+            .insert(token, data);
+
+        #[cfg(unix)]
+        let dmabuf_fd = {
+            let mut tmpl = b"/tmp/amda_mock_dmabuf_XXXXXX\0".to_vec();
+            let fd = unsafe { mock_mkstemp(tmpl.as_mut_ptr() as *mut core::ffi::c_char) };
+            if fd < 0 {
+                return Err(HalError::KfdError("mock mkstemp failed".to_owned()));
+            }
+            unsafe {
+                mock_unlink(tmpl.as_ptr() as *const core::ffi::c_char);
+            }
+            let payload = token.to_le_bytes();
+            let written =
+                unsafe { mock_write(fd, payload.as_ptr() as *const core::ffi::c_void, 8) };
+            if written != 8 {
+                unsafe { mock_close(fd) };
+                return Err(HalError::KfdError("mock dmabuf write failed".to_owned()));
+            }
+            fd
+        };
+        #[cfg(not(unix))]
+        let dmabuf_fd = token as i32;
+
+        Ok(ExportedDmabuf {
+            dmabuf_fd,
+            base_va,
+            bo_size,
+            offset,
+        })
+    }
+
+    fn import_dmabuf(
+        &self,
+        device: usize,
+        dmabuf_fd: i32,
+        bo_size: usize,
+        align: usize,
+    ) -> Result<u64, HalError> {
+        self.check_device(device)?;
+        if dmabuf_fd < 0 || bo_size == 0 {
+            return Err(HalError::InvalidHandle("invalid mock DMA-BUF fd or size"));
+        }
+        #[cfg(unix)]
+        let token = {
+            let mut buf = [0u8; 8];
+            let read_n =
+                unsafe { mock_pread(dmabuf_fd, buf.as_mut_ptr() as *mut core::ffi::c_void, 8, 0) };
+            if read_n != 8 {
+                return Err(HalError::KfdError("mock dmabuf pread failed".to_owned()));
+            }
+            u64::from_le_bytes(buf)
+        };
+        #[cfg(not(unix))]
+        let token = dmabuf_fd as u64;
+
+        let bytes = mock_dmabuf_registry()
+            .lock()
+            .expect("mock dmabuf registry")
+            .get(&token)
+            .cloned()
+            .unwrap_or_else(|| vec![0u8; bo_size]);
+        let va = self.alloc_vram(device, bo_size.max(bytes.len()), align.max(4096))?;
+        self.copy_htod(device, va, &bytes)?;
+        Ok(va)
+    }
+}
+
+static MOCK_DMABUF_SEQ: AtomicU64 = AtomicU64::new(1);
+static MOCK_DMABUF_STORE: std::sync::OnceLock<Mutex<HashMap<u64, Vec<u8>>>> =
+    std::sync::OnceLock::new();
+
+fn mock_dmabuf_registry() -> &'static Mutex<HashMap<u64, Vec<u8>>> {
+    MOCK_DMABUF_STORE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(unix)]
+extern "C" {
+    #[link_name = "mkstemp"]
+    fn mock_mkstemp(template: *mut core::ffi::c_char) -> i32;
+    #[link_name = "unlink"]
+    fn mock_unlink(path: *const core::ffi::c_char) -> i32;
+    #[link_name = "pread"]
+    fn mock_pread(fd: i32, buf: *mut core::ffi::c_void, count: usize, offset: i64) -> isize;
+    #[link_name = "write"]
+    fn mock_write(fd: i32, buf: *const core::ffi::c_void, count: usize) -> isize;
+    #[link_name = "close"]
+    fn mock_close(fd: i32) -> i32;
 }

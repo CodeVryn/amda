@@ -9,6 +9,9 @@ pub use runtime::*;
 pub use types::*;
 
 #[cfg(test)]
+pub(crate) static CUDA_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use core::ffi::{c_char, c_int, c_uint, c_void, CStr};
@@ -94,6 +97,7 @@ mod tests {
 
     #[test]
     fn cuda_driver_and_runtime_end_to_end() {
+        let _guard = crate::CUDA_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(cuInit(0), CUresult::CUDA_SUCCESS);
 
         let mut ver: c_int = 0;
@@ -312,6 +316,7 @@ mod tests {
 
     #[test]
     fn m4_zero_copy_userptr_and_managed_unified_memory_end_to_end() {
+        let _guard = crate::CUDA_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(cuInit(0), CUresult::CUDA_SUCCESS);
         let mut dev: CUdevice = 0;
         assert_eq!(cuDeviceGet(&mut dev, 0), CUresult::CUDA_SUCCESS);
@@ -468,6 +473,7 @@ mod tests {
 
     #[test]
     fn m7_cuda135_library_api_and_ptx9_sm120() {
+        let _guard = crate::CUDA_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(cuInit(0), CUresult::CUDA_SUCCESS);
 
         let mut rt_ver: c_int = 0;
@@ -610,6 +616,7 @@ mod tests {
 
     #[test]
     fn host_register_replaces_and_overlapping_pages_clean() {
+        let _guard = crate::CUDA_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(cuInit(0), CUresult::CUDA_SUCCESS);
         let mut dev: CUdevice = 0;
         assert_eq!(cuDeviceGet(&mut dev, 0), CUresult::CUDA_SUCCESS);

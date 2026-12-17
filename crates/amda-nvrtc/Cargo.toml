@@ -1,0 +1,14 @@
+[package]
+name = "amda-nvrtc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Drop-in NVRTC (libnvrtc.so.{12,13}) C ABI backed by AMDA clean-room Clang frontend"
+
+[lib]
+name = "amda_nvrtc"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+amda-compiler = { path = "../amda-compiler" }
+amda-elf = { path = "../amda-elf" }

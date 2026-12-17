@@ -310,7 +310,9 @@ impl LoadedModule {
             if let Some(ptx_src) = maybe_ptx {
                 if !compiler.has_tier1_aot_or_cached(isa, ptx_src.as_bytes()) {
                     let entries = scan_ptx_entries_fast(ptx_src);
-                    if entries.len() > LAZY_PTX_KERNEL_THRESHOLD {
+                    if entries.len() > LAZY_PTX_KERNEL_THRESHOLD
+                        || (entries.len() > 1 && ptx_src.len() > 256 * 1024)
+                    {
                         let module_digest = sha256(ptx_src.as_bytes());
                         let policy = TierPolicy::from_env();
                         let tier = match policy {
@@ -500,6 +502,18 @@ impl LoadedModule {
         if !lazy.entries.iter().any(|(k, _, _)| k == name) {
             return Err(RuntimeError::KernelNotFound(name.to_owned()));
         }
+        if let Some(dir) = std::env::var_os("AMDA_DUMP_PTX_DIR") {
+            if let Some((_, start, end)) = lazy.entries.iter().find(|(k, _, _)| k == name) {
+                if let Some(body) = lazy.ptx_src.get(*start..*end) {
+                    let short: String = name.chars().take(120).collect();
+                    let _ = std::fs::create_dir_all(&dir);
+                    let _ = std::fs::write(
+                        std::path::Path::new(&dir).join(format!("{short}.ptx")),
+                        body,
+                    );
+                }
+            }
+        }
 
         let artifact = lazy.compiler.compile_ptx_single_kernel_lazy(
             &lazy.ptx_src,
@@ -635,6 +649,17 @@ impl LoadedModule {
             .drain(..)
             .collect();
         (handles, objs)
+    }
+}
+
+/// Returns total LDS allocation (bytes) combining static LDS (`fixed`) and launch dynamic
+/// shared memory (`dynamic`), 16-byte aligned before appending dynamic `.extern .shared`.
+pub(crate) const fn effective_group_segment_size(fixed: u32, dynamic: u32) -> u32 {
+    if dynamic > 0 {
+        let aligned_fixed = fixed.saturating_add(15) & !15;
+        aligned_fixed.saturating_add(dynamic)
+    } else {
+        fixed
     }
 }
 

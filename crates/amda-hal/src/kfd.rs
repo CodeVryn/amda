@@ -289,6 +289,25 @@ pub struct KfdIoctlUnmapMemoryFromGpuArgs {
     pub n_success: u32,
 }
 
+/// `kfd_ioctl_import_dmabuf_args` (24 bytes; `include/uapi/linux/kfd_ioctl.h`)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct KfdIoctlImportDmabufArgs {
+    pub va_addr: u64,
+    pub handle: u64,
+    pub gpu_id: u32,
+    pub dmabuf_fd: u32,
+}
+
+/// `kfd_ioctl_export_dmabuf_args` (16 bytes; `include/uapi/linux/kfd_ioctl.h`)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct KfdIoctlExportDmabufArgs {
+    pub handle: u64,
+    pub flags: u32,
+    pub dmabuf_fd: u32,
+}
+
 const _: () = assert!(size_of::<KfdIoctlCreateEventArgs>() == 32);
 const _: () = assert!(core::mem::align_of::<KfdIoctlCreateEventArgs>() == 8);
 const _: () = assert!(core::mem::offset_of!(KfdIoctlCreateEventArgs, event_page_offset) == 0);
@@ -307,6 +326,15 @@ const _: () = assert!(size_of::<KfdIoctlSetScratchBackingVaArgs>() == 16);
 const _: () = assert!(size_of::<KfdProcessDeviceApertures>() == 56);
 const _: () = assert!(size_of::<KfdIoctlGetProcessAperturesNewArgs>() == 16);
 const _: () = assert!(size_of::<KfdIoctlUnmapMemoryFromGpuArgs>() == 24);
+const _: () = assert!(size_of::<KfdIoctlImportDmabufArgs>() == 24);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlImportDmabufArgs, va_addr) == 0);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlImportDmabufArgs, handle) == 8);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlImportDmabufArgs, gpu_id) == 16);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlImportDmabufArgs, dmabuf_fd) == 20);
+const _: () = assert!(size_of::<KfdIoctlExportDmabufArgs>() == 16);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlExportDmabufArgs, handle) == 0);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlExportDmabufArgs, flags) == 8);
+const _: () = assert!(core::mem::offset_of!(KfdIoctlExportDmabufArgs, dmabuf_fd) == 12);
 
 pub const AMDKFD_IOC_GET_VERSION: u32 = ior::<KfdIoctlGetVersionArgs>(KFD_IOCTL_BASE, 0x01);
 pub const AMDKFD_IOC_CREATE_QUEUE: u32 = iowr::<KfdIoctlCreateQueueArgs>(KFD_IOCTL_BASE, 0x02);
@@ -328,6 +356,10 @@ pub const AMDKFD_IOC_MAP_MEMORY_TO_GPU: u32 =
     iowr::<KfdIoctlMapMemoryToGpuArgs>(KFD_IOCTL_BASE, 0x18);
 pub const AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU: u32 =
     iowr::<KfdIoctlUnmapMemoryFromGpuArgs>(KFD_IOCTL_BASE, 0x19);
+pub const AMDKFD_IOC_IMPORT_DMABUF: u32 =
+    iowr::<KfdIoctlImportDmabufArgs>(KFD_IOCTL_BASE, 0x1D);
+pub const AMDKFD_IOC_EXPORT_DMABUF: u32 =
+    iowr::<KfdIoctlExportDmabufArgs>(KFD_IOCTL_BASE, 0x24);
 
 // Keep IOC_NONE referenced without dead-code warnings across targets.
 const _: u32 = ioc(IOC_NONE, KFD_IOCTL_BASE, 0, 0);
@@ -1544,7 +1576,7 @@ pub fn device_info_from_kfd(index: usize, props: &KfdNodeProps) -> Result<Device
 #[cfg(target_os = "linux")]
 pub mod linux {
     use super::*;
-    use crate::backend::{CodeObjectId, DeviceBackend, KernelHandle, QueueId, SignalId};
+    use crate::backend::{CodeObjectId, DeviceBackend, ExportedDmabuf, KernelHandle, QueueId, SignalId};
     use crate::sdma::{
         sdma_ring_has_space_for, SdmaEventNotification, SdmaRingEncoder, SDMA_DEFAULT_RING_BYTES,
         SDMA_DTOD_THRESHOLD_BYTES, SDMA_STAGE_THRESHOLD_BYTES, SDMA_STAGING_BUFFER_BYTES,
@@ -1636,6 +1668,8 @@ pub mod linux {
         has_gpuvm_reservation: bool,
         owns_va_alloc: bool,
         mapped_gpu_ids: Vec<u32>,
+        /// Backed sub-range of a VA-only `reserve_va` range: freeing restores a `PROT_NONE` hole.
+        in_va_reservation: bool,
     }
 
     #[derive(Clone, Copy)]
@@ -1989,7 +2023,7 @@ pub mod linux {
                 .ok()
                 .and_then(|v| v.trim().parse::<u64>().ok())
                 .filter(|&v| v > 0)
-                .unwrap_or(5000);
+                .unwrap_or(30000);
 
             let sdma_queues: Vec<Mutex<KfdSdmaInitState>> = (0..dev_rt.len())
                 .map(|_| Mutex::new(KfdSdmaInitState::Uninitialized))
@@ -2473,6 +2507,7 @@ pub mod linux {
                 has_gpuvm_reservation: true,
                 owns_va_alloc: !executable,
                 mapped_gpu_ids: target_gpu_ids,
+                in_va_reservation: false,
             };
             self.allocations
                 .write()
@@ -2640,6 +2675,7 @@ pub mod linux {
                 has_gpuvm_reservation: false,
                 owns_va_alloc,
                 mapped_gpu_ids: target_gpu_ids,
+                in_va_reservation: false,
             };
             self.allocations
                 .write()
@@ -2706,12 +2742,164 @@ pub mod linux {
                 );
                 if rec.has_gpuvm_reservation {
                     munmap(rec.gpu_va as *mut c_void, rec.va_reserve_len);
+                } else if rec.in_va_reservation {
+                    // Re-seal the hole so the reserved VA range stays owned by this process.
+                    mmap(
+                        rec.gpu_va as *mut c_void,
+                        rec.map_len,
+                        PROT_NONE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+                        -1,
+                        0,
+                    );
                 }
             }
             if rec.owns_va_alloc {
                 self.free_gpu_va(rec.device, rec.gpu_va, rec.va_reserve_len);
             }
             Ok(())
+        }
+
+        /// Backs `[va, va + size)` (inside a `reserve_va` hole) with a fresh `VRAM | PUBLIC` BO,
+        /// falling back to coherent GTT when the VRAM aperture cannot be host-mapped.
+        fn alloc_vram_at_impl(&self, device: usize, va: u64, size: usize) -> Result<(), HalError> {
+            let rt = self.check_device(device)?;
+            if va == 0 || !va.is_multiple_of(PAGE_SIZE as u64) || size == 0 {
+                return Err(HalError::InvalidHandle("fixed-VA VRAM range"));
+            }
+            let map_len = size.div_ceil(PAGE_SIZE) * PAGE_SIZE;
+            let candidates = [
+                select_kfd_alloc_flags(rt.is_apu, false, false),
+                select_kfd_alloc_flags(rt.is_apu, false, true),
+            ];
+            let mut last_err = String::from("no allocation attempted");
+            for (attempt, flags) in candidates.iter().copied().enumerate() {
+                let mut alloc_args = KfdIoctlAllocMemoryOfGpuArgs {
+                    va_addr: va,
+                    size: map_len as u64,
+                    handle: 0,
+                    mmap_offset: 0,
+                    gpu_id: rt.gpu_id,
+                    flags,
+                };
+                let rc = unsafe {
+                    ioctl(
+                        self.kfd_fd,
+                        c_ulong::from(AMDKFD_IOC_ALLOC_MEMORY_OF_GPU),
+                        &mut alloc_args as *mut KfdIoctlAllocMemoryOfGpuArgs as *mut c_void,
+                    )
+                };
+                if rc < 0 {
+                    last_err = format!(
+                        "AMDKFD_IOC_ALLOC_MEMORY_OF_GPU(fixed va=0x{va:x}) failed: {}",
+                        std::io::Error::last_os_error()
+                    );
+                    continue;
+                }
+                let free_bo = |handle: u64| {
+                    let free_args = KfdIoctlFreeMemoryOfGpuArgs { handle };
+                    unsafe {
+                        ioctl(
+                            self.kfd_fd,
+                            c_ulong::from(AMDKFD_IOC_FREE_MEMORY_OF_GPU),
+                            &free_args as *const KfdIoctlFreeMemoryOfGpuArgs as *mut c_void,
+                        );
+                    }
+                };
+                let mut host_ptr = unsafe {
+                    mmap(
+                        va as *mut c_void,
+                        map_len,
+                        PROT_READ | PROT_WRITE,
+                        MAP_SHARED | MAP_FIXED,
+                        rt.drm_fd,
+                        alloc_args.mmap_offset as c_long,
+                    )
+                };
+                if host_ptr as usize == MAP_FAILED {
+                    host_ptr = unsafe {
+                        mmap(
+                            va as *mut c_void,
+                            map_len,
+                            PROT_READ | PROT_WRITE,
+                            MAP_SHARED | MAP_FIXED,
+                            self.kfd_fd,
+                            alloc_args.mmap_offset as c_long,
+                        )
+                    };
+                }
+                if host_ptr as usize == MAP_FAILED && attempt + 1 < candidates.len() {
+                    free_bo(alloc_args.handle);
+                    last_err = "VRAM BO is not host-mappable".to_owned();
+                    continue;
+                }
+                let host_addr = if host_ptr as usize == MAP_FAILED {
+                    0
+                } else {
+                    host_ptr as usize
+                };
+
+                let mut target_gpu_ids = vec![rt.gpu_id];
+                if self.shared_va_alloc.is_some() {
+                    let peers = self.peer_enabled.read().expect("peer_enabled read lock");
+                    for (accessor_dev, owner_dev) in peers.iter().copied() {
+                        if owner_dev == device {
+                            let peer_gid = self.dev_rt[accessor_dev].gpu_id;
+                            if !target_gpu_ids.contains(&peer_gid) {
+                                target_gpu_ids.push(peer_gid);
+                            }
+                        }
+                    }
+                }
+                let mut map_args = KfdIoctlMapMemoryToGpuArgs {
+                    handle: alloc_args.handle,
+                    device_ids_array_ptr: target_gpu_ids.as_mut_ptr() as u64,
+                    n_devices: target_gpu_ids.len() as u32,
+                    n_success: 0,
+                };
+                let map_rc = unsafe {
+                    ioctl(
+                        self.kfd_fd,
+                        c_ulong::from(AMDKFD_IOC_MAP_MEMORY_TO_GPU),
+                        &mut map_args as *mut KfdIoctlMapMemoryToGpuArgs as *mut c_void,
+                    )
+                };
+                if map_rc < 0 || map_args.n_success < 1 {
+                    let err = std::io::Error::last_os_error();
+                    free_bo(alloc_args.handle);
+                    unsafe {
+                        mmap(
+                            va as *mut c_void,
+                            map_len,
+                            PROT_NONE,
+                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+                            -1,
+                            0,
+                        );
+                    }
+                    return Err(HalError::KfdError(format!(
+                        "AMDKFD_IOC_MAP_MEMORY_TO_GPU(fixed va=0x{va:x}) failed ({err})"
+                    )));
+                }
+                target_gpu_ids.truncate(map_args.n_success as usize);
+                self.allocations.write().expect("allocations lock").insert(
+                    va,
+                    KfdAllocation {
+                        device,
+                        gpu_va: va,
+                        map_len,
+                        va_reserve_len: map_len,
+                        kfd_handle: alloc_args.handle,
+                        host_addr,
+                        has_gpuvm_reservation: false,
+                        owns_va_alloc: false,
+                        mapped_gpu_ids: target_gpu_ids,
+                        in_va_reservation: true,
+                    },
+                );
+                return Ok(());
+            }
+            Err(HalError::OutOfMemory(last_err))
         }
 
         /// Lazily allocates the 32 KiB coherent KFD signal event page (`KFD_SIGNAL_EVENT_LIMIT * 8`B)
@@ -3676,6 +3864,30 @@ pub mod linux {
         fn free_vram(&self, device: usize, ptr: u64) -> Result<(), HalError> {
             self.check_device(device)?;
             self.free_kfd_buffer(ptr)
+        }
+
+        fn reserve_va(&self, device: usize, size: usize, align: usize) -> Result<u64, HalError> {
+            self.check_device(device)?;
+            if size == 0 {
+                return Err(HalError::OutOfMemory("zero-size VA reservation".to_owned()));
+            }
+            let len = size.div_ceil(PAGE_SIZE) * PAGE_SIZE;
+            self.reserve_host_gpu_va(device, len, align.max(PAGE_SIZE), false)
+        }
+
+        fn release_va(&self, device: usize, va: u64, size: usize) -> Result<(), HalError> {
+            self.check_device(device)?;
+            let len = size.div_ceil(PAGE_SIZE) * PAGE_SIZE;
+            if self.allocations_overlap(va, len) {
+                return Err(HalError::InvalidHandle("VA reservation with live backing"));
+            }
+            unsafe { munmap(va as *mut c_void, len) };
+            self.free_gpu_va(device, va, len);
+            Ok(())
+        }
+
+        fn alloc_vram_at(&self, device: usize, va: u64, size: usize) -> Result<(), HalError> {
+            self.alloc_vram_at_impl(device, va, size)
         }
 
         fn register_userptr(
@@ -5200,6 +5412,145 @@ pub mod linux {
         fn peer_interconnect_summary(&self) -> Vec<(usize, usize, &'static str, u32)> {
             self.interconnects.clone()
         }
+
+        fn export_dmabuf(&self, device: usize, ptr: u64) -> Result<ExportedDmabuf, HalError> {
+            self.check_device(device)?;
+            let allocs = self.allocations.read().expect("allocations read lock");
+            let (&base_va, rec) = allocs
+                .range(..=ptr)
+                .next_back()
+                .ok_or(HalError::InvalidHandle("KFD allocation for DMA-BUF export"))?;
+            let off = (ptr - base_va) as usize;
+            if off >= rec.map_len {
+                return Err(HalError::InvalidHandle(
+                    "pointer outside KFD allocation bounds",
+                ));
+            }
+            let mut args = KfdIoctlExportDmabufArgs {
+                handle: rec.kfd_handle,
+                flags: (O_RDWR | O_CLOEXEC) as u32,
+                dmabuf_fd: 0,
+            };
+            let rc = unsafe {
+                ioctl(
+                    self.kfd_fd,
+                    c_ulong::from(AMDKFD_IOC_EXPORT_DMABUF),
+                    &mut args as *mut KfdIoctlExportDmabufArgs as *mut c_void,
+                )
+            };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                return Err(HalError::KfdError(format!(
+                    "AMDKFD_IOC_EXPORT_DMABUF failed ({err})"
+                )));
+            }
+            Ok(ExportedDmabuf {
+                dmabuf_fd: args.dmabuf_fd as i32,
+                base_va,
+                bo_size: rec.map_len,
+                offset: off,
+            })
+        }
+
+        fn import_dmabuf(
+            &self,
+            device: usize,
+            dmabuf_fd: i32,
+            bo_size: usize,
+            align: usize,
+        ) -> Result<u64, HalError> {
+            let rt = self.check_device(device)?.clone();
+            if dmabuf_fd < 0 || bo_size == 0 {
+                return Err(HalError::InvalidHandle("invalid DMA-BUF fd or size"));
+            }
+            let map_len = bo_size.max(PAGE_SIZE).div_ceil(PAGE_SIZE) * PAGE_SIZE;
+            let gpu_va =
+                self.reserve_host_gpu_va(device, map_len, align.max(PAGE_SIZE), false)?;
+
+            let mut import_args = KfdIoctlImportDmabufArgs {
+                va_addr: gpu_va,
+                handle: 0,
+                gpu_id: rt.gpu_id,
+                dmabuf_fd: dmabuf_fd as u32,
+            };
+            let rc = unsafe {
+                ioctl(
+                    self.kfd_fd,
+                    c_ulong::from(AMDKFD_IOC_IMPORT_DMABUF),
+                    &mut import_args as *mut KfdIoctlImportDmabufArgs as *mut c_void,
+                )
+            };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                unsafe { munmap(gpu_va as *mut c_void, map_len) };
+                self.free_gpu_va(device, gpu_va, map_len);
+                return Err(HalError::KfdError(format!(
+                    "AMDKFD_IOC_IMPORT_DMABUF failed ({err})"
+                )));
+            }
+
+            let mut target_gpu_ids = vec![rt.gpu_id];
+            if self.shared_va_alloc.is_some() {
+                let peers = self.peer_enabled.read().expect("peer_enabled read lock");
+                for (accessor_dev, owner_dev) in peers.iter().copied() {
+                    if owner_dev == device {
+                        let peer_gid = self.dev_rt[accessor_dev].gpu_id;
+                        if !target_gpu_ids.contains(&peer_gid) {
+                            target_gpu_ids.push(peer_gid);
+                        }
+                    }
+                }
+            }
+            let mut map_args = KfdIoctlMapMemoryToGpuArgs {
+                handle: import_args.handle,
+                device_ids_array_ptr: target_gpu_ids.as_mut_ptr() as u64,
+                n_devices: target_gpu_ids.len() as u32,
+                n_success: 0,
+            };
+            let map_rc = unsafe {
+                ioctl(
+                    self.kfd_fd,
+                    c_ulong::from(AMDKFD_IOC_MAP_MEMORY_TO_GPU),
+                    &mut map_args as *mut KfdIoctlMapMemoryToGpuArgs as *mut c_void,
+                )
+            };
+            if map_rc < 0 || map_args.n_success == 0 {
+                let err = std::io::Error::last_os_error();
+                let free_args = KfdIoctlFreeMemoryOfGpuArgs {
+                    handle: import_args.handle,
+                };
+                unsafe {
+                    ioctl(
+                        self.kfd_fd,
+                        c_ulong::from(AMDKFD_IOC_FREE_MEMORY_OF_GPU),
+                        &free_args as *const KfdIoctlFreeMemoryOfGpuArgs as *mut c_void,
+                    );
+                    munmap(gpu_va as *mut c_void, map_len);
+                }
+                self.free_gpu_va(device, gpu_va, map_len);
+                return Err(HalError::KfdError(format!(
+                    "AMDKFD_IOC_MAP_MEMORY_TO_GPU for imported DMA-BUF failed ({err})"
+                )));
+            }
+            target_gpu_ids.truncate(map_args.n_success as usize);
+
+            self.allocations.write().expect("allocations lock").insert(
+                gpu_va,
+                KfdAllocation {
+                    device,
+                    gpu_va,
+                    map_len,
+                    va_reserve_len: map_len,
+                    kfd_handle: import_args.handle,
+                    host_addr: 0,
+                    has_gpuvm_reservation: true,
+                    owns_va_alloc: true,
+                    mapped_gpu_ids: target_gpu_ids,
+                    in_va_reservation: false,
+                },
+            );
+            Ok(gpu_va)
+        }
     }
 
     static PROCESS_KFD_BACKEND: OnceLock<Mutex<Option<std::sync::Arc<KfdBackend>>>> =
@@ -5263,6 +5614,18 @@ pub mod linux {
 
         fn free_vram(&self, device: usize, ptr: u64) -> Result<(), HalError> {
             self.0.free_vram(device, ptr)
+        }
+
+        fn reserve_va(&self, device: usize, size: usize, align: usize) -> Result<u64, HalError> {
+            self.0.reserve_va(device, size, align)
+        }
+
+        fn release_va(&self, device: usize, va: u64, size: usize) -> Result<(), HalError> {
+            self.0.release_va(device, va, size)
+        }
+
+        fn alloc_vram_at(&self, device: usize, va: u64, size: usize) -> Result<(), HalError> {
+            self.0.alloc_vram_at(device, va, size)
         }
 
         fn register_userptr(
@@ -5388,6 +5751,24 @@ pub mod linux {
 
         fn peer_interconnect_summary(&self) -> Vec<(usize, usize, &'static str, u32)> {
             self.0.peer_interconnect_summary()
+        }
+
+        fn export_dmabuf(&self, device: usize, ptr: u64) -> Result<ExportedDmabuf, HalError> {
+            self.0.export_dmabuf(device, ptr)
+        }
+
+        fn import_dmabuf(
+            &self,
+            device: usize,
+            dmabuf_fd: i32,
+            bo_size: usize,
+            align: usize,
+        ) -> Result<u64, HalError> {
+            self.0.import_dmabuf(device, dmabuf_fd, bo_size, align)
+        }
+
+        fn close_imported_dmabuf(&self, device: usize, base_va: u64) -> Result<(), HalError> {
+            self.0.close_imported_dmabuf(device, base_va)
         }
     }
 }

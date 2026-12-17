@@ -14,11 +14,14 @@ pub type CUevent = *mut c_void;
 pub type CUgraph = *mut c_void;
 pub type CUgraphNode = *mut c_void;
 pub type CUgraphExec = *mut c_void;
+pub type CUmemoryPool = *mut c_void;
+pub type CUlinkState = *mut c_void;
 pub type CudaStreamT = *mut c_void;
 pub type CudaEventT = *mut c_void;
 pub type CudaGraphT = *mut c_void;
 pub type CudaGraphExecT = *mut c_void;
 pub type CudaGraphNodeT = *mut c_void;
+pub type CudaMemPoolT = *mut c_void;
 
 /// CUDA Driver API result code (`CUresult`).
 #[allow(non_camel_case_types)]
@@ -31,12 +34,14 @@ pub enum CUresult {
     CUDA_ERROR_NOT_INITIALIZED = 3,
     CUDA_ERROR_INVALID_IMAGE = 200,
     CUDA_ERROR_INVALID_CONTEXT = 201,
+    CUDA_ERROR_NO_BINARY_FOR_GPU = 209,
     CUDA_ERROR_INVALID_HANDLE = 400,
     CUDA_ERROR_NOT_FOUND = 500,
     CUDA_ERROR_NOT_READY = 600,
     CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED = 704,
     CUDA_ERROR_PEER_ACCESS_NOT_ENABLED = 705,
     CUDA_ERROR_LAUNCH_FAILED = 719,
+    CUDA_ERROR_NOT_SUPPORTED = 801,
     CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED = 900,
     CUDA_ERROR_STREAM_CAPTURE_INVALIDATED = 901,
     CUDA_ERROR_UNKNOWN = 999,
@@ -52,11 +57,14 @@ pub enum CudaErrorT {
     CudaErrorInitializationError = 3,
     CudaErrorInvalidDeviceFunction = 98,
     CudaErrorInvalidDevice = 101,
+    CudaErrorInvalidKernelImage = 200,
+    CudaErrorNoKernelImageForDevice = 209,
     CudaErrorInvalidResourceHandle = 400,
     CudaErrorNotReady = 600,
     CudaErrorPeerAccessAlreadyEnabled = 704,
     CudaErrorPeerAccessNotEnabled = 705,
     CudaErrorLaunchFailure = 719,
+    CudaErrorNotSupported = 801,
     CudaErrorStreamCaptureUnsupported = 900,
     CudaErrorStreamCaptureInvalidated = 901,
     CudaErrorUnknown = 999,
@@ -409,6 +417,210 @@ const _: () = {
     assert!(core::mem::offset_of!(CudaDeviceProp, maxThreadsPerMultiProcessor) == 624);
     assert!(core::mem::offset_of!(CudaDeviceProp, memoryPoolsSupported) == 744);
     assert!(core::mem::offset_of!(CudaDeviceProp, reserved) == 792);
+};
+
+/// CUDA 13 LP64 device property record (`1008` bytes) populated by `cudaGetDeviceProperties@libcudart.so.13`.
+#[allow(non_snake_case)]
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct CudaDeviceProp13 {
+    pub name: [core::ffi::c_char; 256],
+    pub uuid: [u8; 16],
+    pub luid: [core::ffi::c_char; 8],
+    pub luidDeviceNodeMask: c_uint,
+    pub totalGlobalMem: usize,
+    pub sharedMemPerBlock: usize,
+    pub regsPerBlock: c_int,
+    pub warpSize: c_int,
+    pub memPitch: usize,
+    pub maxThreadsPerBlock: c_int,
+    pub maxThreadsDim: [c_int; 3],
+    pub maxGridSize: [c_int; 3],
+    pub totalConstMem: usize,
+    pub major: c_int,
+    pub minor: c_int,
+    pub textureAlignment: usize,
+    pub texturePitchAlignment: usize,
+    pub multiProcessorCount: c_int,
+    pub integrated: c_int,
+    pub canMapHostMemory: c_int,
+    pub maxTexture1D: c_int,
+    pub maxTexture1DMipmap: c_int,
+    pub maxTexture2D: [c_int; 2],
+    pub maxTexture2DMipmap: [c_int; 2],
+    pub maxTexture2DLinear: [c_int; 3],
+    pub maxTexture2DGather: [c_int; 2],
+    pub maxTexture3D: [c_int; 3],
+    pub maxTexture3DAlt: [c_int; 3],
+    pub maxTextureCubemap: c_int,
+    pub maxTexture1DLayered: [c_int; 2],
+    pub maxTexture2DLayered: [c_int; 3],
+    pub maxTextureCubemapLayered: [c_int; 2],
+    pub maxSurface1D: c_int,
+    pub maxSurface2D: [c_int; 2],
+    pub maxSurface3D: [c_int; 3],
+    pub maxSurface1DLayered: [c_int; 2],
+    pub maxSurface2DLayered: [c_int; 3],
+    pub maxSurfaceCubemap: c_int,
+    pub maxSurfaceCubemapLayered: [c_int; 2],
+    pub surfaceAlignment: usize,
+    pub concurrentKernels: c_int,
+    pub ECCEnabled: c_int,
+    pub pciBusID: c_int,
+    pub pciDeviceID: c_int,
+    pub pciDomainID: c_int,
+    pub tccDriver: c_int,
+    pub asyncEngineCount: c_int,
+    pub unifiedAddressing: c_int,
+    pub memoryBusWidth: c_int,
+    pub l2CacheSize: c_int,
+    pub persistingL2CacheMaxSize: c_int,
+    pub maxThreadsPerMultiProcessor: c_int,
+    pub streamPrioritiesSupported: c_int,
+    pub globalL1CacheSupported: c_int,
+    pub localL1CacheSupported: c_int,
+    pub sharedMemPerMultiprocessor: usize,
+    pub regsPerMultiprocessor: c_int,
+    pub managedMemory: c_int,
+    pub isMultiGpuBoard: c_int,
+    pub multiGpuBoardGroupID: c_int,
+    pub hostNativeAtomicSupported: c_int,
+    pub pageableMemoryAccess: c_int,
+    pub concurrentManagedAccess: c_int,
+    pub computePreemptionSupported: c_int,
+    pub canUseHostPointerForRegisteredMem: c_int,
+    pub cooperativeLaunch: c_int,
+    pub sharedMemPerBlockOptin: usize,
+    pub pageableMemoryAccessUsesHostPageTables: c_int,
+    pub directManagedMemAccessFromHost: c_int,
+    pub maxBlocksPerMultiProcessor: c_int,
+    pub accessPolicyMaxWindowSize: c_int,
+    pub reservedSharedMemPerBlock: usize,
+    pub hostRegisterSupported: c_int,
+    pub sparseCudaArraySupported: c_int,
+    pub hostRegisterReadOnlySupported: c_int,
+    pub timelineSemaphoreInteropSupported: c_int,
+    pub memoryPoolsSupported: c_int,
+    pub gpuDirectRDMASupported: c_int,
+    pub gpuDirectRDMAFlushWritesOptions: c_uint,
+    pub gpuDirectRDMAWritesOrdering: c_int,
+    pub memoryPoolSupportedHandleTypes: c_uint,
+    pub deferredMappingCudaArraySupported: c_int,
+    pub ipcEventSupported: c_int,
+    pub clusterLaunch: c_int,
+    pub unifiedFunctionPointers: c_int,
+    pub reserved2: [c_int; 2],
+    pub reserved1: [c_int; 1],
+    pub reserved: [c_int; 60],
+}
+
+impl Default for CudaDeviceProp13 {
+    fn default() -> Self {
+        Self {
+            name: [0; 256],
+            uuid: [0; 16],
+            luid: [0; 8],
+            luidDeviceNodeMask: 0,
+            totalGlobalMem: 0,
+            sharedMemPerBlock: 0,
+            regsPerBlock: 0,
+            warpSize: 0,
+            memPitch: 0,
+            maxThreadsPerBlock: 0,
+            maxThreadsDim: [0; 3],
+            maxGridSize: [0; 3],
+            totalConstMem: 0,
+            major: 0,
+            minor: 0,
+            textureAlignment: 0,
+            texturePitchAlignment: 0,
+            multiProcessorCount: 0,
+            integrated: 0,
+            canMapHostMemory: 0,
+            maxTexture1D: 0,
+            maxTexture1DMipmap: 0,
+            maxTexture2D: [0; 2],
+            maxTexture2DMipmap: [0; 2],
+            maxTexture2DLinear: [0; 3],
+            maxTexture2DGather: [0; 2],
+            maxTexture3D: [0; 3],
+            maxTexture3DAlt: [0; 3],
+            maxTextureCubemap: 0,
+            maxTexture1DLayered: [0; 2],
+            maxTexture2DLayered: [0; 3],
+            maxTextureCubemapLayered: [0; 2],
+            maxSurface1D: 0,
+            maxSurface2D: [0; 2],
+            maxSurface3D: [0; 3],
+            maxSurface1DLayered: [0; 2],
+            maxSurface2DLayered: [0; 3],
+            maxSurfaceCubemap: 0,
+            maxSurfaceCubemapLayered: [0; 2],
+            surfaceAlignment: 0,
+            concurrentKernels: 0,
+            ECCEnabled: 0,
+            pciBusID: 0,
+            pciDeviceID: 0,
+            pciDomainID: 0,
+            tccDriver: 0,
+            asyncEngineCount: 0,
+            unifiedAddressing: 0,
+            memoryBusWidth: 0,
+            l2CacheSize: 0,
+            persistingL2CacheMaxSize: 0,
+            maxThreadsPerMultiProcessor: 0,
+            streamPrioritiesSupported: 0,
+            globalL1CacheSupported: 0,
+            localL1CacheSupported: 0,
+            sharedMemPerMultiprocessor: 0,
+            regsPerMultiprocessor: 0,
+            managedMemory: 0,
+            isMultiGpuBoard: 0,
+            multiGpuBoardGroupID: 0,
+            hostNativeAtomicSupported: 0,
+            pageableMemoryAccess: 0,
+            concurrentManagedAccess: 0,
+            computePreemptionSupported: 0,
+            canUseHostPointerForRegisteredMem: 0,
+            cooperativeLaunch: 0,
+            sharedMemPerBlockOptin: 0,
+            pageableMemoryAccessUsesHostPageTables: 0,
+            directManagedMemAccessFromHost: 0,
+            maxBlocksPerMultiProcessor: 0,
+            accessPolicyMaxWindowSize: 0,
+            reservedSharedMemPerBlock: 0,
+            hostRegisterSupported: 0,
+            sparseCudaArraySupported: 0,
+            hostRegisterReadOnlySupported: 0,
+            timelineSemaphoreInteropSupported: 0,
+            memoryPoolsSupported: 0,
+            gpuDirectRDMASupported: 0,
+            gpuDirectRDMAFlushWritesOptions: 0,
+            gpuDirectRDMAWritesOrdering: 0,
+            memoryPoolSupportedHandleTypes: 0,
+            deferredMappingCudaArraySupported: 0,
+            ipcEventSupported: 0,
+            clusterLaunch: 0,
+            unifiedFunctionPointers: 0,
+            reserved2: [0; 2],
+            reserved1: [0; 1],
+            reserved: [0; 60],
+        }
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(core::mem::size_of::<CudaDeviceProp13>() == 1008);
+    assert!(core::mem::offset_of!(CudaDeviceProp13, totalGlobalMem) == 288);
+    assert!(core::mem::offset_of!(CudaDeviceProp13, totalConstMem) == 352);
+    assert!(core::mem::offset_of!(CudaDeviceProp13, multiProcessorCount) == 384);
+    assert!(core::mem::offset_of!(CudaDeviceProp13, surfaceAlignment) == 552);
+    assert!(core::mem::offset_of!(CudaDeviceProp13, concurrentKernels) == 560);
+    assert!(core::mem::offset_of!(CudaDeviceProp13, sharedMemPerMultiprocessor) == 624);
+    assert!(core::mem::offset_of!(CudaDeviceProp13, sharedMemPerBlockOptin) == 672);
+    assert!(core::mem::offset_of!(CudaDeviceProp13, memoryPoolsSupported) == 720);
+    assert!(core::mem::offset_of!(CudaDeviceProp13, reserved) == 768);
 };
 
 /// CUDA 3D launch dimension (`dim3`).
@@ -821,5 +1033,98 @@ pub struct CudaLaunchConfigT {
     pub stream: CudaStreamT,
     pub attrs: *mut c_void,
     pub numAttrs: c_uint,
+}
+
+/// 64-byte opaque CUDA IPC memory handle (`CUipcMemHandle` / `cudaIpcMemHandle_t`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct CUipcMemHandle {
+    pub reserved: [core::ffi::c_char; 64],
+}
+
+impl Default for CUipcMemHandle {
+    fn default() -> Self {
+        Self { reserved: [0; 64] }
+    }
+}
+
+pub type CudaIpcMemHandleT = CUipcMemHandle;
+
+/// 64-byte opaque CUDA IPC event handle (`CUipcEventHandle` / `cudaIpcEventHandle_t`).
+pub type CUipcEventHandle = CUipcMemHandle;
+pub type CudaIpcEventHandleT = CUipcEventHandle;
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(core::mem::size_of::<CUipcMemHandle>() == 64);
+};
+
+/// CUDA Memory Pool creation properties (`cudaMemPoolProps`).
+#[allow(non_snake_case)]
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct CudaMemPoolProps {
+    pub allocType: CUmemAllocationType,
+    pub handleTypes: CUmemAllocationHandleType,
+    pub location: CUmemLocation,
+    pub win32SecurityAttributes: *mut c_void,
+    pub maxSize: usize,
+    pub reserved: [u8; 56],
+}
+
+/// Parameters for `cudaGraphAddMemsetNode` (`cudaMemsetParams`).
+#[allow(non_snake_case)]
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct CudaMemsetParams {
+    pub dst: *mut c_void,
+    pub pitch: usize,
+    pub value: c_uint,
+    pub elementSize: c_uint,
+    pub width: usize,
+    pub height: usize,
+}
+
+/// Parameters for `cudaGraphAddMemcpyNode` (`cudaMemcpy3DParms`, public ABI subset).
+#[allow(non_snake_case)]
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct CudaPitchedPtr {
+    pub ptr: *mut c_void,
+    pub pitch: usize,
+    pub xsize: usize,
+    pub ysize: usize,
+}
+
+#[allow(non_snake_case)]
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct CudaPos {
+    pub x: usize,
+    pub y: usize,
+    pub z: usize,
+}
+
+#[allow(non_snake_case)]
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct CudaExtent {
+    pub width: usize,
+    pub height: usize,
+    pub depth: usize,
+}
+
+#[allow(non_snake_case)]
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct CudaMemcpy3DParms {
+    pub srcArray: *mut c_void,
+    pub srcPos: CudaPos,
+    pub srcPtr: CudaPitchedPtr,
+    pub dstArray: *mut c_void,
+    pub dstPos: CudaPos,
+    pub dstPtr: CudaPitchedPtr,
+    pub extent: CudaExtent,
+    pub kind: CudaMemcpyKind,
 }
 

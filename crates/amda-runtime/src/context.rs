@@ -847,6 +847,13 @@ impl Context {
         &self.vmm
     }
 
+    /// Returns `(base, size)` for a live device allocation or VMM reservation containing `addr`.
+    pub fn address_range(&self, addr: u64) -> Option<(u64, usize)> {
+        self.vmm
+            .reservation_bounds(addr)
+            .or_else(|| self.memory.allocation_bounds(addr))
+    }
+
     /// Reserves `size` bytes of contiguous device-backed VMM virtual address space aligned to
     /// `align.max(65536)` so kernels and copies can directly read/write mapped subranges.
     pub fn vmm_address_reserve(&self, size: usize, align: usize) -> Result<u64, RuntimeError> {
@@ -860,13 +867,30 @@ impl Context {
                 "VMM reservation alignment must be a power of two".to_owned(),
             ));
         }
+        let actual_align = align.max(VMM_GRANULARITY);
+        // VA-only reservations may exceed VRAM (PyTorch expandable segments reserve ~1x VRAM
+        // rounded up), but cap at 2x VRAM so absurd requests still fail with OOM like CUDA.
+        if self.backend.is_hardware_backend()
+            && (size as u64) <= self.device_info.vram_bytes.saturating_mul(2)
+        {
+            match self.backend.reserve_va(self.device_index, size, actual_align) {
+                Ok(va) => {
+                    if let Err(e) = self.vmm.register_lazy_reservation(va, size) {
+                        let _ = self.backend.release_va(self.device_index, va, size);
+                        return Err(e);
+                    }
+                    return Ok(va);
+                }
+                Err(HalError::UnsupportedOnOs(_)) => {}
+                Err(e) => return Err(RuntimeError::Hal(e)),
+            }
+        }
         if (size as u64) > self.device_info.vram_bytes {
             return Err(RuntimeError::Hal(HalError::OutOfMemory(format!(
                 "VMM reservation of {size} bytes exceeds device VRAM ({} bytes)",
                 self.device_info.vram_bytes
             ))));
         }
-        let actual_align = align.max(VMM_GRANULARITY);
         let va = self
             .memory
             .alloc(&*self.backend, self.device_index, size, actual_align)?;
@@ -881,7 +905,11 @@ impl Context {
     pub fn vmm_address_free(&self, va: u64, size: usize) -> Result<(), RuntimeError> {
         self.flush_dirty_queues()?;
         let res = self.vmm.free_reservation(va, Some(size))?;
-        if res.pool_backed {
+        if res.hw_lazy {
+            self.backend
+                .release_va(self.device_index, va, res.size)
+                .map_err(RuntimeError::Hal)?;
+        } else if res.pool_backed {
             self.memory.free(&*self.backend, self.device_index, va)?;
         }
         Ok(())
@@ -914,6 +942,13 @@ impl Context {
     ) -> Result<(), RuntimeError> {
         self.flush_dirty_queues()?;
         self.vmm.map(va, size, offset, handle)?;
+        if self.vmm.is_lazy_va(va) {
+            if let Err(e) = self.backend.alloc_vram_at(self.device_index, va, size) {
+                let _ = self.vmm.unmap(va, size);
+                return Err(RuntimeError::Hal(e));
+            }
+            self.vmm.record_lazy_bo(va, size);
+        }
         if let Some(shadow_bytes) = self.vmm.read_shadow_slice(handle, offset, size) {
             self.backend
                 .copy_htod(self.device_index, va, &shadow_bytes)?;
@@ -932,6 +967,39 @@ impl Context {
                 .copy_dtoh(self.device_index, &mut snapshot, seg_va)?;
             self.vmm.write_shadow_slice(handle, seg_offset, &snapshot);
         }
+        if self.vmm.is_lazy_va(va) {
+            self.release_lazy_backing(va, size)?;
+        }
+        Ok(())
+    }
+
+    /// Frees fixed-VA VRAM backing `[va, va + size)`, re-backing (and restoring) any surviving
+    /// portion of a buffer that only partially overlaps the unmapped range.
+    fn release_lazy_backing(&self, va: u64, size: usize) -> Result<(), RuntimeError> {
+        let end = va.saturating_add(size as u64);
+        for (bo_va, bo_size) in self.vmm.take_lazy_bos_overlapping(va, end) {
+            let bo_end = bo_va.saturating_add(bo_size as u64);
+            let keep: Vec<(u64, u64)> = [(bo_va, va.max(bo_va)), (end.min(bo_end), bo_end)]
+                .into_iter()
+                .filter(|(s, e)| e > s)
+                .collect();
+            let mut saved = Vec::with_capacity(keep.len());
+            for &(s, e) in &keep {
+                let mut buf = vec![0u8; (e - s) as usize];
+                self.backend.copy_dtoh(self.device_index, &mut buf, s)?;
+                saved.push((s, buf));
+            }
+            self.backend
+                .free_vram(self.device_index, bo_va)
+                .map_err(RuntimeError::Hal)?;
+            for (s, buf) in saved {
+                self.backend
+                    .alloc_vram_at(self.device_index, s, buf.len())
+                    .map_err(RuntimeError::Hal)?;
+                self.backend.copy_htod(self.device_index, s, &buf)?;
+                self.vmm.record_lazy_bo(s, buf.len());
+            }
+        }
         Ok(())
     }
 
@@ -943,6 +1011,48 @@ impl Context {
         access: VmmAccessProt,
     ) -> Result<(), RuntimeError> {
         self.vmm.set_access(va, size, access)
+    }
+
+    /// Queries access permissions for `va` on `device`.
+    pub fn vmm_get_access(&self, va: u64, device: usize) -> Result<VmmAccessProt, RuntimeError> {
+        self.vmm.get_access(va, device)
+    }
+
+    /// Retains and returns the physical VMM handle backing `va`.
+    pub fn vmm_retain_handle(&self, va: u64) -> Result<u64, RuntimeError> {
+        self.vmm.retain_handle_at(va)
+    }
+
+    /// Exports a POSIX file descriptor (DMA-BUF) backing VMM physical handle `handle`.
+    pub fn vmm_export_shareable_fd(&self, handle: u64) -> Result<i32, RuntimeError> {
+        let (_dev, size) = self.vmm.physical_properties(handle)?;
+        if let Some(mapped_va) = self.vmm.first_mapped_va(handle) {
+            let exported = self.backend.export_dmabuf(self.device_index, mapped_va)?;
+            return Ok(exported.dmabuf_fd);
+        }
+        // Allocate temporary physical backing synced with shadow data so unmapped handles can be exported cleanly.
+        let backing_va = self.alloc(size)?;
+        if let Some(shadow) = self.vmm.read_shadow_slice(handle, 0, size) {
+            let _ = self.copy_htod(backing_va, &shadow);
+        }
+        let exported = self.backend.export_dmabuf(self.device_index, backing_va);
+        let _ = self.free(backing_va);
+        exported.map(|e| e.dmabuf_fd).map_err(RuntimeError::from)
+    }
+
+    /// Imports a POSIX file descriptor (DMA-BUF) as a VMM physical allocation handle.
+    pub fn vmm_import_shareable_fd(&self, fd: i32, size: usize) -> Result<u64, RuntimeError> {
+        let aligned = size.max(VMM_GRANULARITY).div_ceil(VMM_GRANULARITY) * VMM_GRANULARITY;
+        let base_va = self
+            .backend
+            .import_dmabuf(self.device_index, fd, aligned, VMM_GRANULARITY)?;
+        let handle = self.vmm_create_physical(aligned)?;
+        let mut bytes = vec![0u8; aligned];
+        if self.backend.copy_dtoh(self.device_index, &mut bytes, base_va).is_ok() {
+            self.vmm.write_shadow_slice(handle, 0, &bytes);
+        }
+        let _ = self.backend.close_imported_dmabuf(self.device_index, base_va);
+        Ok(handle)
     }
 
     /// Reserves a VMM virtual address range.
@@ -2111,7 +2221,10 @@ impl Context {
                 .checked_mul(block_dim[2])
                 .ok_or_else(|| RuntimeError::InvalidArgument("grid_size_z overflow".to_owned()))?,
             private_segment_size: active_meta.private_segment_fixed_size,
-            group_segment_size: shared_mem.max(active_meta.group_segment_fixed_size),
+            group_segment_size: crate::module::effective_group_segment_size(
+                active_meta.group_segment_fixed_size,
+                shared_mem,
+            ),
             kernel_object: active_handle.0,
             kernarg_address: kernarg_ptr,
             reserved2: 0,
@@ -2223,7 +2336,10 @@ impl Context {
             grid_size_y: grid_size(grid_dim[1], block_dim[1], "y")?,
             grid_size_z: grid_size(grid_dim[2], block_dim[2], "z")?,
             private_segment_size: active_meta.private_segment_fixed_size,
-            group_segment_size: shared_mem.max(active_meta.group_segment_fixed_size),
+            group_segment_size: crate::module::effective_group_segment_size(
+                active_meta.group_segment_fixed_size,
+                shared_mem,
+            ),
             kernel_object: active_handle.0,
             kernarg_address: 0,
             reserved2: 0,

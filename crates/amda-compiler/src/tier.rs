@@ -152,7 +152,7 @@ fn inst_has_tier1_special(op: &IrOp) -> bool {
         | IrOp::Barrier
         | IrOp::MemBar
         | IrOp::Return => false,
-        IrOp::MmaSync { .. } => true,
+        IrOp::MmaSync { .. } | IrOp::CvtFp8x2 { .. } => true,
     }
 }
 
@@ -234,8 +234,8 @@ fn kernel_requires_tier1(kernel: &IrKernel, target: IsaTarget) -> bool {
             IrOp::Cvt { dst_ty, src_ty, .. } => {
                 *dst_ty == IrType::F64
                     || *src_ty == IrType::F64
-                    || matches!(dst_ty, IrType::I8 | IrType::U8)
-                    || matches!(src_ty, IrType::I8 | IrType::U8)
+                    || matches!(dst_ty, IrType::I8 | IrType::U8 | IrType::Bf16)
+                    || matches!(src_ty, IrType::I8 | IrType::U8 | IrType::Bf16)
             }
             IrOp::Bin { op, ty, .. } => {
                 *ty == IrType::F64
@@ -249,7 +249,8 @@ fn kernel_requires_tier1(kernel: &IrKernel, target: IsaTarget) -> bool {
             IrOp::Bfi { .. }
             | IrOp::Prmt { .. }
             | IrOp::WarpShuffle { .. }
-            | IrOp::MmaSync { .. } => true,
+            | IrOp::MmaSync { .. }
+            | IrOp::CvtFp8x2 { .. } => true,
             IrOp::Dp4a {
                 a_signed, b_signed, ..
             } => !is_gfx11 && (*a_signed != *b_signed),
