@@ -306,6 +306,24 @@ fn decompress_fatbin_payload(
     lz4_decompress_block(compressed, expected)
 }
 
+/// Ranks embedded `FATBIN_KIND_PTX` architectures so multi-arch fatbins (such as official
+/// `llama.cpp` CUDA 12.8 / 13.5 archives) skip legacy Maxwell `sm_50` and Pascal `sm_61`
+/// (where `llama.cpp` compiles `mul_mat_f<half2>` as a `vprintf` + `trap;` stub) as well as
+/// unsupported Turing `sm_75` (`m8n8k16`), preferring Ampere `sm_80` (`m16n8k16/k32` + `cp.async`).
+const fn ptx_arch_rank(arch: u32) -> u8 {
+    match arch {
+        80 => 100,                  // Ampere: real mmf kernels + m16n8k16/k32 + cp.async
+        89 => 95,                   // Ada: adds FP8 mma.sync without Hopper wgmma/TMA
+        70 => 85,                   // Volta: real mmf kernels without Turing m8n8k16
+        61 => 70,                   // Pascal: clean dp4a fallback (stubbed mmf<half2> in llama.cpp)
+        90 => 65,                   // Hopper: fallback when sm_80/sm_89/sm_70 absent
+        120 | 121 => 60,            // Blackwell: fallback when older PTX absent
+        50 | 52 | 53 | 60 | 62 => 50,
+        75 => 10,                   // Turing: emits m8n8k16 (unsupported) — last resort
+        _ => 20,
+    }
+}
+
 fn extract_module_from_fatbin<'a>(
     data: &'a [u8],
     target: Option<IsaTarget>,
@@ -334,7 +352,7 @@ fn extract_module_from_fatbin<'a>(
 
     let mut matched_hsaco: Option<Vec<u8>> = None;
     let mut first_hsaco: Option<Vec<u8>> = None;
-    let mut found_ptx: Option<String> = None;
+    let mut best_ptx: Option<(u8, String)> = None;
 
     let mut pos = header_size;
     while pos + 48 <= end {
@@ -389,14 +407,21 @@ fn extract_module_from_fatbin<'a>(
             if first_hsaco.is_none() {
                 first_hsaco = Some(bytes);
             }
-        } else if kind == FATBIN_KIND_PTX && found_ptx.is_none() {
-            let ptx = if (flags & FATBIN_FLAG_COMPRESSED_MASK) != 0 {
-                let decompressed = decompress_fatbin_payload(raw, uncompressed_size)?;
-                decode_utf8_ptx(&decompressed)?
-            } else {
-                decode_utf8_ptx(raw)?
+        } else if kind == FATBIN_KIND_PTX {
+            let rank = ptx_arch_rank(arch_code);
+            let is_better = match &best_ptx {
+                None => true,
+                Some((best_rank, _)) => rank > *best_rank,
             };
-            found_ptx = Some(ptx);
+            if is_better {
+                let ptx = if (flags & FATBIN_FLAG_COMPRESSED_MASK) != 0 {
+                    let decompressed = decompress_fatbin_payload(raw, uncompressed_size)?;
+                    decode_utf8_ptx(&decompressed)?
+                } else {
+                    decode_utf8_ptx(raw)?
+                };
+                best_ptx = Some((rank, ptx));
+            }
         }
 
         pos = payload_end;
@@ -412,7 +437,7 @@ fn extract_module_from_fatbin<'a>(
             }
         }
     }
-    if let Some(ptx) = found_ptx {
+    if let Some((_, ptx)) = best_ptx {
         return Ok(ExtractedInput::FatbinPtx(ptx));
     }
     if let Some(h) = matched_hsaco.or(first_hsaco) {
@@ -607,6 +632,65 @@ fn read_u64_le(data: &[u8], off: usize) -> Result<u64, CompileError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefers_supported_ptx_arch_over_sm75_and_sm50() {
+        let make_multi_ptx = |entries_in: &[(u32, &str)]| -> Vec<u8> {
+            let mut entries = Vec::new();
+            for &(arch, ptx) in entries_in {
+                let mut raw = ptx.as_bytes().to_vec();
+                raw.push(0);
+                append_fatbin_entry(&mut entries, FATBIN_KIND_PTX, arch, &raw, 0, raw.len());
+            }
+            let mut out = Vec::with_capacity(16 + entries.len());
+            out.extend_from_slice(&FATBIN_MAGIC.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&16u16.to_le_bytes());
+            out.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+            out.extend_from_slice(&entries);
+            out
+        };
+
+        // CUDA 13.5 layout: sm_75 (m8n8k16) appears first, followed by sm_80 and sm_90.
+        let cu135 = make_multi_ptx(&[
+            (75, ".version 9.5\n.target sm_75\n"),
+            (80, ".version 9.5\n.target sm_80\n"),
+            (90, ".version 9.5\n.target sm_90\n"),
+        ]);
+        assert!(extract_ptx_from_fatbin(&cu135)
+            .expect("cu135 extract")
+            .contains(".target sm_80"));
+
+        // CUDA 12.8 layout: sm_50 and sm_61 appear first (and stub mul_mat_f<half2>),
+        // followed by sm_70, sm_75, sm_80, sm_90. Prefer sm_80 for real kernels + legalize_sm80.
+        let cu128 = make_multi_ptx(&[
+            (50, ".version 8.7\n.target sm_50\n"),
+            (61, ".version 8.7\n.target sm_61\n"),
+            (70, ".version 8.7\n.target sm_70\n"),
+            (75, ".version 8.7\n.target sm_75\n"),
+            (80, ".version 8.7\n.target sm_80\n"),
+            (90, ".version 8.7\n.target sm_90\n"),
+        ]);
+        assert!(extract_ptx_from_fatbin(&cu128)
+            .expect("cu128 extract")
+            .contains(".target sm_80"));
+
+        // Older layout without sm_80/sm_89 prefers sm_70 over sm_61/sm_50.
+        let no_80 = make_multi_ptx(&[
+            (50, ".version 8.7\n.target sm_50\n"),
+            (61, ".version 8.7\n.target sm_61\n"),
+            (70, ".version 8.7\n.target sm_70\n"),
+        ]);
+        assert!(extract_ptx_from_fatbin(&no_80)
+            .expect("no_80 extract")
+            .contains(".target sm_70"));
+
+        // Single sm_75 entry still falls back cleanly when no better entry exists.
+        let only_75 = make_multi_ptx(&[(75, ".version 9.5\n.target sm_75\n")]);
+        assert!(extract_ptx_from_fatbin(&only_75)
+            .expect("only_75 extract")
+            .contains(".target sm_75"));
+    }
 
     #[test]
     fn m10b_nightly_cu130_zstd_flags_0x8011_compute_120_ptx_unpacks() {

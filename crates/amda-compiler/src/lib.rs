@@ -2297,4 +2297,56 @@ mod tests {
         assert!(llvm.contains("mul i32"), "missing mul i32 in:\n{llvm}");
         validate_llvm_ir(&llvm).expect("mul.wide.u16/s16 LLVM IR must validate");
     }
+
+    #[test]
+    fn copysign_ptx_operand_order_emits_valid_llvm_ir() {
+        // PTX `copysign.type d, a, b;` takes sign from `a` and magnitude from `b`.
+        const COPYSIGN_PTX: &str = r#"
+            .version 9.5
+            .target sm_80
+            .address_size 64
+            .visible .entry copysign_k(
+                .param .u64 sign_f32,
+                .param .u64 mag_f32,
+                .param .u64 out_f32,
+                .param .u64 sign_f64,
+                .param .u64 mag_f64,
+                .param .u64 out_f64
+            ) {
+                .reg .f32 %f<4>;
+                .reg .f64 %fd<4>;
+                .reg .u64 %rd<7>;
+                ld.param.u64 %rd1, [sign_f32];
+                ld.param.u64 %rd2, [mag_f32];
+                ld.param.u64 %rd3, [out_f32];
+                ld.param.u64 %rd4, [sign_f64];
+                ld.param.u64 %rd5, [mag_f64];
+                ld.param.u64 %rd6, [out_f64];
+                ld.global.f32 %f1, [%rd1];
+                ld.global.f32 %f2, [%rd2];
+                copysign.f32 %f3, %f1, %f2;
+                st.global.f32 [%rd3], %f3;
+                ld.global.f64 %fd1, [%rd4];
+                ld.global.f64 %fd2, [%rd5];
+                copysign.f64 %fd3, %fd1, %fd2;
+                st.global.f64 [%rd6], %fd3;
+                ret;
+            }
+        "#;
+
+        let parsed = parse_ptx(COPYSIGN_PTX).expect("parse copysign PTX");
+        let ir = lower_ptx_to_ir(&parsed, IsaTarget::Gfx942).expect("lower copysign IR");
+        let llvm = emit_llvm_ir(&ir, IsaTarget::Gfx942);
+
+        // Verify the first load (sign operand) is masked with the sign bit, and the second
+        // load (magnitude operand) is masked with the magnitude bits.
+        let sign32_idx = llvm.find("and i32 %").expect("i32 sign mask");
+        assert!(llvm.contains("-2147483648"), "missing f32 sign bit mask in:\n{llvm}");
+        assert!(llvm.contains("2147483647"), "missing f32 mag bit mask in:\n{llvm}");
+        assert!(llvm.contains("-9223372036854775808"), "missing f64 sign bit mask in:\n{llvm}");
+        assert!(llvm.contains("9223372036854775807"), "missing f64 mag bit mask in:\n{llvm}");
+        assert!(llvm[sign32_idx..].contains("or i32"), "missing i32 combine in:\n{llvm}");
+        assert!(llvm.contains("or i64"), "missing i64 combine in:\n{llvm}");
+        validate_llvm_ir(&llvm).expect("copysign LLVM IR must validate");
+    }
 }

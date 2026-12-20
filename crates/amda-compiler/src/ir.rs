@@ -1855,6 +1855,9 @@ fn lower_instruction(
         "setp" => {
             return lower_setp_extended(inst, pred, inst_ty, ctx, out);
         }
+        "copysign" => {
+            return lower_copysign_inst(inst, pred, inst_ty, ctx, out);
+        }
         "prefetch" | "prefetchu" | "nanosleep" | "trap" | "brkpt" => {
             // Hints / debug traps: safe no-op in lowered IR.
             return Ok(());
@@ -3588,6 +3591,118 @@ fn emit_clamp_f32_range(
             rhs: IrOperand::ImmF64(hi),
         },
     });
+}
+
+fn lower_copysign_inst(
+    inst: &PtxInstruction,
+    pred: Option<IrPredGuard>,
+    inst_ty: IrType,
+    ctx: &mut LowerCtx<'_>,
+    out: &mut Vec<IrInst>,
+) -> Result<(), CompileError> {
+    // PTX syntax: `copysign.type d, a, b;` -> sign from `a`, magnitude from `b`.
+    let dst_name = expect_reg_operand(&inst.operands, 0, "copysign dst")?;
+    let a_op = inst
+        .operands
+        .get(1)
+        .ok_or_else(|| CompileError::LoweringError("copysign missing sign operand".to_owned()))?;
+    let b_op = inst
+        .operands
+        .get(2)
+        .ok_or_else(|| CompileError::LoweringError("copysign missing mag operand".to_owned()))?;
+
+    let (flt_ty, int_ty, sign_mask) = match inst_ty {
+        IrType::F64 => (IrType::F64, IrType::U64, 0x8000_0000_0000_0000u64),
+        IrType::F16 => (IrType::F16, IrType::U16, 0x8000u64),
+        IrType::Bf16 => (IrType::Bf16, IrType::U16, 0x8000u64),
+        _ => (IrType::F32, IrType::U32, 0x8000_0000u64),
+    };
+    let mag_mask = !sign_mask
+        & match int_ty {
+            IrType::U16 => 0xFFFFu64,
+            IrType::U32 => 0xFFFF_FFFFu64,
+            _ => u64::MAX,
+        };
+
+    let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dst_name, flt_ty);
+    let sign_src = lower_op_ctx(a_op, pred, ctx, out, flt_ty)?;
+    let mag_src = lower_op_ctx(b_op, pred, ctx, out, flt_ty)?;
+
+    // Ensure float operands live in typed float regs so subsequent integer bitwise ops
+    // emit IEEE-754 bitcasts via `coerce_val` rather than numeric conversions.
+    let sign_f = match sign_src {
+        IrOperand::Reg(r) if ctx.reg_types.get(r as usize).copied() == Some(flt_ty) => r,
+        other => {
+            let tmp = alloc_anon_reg(ctx, flt_ty);
+            out.push(IrInst {
+                pred,
+                op: IrOp::Mov {
+                    dst: tmp,
+                    ty: flt_ty,
+                    src: other,
+                },
+            });
+            tmp
+        }
+    };
+    let mag_f = match mag_src {
+        IrOperand::Reg(r) if ctx.reg_types.get(r as usize).copied() == Some(flt_ty) => r,
+        other => {
+            let tmp = alloc_anon_reg(ctx, flt_ty);
+            out.push(IrInst {
+                pred,
+                op: IrOp::Mov {
+                    dst: tmp,
+                    ty: flt_ty,
+                    src: other,
+                },
+            });
+            tmp
+        }
+    };
+
+    let sign_bits = alloc_anon_reg(ctx, int_ty);
+    out.push(IrInst {
+        pred,
+        op: IrOp::Bin {
+            op: BinOp::And,
+            dst: sign_bits,
+            ty: int_ty,
+            lhs: IrOperand::Reg(sign_f),
+            rhs: IrOperand::ImmU64(sign_mask),
+        },
+    });
+    let mag_bits = alloc_anon_reg(ctx, int_ty);
+    out.push(IrInst {
+        pred,
+        op: IrOp::Bin {
+            op: BinOp::And,
+            dst: mag_bits,
+            ty: int_ty,
+            lhs: IrOperand::Reg(mag_f),
+            rhs: IrOperand::ImmU64(mag_mask),
+        },
+    });
+    let combined = alloc_anon_reg(ctx, int_ty);
+    out.push(IrInst {
+        pred,
+        op: IrOp::Bin {
+            op: BinOp::Or,
+            dst: combined,
+            ty: int_ty,
+            lhs: IrOperand::Reg(sign_bits),
+            rhs: IrOperand::Reg(mag_bits),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Mov {
+            dst,
+            ty: flt_ty,
+            src: IrOperand::Reg(combined),
+        },
+    });
+    Ok(())
 }
 
 fn emit_clamp_f32_unit(dst: u32, pred: Option<IrPredGuard>, out: &mut Vec<IrInst>) {
