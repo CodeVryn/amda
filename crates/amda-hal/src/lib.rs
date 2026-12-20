@@ -187,6 +187,10 @@ marketing_name AMD Radeon 8060S Graphics
         assert_eq!(decode_gfx_target_version(110500).unwrap(), IsaTarget::Gfx1150);
         assert_eq!(decode_gfx_target_version(110502).unwrap(), IsaTarget::Gfx1151);
         assert_eq!(decode_gfx_target_version(90500).unwrap(), IsaTarget::Gfx950);
+        assert_eq!(decode_gfx_target_version(120000).unwrap(), IsaTarget::Gfx1200);
+        assert_eq!(decode_gfx_target_version(120001).unwrap(), IsaTarget::Gfx1201);
+        assert!(decode_gfx_target_version(120002).is_err());
+        assert!(decode_gfx_target_version(120100).is_err());
         assert!(decode_gfx_target_version(100306).is_err());
     }
 
@@ -1150,6 +1154,15 @@ local_mem_size 0
             kfd::compute_amd_queue_tmpring_size(IsaTarget::Gfx1100, 32, per_wave),
             (8192 << 12) | 32
         );
+        // Per-SE WAVES division applies only on GFX11/GFX12; GFX942 stays bit-for-bit unchanged.
+        assert_eq!(
+            kfd::compute_amd_queue_tmpring_size_for_se(IsaTarget::Gfx942, 32, per_wave, 8),
+            kfd::compute_amd_queue_tmpring_size(IsaTarget::Gfx942, 32, per_wave)
+        );
+        let gfx1201_tmpring =
+            kfd::compute_amd_queue_tmpring_size_for_se(IsaTarget::Gfx1201, 32, per_wave, 4);
+        assert_eq!(gfx1201_tmpring & 0xFFF, 8);
+        assert_eq!(gfx1201_tmpring, (8192 << 12) | 8);
         let rsrc = kfd::build_scratch_resource_descriptor(0x0000_0123_4567_0000, 512 * 1024 * 1024);
         assert_eq!(rsrc[0], 0x4567_0000);
         assert_eq!(rsrc[1], 0x0123 | (1u32 << 30));

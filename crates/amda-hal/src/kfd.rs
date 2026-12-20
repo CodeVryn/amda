@@ -435,14 +435,15 @@ pub const fn build_kfd_sdma_create_queue_args(
     }
 }
 
-/// Encodes `amd_queue_t.compute_tmpring_size` (`COMPUTE_TMPRING_SIZE` register):
-/// - `WAVES` in bits `[11:0]`
+/// Encodes `amd_queue_t.compute_tmpring_size` (`COMPUTE_TMPRING_SIZE` register) for `num_shader_engines`:
+/// - `WAVES` in bits `[11:0]` (per-SE on GFX11/GFX12, per-XCC on GFX9/GFX10)
 /// - `WAVESIZE` in bits `[24:12]` on GFX9/GFX10 (`1024`-byte Wave64 granularity) or
 ///   bits `[27:12]` on GFX11/GFX12 (`256`-byte granularity).
-pub const fn compute_amd_queue_tmpring_size(
+pub const fn compute_amd_queue_tmpring_size_for_se(
     isa: IsaTarget,
     waves_per_xcc: u32,
     per_wave64_bytes: usize,
+    num_shader_engines: u32,
 ) -> u32 {
     let unit = match isa {
         IsaTarget::Gfx908
@@ -460,10 +461,40 @@ pub const fn compute_amd_queue_tmpring_size(
         | IsaTarget::Gfx1201 => 256usize,
     };
     let wavesize = per_wave64_bytes.div_ceil(unit) as u32;
-    let waves = if waves_per_xcc > 0xFFF {
-        0xFFF
-    } else {
-        waves_per_xcc
+    let waves = match isa {
+        IsaTarget::Gfx1100
+        | IsaTarget::Gfx1101
+        | IsaTarget::Gfx1102
+        | IsaTarget::Gfx1103
+        | IsaTarget::Gfx1150
+        | IsaTarget::Gfx1151
+        | IsaTarget::Gfx1200
+        | IsaTarget::Gfx1201 => {
+            let se = if num_shader_engines > 0 {
+                num_shader_engines
+            } else {
+                1
+            };
+            let per_se = waves_per_xcc / se;
+            if per_se == 0 {
+                1
+            } else if per_se > 0xFFF {
+                0xFFF
+            } else {
+                per_se
+            }
+        }
+        IsaTarget::Gfx908
+        | IsaTarget::Gfx90a
+        | IsaTarget::Gfx942
+        | IsaTarget::Gfx950
+        | IsaTarget::Gfx1030 => {
+            if waves_per_xcc > 0xFFF {
+                0xFFF
+            } else {
+                waves_per_xcc
+            }
+        }
     };
     (wavesize << 12) | waves
 }
@@ -475,6 +506,18 @@ pub const fn compute_kfd_vm_acquire_settle_ms(has_apu: bool) -> u64 {
     } else {
         15
     }
+}
+
+/// Encodes `amd_queue_t.compute_tmpring_size` (`COMPUTE_TMPRING_SIZE` register):
+/// - `WAVES` in bits `[11:0]`
+/// - `WAVESIZE` in bits `[24:12]` on GFX9/GFX10 (`1024`-byte Wave64 granularity) or
+///   bits `[27:12]` on GFX11/GFX12 (`256`-byte granularity).
+pub const fn compute_amd_queue_tmpring_size(
+    isa: IsaTarget,
+    waves_per_xcc: u32,
+    per_wave64_bytes: usize,
+) -> u32 {
+    compute_amd_queue_tmpring_size_for_se(isa, waves_per_xcc, per_wave64_bytes, 1)
 }
 
 /// Builds the 4-dword `SQ_BUF_RSRC` descriptor (`amd_queue_t.scratch_resource_descriptor`)
@@ -738,8 +781,7 @@ pub fn decode_gfx_target_version(ver: u32) -> Result<IsaTarget, HalError> {
         110500 => Ok(IsaTarget::Gfx1150),
         110501..=110503 => Ok(IsaTarget::Gfx1151),
         120000 => Ok(IsaTarget::Gfx1200),
-        120001..=120009 => Ok(IsaTarget::Gfx1201),
-        120100..=120109 => Ok(IsaTarget::Gfx1201),
+        120001 => Ok(IsaTarget::Gfx1201),
         other => Err(HalError::KfdError(format!(
             "unrecognized KFD gfx_target_version {other}"
         ))),
@@ -1649,6 +1691,7 @@ pub mod linux {
         vram_bytes: u64,
         is_apu: bool,
         num_xcc: usize,
+        num_shader_engines: usize,
         q_sizes: KfdQueueBufferSizes,
         per_xcc_cwsr_size: u32,
         lds_base: u64,
@@ -1935,6 +1978,12 @@ pub mod linux {
                 }
 
                 let (q_sizes, per_xcc_cwsr_size) = compute_kfd_queue_sizes_from_props(props);
+                let num_shader_engines = if props.array_count > 0 {
+                    (props.array_count as usize / props.simd_arrays_per_engine.max(1) as usize)
+                        .max(1)
+                } else {
+                    1
+                };
                 dev_rt.push(KfdDeviceRuntime {
                     gpu_id: props.gpu_id,
                     drm_fd: pfd.drm_fd,
@@ -1944,6 +1993,7 @@ pub mod linux {
                     vram_bytes: devices[idx].vram_bytes,
                     is_apu: devices[idx].features.unified_memory,
                     num_xcc: (props.num_xcc as usize).max(1),
+                    num_shader_engines,
                     q_sizes,
                     per_xcc_cwsr_size,
                     lds_base: 0,
@@ -4214,10 +4264,11 @@ pub mod linux {
             }
 
             let per_wave64_bytes = scratch.per_lane_bytes * 64;
-            let tmpring_size = compute_amd_queue_tmpring_size(
+            let tmpring_size = compute_amd_queue_tmpring_size_for_se(
                 rt.isa,
                 scratch.waves_per_xcc as u32,
                 per_wave64_bytes,
+                rt.num_shader_engines as u32,
             );
             let scratch_rsrc = build_scratch_resource_descriptor(scratch.gpu_va, scratch.bytes);
 
@@ -5930,3 +5981,5 @@ pub fn try_open_kfd_backend() -> Result<Box<dyn crate::backend::DeviceBackend>, 
         ))
     }
 }
+
+const _: () = assert!(size_of::<KfdIoctlCreateQueueArgs>() == 96);
