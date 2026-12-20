@@ -15,7 +15,7 @@ use std::fmt::Write as _;
 /// Sentinel string passed to `cuModuleLoadData` to request the native quantized GEMV module.
 pub const Q4_GEMV_MODULE_SENTINEL: &str = "; AMDA_Q4_GEMV_MODULE";
 /// Versioned AOT / artifact-cache key tag for the multi-kernel quantized GEMV module.
-pub const Q4_GEMV_AOT_TAG: &[u8] = b"; AMDA_Q4_GEMV_MODULE v17";
+pub const Q4_GEMV_AOT_TAG: &[u8] = b"; AMDA_Q4_GEMV_MODULE v18";
 /// Maximum contraction width `K` (`ncols_x`) supported by native `mmvq` (`909 * 32 = 29,088`).
 pub const GGML_MMVQ_MAX_LDS_NCOLS: u32 = 29_088;
 /// Exported kernel symbol name for native `Q4_0 × F32 -> F32` GEMV.
@@ -3938,6 +3938,7 @@ pub fn emit_q4_gemv_module_llvm_ir(target: IsaTarget) -> String {
          \x20 %sub4 = shl i32 %sub, 2\n\
          \x20 %q_off32 = add i32 %sub4, 2\n\
          \x20 %q_off64 = zext i32 %q_off32 to i64\n\
+         \x20 %sub4_64 = zext i32 %sub4 to i64\n\
          \x20 %row64 = zext i32 %row to i64\n\
          \x20 %nb64 = zext i32 %nblocks to i64\n\
          \x20 %row_blk_base = mul i64 %row64, %nb64\n\
@@ -3958,8 +3959,25 @@ pub fn emit_q4_gemv_module_llvm_ir(target: IsaTarget) -> String {
          \x20 %d_h = load half, ptr addrspace(1) %d_ptr, align 2\n\
          \x20 %d_f = fpext half %d_h to float\n\
          \x20 %q_byte = add i64 %byte_base, %q_off64\n\
-         \x20 %q_ptr = getelementptr inbounds i8, ptr addrspace(1) %W, i64 %q_byte\n\
-         \x20 %q32 = load i32, ptr addrspace(1) %q_ptr, align 2\n\
+         \x20 %gblk_odd64 = and i64 %gblk, 1\n\
+         \x20 %gblk_is_odd = icmp ne i64 %gblk_odd64, 0\n\
+         \x20 br i1 %gblk_is_odd, label %q_load_odd, label %q_load_even\n\n\
+         q_load_odd:\n\
+         \x20 %q_odd_ptr = getelementptr inbounds i8, ptr addrspace(1) %W, i64 %q_byte\n\
+         \x20 %q32_odd = load i32, ptr addrspace(1) %q_odd_ptr, align 4\n\
+         \x20 br label %q_load_done\n\n\
+         q_load_even:\n\
+         \x20 %q_ev_lo_byte = add i64 %byte_base, %sub4_64\n\
+         \x20 %q_ev_lo_ptr = getelementptr inbounds i8, ptr addrspace(1) %W, i64 %q_ev_lo_byte\n\
+         \x20 %q_ev_w0 = load i32, ptr addrspace(1) %q_ev_lo_ptr, align 4\n\
+         \x20 %q_ev_hi_byte = add i64 %q_ev_lo_byte, 4\n\
+         \x20 %q_ev_hi_ptr = getelementptr inbounds i8, ptr addrspace(1) %W, i64 %q_ev_hi_byte\n\
+         \x20 %q_ev_h16 = load i16, ptr addrspace(1) %q_ev_hi_ptr, align 2\n\
+         \x20 %q_ev_h32 = zext i16 %q_ev_h16 to i32\n\
+         \x20 %q32_even = call i32 @llvm.fshl.i32(i32 %q_ev_h32, i32 %q_ev_w0, i32 16)\n\
+         \x20 br label %q_load_done\n\n\
+         q_load_done:\n\
+         \x20 %q32 = phi i32 [ %q32_odd, %q_load_odd ], [ %q32_even, %q_load_even ]\n\
          \x20 %x_idx_base = shl i32 %blk, 5\n\
          \x20 %x_lo_idx32 = add i32 %x_idx_base, %sub4\n\
          \x20 %x_hi_idx32 = add i32 %x_lo_idx32, 16\n\
@@ -4005,7 +4023,7 @@ pub fn emit_q4_gemv_module_llvm_ir(target: IsaTarget) -> String {
         "  %acc_upd = call float @llvm.fma.f32(float %d_f, float {dot_cur}, float %acc)\n\
          \x20 br label %loop_latch\n\n\
          loop_latch:\n\
-         \x20 %acc_next = phi float [ %acc, %loop ], [ %acc_upd, %blk_body ]\n\
+         \x20 %acc_next = phi float [ %acc, %loop ], [ %acc_upd, %q_load_done ]\n\
          \x20 %b_next = add i32 %b_base, 16\n\
          \x20 %more = icmp ult i32 %b_next, %nblocks\n\
          \x20 br i1 %more, label %loop, label %reduce\n\n\
@@ -5427,6 +5445,7 @@ mod tests {
     fn q4_gemv_and_ggml_mmvq_llvm_ir_validates_across_cdna_and_rdna() {
         for target in [
             IsaTarget::Gfx942,
+            IsaTarget::Gfx1030,
             IsaTarget::Gfx1100,
             IsaTarget::Gfx1103,
             IsaTarget::Gfx1151,
@@ -5435,6 +5454,11 @@ mod tests {
         ] {
             let ir = emit_q4_gemv_module_llvm_ir(target);
             assert!(ir.contains("define amdgpu_kernel void @amda_q4_gemv_f32("));
+            assert!(
+                !ir.contains("load i32, ptr addrspace(1) %q_ptr, align 2"),
+                "amda_q4_gemv_f32 must not emit unaligned align-2 i32 load on {target}"
+            );
+            assert!(ir.contains("q_load_odd:") && ir.contains("q_load_even:"));
             for width in MmvqWaveWidth::ALL {
                 for qtype in GgmlMmQuantType::ALL {
                     let s_name = ggml_mmvq_kernel_name(width, qtype);
@@ -5449,10 +5473,10 @@ mod tests {
                     );
                 }
             }
-            if target == IsaTarget::Gfx942 {
-                assert!(ir.contains("@llvm.amdgcn.sdot4("));
-            } else {
+            if uses_sudot4(target) {
                 assert!(ir.contains("@llvm.amdgcn.sudot4("));
+            } else {
+                assert!(ir.contains("@llvm.amdgcn.sdot4("));
             }
             validate_llvm_ir(&ir).unwrap_or_else(|e| panic!("{target} LLVM IR failed validation: {e}"));
         }
