@@ -591,6 +591,23 @@ Measured on AMD Developer Cloud `1× MI300X` (`gfx942`, `196,288 MiB` HBM3, `304
 | ATen & Triton `3.9.0` kernels | FP32/FP16/BF16/FP64 matmul, `_scaled_mm` FP8, SDPA, SiLU/softmax, `curand`, Triton `vector_add`/RMSNorm/FP8 `tl.dot` GEMM/causal FA2 bit-exact (`torch.topk` `rows=256/512` & `1024 f32` exact; `1024 bf16` `4/5`) |
 | `vLLM 0.35.0` V1 (`TRITON_ATTN`, `Qwen/Qwen2.5-0.5B-Instruct`, `bf16`) | `attention \| 24 \| TRITON_ATTN`, `torch.compile` `14.84 s`, `56.6 GiB` KV cache (`77,248` blocks), `51` piecewise + `51` full CUDA graphs (`22 s`, `0.03 GiB`), init `99.07 s`, generation in `2.02 s` (`BAD_MAPS=0`) |
 
+### 20. First live CDNA4 run: `1× MI355X` (`gfx950`) against Stock ROCm 10.2
+
+Measured on a Dell PowerEdge XE9785L (8× AMD Instinct MI355X OAM, `gfx950`, `294,896 MiB` HBM3E, `256` CUs, `160 KiB` LDS/CU; GPU 0 only, default clocks, `1400 W` cap) with `Linux 6.8.0-151-generic`, `amdgpu-dkms 7.2.3`, AMDA `735b3ad`, `rustc 1.100.1`, and an LLVM `22.1.8` Tier 1 sidecar. The embedded AOT bundle has no `gfx950` HSACOs, so every kernel was compiled by Tier 0 JIT or the sidecar. The baseline is Stock ROCm 10.2.0 (HIP `7.17.26434`, hipBLASLt heuristic top-1) on the same GPU, back-to-back, with the same shapes, layouts, and warmup/timed counts as `c_m8_bench`. Values are medians of 5 process runs. Full data and the ROCm-side sources are in [`gfx950-20261219-735b3ad.md`](hardware_reports/gfx950-20261219-735b3ad.md).
+
+| Workload | AMDA | Stock ROCm 10.2 | Ratio |
+| --- | ---: | ---: | ---: |
+| FP16 / BF16 GEMM `4096³` | `485.2` / `484.9 TF/s` | `1,744.8` / `1,733.6 TF/s` | `0.28×` / `0.28×` |
+| FP8 E4M3×E4M3 / E4M3×E5M2 → F16 `4096³` | `916.5` / `916.7 TF/s` | `2,885.6` / `2,875.1 TF/s` | `0.32×` / `0.32×` |
+| FP16 `3584×512×3584` / `18944×512×3584` / `4096×256×4096` | `192.7` / `513.8` / `167.5 TF/s` | `445.5` / `1,129.6` / `349.1 TF/s` | `0.43×` / `0.45×` / `0.48×` |
+| Eager launch async / launch+sync | `1.85` / `12.2 µs` | `4.80` / `9.0 µs` | `2.6×` faster / `0.74×` |
+| DtoD `256 MiB` | `2,163 GB/s` | `2,699 GB/s` | `0.80×` |
+| 100-node graph replay | `168.2 µs` | `144.2 µs` | `0.86×` |
+| GQA FA2 `28Q/4KV S=2048 D=128` causal (F16 Br=64 / BF16 Br=128) | `302.6` / `271.7 TF/s` | n/a | `0` accuracy failures |
+
+- `hardware_report.sh` passes (`cargo test --workspace` `186` passed / `0` failed, live `amda bench` PASS, `amda doctor` `HEALTHY`). Every accuracy gate in `c_m3a_bench`, `c_m3b_bench`, and `c_m8_bench` passes, including the OCP FP8 `-0.0`/subnormal test and FP8 PagedAttention.
+- The GEMM gap comes from `gfx950` reusing the CDNA3 MFMA instructions (`16x16x16`/`32x32x8` f16/bf16, FP8 `16x16x32`/`32x32x16`). The CDNA4 double-rate `16x16x32`/`32x32x16` f16/bf16 and `f8f6f4` instructions are not used, and LDS is modeled at `64 KiB` instead of `160 KiB`.
+
 ## Notes on the `amda bench` sections
 
 ### [1] Tiered JIT compile latency
