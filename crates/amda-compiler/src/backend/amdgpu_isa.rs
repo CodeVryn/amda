@@ -920,6 +920,12 @@ pub fn compile_tier0_native(
     let mut full_disasm = String::new();
 
     for kernel in &ir.kernels {
+        if crate::tier::kernel_uses_local_mem(kernel) {
+            return Err(CompileError::LoweringError(format!(
+                "kernel '{}' uses .local/private memory, which is not supported by Tier 0 native codegen; use Tier 1 (AMDA_TIER=1)",
+                kernel.name
+            )));
+        }
         let alloc = allocate_registers(kernel, target)?;
         let (machine_code, disasm) = emit_kernel_native(kernel, &alloc, target)?;
 

@@ -190,8 +190,105 @@ pub fn select_tier(
     }
 }
 
+/// Returns `true` if `kernel` uses PTX `.local` / private scratch memory, which Tier 0 does not
+/// lower (it would otherwise encode `LocalOffset` as raw global address `0 + offset`).
+pub(crate) fn kernel_uses_local_mem(kernel: &IrKernel) -> bool {
+    if kernel.private_bytes > 0 {
+        return true;
+    }
+    kernel.insts.iter().any(|inst| match &inst.op {
+        IrOp::Load { space, base, .. } => {
+            *space == AddressSpace::Private || matches!(base, IrOperand::LocalOffset(_))
+        }
+        IrOp::Store {
+            space, base, src, ..
+        } => {
+            *space == AddressSpace::Private
+                || matches!(base, IrOperand::LocalOffset(_))
+                || matches!(src, IrOperand::LocalOffset(_))
+        }
+        IrOp::Atomic {
+            space,
+            base,
+            val,
+            cmp,
+            ..
+        } => {
+            *space == AddressSpace::Private
+                || matches!(base, IrOperand::LocalOffset(_))
+                || matches!(val, IrOperand::LocalOffset(_))
+                || matches!(cmp, Some(IrOperand::LocalOffset(_)))
+        }
+        IrOp::CvtaToGlobal { src, .. }
+        | IrOp::CvtaToShared { src, .. }
+        | IrOp::Mov { src, .. }
+        | IrOp::Cvt { src, .. }
+        | IrOp::Neg { src, .. }
+        | IrOp::Abs { src, .. }
+        | IrOp::UnaryMath { src, .. } => matches!(src, IrOperand::LocalOffset(_)),
+        IrOp::Bin { lhs, rhs, .. } | IrOp::Setp { lhs, rhs, .. } => {
+            matches!(lhs, IrOperand::LocalOffset(_)) || matches!(rhs, IrOperand::LocalOffset(_))
+        }
+        IrOp::Mad { a, b, c, .. } => {
+            matches!(a, IrOperand::LocalOffset(_))
+                || matches!(b, IrOperand::LocalOffset(_))
+                || matches!(c, IrOperand::LocalOffset(_))
+        }
+        IrOp::Selp { a, b, .. } => {
+            matches!(a, IrOperand::LocalOffset(_)) || matches!(b, IrOperand::LocalOffset(_))
+        }
+        IrOp::Bfe { src, pos, len, .. } => {
+            matches!(src, IrOperand::LocalOffset(_))
+                || matches!(pos, IrOperand::LocalOffset(_))
+                || matches!(len, IrOperand::LocalOffset(_))
+        }
+        IrOp::Bfi {
+            insert,
+            base,
+            pos,
+            len,
+            ..
+        } => {
+            matches!(insert, IrOperand::LocalOffset(_))
+                || matches!(base, IrOperand::LocalOffset(_))
+                || matches!(pos, IrOperand::LocalOffset(_))
+                || matches!(len, IrOperand::LocalOffset(_))
+        }
+        IrOp::Prmt { a, b, sel, .. } => {
+            matches!(a, IrOperand::LocalOffset(_))
+                || matches!(b, IrOperand::LocalOffset(_))
+                || matches!(sel, IrOperand::LocalOffset(_))
+        }
+        IrOp::Dp4a { a, b, c, .. } => {
+            matches!(a, IrOperand::LocalOffset(_))
+                || matches!(b, IrOperand::LocalOffset(_))
+                || matches!(c, IrOperand::LocalOffset(_))
+        }
+        IrOp::WarpShuffle {
+            src, lane_delta, ..
+        } => {
+            matches!(src, IrOperand::LocalOffset(_))
+                || matches!(lane_delta, IrOperand::LocalOffset(_))
+        }
+        IrOp::CvtFp8x2 { a, b, .. } => {
+            matches!(a, IrOperand::LocalOffset(_)) || matches!(b, Some(IrOperand::LocalOffset(_)))
+        }
+        IrOp::LoadParam { .. }
+        | IrOp::Label(_)
+        | IrOp::Branch(_)
+        | IrOp::Barrier
+        | IrOp::MemBar
+        | IrOp::WarpVote { .. }
+        | IrOp::MmaSync { .. }
+        | IrOp::Return => false,
+    })
+}
+
 fn kernel_requires_tier1(kernel: &IrKernel, target: IsaTarget) -> bool {
-    if !kernel.const_data.is_empty() || !kernel.llvm_spans.is_empty() {
+    if !kernel.const_data.is_empty()
+        || !kernel.llvm_spans.is_empty()
+        || kernel_uses_local_mem(kernel)
+    {
         return true;
     }
 
@@ -489,6 +586,58 @@ mod tests {
             assert_eq!(
                 tier_for_body("st.global.u32 [%rd2], %r2;", target),
                 CompileTier::Tier1Optimizing
+            );
+        }
+    }
+
+    #[test]
+    fn local_memory_kernels_escalate_to_tier1_and_fail_tier0() {
+        let ptx = concat!(
+            ".version 7.8\n",
+            ".target sm_80\n",
+            ".address_size 64\n",
+            ".visible .entry scratch_dyn(.param .u64 out_ptr, .param .u32 k) {\n",
+            "  .local .align 4 .b8 arr[64];\n",
+            "  .reg .b32 %r<4>;\n",
+            "  .reg .b64 %rd<6>;\n",
+            "  mov.u32 %r0, %tid.x;\n",
+            "  mov.u64 %rd0, arr;\n",
+            "  ld.param.u32 %r1, [k];\n",
+            "  and.b32 %r1, %r1, 15;\n",
+            "  mul.wide.u32 %rd1, %r1, 4;\n",
+            "  add.u64 %rd2, %rd0, %rd1;\n",
+            "  st.local.u32 [%rd2], %r0;\n",
+            "  ld.local.u32 %r2, [%rd2];\n",
+            "  ld.param.u64 %rd3, [out_ptr];\n",
+            "  cvta.to.global.u64 %rd3, %rd3;\n",
+            "  mul.wide.u32 %rd4, %r0, 4;\n",
+            "  add.u64 %rd5, %rd3, %rd4;\n",
+            "  st.global.u32 [%rd5], %r2;\n",
+            "  ret;\n",
+            "}\n",
+        );
+        let parsed = parse_ptx(ptx).expect("parse scratch_dyn");
+        for target in [
+            IsaTarget::Gfx942,
+            IsaTarget::Gfx1100,
+            IsaTarget::Gfx1151,
+            IsaTarget::Gfx1201,
+        ] {
+            let ir = lower_ptx_to_ir(&parsed, target).expect("lower scratch_dyn");
+            assert!(
+                kernel_uses_local_mem(&ir.kernels[0]),
+                "expected kernel_uses_local_mem on {target}"
+            );
+            assert_eq!(
+                select_tier(&ir, TierPolicy::Auto, 0, false, 16),
+                CompileTier::Tier1Optimizing,
+                ".local kernel must select Tier 1 on {target}"
+            );
+            let err = crate::backend::compile_tier0_native(&ir, target)
+                .expect_err("Tier 0 must reject .local kernels instead of reading global 0x0");
+            assert!(
+                err.to_string().contains(".local"),
+                "unexpected Tier 0 error on {target}: {err}"
             );
         }
     }
