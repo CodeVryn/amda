@@ -1939,3 +1939,119 @@ fn m10_barrier_emits_workgroup_fences_and_warp_sync_avoids_cta_barrier() {
         "bar.warp.sync must not emit full-CTA s.barrier():\n{llvm_warp}"
     );
 }
+
+#[test]
+fn tier0_disassembly_roundtrip_all_targets() {
+    let _env_lock = amda_compiler::llvm_toolchain::read_external_llvm_env_lock();
+    let has_objdump = LlvmToolchain::discover().objdump.is_some();
+    let compiler = Compiler::with_cache_dir(None);
+    let targets = [
+        IsaTarget::Gfx942,
+        IsaTarget::Gfx1030,
+        IsaTarget::Gfx1100,
+        IsaTarget::Gfx1151,
+        IsaTarget::Gfx1200,
+        IsaTarget::Gfx1201,
+    ];
+
+    for target in targets {
+        for (name, ptx_src) in [
+            ("vector_add", VECTOR_ADD_PTX),
+            ("shared_reduce", SHARED_REDUCE_PTX),
+        ] {
+            let art = compiler
+                .compile_ptx_with_policy(ptx_src, target, TierPolicy::ForceTier0)
+                .unwrap_or_else(|e| panic!("Tier 0 compile failed for {name} on {target}: {e}"));
+            assert_eq!(art.tier, CompileTier::Tier0Fast);
+
+            let parsed = amda_elf::parse_hsaco(&art.hsaco)
+                .unwrap_or_else(|e| panic!("HSACO parse failed for {name} on {target}: {e}"));
+            assert_eq!(parsed.isa, target);
+            let text_sec = parsed
+                .sections
+                .iter()
+                .find(|s| s.name == ".text")
+                .expect("Tier 0 HSACO must contain .text");
+            verify_encoded_machine_code(&text_sec.data, target).unwrap_or_else(|e| {
+                panic!("verify_encoded_machine_code failed for {name} on {target}: {e}")
+            });
+
+            if !has_objdump {
+                continue;
+            }
+            let disasm = disassemble_hsaco_with_objdump(&art.hsaco, target)
+                .unwrap_or_else(|e| panic!("llvm-objdump failed for {name} on {target}: {e}"))
+                .expect("llvm-objdump must return Some(disasm) when installed");
+            assert!(
+                disasm.contains("Disassembly of section .text:") && disasm.contains("s_endpgm"),
+                "unexpected disassembly header/footer for {name} on {target}:\n{disasm}"
+            );
+
+            match (name, target) {
+                ("vector_add", IsaTarget::Gfx1030) => {
+                    for mnem in [
+                        "s_load_dwordx2",
+                        "v_cmp_ge_i32",
+                        "s_cbranch_execz",
+                        "v_add_co_u32",
+                        "v_add_co_ci_u32",
+                        "global_load_dword",
+                        "global_store_dword",
+                        "v_add_f32",
+                    ] {
+                        assert!(
+                            disasm.contains(mnem),
+                            "missing '{mnem}' in vector_add gfx1030 disassembly:\n{disasm}"
+                        );
+                    }
+                }
+                ("vector_add", IsaTarget::Gfx942) => {
+                    for mnem in [
+                        "s_load_dwordx2",
+                        "v_cmp_ge_i32",
+                        "s_cbranch_execz",
+                        "v_add_co_u32",
+                        "v_addc_co_u32",
+                        "global_load_dword",
+                        "global_store_dword",
+                        "v_add_f32",
+                    ] {
+                        assert!(
+                            disasm.contains(mnem),
+                            "missing '{mnem}' in vector_add gfx942 disassembly:\n{disasm}"
+                        );
+                    }
+                }
+                ("vector_add", _) => {
+                    assert!(disasm.contains("v_cmp_ge_i32"));
+                    assert!(disasm.contains("v_add_f32"));
+                }
+                ("shared_reduce", IsaTarget::Gfx1030 | IsaTarget::Gfx942) => {
+                    for mnem in [
+                        "ds_write_b32",
+                        "ds_read_b32",
+                        "s_barrier",
+                        "global_load_dword",
+                        "global_store_dword",
+                    ] {
+                        assert!(
+                            disasm.contains(mnem),
+                            "missing '{mnem}' in shared_reduce {target} disassembly:\n{disasm}"
+                        );
+                    }
+                }
+                ("shared_reduce", _) => {
+                    assert!(
+                        disasm.contains("ds_store_b32") || disasm.contains("ds_write_b32"),
+                        "missing DS store mnemonic in shared_reduce {target} disassembly:\n{disasm}"
+                    );
+                    assert!(
+                        disasm.contains("ds_load_b32") || disasm.contains("ds_read_b32"),
+                        "missing DS load mnemonic in shared_reduce {target} disassembly:\n{disasm}"
+                    );
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+}

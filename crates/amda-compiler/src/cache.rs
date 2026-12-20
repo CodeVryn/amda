@@ -147,7 +147,7 @@ impl ArtifactCache {
 
     /// Computes the deterministic cache key for `(compiler_version, target_isa, tier, llvm_avail, source_bytes)`.
     pub fn compute_key(target: IsaTarget, tier: CompileTier, source: &[u8]) -> [u8; 32] {
-        let mut buf = Vec::with_capacity(COMPILER_CACHE_EPOCH.len() + 26 + source.len());
+        let mut buf = Vec::with_capacity(COMPILER_CACHE_EPOCH.len() + 42 + source.len());
         buf.extend_from_slice(COMPILER_CACHE_EPOCH.as_bytes());
         buf.push(0);
         buf.extend_from_slice(target.as_str().as_bytes());
@@ -157,6 +157,11 @@ impl ArtifactCache {
         if tier == CompileTier::Tier1Optimizing {
             buf.push(u8::from(tier1_has_external_llvm()));
             buf.push(0);
+        }
+        if target == IsaTarget::Gfx1030
+            && (tier == CompileTier::Tier0Fast || !tier1_has_external_llvm())
+        {
+            buf.extend_from_slice(b"gfx1030-isa-v2\0");
         }
         buf.extend_from_slice(source);
         sha256(&buf)
