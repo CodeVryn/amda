@@ -15,7 +15,7 @@ use std::fmt::Write as _;
 /// Sentinel string passed to `cuModuleLoadData` to request the native quantized GEMV module.
 pub const Q4_GEMV_MODULE_SENTINEL: &str = "; AMDA_Q4_GEMV_MODULE";
 /// Versioned AOT / artifact-cache key tag for the multi-kernel quantized GEMV module.
-pub const Q4_GEMV_AOT_TAG: &[u8] = b"; AMDA_Q4_GEMV_MODULE v23";
+pub const Q4_GEMV_AOT_TAG: &[u8] = b"; AMDA_Q4_GEMV_MODULE v24";
 /// Maximum contraction width `K` (`ncols_x`) supported by native `mmvq` (`909 * 32 = 29,088`).
 pub const GGML_MMVQ_MAX_LDS_NCOLS: u32 = 29_088;
 /// Exported kernel symbol name for native `Q4_0 × F32 -> F32` GEMV.
@@ -3946,12 +3946,17 @@ pub fn emit_q4_gemv_module_llvm_ir(target: IsaTarget) -> String {
          declare void @llvm.amdgcn.s.barrier() #2\n\
          declare i32 @llvm.amdgcn.ds.swizzle(i32, i32 immarg) #3\n\
          declare i32 @llvm.amdgcn.ds.bpermute(i32, i32) #3\n\
+         declare i32 @llvm.amdgcn.ballot.i32(i1) #3\n\
+         declare i64 @llvm.amdgcn.ballot.i64(i1) #3\n\
+         declare i32 @llvm.ctpop.i32(i32) #1\n\
+         declare i64 @llvm.ctpop.i64(i64) #1\n\
          declare i32 @llvm.amdgcn.perm(i32, i32, i32) #1\n\
          declare i32 @llvm.fshl.i32(i32, i32, i32) #1\n\
          declare float @llvm.fma.f32(float, float, float) #1\n\
          declare float @llvm.fabs.f32(float) #1\n\
          declare float @llvm.round.f32(float) #1\n\
          declare float @llvm.sqrt.f32(float) #1\n\
+         declare float @llvm.amdgcn.rcp.f32(float) #1\n\
          declare float @llvm.exp2.f32(float) #1\n\
          declare float @llvm.log2.f32(float) #1\n\
          declare float @llvm.sin.f32(float) #1\n\
@@ -4198,6 +4203,12 @@ pub fn emit_q4_gemv_module_llvm_ir(target: IsaTarget) -> String {
     let _ = writeln!(
         out,
         "attributes #9 = {{ \"amdgpu-flat-work-group-size\"=\"128,128\"{qkv3_w256_hint} \"target-cpu\"=\"{}\" \"target-features\"=\"{}\" \"uniform-work-group-size\"=\"true\" }}",
+        target.as_str(),
+        wave_feat
+    );
+    let _ = writeln!(
+        out,
+        "attributes #10 = {{ \"amdgpu-flat-work-group-size\"=\"32,32\" \"target-cpu\"=\"{}\" \"target-features\"=\"{}\" \"uniform-work-group-size\"=\"true\" }}",
         target.as_str(),
         wave_feat
     );

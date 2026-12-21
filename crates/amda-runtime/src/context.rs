@@ -30,8 +30,9 @@ use amda_compiler::{
     decode_ggml_dequant_f16_launch, decode_ggml_dsv4_hc_post_launch, decode_ggml_dsv4_hc_pre_launch,
     decode_ggml_fattn_combine_ptrs, decode_ggml_fattn_stream_k_fixup_ptrs,
     decode_ggml_fattn_tile_launch, decode_ggml_gdn_launch, decode_ggml_gdn_mma_launch,
-    decode_ggml_mmq_fixup_ptrs, decode_ggml_mmq_launch_for_target, decode_ggml_mmvq_launch,
-    decode_ggml_quantize_mmq_launch, decode_ggml_topk_moe_launch, mmq_matrix_supported,
+    decode_ggml_mm_ids_helper_launch, decode_ggml_mmq_fixup_ptrs,
+    decode_ggml_mmq_launch_for_target, decode_ggml_mmvq_launch, decode_ggml_quantize_mmq_launch,
+    decode_ggml_topk_moe_launch, mmq_matrix_supported,
     patch_ggml_fattn_dst_ptr, promote_threshold_from_env, tile_mfma_supported, CompileTier,
     Compiler, DecodedGgmlFattnLaunch, IrModule, WARP_PACK64_SUFFIX,
 };
@@ -2150,7 +2151,8 @@ impl Context {
                 || func.is_cvt_f16_to_f32_v4
                 || func.dsv4_hc_pre_symbol.is_some()
                 || func.dsv4_hc_post_symbol.is_some()
-                || func.quantize_mmq_symbol.is_some())
+                || func.quantize_mmq_symbol.is_some()
+                || func.mm_ids_helper_symbol.is_some())
         {
             self.mmvq_native_table()
         } else {
@@ -2164,6 +2166,8 @@ impl Context {
             std::env::var("AMDA_DISABLE_CONCAT_TRANSPOSE").as_deref() == Ok("1");
         let disable_quantize_mmq =
             std::env::var("AMDA_DISABLE_QUANTIZE_MMQ_Q8_1").as_deref() == Ok("1");
+        let disable_mm_ids_helper =
+            std::env::var("AMDA_DISABLE_MM_IDS_HELPER").as_deref() == Ok("1");
         let simple_override = hybrid_table.as_deref().and_then(|table| {
             if let Some(parsed) = (!disable_bf16_gemv).then_some(func.bf16_gemv_symbol).flatten() {
                 let dec = decode_ggml_bf16_gemv_launch(
@@ -2303,13 +2307,30 @@ impl Context {
             } else if let Some(parsed) =
                 (!disable_quantize_mmq).then_some(func.quantize_mmq_symbol).flatten()
             {
-                let entry = table.quantize_mmq_q8_1_d4.as_ref()?;
+                let entry = if parsed.scatter {
+                    table.quantize_mmq_q8_1_d4_fanout.as_ref()?
+                } else {
+                    table.quantize_mmq_q8_1_d4.as_ref()?
+                };
                 let dec = decode_ggml_quantize_mmq_launch(
                     parsed,
                     active_meta,
                     grid_dim,
                     block_dim,
                     raw_kernarg_bytes,
+                )?;
+                Some((entry, dec.grid_dim, dec.block_dim, dec.kernarg.to_vec()))
+            } else if let Some(parsed) =
+                (!disable_mm_ids_helper).then_some(func.mm_ids_helper_symbol).flatten()
+            {
+                let entry = table.mm_ids_helper_8.as_ref()?;
+                let dec = decode_ggml_mm_ids_helper_launch(
+                    parsed,
+                    active_meta,
+                    grid_dim,
+                    block_dim,
+                    raw_kernarg_bytes,
+                    entry.metadata.max_flat_workgroup_size,
                 )?;
                 Some((entry, dec.grid_dim, dec.block_dim, dec.kernarg.to_vec()))
             } else {

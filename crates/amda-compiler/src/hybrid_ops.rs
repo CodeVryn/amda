@@ -103,15 +103,32 @@ pub const GGML_DSV4_HC_POST_W64_THREADS: u32 = 64;
 /// Kernarg byte size for [`GGML_DSV4_HC_POST_W64_KERNEL_NAME`] (`4` ptrs + `7` i64 + `u32` + `2` f32 + `pad` = `104` B).
 pub const GGML_DSV4_HC_POST_W64_KERNARG_BYTES: u32 = 104;
 
-/// Exported kernel symbol for Wave64/Wave32 `quantize_mmq_q8_1<float, D4, need_check>`.
+/// Exported kernel symbol for Wave64/Wave32 `quantize_mmq_q8_1<float, D4, scatter=false>`.
 pub const GGML_QUANTIZE_MMQ_Q8_1_D4_KERNEL_NAME: &str = "amda_ggml_quantize_mmq_q8_1_d4";
 /// Workgroup thread count for [`GGML_QUANTIZE_MMQ_Q8_1_D4_KERNEL_NAME`] (`128` threads = `4` `block_q8_1_mmq`/WG).
 pub const GGML_QUANTIZE_MMQ_Q8_1_D4_THREADS: u32 = 128;
 /// Kernarg byte size for [`GGML_QUANTIZE_MMQ_Q8_1_D4_KERNEL_NAME`] (`3` ptrs + `5` i64 + `4` i32 = `80` B).
 pub const GGML_QUANTIZE_MMQ_Q8_1_D4_KERNARG_BYTES: u32 = 80;
 
+/// Exported kernel symbol for Wave64/Wave32 `quantize_mmq_q8_1<float, D4, scatter=true>` (expert fanout).
+pub const GGML_QUANTIZE_MMQ_Q8_1_D4_FANOUT_KERNEL_NAME: &str =
+    "amda_ggml_quantize_mmq_q8_1_d4_fanout";
+/// Workgroup thread count for [`GGML_QUANTIZE_MMQ_Q8_1_D4_FANOUT_KERNEL_NAME`] (`128` threads = `4` `block_q8_1_mmq`/WG).
+pub const GGML_QUANTIZE_MMQ_Q8_1_D4_FANOUT_THREADS: u32 = 128;
+/// Kernarg byte size for [`GGML_QUANTIZE_MMQ_Q8_1_D4_FANOUT_KERNEL_NAME`] (`3` ptrs + `5` i64 + `4` i32 = `80` B, slot 76 = `n_expert_used`).
+pub const GGML_QUANTIZE_MMQ_Q8_1_D4_FANOUT_KERNARG_BYTES: u32 = 80;
+
+/// Exported kernel symbol for native Wave64/Wave32 `mm_ids_helper<8>`.
+pub const GGML_MM_IDS_HELPER_8_KERNEL_NAME: &str = "amda_ggml_mm_ids_helper_8";
+/// Kernarg byte size for [`GGML_MM_IDS_HELPER_8_KERNEL_NAME`] (`5` ptrs + `2` i64 + `10` i32 = `96` B).
+pub const GGML_MM_IDS_HELPER_8_KERNARG_BYTES: u32 = 96;
+/// Static LDS slot capacity (`u32` matched indices) for [`GGML_MM_IDS_HELPER_8_KERNEL_NAME`].
+pub const GGML_MM_IDS_HELPER_8_STORE_CAP: u32 = 1024;
+/// Static LDS byte size (`1024 × 4` B = `4096` B) for [`GGML_MM_IDS_HELPER_8_KERNEL_NAME`].
+pub const GGML_MM_IDS_HELPER_8_LDS_BYTES: u32 = GGML_MM_IDS_HELPER_8_STORE_CAP * 4;
+
 /// Number of kernels appended by `hybrid_ops` into `Q4_GEMV_MODULE`.
-pub const HYBRID_OPS_KERNEL_COUNT: usize = 15;
+pub const HYBRID_OPS_KERNEL_COUNT: usize = 17;
 
 /// Parsed upstream BF16 GEMV symbol (`mul_mat_vec_f_bf16_warp_rows` or `mul_mat_vec_f<__nv_bfloat16, ...>`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -372,15 +389,17 @@ fn val64_arg(name: &str, offset: u32) -> KernelArgMetadata {
     }
 }
 
-/// Parsed upstream `quantize_mmq_q8_1<float, mmq_q8_1_ds_layout::D4, need_check>` symbol.
+/// Parsed upstream `quantize_mmq_q8_1<float, mmq_q8_1_ds_layout::D4, scatter>` symbol
+/// (`ggml-org/llama.cpp` `ade310008`: `ELb0E` = normal, `ELb1E` = token-to-expert scatter fanout).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ParsedGgmlQuantizeMmqSymbol {
     pub ds_layout: u32,
-    pub need_check: bool,
+    pub scatter: bool,
 }
 
-/// Decoded `quantize_mmq_q8_1<float, D4, need_check>` launch ready for
-/// [`GGML_QUANTIZE_MMQ_Q8_1_D4_KERNEL_NAME`] dispatch.
+/// Decoded `quantize_mmq_q8_1<float, D4, scatter>` launch ready for
+/// [`GGML_QUANTIZE_MMQ_Q8_1_D4_KERNEL_NAME`] (`scatter=false`) or
+/// [`GGML_QUANTIZE_MMQ_Q8_1_D4_FANOUT_KERNEL_NAME`] (`scatter=true`) dispatch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedGgmlQuantizeMmqLaunch {
     pub x_ptr: u64,
@@ -394,9 +413,39 @@ pub struct DecodedGgmlQuantizeMmqLaunch {
     pub ne1: u32,
     pub ne2: u32,
     pub ne3: u32,
+    pub n_expert_used: u32,
     pub grid_dim: [u32; 3],
     pub block_dim: [u32; 3],
     pub kernarg: [u8; GGML_QUANTIZE_MMQ_Q8_1_D4_KERNARG_BYTES as usize],
+}
+
+/// Parsed upstream `mm_ids_helper<n_expert_used_template>` symbol (`llama-b13146`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ParsedGgmlMmIdsHelperSymbol {
+    pub n_expert_used: i32,
+}
+
+/// Decoded `mm_ids_helper<8>` launch ready for [`GGML_MM_IDS_HELPER_8_KERNEL_NAME`] dispatch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedGgmlMmIdsHelperLaunch {
+    pub ids_ptr: u64,
+    pub ids_src1_ptr: u64,
+    pub ids_dst_ptr: u64,
+    pub tile_spec_ptr: u64,
+    pub dst_ptr: u64,
+    pub stride_channel_dst: i64,
+    pub stride_col_dst: i64,
+    pub n_tokens: u32,
+    pub n_experts: u32,
+    pub nchannels_y: u32,
+    pub sis1: i32,
+    pub nrows: u32,
+    pub tile_width: [u32; 3],
+    pub write_inverse: bool,
+    pub nblocks_zero: u32,
+    pub grid_dim: [u32; 3],
+    pub block_dim: [u32; 3],
+    pub kernarg: [u8; GGML_MM_IDS_HELPER_8_KERNARG_BYTES as usize],
 }
 
 fn i64_arg(name: &str, offset: u32) -> KernelArgMetadata {
@@ -1846,7 +1895,7 @@ pub fn decode_ggml_cvt_v4_launch(
     })
 }
 
-/// Matches upstream `quantize_mmq_q8_1<float, mmq_q8_1_ds_layout(0) [D4], need_check>` (`10`-arg legacy or `11`-arg `b13146`).
+/// Matches upstream `quantize_mmq_q8_1<float, mmq_q8_1_ds_layout(0) [D4], scatter>` (`10`-arg legacy or `11`-arg `b13146`).
 pub fn parse_ggml_quantize_mmq_symbol(
     name: &str,
     meta: &KernelMetadata,
@@ -1867,7 +1916,7 @@ pub fn parse_ggml_quantize_mmq_symbol(
         }
         _ => return None,
     };
-    let need_check = info.template_args[2].as_bool()?;
+    let scatter = info.template_args[2].as_bool()?;
     let a = &meta.args;
     if !is_f32
         || !(a.len() == 10 || a.len() == 11)
@@ -1876,13 +1925,19 @@ pub fn parse_ggml_quantize_mmq_symbol(
     {
         return None;
     }
-    Some(ParsedGgmlQuantizeMmqSymbol {
-        ds_layout,
-        need_check,
-    })
+    Some(ParsedGgmlQuantizeMmqSymbol { ds_layout, scatter })
 }
 
-/// Decodes an intercepted `quantize_mmq_q8_1<float, D4, need_check>` launch into [`DecodedGgmlQuantizeMmqLaunch`].
+/// Decodes an intercepted `quantize_mmq_q8_1<float, D4, scatter>` launch into [`DecodedGgmlQuantizeMmqLaunch`].
+///
+/// Upstream `ggml-org/llama.cpp` (`ade310008`) semantics:
+/// - `scatter == false` (`ELb0E`, `arg[10] == 0` on 11-arg `b13146`): grid `[ne1, ceil(ne0/512), ne2*ne3]`;
+///   `i01 = ids ? ids[blockIdx.x] : blockIdx.x`, `base_idx = i3*s03 + i2*s02 + i01*s01`, writes single slot
+///   `ib = (blockIdx.z * (ne0/128) + k_block) * ne1 + blockIdx.x`.
+/// - `scatter == true` (`ELb1E`, `arg[10] = n_expert_used > 0` on 11-arg `b13146`): grid
+///   `[n_tokens, ceil(ne0/512), 1]`, `ids != NULL` (inverse map `token * n_expert_used + slot -> compact row`);
+///   `base_idx = blockIdx.x * s02` (ignores `s01`/`s03`/`i2`/`i3`), quantizes once and scatters to
+///   `ib = k_block * ne1 + ids[blockIdx.x * n_expert_used + slot]` for `slot in 0..n_expert_used`.
 pub fn decode_ggml_quantize_mmq_launch(
     parsed: ParsedGgmlQuantizeMmqSymbol,
     meta: &KernelMetadata,
@@ -1911,17 +1966,23 @@ pub fn decode_ggml_quantize_mmq_launch(
     let ne0 = read_le_i64(ptx_kernargs, a[7].offset as usize)?;
     let ne1_i32 = read_le_i32(ptx_kernargs, a[8].offset as usize)?;
     let ne2_i32 = read_le_i32(ptx_kernargs, a[9].offset as usize)?;
-    let ne3_i32 = if a.len() == 11 {
-        // In llama-b13146, arg[10] is the row-fanout count (`n_ids_per_row`): 0 when `ids == NULL`
-        // (`ELb0E`, single output row) and >0 on `ELb1E` (`ids != NULL`, multi-expert fanout).
+    let (ne3_i32, n_expert_used) = if a.len() == 11 {
         let arg10 = read_le_i32(ptx_kernargs, a[10].offset as usize)?;
-        if arg10 == 0 && ids_ptr == 0 && !parsed.need_check {
-            1
+        if parsed.scatter {
+            if arg10 <= 0 || ids_ptr == 0 {
+                return None;
+            }
+            (1, arg10 as u32)
+        } else if arg10 == 0 {
+            (1, 0)
         } else {
             return None;
         }
+    } else if parsed.scatter {
+        // Legacy 10-arg builds lack `n_expert_used`.
+        return None;
     } else {
-        1
+        (1, 0)
     };
     if x_ptr == 0
         || vy_ptr == 0
@@ -1942,15 +2003,23 @@ pub fn decode_ggml_quantize_mmq_launch(
     let ne1 = ne1_i32 as u32;
     let ne2 = ne2_i32 as u32;
     let ne3 = ne3_i32 as u32;
-    // With non-null `ids_ptr`, restrict to single-batch (`ne2 == 1 && ne3 == 1`) where `ids[i1]`
-    // uniquely maps each output column `i1` to its source row without batch-stride ambiguity.
-    if ids_ptr != 0 && (ne2 != 1 || ne3 != 1) {
-        return None;
-    }
     let expected_gy = u32::try_from((ne0 as u64).div_ceil(512)).ok()?;
-    let expected_gz = ne2.checked_mul(ne3)?;
-    if grid_dim != [ne1, expected_gy, expected_gz] {
-        return None;
+    if parsed.scatter {
+        // Scatter mode writes `blockIdx.x * n_expert_used + slot -> compact row` in `[0, ne1)`.
+        if ne2 != 1 || ne3 != 1 || grid_dim[0] == 0 || grid_dim[1] != expected_gy || grid_dim[2] != 1
+        {
+            return None;
+        }
+    } else {
+        // With non-null `ids_ptr`, restrict to single-batch (`ne2 == 1 && ne3 == 1`) where `ids[i1]`
+        // uniquely maps each output column `i1` to its source row without batch-stride ambiguity.
+        if ids_ptr != 0 && (ne2 != 1 || ne3 != 1) {
+            return None;
+        }
+        let expected_gz = ne2.checked_mul(ne3)?;
+        if grid_dim != [ne1, expected_gy, expected_gz] {
+            return None;
+        }
     }
     let mut ka = [0u8; GGML_QUANTIZE_MMQ_Q8_1_D4_KERNARG_BYTES as usize];
     ka[0..8].copy_from_slice(&x_ptr.to_le_bytes());
@@ -1964,6 +2033,7 @@ pub fn decode_ggml_quantize_mmq_launch(
     ka[64..68].copy_from_slice(&ne1.to_le_bytes());
     ka[68..72].copy_from_slice(&ne2.to_le_bytes());
     ka[72..76].copy_from_slice(&ne3.to_le_bytes());
+    ka[76..80].copy_from_slice(&n_expert_used.to_le_bytes());
     Some(DecodedGgmlQuantizeMmqLaunch {
         x_ptr,
         ids_ptr,
@@ -1976,6 +2046,7 @@ pub fn decode_ggml_quantize_mmq_launch(
         ne1,
         ne2,
         ne3,
+        n_expert_used,
         grid_dim,
         block_dim,
         kernarg: ka,
@@ -2246,6 +2317,32 @@ pub(crate) fn quantize_mmq_q8_1_d4_kernel_metadata(target: IsaTarget) -> KernelM
     }
 }
 
+pub(crate) fn quantize_mmq_q8_1_d4_fanout_kernel_metadata(target: IsaTarget) -> KernelMetadata {
+    KernelMetadata {
+        symbol: format!("{GGML_QUANTIZE_MMQ_Q8_1_D4_FANOUT_KERNEL_NAME}.kd"),
+        name: GGML_QUANTIZE_MMQ_Q8_1_D4_FANOUT_KERNEL_NAME.to_owned(),
+        kernarg_segment_size: GGML_QUANTIZE_MMQ_Q8_1_D4_FANOUT_KERNARG_BYTES,
+        group_segment_fixed_size: 0,
+        private_segment_fixed_size: 0,
+        wavefront_size: if target.is_cdna() { 64 } else { 32 },
+        max_flat_workgroup_size: GGML_QUANTIZE_MMQ_Q8_1_D4_FANOUT_THREADS,
+        args: vec![
+            ptr_arg("x_ptr", 0),
+            ptr_arg("ids_ptr", 8),
+            ptr_arg("vy_ptr", 16),
+            val64_arg("ne00", 24),
+            val64_arg("s01", 32),
+            val64_arg("s02", 40),
+            val64_arg("s03", 48),
+            val64_arg("ne0", 56),
+            val32_arg("ne1", 64),
+            val32_arg("ne2", 68),
+            val32_arg("ne3", 72),
+            val32_arg("n_expert_used", 76),
+        ],
+    }
+}
+
 pub(crate) fn dsv4_hc_pre_w64_kernel_metadata(target: IsaTarget) -> KernelMetadata {
     KernelMetadata {
         symbol: format!("{GGML_DSV4_HC_PRE_W64_KERNEL_NAME}.kd"),
@@ -2299,6 +2396,208 @@ pub(crate) fn dsv4_hc_post_w64_kernel_metadata(target: IsaTarget) -> KernelMetad
     }
 }
 
+pub fn parse_ggml_mm_ids_helper_symbol(
+    name: &str,
+    meta: &KernelMetadata,
+) -> Option<ParsedGgmlMmIdsHelperSymbol> {
+    let info = parse_itanium_template(name)?;
+    if info.base_name != "mm_ids_helper" || info.template_args.len() != 1 {
+        return None;
+    }
+    let n_expert_used = i32::try_from(info.template_args[0].as_i64()?).ok()?;
+    if n_expert_used != 8 {
+        return None;
+    }
+    let a = &meta.args;
+    if a.len() != 17
+        || a[0..4].iter().any(|x| x.size != 8)
+        || a[4..7].iter().any(|x| x.size != 4)
+        || a[7].size != 12
+        || a[8..10].iter().any(|x| x.size != 4)
+        || (a[10].size != 1 && a[10].size != 4)
+        || a[11].size != 4
+        || a[12].size != 8
+        || a[13..15].iter().any(|x| x.size != 4)
+        || a[15..17].iter().any(|x| x.size != 8)
+    {
+        return None;
+    }
+    Some(ParsedGgmlMmIdsHelperSymbol { n_expert_used })
+}
+
+/// Decodes an intercepted `mm_ids_helper<8>` launch into [`DecodedGgmlMmIdsHelperLaunch`].
+///
+/// Exact upstream parameter layout (`ggml/src/ggml-cuda/mmid.cu` at `ade310008`):
+/// `0: ids (ptr)`, `1: ids_src1 (ptr)`, `2: ids_dst (ptr)`, `3: tile_spec (ptr)`,
+/// `4: n_tokens (i32)`, `5: n_expert_used_var (i32)`, `6: nchannels_y (i32)`,
+/// `7: tile_width (uint3 {mp, L, d})`, `8: si1 (i32)`, `9: sis1 (i32)`,
+/// `10: write_inverse (bool)`, `11: ne_store (i32)`, `12: dst (ptr)`,
+/// `13: n_experts (i32)`, `14: nrows (i32)`, `15: stride_channel_dst (i64)`,
+/// `16: stride_col_dst (i64)`.
+pub fn decode_ggml_mm_ids_helper_launch(
+    parsed: ParsedGgmlMmIdsHelperSymbol,
+    meta: &KernelMetadata,
+    grid_dim: [u32; 3],
+    block_dim: [u32; 3],
+    ptx_kernargs: &[u8],
+    native_threads: u32,
+) -> Option<DecodedGgmlMmIdsHelperLaunch> {
+    if parsed.n_expert_used != 8
+        || (native_threads != 32 && native_threads != 64)
+        || grid_dim[1] != 1
+        || grid_dim[2] != 1
+        || block_dim[1] != 1
+        || block_dim[2] != 1
+        || (block_dim[0] != 32 && block_dim[0] != 64)
+        || meta.args.len() != 17
+    {
+        return None;
+    }
+    let a = &meta.args;
+    if a[0..4].iter().any(|x| x.size != 8)
+        || a[4..7].iter().any(|x| x.size != 4)
+        || a[7].size != 12
+        || a[8..10].iter().any(|x| x.size != 4)
+        || (a[10].size != 1 && a[10].size != 4)
+        || a[11].size != 4
+        || a[12].size != 8
+        || a[13..15].iter().any(|x| x.size != 4)
+        || a[15..17].iter().any(|x| x.size != 8)
+    {
+        return None;
+    }
+
+    let ids_ptr = read_le_u64(ptx_kernargs, a[0].offset as usize)?;
+    let ids_src1_ptr = read_le_u64(ptx_kernargs, a[1].offset as usize)?;
+    let ids_dst_ptr = read_le_u64(ptx_kernargs, a[2].offset as usize)?;
+    let tile_spec_ptr = read_le_u64(ptx_kernargs, a[3].offset as usize)?;
+    let n_tokens = read_le_i32(ptx_kernargs, a[4].offset as usize)?;
+    let n_expert_used_var = read_le_i32(ptx_kernargs, a[5].offset as usize)?;
+    let nchannels_y = read_le_i32(ptx_kernargs, a[6].offset as usize)?;
+    let tw_off = a[7].offset as usize;
+    let tw_x = read_le_u32(ptx_kernargs, tw_off)?;
+    let tw_y = read_le_u32(ptx_kernargs, tw_off + 4)?;
+    let tw_z = read_le_u32(ptx_kernargs, tw_off + 8)?;
+    let si1 = read_le_i32(ptx_kernargs, a[8].offset as usize)?;
+    let sis1 = read_le_i32(ptx_kernargs, a[9].offset as usize)?;
+    let write_inverse = if a[10].size == 1 {
+        *ptx_kernargs.get(a[10].offset as usize)? != 0
+    } else {
+        read_le_u32(ptx_kernargs, a[10].offset as usize)? != 0
+    };
+    let _ne_store = read_le_i32(ptx_kernargs, a[11].offset as usize)?;
+    let dst_ptr = read_le_u64(ptx_kernargs, a[12].offset as usize)?;
+    let n_experts = read_le_i32(ptx_kernargs, a[13].offset as usize)?;
+    let nrows = read_le_i32(ptx_kernargs, a[14].offset as usize)?;
+    let stride_channel_dst = read_le_i64(ptx_kernargs, a[15].offset as usize)?;
+    let stride_col_dst = read_le_i64(ptx_kernargs, a[16].offset as usize)?;
+
+    if ids_ptr == 0
+        || ids_src1_ptr == 0
+        || ids_dst_ptr == 0
+        || tile_spec_ptr == 0
+        || (ids_ptr & 15) != 0
+        || (tile_spec_ptr & 15) != 0
+        || ((ids_src1_ptr | ids_dst_ptr | dst_ptr) & 3) != 0
+        || !(0..(1 << 22)).contains(&n_tokens)
+        || n_expert_used_var != 8
+        || si1 != 8
+        || nchannels_y < 1
+        || tw_z == 0
+        || tw_z > i32::MAX as u32
+        || tw_y >= 32
+        || n_experts < 0
+        || nrows < 0
+    {
+        return None;
+    }
+    let n_experts_u32 = u32::try_from(n_experts).ok()?;
+    let expert_blocks = n_experts_u32.checked_add(1)?;
+    if grid_dim[0] < expert_blocks {
+        return None;
+    }
+    let nblocks_zero = grid_dim[0] - expert_blocks;
+    if nblocks_zero > 0 && nrows > 0 && n_tokens > 0 && dst_ptr == 0 {
+        return None;
+    }
+    let n_tokens_u32 = u32::try_from(n_tokens).ok()?;
+    let nchannels_y_u32 = u32::try_from(nchannels_y).ok()?;
+    let nrows_u32 = u32::try_from(nrows).ok()?;
+    let winv_u32 = u32::from(write_inverse);
+
+    let mut ka = [0u8; GGML_MM_IDS_HELPER_8_KERNARG_BYTES as usize];
+    ka[0..8].copy_from_slice(&ids_ptr.to_le_bytes());
+    ka[8..16].copy_from_slice(&ids_src1_ptr.to_le_bytes());
+    ka[16..24].copy_from_slice(&ids_dst_ptr.to_le_bytes());
+    ka[24..32].copy_from_slice(&tile_spec_ptr.to_le_bytes());
+    ka[32..40].copy_from_slice(&dst_ptr.to_le_bytes());
+    ka[40..48].copy_from_slice(&stride_channel_dst.to_le_bytes());
+    ka[48..56].copy_from_slice(&stride_col_dst.to_le_bytes());
+    ka[56..60].copy_from_slice(&n_tokens_u32.to_le_bytes());
+    ka[60..64].copy_from_slice(&n_experts_u32.to_le_bytes());
+    ka[64..68].copy_from_slice(&nchannels_y_u32.to_le_bytes());
+    ka[68..72].copy_from_slice(&sis1.to_le_bytes());
+    ka[72..76].copy_from_slice(&nrows_u32.to_le_bytes());
+    ka[76..80].copy_from_slice(&tw_x.to_le_bytes());
+    ka[80..84].copy_from_slice(&tw_y.to_le_bytes());
+    ka[84..88].copy_from_slice(&tw_z.to_le_bytes());
+    ka[88..92].copy_from_slice(&winv_u32.to_le_bytes());
+    ka[92..96].copy_from_slice(&nblocks_zero.to_le_bytes());
+
+    Some(DecodedGgmlMmIdsHelperLaunch {
+        ids_ptr,
+        ids_src1_ptr,
+        ids_dst_ptr,
+        tile_spec_ptr,
+        dst_ptr,
+        stride_channel_dst,
+        stride_col_dst,
+        n_tokens: n_tokens_u32,
+        n_experts: n_experts_u32,
+        nchannels_y: nchannels_y_u32,
+        sis1,
+        nrows: nrows_u32,
+        tile_width: [tw_x, tw_y, tw_z],
+        write_inverse,
+        nblocks_zero,
+        grid_dim: [grid_dim[0], 1, 1],
+        block_dim: [native_threads, 1, 1],
+        kernarg: ka,
+    })
+}
+
+pub(crate) fn mm_ids_helper_8_kernel_metadata(target: IsaTarget) -> KernelMetadata {
+    let wave = target.native_wave_size();
+    KernelMetadata {
+        symbol: format!("{GGML_MM_IDS_HELPER_8_KERNEL_NAME}.kd"),
+        name: GGML_MM_IDS_HELPER_8_KERNEL_NAME.to_owned(),
+        kernarg_segment_size: GGML_MM_IDS_HELPER_8_KERNARG_BYTES,
+        group_segment_fixed_size: GGML_MM_IDS_HELPER_8_LDS_BYTES,
+        private_segment_fixed_size: 0,
+        wavefront_size: wave,
+        max_flat_workgroup_size: wave,
+        args: vec![
+            ptr_arg("ids_ptr", 0),
+            ptr_arg("ids_src1_ptr", 8),
+            ptr_arg("ids_dst_ptr", 16),
+            ptr_arg("tile_spec_ptr", 24),
+            ptr_arg("dst_ptr", 32),
+            i64_arg("stride_channel_dst", 40),
+            i64_arg("stride_col_dst", 48),
+            val32_arg("n_tokens", 56),
+            val32_arg("n_experts", 60),
+            val32_arg("nchannels_y", 64),
+            val32_arg("sis1", 68),
+            val32_arg("nrows", 72),
+            val32_arg("tw_x", 76),
+            val32_arg("tw_y", 80),
+            val32_arg("tw_z", 84),
+            val32_arg("write_inverse", 88),
+            val32_arg("nblocks_zero", 92),
+        ],
+    }
+}
+
 pub(crate) fn append_hybrid_ops_metadata(target: IsaTarget, metas: &mut Vec<KernelMetadata>) {
     metas.push(bf16_gemv_w64_kernel_metadata(target));
     metas.push(topk_moe_w64_kernel_metadata(target));
@@ -2325,8 +2624,10 @@ pub(crate) fn append_hybrid_ops_metadata(target: IsaTarget, metas: &mut Vec<Kern
     metas.push(cvt_v4_kernel_metadata(target, GGML_CVT_F32_TO_F16_V4_KERNEL_NAME));
     metas.push(cvt_v4_kernel_metadata(target, GGML_CVT_F16_TO_F32_V4_KERNEL_NAME));
     metas.push(quantize_mmq_q8_1_d4_kernel_metadata(target));
+    metas.push(quantize_mmq_q8_1_d4_fanout_kernel_metadata(target));
     metas.push(dsv4_hc_pre_w64_kernel_metadata(target));
     metas.push(dsv4_hc_post_w64_kernel_metadata(target));
+    metas.push(mm_ids_helper_8_kernel_metadata(target));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5233,6 +5534,230 @@ fn emit_quantize_mmq_q8_1_d4_kernel(out: &mut String, attr_idx: u32) {
     );
 }
 
+fn emit_quantize_mmq_q8_1_d4_fanout_kernel(out: &mut String, attr_idx: u32) {
+    // Upstream `quantize_mmq_q8_1<float, MMQ_Q8_1_DS_LAYOUT_D4, scatter=true>` (`ggml-org/llama.cpp` `ade310008`).
+    // Grid over tokens (`wg_x = token`, `wg_y = chunk of 512 elems`, `wg_z = 1`): reads one physical row
+    // `x[wg_x * s02 + i0]` via 1× `<4 x float>` load, reduces sub-block amax via 3× `ds_swizzle` XOR `(4,2,1)`
+    // (0 B LDS, 0 barriers), quantizes once using fast `v_rcp_f32` + `*(1/127)` (zero software `fdiv`),
+    // and scatters the packed `i32` (`global_store_dword`) + `d4` float into every valid target row
+    // `ids[wg_x * n_expert_used + slot] < ne1` (with an unrolled branchless 8-slot fast path for MoE top-8).
+    const SW8: [(u32, u32); 3] = [(4, 4127), (2, 2079), (1, 1055)];
+    let inv127_bits = (1.0f32 / 127.0f32).to_bits();
+    let kname = GGML_QUANTIZE_MMQ_Q8_1_D4_FANOUT_KERNEL_NAME;
+    let _ = writeln!(
+        out,
+        "define amdgpu_kernel void @{kname}(\
+         ptr addrspace(1) readonly %x_ptr, ptr addrspace(1) readonly %ids_ptr, \
+         ptr addrspace(1) noalias writeonly %vy_ptr, \
+         i64 %ne00, i64 %_s01, i64 %s02, i64 %_s03, i64 %ne0, \
+         i32 %ne1, i32 %_ne2, i32 %_ne3, i32 %n_expert_used) #{attr_idx} {{"
+    );
+    out.push_str(
+        "entry:\n\
+         \x20 %tid = call i32 @llvm.amdgcn.workitem.id.x()\n\
+         \x20 %wg_x = call i32 @llvm.amdgcn.workgroup.id.x()\n\
+         \x20 %wg_y = call i32 @llvm.amdgcn.workgroup.id.y()\n\
+         \x20 %wg_y64 = zext i32 %wg_y to i64\n\
+         \x20 %tid64 = zext i32 %tid to i64\n\
+         \x20 %wg_y128 = shl i64 %wg_y64, 7\n\
+         \x20 %tidx = add i64 %wg_y128, %tid64\n\
+         \x20 %i0 = shl i64 %tidx, 2\n\
+         \x20 %i0_ok = icmp slt i64 %i0, %ne0\n\
+         \x20 %n_ok = icmp ugt i32 %n_expert_used, 0\n\
+         \x20 %ok = and i1 %i0_ok, %n_ok\n\
+         \x20 br i1 %ok, label %active, label %exit\n\n\
+         active:\n\
+         \x20 %tok = zext i32 %wg_x to i64\n\
+         \x20 %tok_off = mul i64 %tok, %s02\n\
+         \x20 %x_off = add i64 %tok_off, %i0\n\
+         \x20 %i0_p3 = add i64 %i0, 3\n\
+         \x20 %full_vec = icmp slt i64 %i0_p3, %ne00\n\
+         \x20 br i1 %full_vec, label %load_vec4, label %check_tail\n\n\
+         load_vec4:\n\
+         \x20 %xvp = getelementptr inbounds float, ptr addrspace(1) %x_ptr, i64 %x_off\n\
+         \x20 %xv4 = load <4 x float>, ptr addrspace(1) %xvp, align 4\n\
+         \x20 %vf0 = extractelement <4 x float> %xv4, i32 0\n\
+         \x20 %vf1 = extractelement <4 x float> %xv4, i32 1\n\
+         \x20 %vf2 = extractelement <4 x float> %xv4, i32 2\n\
+         \x20 %vf3 = extractelement <4 x float> %xv4, i32 3\n\
+         \x20 br label %quant\n\n\
+         check_tail:\n\
+         \x20 %any_tail = icmp slt i64 %i0, %ne00\n\
+         \x20 br i1 %any_tail, label %load_tail, label %zero_vals\n\n\
+         load_tail:\n\
+         \x20 %xp0 = getelementptr inbounds float, ptr addrspace(1) %x_ptr, i64 %x_off\n\
+         \x20 %vt0 = load float, ptr addrspace(1) %xp0, align 4\n\
+         \x20 %i0_p1 = add i64 %i0, 1\n\
+         \x20 %ok1 = icmp slt i64 %i0_p1, %ne00\n\
+         \x20 br i1 %ok1, label %lt1, label %lt1_z\n\n\
+         lt1:\n\
+         \x20 %x_off1 = add i64 %x_off, 1\n\
+         \x20 %xp1 = getelementptr inbounds float, ptr addrspace(1) %x_ptr, i64 %x_off1\n\
+         \x20 %vt1_l = load float, ptr addrspace(1) %xp1, align 4\n\
+         \x20 br label %lt1_m\n\n\
+         lt1_z:\n\
+         \x20 br label %lt1_m\n\n\
+         lt1_m:\n\
+         \x20 %vt1 = phi float [ %vt1_l, %lt1 ], [ 0.0, %lt1_z ]\n\
+         \x20 %i0_p2 = add i64 %i0, 2\n\
+         \x20 %ok2 = icmp slt i64 %i0_p2, %ne00\n\
+         \x20 br i1 %ok2, label %lt2, label %lt2_z\n\n\
+         lt2:\n\
+         \x20 %x_off2 = add i64 %x_off, 2\n\
+         \x20 %xp2 = getelementptr inbounds float, ptr addrspace(1) %x_ptr, i64 %x_off2\n\
+         \x20 %vt2_l = load float, ptr addrspace(1) %xp2, align 4\n\
+         \x20 br label %lt2_m\n\n\
+         lt2_z:\n\
+         \x20 br label %lt2_m\n\n\
+         lt2_m:\n\
+         \x20 %vt2 = phi float [ %vt2_l, %lt2 ], [ 0.0, %lt2_z ]\n\
+         \x20 br label %quant\n\n\
+         zero_vals:\n\
+         \x20 br label %quant\n\n\
+         quant:\n\
+         \x20 %v0 = phi float [ %vf0, %load_vec4 ], [ %vt0, %lt2_m ], [ 0.0, %zero_vals ]\n\
+         \x20 %v1 = phi float [ %vf1, %load_vec4 ], [ %vt1, %lt2_m ], [ 0.0, %zero_vals ]\n\
+         \x20 %v2 = phi float [ %vf2, %load_vec4 ], [ %vt2, %lt2_m ], [ 0.0, %zero_vals ]\n\
+         \x20 %v3 = phi float [ %vf3, %load_vec4 ], [ 0.0, %lt2_m ], [ 0.0, %zero_vals ]\n\
+         \x20 %a0 = call float @llvm.fabs.f32(float %v0)\n\
+         \x20 %a1 = call float @llvm.fabs.f32(float %v1)\n\
+         \x20 %a2 = call float @llvm.fabs.f32(float %v2)\n\
+         \x20 %a3 = call float @llvm.fabs.f32(float %v3)\n\
+         \x20 %m01 = call float @llvm.maxnum.f32(float %a0, float %a1)\n\
+         \x20 %m23 = call float @llvm.maxnum.f32(float %a2, float %a3)\n\
+         \x20 %am0 = call float @llvm.maxnum.f32(float %m01, float %m23)\n",
+    );
+    let amax = emit_swizzle_reduce_f32(out, "qmf_mx", "%am0", &SW8, true);
+    let _ = write!(
+        out,
+        "  %inv127 = bitcast i32 {inv127_bits} to float\n\
+         \x20 %qd = fmul float {amax}, %inv127\n\
+         \x20 %qnz = fcmp one float {amax}, 0.0\n\
+         \x20 %amax_rcp = call float @llvm.amdgcn.rcp.f32(float {amax})\n\
+         \x20 %qinv_r = fmul float 127.0, %amax_rcp\n\
+         \x20 %qinv = select i1 %qnz, float %qinv_r, float 0.0\n"
+    );
+    for c in 0..4 {
+        let _ = write!(
+            out,
+            "  %qsc{c} = fmul float %v{c}, %qinv\n\
+             \x20 %qrd{c} = call float @llvm.round.f32(float %qsc{c})\n\
+             \x20 %qcl_lo{c} = call float @llvm.maxnum.f32(float %qrd{c}, float -127.0)\n\
+             \x20 %qcl{c} = call float @llvm.minnum.f32(float %qcl_lo{c}, float 127.0)\n\
+             \x20 %qi{c} = fptosi float %qcl{c} to i32\n"
+        );
+    }
+    out.push_str(
+        "  %q0_u = and i32 %qi0, 255\n\
+         \x20 %q1_u = and i32 %qi1, 255\n\
+         \x20 %q1_s = shl i32 %q1_u, 8\n\
+         \x20 %q2_u = and i32 %qi2, 255\n\
+         \x20 %q2_s = shl i32 %q2_u, 16\n\
+         \x20 %q3_s = shl i32 %qi3, 24\n\
+         \x20 %q01 = or i32 %q0_u, %q1_s\n\
+         \x20 %q23 = or i32 %q2_s, %q3_s\n\
+         \x20 %qpak = or i32 %q01, %q23\n\
+         \x20 %ib0 = lshr i64 %i0, 7\n\
+         \x20 %ne1_64 = zext i32 %ne1 to i64\n\
+         \x20 %k_base = mul i64 %ib0, %ne1_64\n\
+         \x20 %k_base_i32 = mul i64 %k_base, 36\n\
+         \x20 %lane32 = and i32 %tid, 31\n\
+         \x20 %lane32_64 = zext i32 %lane32 to i64\n\
+         \x20 %q_w_off = add i64 %lane32_64, 4\n\
+         \x20 %q_base_off = add i64 %k_base_i32, %q_w_off\n\
+         \x20 %vy_q_base = getelementptr inbounds i32, ptr addrspace(1) %vy_ptr, i64 %q_base_off\n\
+         \x20 %lane8 = and i32 %tid, 7\n\
+         \x20 %is_s0 = icmp eq i32 %lane8, 0\n\
+         \x20 %s_idx = lshr i32 %lane32, 3\n\
+         \x20 %s_idx64 = zext i32 %s_idx to i64\n\
+         \x20 %d_base_off = add i64 %k_base_i32, %s_idx64\n\
+         \x20 %vy_d_base = getelementptr inbounds i32, ptr addrspace(1) %vy_ptr, i64 %d_base_off\n\
+         \x20 %n_exp64 = zext i32 %n_expert_used to i64\n\
+         \x20 %ids_base = mul i64 %tok, %n_exp64\n\
+         \x20 %is_e8 = icmp eq i32 %n_expert_used, 8\n\
+         \x20 br i1 %is_e8, label %fan8, label %loop_hdr\n\n\
+         fan8:\n\
+         \x20 %ids_p0 = getelementptr inbounds i32, ptr addrspace(1) %ids_ptr, i64 %ids_base\n\
+         \x20 %ids_idx1 = add i64 %ids_base, 4\n\
+         \x20 %ids_p1 = getelementptr inbounds i32, ptr addrspace(1) %ids_ptr, i64 %ids_idx1\n\
+         \x20 %ids_v0 = load <4 x i32>, ptr addrspace(1) %ids_p0, align 4\n\
+         \x20 %ids_v1 = load <4 x i32>, ptr addrspace(1) %ids_p1, align 4\n\
+         \x20 %f8_id0 = extractelement <4 x i32> %ids_v0, i32 0\n\
+         \x20 %f8_id1 = extractelement <4 x i32> %ids_v0, i32 1\n\
+         \x20 %f8_id2 = extractelement <4 x i32> %ids_v0, i32 2\n\
+         \x20 %f8_id3 = extractelement <4 x i32> %ids_v0, i32 3\n\
+         \x20 %f8_id4 = extractelement <4 x i32> %ids_v1, i32 0\n\
+         \x20 %f8_id5 = extractelement <4 x i32> %ids_v1, i32 1\n\
+         \x20 %f8_id6 = extractelement <4 x i32> %ids_v1, i32 2\n\
+         \x20 %f8_id7 = extractelement <4 x i32> %ids_v1, i32 3\n\
+         \x20 %f8_ok0 = icmp ult i32 %f8_id0, %ne1\n\
+         \x20 %f8_ok1 = icmp ult i32 %f8_id1, %ne1\n\
+         \x20 %f8_ok2 = icmp ult i32 %f8_id2, %ne1\n\
+         \x20 %f8_ok3 = icmp ult i32 %f8_id3, %ne1\n\
+         \x20 %f8_ok4 = icmp ult i32 %f8_id4, %ne1\n\
+         \x20 %f8_ok5 = icmp ult i32 %f8_id5, %ne1\n\
+         \x20 %f8_ok6 = icmp ult i32 %f8_id6, %ne1\n\
+         \x20 %f8_ok7 = icmp ult i32 %f8_id7, %ne1\n\
+         \x20 %f8_ok01 = and i1 %f8_ok0, %f8_ok1\n\
+         \x20 %f8_ok23 = and i1 %f8_ok2, %f8_ok3\n\
+         \x20 %f8_ok45 = and i1 %f8_ok4, %f8_ok5\n\
+         \x20 %f8_ok67 = and i1 %f8_ok6, %f8_ok7\n\
+         \x20 %f8_ok03 = and i1 %f8_ok01, %f8_ok23\n\
+         \x20 %f8_ok47 = and i1 %f8_ok45, %f8_ok67\n\
+         \x20 %f8_all_ok = and i1 %f8_ok03, %f8_ok47\n\
+         \x20 br i1 %f8_all_ok, label %fan8_ok, label %loop_hdr\n\n\
+         fan8_ok:\n",
+    );
+    for s in 0..8 {
+        let _ = write!(
+            out,
+            "  %f8_i64_{s} = zext i32 %f8_id{s} to i64\n\
+             \x20 %f8_off_{s} = mul i64 %f8_i64_{s}, 36\n\
+             \x20 %f8_qp_{s} = getelementptr inbounds i32, ptr addrspace(1) %vy_q_base, i64 %f8_off_{s}\n\
+             \x20 store i32 %qpak, ptr addrspace(1) %f8_qp_{s}, align 4\n"
+        );
+    }
+    out.push_str(
+        "  br i1 %is_s0, label %fan8_d, label %exit\n\n\
+         fan8_d:\n",
+    );
+    for s in 0..8 {
+        let _ = write!(
+            out,
+            "  %f8_dp_{s} = getelementptr inbounds i32, ptr addrspace(1) %vy_d_base, i64 %f8_off_{s}\n\
+             \x20 store float %qd, ptr addrspace(1) %f8_dp_{s}, align 4\n"
+        );
+    }
+    out.push_str(
+        "  br label %exit\n\n\
+         loop_hdr:\n\
+         \x20 %slot = phi i32 [ 0, %quant ], [ 0, %fan8 ], [ %slot_next, %loop_next ]\n\
+         \x20 %slot64 = zext i32 %slot to i64\n\
+         \x20 %id_idx = add i64 %ids_base, %slot64\n\
+         \x20 %id_p = getelementptr inbounds i32, ptr addrspace(1) %ids_ptr, i64 %id_idx\n\
+         \x20 %id_raw = load i32, ptr addrspace(1) %id_p, align 4\n\
+         \x20 %id_ok = icmp ult i32 %id_raw, %ne1\n\
+         \x20 br i1 %id_ok, label %loop_store, label %loop_next\n\n\
+         loop_store:\n\
+         \x20 %id_64 = zext i32 %id_raw to i64\n\
+         \x20 %slot_i32_off = mul i64 %id_64, 36\n\
+         \x20 %qp = getelementptr inbounds i32, ptr addrspace(1) %vy_q_base, i64 %slot_i32_off\n\
+         \x20 store i32 %qpak, ptr addrspace(1) %qp, align 4\n\
+         \x20 br i1 %is_s0, label %wr_d, label %loop_next\n\n\
+         wr_d:\n\
+         \x20 %dp = getelementptr inbounds i32, ptr addrspace(1) %vy_d_base, i64 %slot_i32_off\n\
+         \x20 store float %qd, ptr addrspace(1) %dp, align 4\n\
+         \x20 br label %loop_next\n\n\
+         loop_next:\n\
+         \x20 %slot_next = add i32 %slot, 1\n\
+         \x20 %more = icmp ult i32 %slot_next, %n_expert_used\n\
+         \x20 br i1 %more, label %loop_hdr, label %exit\n\n\
+         exit:\n\
+         \x20 ret void\n\
+         }\n\n",
+    );
+}
+
 fn emit_dsv4_hc_pre_w64_kernel(out: &mut String, attr_id: u32) {
     let log2e_bits = core::f32::consts::LOG2_E.to_bits() as i32;
     let _ = write!(
@@ -5403,6 +5928,631 @@ fn emit_dsv4_hc_post_w64_kernel(out: &mut String, attr_id: u32) {
     out.push_str("  br label %exit\n\nexit:\n  ret void\n}\n\n");
 }
 
+#[allow(clippy::too_many_arguments)]
+fn emit_mm_ids_match_store(
+    out: &mut String,
+    pfx: &str,
+    v_vec: &str,
+    expert_var: &str,
+    slot_base: &str,
+    itc_in: &str,
+    lt_mask: &str,
+    store_sym: &str,
+    is_wave64: bool,
+    np_in: Option<&str>,
+    done_lbl: &str,
+) -> (String, Option<String>) {
+    let mask_ty = if is_wave64 { "i64" } else { "i32" };
+    let ballot_fn = if is_wave64 {
+        "@llvm.amdgcn.ballot.i64"
+    } else {
+        "@llvm.amdgcn.ballot.i32"
+    };
+    let ctpop = |out: &mut String, dst: &str, src: &str| {
+        if is_wave64 {
+            let _ = writeln!(out, "  {dst}_64 = call i64 @llvm.ctpop.i64(i64 {src})");
+            let _ = writeln!(out, "  {dst} = trunc i64 {dst}_64 to i32");
+        } else {
+            let _ = writeln!(out, "  {dst} = call i32 @llvm.ctpop.i32(i32 {src})");
+        }
+    };
+
+    for c in 0..4 {
+        let _ = writeln!(out, "  %{pfx}_v{c} = extractelement <4 x i32> {v_vec}, i32 {c}");
+    }
+    let np_out = if let Some(np_var) = np_in {
+        for c in 0..4 {
+            let _ = writeln!(
+                out,
+                "  %{pfx}_l{c} = icmp slt i32 %{pfx}_v{c}, {expert_var}\n\
+                 \x20 %{pfx}_l{c}z = zext i1 %{pfx}_l{c} to i32"
+            );
+        }
+        let _ = write!(
+            out,
+            "  %{pfx}_l01 = add i32 %{pfx}_l0z, %{pfx}_l1z\n\
+             \x20 %{pfx}_l23 = add i32 %{pfx}_l2z, %{pfx}_l3z\n\
+             \x20 %{pfx}_ls = add i32 %{pfx}_l01, %{pfx}_l23\n\
+             \x20 %{pfx}_np_out = add i32 {np_var}, %{pfx}_ls\n"
+        );
+        Some(format!("%{pfx}_np_out"))
+    } else {
+        None
+    };
+
+    for c in 0..4 {
+        let _ = writeln!(
+            out,
+            "  %{pfx}_e{c} = icmp eq i32 %{pfx}_v{c}, {expert_var}\n\
+             \x20 %{pfx}_e{c}z = zext i1 %{pfx}_e{c} to i32"
+        );
+    }
+    let _ = write!(
+        out,
+        "  %{pfx}_e01 = add i32 %{pfx}_e0z, %{pfx}_e1z\n\
+         \x20 %{pfx}_e23 = add i32 %{pfx}_e2z, %{pfx}_e3z\n\
+         \x20 %{pfx}_myn = add i32 %{pfx}_e01, %{pfx}_e23\n\
+         \x20 %{pfx}_anye = icmp ne i32 %{pfx}_myn, 0\n\
+         \x20 %{pfx}_anym = call {mask_ty} {ballot_fn}(i1 %{pfx}_anye)\n\
+         \x20 %{pfx}_hasm = icmp ne {mask_ty} %{pfx}_anym, 0\n\
+         \x20 br i1 %{pfx}_hasm, label %{pfx}_st, label %{done_lbl}\n\n\
+         {pfx}_st:\n\
+         \x20 %{pfx}_b0i = and i32 %{pfx}_myn, 1\n\
+         \x20 %{pfx}_b1i = and i32 %{pfx}_myn, 2\n\
+         \x20 %{pfx}_b2i = and i32 %{pfx}_myn, 4\n\
+         \x20 %{pfx}_b0 = icmp ne i32 %{pfx}_b0i, 0\n\
+         \x20 %{pfx}_b1 = icmp ne i32 %{pfx}_b1i, 0\n\
+         \x20 %{pfx}_b2 = icmp ne i32 %{pfx}_b2i, 0\n\
+         \x20 %{pfx}_p0 = call {mask_ty} {ballot_fn}(i1 %{pfx}_b0)\n\
+         \x20 %{pfx}_p1 = call {mask_ty} {ballot_fn}(i1 %{pfx}_b1)\n\
+         \x20 %{pfx}_p2 = call {mask_ty} {ballot_fn}(i1 %{pfx}_b2)\n\
+         \x20 %{pfx}_m0 = and {mask_ty} %{pfx}_p0, {lt_mask}\n\
+         \x20 %{pfx}_m1 = and {mask_ty} %{pfx}_p1, {lt_mask}\n\
+         \x20 %{pfx}_m2 = and {mask_ty} %{pfx}_p2, {lt_mask}\n"
+    );
+    ctpop(out, &format!("%{pfx}_o0"), &format!("%{pfx}_m0"));
+    ctpop(out, &format!("%{pfx}_o1r"), &format!("%{pfx}_m1"));
+    ctpop(out, &format!("%{pfx}_o2r"), &format!("%{pfx}_m2"));
+    ctpop(out, &format!("%{pfx}_t0"), &format!("%{pfx}_p0"));
+    ctpop(out, &format!("%{pfx}_t1r"), &format!("%{pfx}_p1"));
+    ctpop(out, &format!("%{pfx}_t2r"), &format!("%{pfx}_p2"));
+    let _ = write!(
+        out,
+        "  %{pfx}_o1 = shl i32 %{pfx}_o1r, 1\n\
+         \x20 %{pfx}_o2 = shl i32 %{pfx}_o2r, 2\n\
+         \x20 %{pfx}_o01 = add i32 %{pfx}_o0, %{pfx}_o1\n\
+         \x20 %{pfx}_off = add i32 %{pfx}_o01, %{pfx}_o2\n\
+         \x20 %{pfx}_t1 = shl i32 %{pfx}_t1r, 1\n\
+         \x20 %{pfx}_t2 = shl i32 %{pfx}_t2r, 2\n\
+         \x20 %{pfx}_t01 = add i32 %{pfx}_t0, %{pfx}_t1\n\
+         \x20 %{pfx}_tot = add i32 %{pfx}_t01, %{pfx}_t2\n\
+         \x20 %{pfx}_idx0 = add i32 {itc_in}, %{pfx}_off\n"
+    );
+    let mut cur_idx = format!("%{pfx}_idx0");
+    let mut cur_pred = format!("{pfx}_st");
+    for c in 0..4 {
+        let wr_lbl = format!("{pfx}_w{c}");
+        let nx_lbl = if c == 3 {
+            format!("{pfx}_w_done")
+        } else {
+            format!("{pfx}_wn{c}")
+        };
+        let _ = write!(
+            out,
+            "  br i1 %{pfx}_e{c}, label %{wr_lbl}, label %{nx_lbl}\n\n\
+             {wr_lbl}:\n\
+             \x20 %{pfx}_sp{c} = getelementptr inbounds [{GGML_MM_IDS_HELPER_8_STORE_CAP} x i32], ptr addrspace(3) @{store_sym}, i32 0, i32 {cur_idx}\n"
+        );
+        if c == 0 {
+            let _ = writeln!(out, "  store i32 {slot_base}, ptr addrspace(3) %{pfx}_sp0, align 4");
+        } else {
+            let _ = writeln!(out, "  %{pfx}_sv{c} = add i32 {slot_base}, {c}");
+            let _ = writeln!(
+                out,
+                "  store i32 %{pfx}_sv{c}, ptr addrspace(3) %{pfx}_sp{c}, align 4"
+            );
+        }
+        let next_idx = if c < 3 {
+            let _ = writeln!(out, "  %{pfx}_iw{c} = add i32 {cur_idx}, 1");
+            format!("%{pfx}_iw{c}")
+        } else {
+            String::new()
+        };
+        let _ = write!(out, "  br label %{nx_lbl}\n\n{nx_lbl}:\n");
+        if c < 3 {
+            let _ = writeln!(
+                out,
+                "  %{pfx}_idx{} = phi i32 [ {cur_idx}, %{cur_pred} ], [ {next_idx}, %{wr_lbl} ]",
+                c + 1
+            );
+            cur_idx = format!("%{pfx}_idx{}", c + 1);
+        }
+        cur_pred = nx_lbl;
+    }
+    let _ = write!(
+        out,
+        "  %{pfx}_itc_upd = add i32 {itc_in}, %{pfx}_tot\n\
+         \x20 br label %{done_lbl}\n\n\
+         {done_lbl}:\n\
+         \x20 %{pfx}_itc_out = phi i32 [ {itc_in}, %{pfx}_proc ], [ %{pfx}_itc_upd, %{pfx}_w_done ]\n"
+    );
+    (format!("%{pfx}_itc_out"), np_out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_mm_ids_dump_store(
+    out: &mut String,
+    pfx: &str,
+    np_total: &str,
+    nd_in: &str,
+    itc_cnt: &str,
+    tid: &str,
+    wave_size: u32,
+    store_sym: &str,
+    next_lbl: &str,
+) -> String {
+    let _ = write!(
+        out,
+        "  %{pfx}_base_out = add i32 {np_total}, {nd_in}\n\
+         \x20 %{pfx}_go = icmp ult i32 {tid}, {itc_cnt}\n\
+         \x20 br i1 %{pfx}_go, label %{pfx}_loop, label %{pfx}_done\n\n\
+         {pfx}_loop:\n\
+         \x20 %{pfx}_itc = phi i32 [ {tid}, %{pfx}_enter ], [ %{pfx}_itc_n, %{pfx}_latch ]\n\
+         \x20 %{pfx}_sp = getelementptr inbounds [{GGML_MM_IDS_HELPER_8_STORE_CAP} x i32], ptr addrspace(3) @{store_sym}, i32 0, i32 %{pfx}_itc\n\
+         \x20 %{pfx}_slot = load i32, ptr addrspace(3) %{pfx}_sp, align 4\n\
+         \x20 %{pfx}_oi = add i32 %{pfx}_base_out, %{pfx}_itc\n\
+         \x20 %{pfx}_oi64 = zext i32 %{pfx}_oi to i64\n\
+         \x20 %{pfx}_dp = getelementptr inbounds i32, ptr addrspace(1) %ids_dst_ptr, i64 %{pfx}_oi64\n\
+         \x20 store i32 %{pfx}_slot, ptr addrspace(1) %{pfx}_dp, align 4\n\
+         \x20 br i1 %is_inv, label %{pfx}_inv, label %{pfx}_fwd\n\n\
+         {pfx}_inv:\n\
+         \x20 %{pfx}_sl64 = zext i32 %{pfx}_slot to i64\n\
+         \x20 %{pfx}_ip = getelementptr inbounds i32, ptr addrspace(1) %ids_src1_ptr, i64 %{pfx}_sl64\n\
+         \x20 store i32 %{pfx}_oi, ptr addrspace(1) %{pfx}_ip, align 4\n\
+         \x20 br label %{pfx}_latch\n\n\
+         {pfx}_fwd:\n\
+         \x20 %{pfx}_it = lshr i32 %{pfx}_slot, 3\n\
+         \x20 %{pfx}_iex = and i32 %{pfx}_slot, 7\n\
+         \x20 br i1 %ch_is_1, label %{pfx}_fm1, label %{pfx}_fmc\n\n\
+         {pfx}_fm1:\n\
+         \x20 br label %{pfx}_fwr\n\n\
+         {pfx}_fmc:\n\
+         \x20 br i1 %ch_ge_8, label %{pfx}_fm8, label %{pfx}_fmd\n\n\
+         {pfx}_fm8:\n\
+         \x20 br label %{pfx}_fwr\n\n\
+         {pfx}_fmd:\n\
+         \x20 %{pfx}_rm = urem i32 %{pfx}_iex, %nchannels_y\n\
+         \x20 br label %{pfx}_fwr\n\n\
+         {pfx}_fwr:\n\
+         \x20 %{pfx}_mod = phi i32 [ 0, %{pfx}_fm1 ], [ %{pfx}_iex, %{pfx}_fm8 ], [ %{pfx}_rm, %{pfx}_fmd ]\n\
+         \x20 %{pfx}_it_s = mul i32 %{pfx}_it, %sis1\n\
+         \x20 %{pfx}_fv = add i32 %{pfx}_it_s, %{pfx}_mod\n\
+         \x20 %{pfx}_fp = getelementptr inbounds i32, ptr addrspace(1) %ids_src1_ptr, i64 %{pfx}_oi64\n\
+         \x20 store i32 %{pfx}_fv, ptr addrspace(1) %{pfx}_fp, align 4\n\
+         \x20 br label %{pfx}_latch\n\n\
+         {pfx}_latch:\n\
+         \x20 %{pfx}_itc_n = add i32 %{pfx}_itc, {wave_size}\n\
+         \x20 %{pfx}_more = icmp ult i32 %{pfx}_itc_n, {itc_cnt}\n\
+         \x20 br i1 %{pfx}_more, label %{pfx}_loop, label %{pfx}_done\n\n\
+         {pfx}_done:\n\
+         \x20 %{pfx}_nd_out = add i32 {nd_in}, {itc_cnt}\n\
+         \x20 br label %{next_lbl}\n\n"
+    );
+    format!("%{pfx}_nd_out")
+}
+
+fn emit_mm_ids_helper_8_kernel(out: &mut String, target: IsaTarget, attr_idx: u32) {
+    let kname = GGML_MM_IDS_HELPER_8_KERNEL_NAME;
+    let store_sym = format!("{kname}.store");
+    let is_wave64 = target.is_cdna();
+    let wave_size = target.native_wave_size();
+    let step_slots = wave_size * 4; // 256 on Wave64, 128 on Wave32
+    let store_limit = GGML_MM_IDS_HELPER_8_STORE_CAP - step_slots; // 768 on Wave64, 896 on Wave32
+    let mask_ty = if is_wave64 { "i64" } else { "i32" };
+
+    let _ = write!(
+        out,
+        "@{store_sym} = internal addrspace(3) global [{GGML_MM_IDS_HELPER_8_STORE_CAP} x i32] undef, align 16\n\n\
+         define amdgpu_kernel void @{kname}(\
+         ptr addrspace(1) readonly %ids_ptr, \
+         ptr addrspace(1) noalias %ids_src1_ptr, \
+         ptr addrspace(1) noalias %ids_dst_ptr, \
+         ptr addrspace(1) noalias %tile_spec_ptr, \
+         ptr addrspace(1) %dst_ptr, \
+         i64 %stride_channel_dst, i64 %stride_col_dst, \
+         i32 %n_tokens, i32 %n_experts, i32 %nchannels_y, \
+         i32 %sis1, i32 %nrows, \
+         i32 %tw_x, i32 %tw_y, i32 %tw_z, \
+         i32 %write_inverse, i32 %nblocks_zero) #{attr_idx} {{\n\
+         entry:\n\
+         \x20 %tid = call i32 @llvm.amdgcn.workitem.id.x()\n\
+         \x20 %wg_x = call i32 @llvm.amdgcn.workgroup.id.x()\n\
+         \x20 %n_slots = shl i32 %n_tokens, 3\n\
+         \x20 %is_zblk = icmp sgt i32 %wg_x, %n_experts\n\
+         \x20 br i1 %is_zblk, label %zero_entry, label %expert_entry\n\n\
+         zero_entry:\n\
+         \x20 %z_t0 = sub i32 %wg_x, %n_experts\n\
+         \x20 %z_it0 = add i32 %z_t0, -1\n\
+         \x20 %z_it_ok = icmp slt i32 %z_it0, %n_tokens\n\
+         \x20 %z_nr_ok = icmp sgt i32 %nrows, 0\n\
+         \x20 %z_go = and i1 %z_it_ok, %z_nr_ok\n\
+         \x20 br i1 %z_go, label %zero_tok_loop, label %exit\n\n\
+         zero_tok_loop:\n\
+         \x20 %z_it = phi i32 [ %z_it0, %zero_entry ], [ %z_it_next, %zero_tok_latch ]\n\
+         \x20 %z_sb = shl i32 %z_it, 3\n\
+         \x20 %z_sb64 = zext i32 %z_sb to i64\n\
+         \x20 %z_p0 = getelementptr inbounds i32, ptr addrspace(1) %ids_ptr, i64 %z_sb64\n\
+         \x20 %z_v0 = load <4 x i32>, ptr addrspace(1) %z_p0, align 16\n\
+         \x20 %z_p1 = getelementptr inbounds i32, ptr addrspace(1) %z_p0, i64 4\n\
+         \x20 %z_v1 = load <4 x i32>, ptr addrspace(1) %z_p1, align 16\n\
+         \x20 %z_or = or <4 x i32> %z_v0, %z_v1\n\
+         \x20 %z_o0 = extractelement <4 x i32> %z_or, i32 0\n\
+         \x20 %z_o1 = extractelement <4 x i32> %z_or, i32 1\n\
+         \x20 %z_o2 = extractelement <4 x i32> %z_or, i32 2\n\
+         \x20 %z_o3 = extractelement <4 x i32> %z_or, i32 3\n\
+         \x20 %z_o01 = or i32 %z_o0, %z_o1\n\
+         \x20 %z_o23 = or i32 %z_o2, %z_o3\n\
+         \x20 %z_any = or i32 %z_o01, %z_o23\n\
+         \x20 %z_has_neg = icmp slt i32 %z_any, 0\n\
+         \x20 br i1 %z_has_neg, label %zero_neg_start, label %zero_tok_latch\n\n\
+         zero_neg_start:\n\
+         \x20 %z_it64 = zext i32 %z_it to i64\n\
+         \x20 %z_col_off = mul i64 %z_it64, %stride_col_dst\n\
+         \x20 %zi_ok0 = icmp slt i32 %tid, %nrows\n"
+    );
+    for iex in 0..8 {
+        let vec = if iex < 4 { "%z_v0" } else { "%z_v1" };
+        let el = iex & 3;
+        let _ = writeln!(out, "  %z_id{iex} = extractelement <4 x i32> {vec}, i32 {el}");
+    }
+    let _ = write!(out, "  br label %z_e0\n\n");
+    for iex in 0..8 {
+        let next_e = if iex == 7 {
+            "zero_tok_latch".to_owned()
+        } else {
+            format!("z_e{}", iex + 1)
+        };
+        let _ = write!(
+            out,
+            "z_e{iex}:\n\
+             \x20 %z_neg{iex} = icmp slt i32 %z_id{iex}, 0\n\
+             \x20 %z_do{iex} = and i1 %z_neg{iex}, %zi_ok0\n\
+             \x20 br i1 %z_do{iex}, label %z_e{iex}_pre, label %{next_e}\n\n\
+             z_e{iex}_pre:\n\
+             \x20 %z_ch{iex} = mul i64 {iex}, %stride_channel_dst\n\
+             \x20 %z_ro{iex} = add i64 %z_col_off, %z_ch{iex}\n\
+             \x20 %z_rp{iex} = getelementptr inbounds float, ptr addrspace(1) %dst_ptr, i64 %z_ro{iex}\n\
+             \x20 br label %z_e{iex}_lp\n\n\
+             z_e{iex}_lp:\n\
+             \x20 %z_i{iex} = phi i32 [ %tid, %z_e{iex}_pre ], [ %z_in{iex}, %z_e{iex}_lp ]\n\
+             \x20 %z_i64_{iex} = zext i32 %z_i{iex} to i64\n\
+             \x20 %z_dp{iex} = getelementptr inbounds float, ptr addrspace(1) %z_rp{iex}, i64 %z_i64_{iex}\n\
+             \x20 store float 0.0, ptr addrspace(1) %z_dp{iex}, align 4\n\
+             \x20 %z_in{iex} = add i32 %z_i{iex}, {wave_size}\n\
+             \x20 %z_mr{iex} = icmp slt i32 %z_in{iex}, %nrows\n\
+             \x20 br i1 %z_mr{iex}, label %z_e{iex}_lp, label %{next_e}\n\n"
+        );
+    }
+    let _ = write!(
+        out,
+        "zero_tok_latch:\n\
+         \x20 %z_it_next = add i32 %z_it, %nblocks_zero\n\
+         \x20 %z_more = icmp slt i32 %z_it_next, %n_tokens\n\
+         \x20 br i1 %z_more, label %zero_tok_loop, label %exit\n\n\
+         expert_entry:\n\
+         \x20 %is_neg1 = icmp eq i32 %wg_x, %n_experts\n\
+         \x20 %expert = select i1 %is_neg1, i32 -1, i32 %wg_x\n\
+         \x20 %is_inv = icmp ne i32 %write_inverse, 0\n\
+         \x20 %ch_is_1 = icmp eq i32 %nchannels_y, 1\n\
+         \x20 %ch_ge_8 = icmp sge i32 %nchannels_y, 8\n\
+         \x20 %tid_x4 = shl i32 %tid, 2\n"
+    );
+    if is_wave64 {
+        out.push_str(
+            "  %tid64 = zext i32 %tid to i64\n\
+             \x20 %lt_sh = shl i64 1, %tid64\n\
+             \x20 %lt_mask = add i64 %lt_sh, -1\n",
+        );
+    } else {
+        out.push_str(
+            "  %lt_sh = shl i32 1, %tid\n\
+             \x20 %lt_mask = add i32 %lt_sh, -1\n",
+        );
+    }
+    let _ = write!(
+        out,
+        "  %has_slots = icmp sgt i32 %n_slots, 0\n\
+         \x20 br i1 %has_slots, label %s1_hdr, label %finish_zero\n\n\
+         finish_zero:\n\
+         \x20 br label %tile_spec_check\n\n\
+         s1_hdr:\n\
+         \x20 %s1_base = phi i32 [ 0, %expert_entry ], [ %s1_base_next, %s1_next ]\n\
+         \x20 %s1_np = phi i32 [ 0, %expert_entry ], [ %s1_np_out, %s1_next ]\n\
+         \x20 %s1_itc = phi i32 [ 0, %expert_entry ], [ %s1_itc_out, %s1_next ]\n\
+         \x20 %s1_in = icmp slt i32 %s1_base, %n_slots\n\
+         \x20 %s1_fit = icmp ule i32 %s1_itc, {store_limit}\n\
+         \x20 %s1_go = and i1 %s1_in, %s1_fit\n\
+         \x20 br i1 %s1_go, label %s1_body, label %s1_done\n\n\
+         s1_body:\n\
+         \x20 %s1_s = add i32 %s1_base, %tid_x4\n\
+         \x20 %s1_fc = add i32 %s1_base, {step_slots}\n\
+         \x20 %s1_full = icmp sle i32 %s1_fc, %n_slots\n\
+         \x20 br i1 %s1_full, label %s1_ld_full, label %s1_ld_tail\n\n\
+         s1_ld_full:\n\
+         \x20 %s1_sf64 = zext i32 %s1_s to i64\n\
+         \x20 %s1_pf = getelementptr inbounds i32, ptr addrspace(1) %ids_ptr, i64 %s1_sf64\n\
+         \x20 %s1_vf = load <4 x i32>, ptr addrspace(1) %s1_pf, align 16\n\
+         \x20 br label %s1_proc\n\n\
+         s1_ld_tail:\n\
+         \x20 %s1_lok = icmp slt i32 %s1_s, %n_slots\n\
+         \x20 br i1 %s1_lok, label %s1_lt_in, label %s1_lt_oob\n\n\
+         s1_lt_in:\n\
+         \x20 %s1_st64 = zext i32 %s1_s to i64\n\
+         \x20 %s1_pt = getelementptr inbounds i32, ptr addrspace(1) %ids_ptr, i64 %s1_st64\n\
+         \x20 %s1_vt = load <4 x i32>, ptr addrspace(1) %s1_pt, align 16\n\
+         \x20 br label %s1_proc\n\n\
+         s1_lt_oob:\n\
+         \x20 br label %s1_proc\n\n\
+         s1_proc:\n\
+         \x20 %s1_v = phi <4 x i32> [ %s1_vf, %s1_ld_full ], [ %s1_vt, %s1_lt_in ], [ <i32 2147483647, i32 2147483647, i32 2147483647, i32 2147483647>, %s1_lt_oob ]\n"
+    );
+    let (s1_itc_out, s1_np_out) = emit_mm_ids_match_store(
+        out,
+        "s1",
+        "%s1_v",
+        "%expert",
+        "%s1_s",
+        "%s1_itc",
+        "%lt_mask",
+        &store_sym,
+        is_wave64,
+        Some("%s1_np"),
+        "s1_next",
+    );
+    let s1_np_out = s1_np_out.expect("step 1 tracks nex_prev");
+    let _ = write!(
+        out,
+        "  %s1_base_next = add i32 %s1_base, {step_slots}\n\
+         \x20 br label %s1_hdr\n\n\
+         s1_done:\n\
+         \x20 %s1_more_np = icmp slt i32 %s1_base, %n_slots\n\
+         \x20 br i1 %s1_more_np, label %s15_hdr, label %reduce_np\n\n\
+         s15_hdr:\n\
+         \x20 %s15_base = phi i32 [ %s1_base, %s1_done ], [ %s15_base_n, %s15_proc ]\n\
+         \x20 %s15_np = phi i32 [ %s1_np, %s1_done ], [ %s15_np_out, %s15_proc ]\n\
+         \x20 %s15_go = icmp slt i32 %s15_base, %n_slots\n\
+         \x20 br i1 %s15_go, label %s15_body, label %reduce_np\n\n\
+         s15_body:\n\
+         \x20 %s15_s = add i32 %s15_base, %tid_x4\n\
+         \x20 %s15_fc = add i32 %s15_base, {step_slots}\n\
+         \x20 %s15_full = icmp sle i32 %s15_fc, %n_slots\n\
+         \x20 br i1 %s15_full, label %s15_ld_full, label %s15_ld_tail\n\n\
+         s15_ld_full:\n\
+         \x20 %s15_sf64 = zext i32 %s15_s to i64\n\
+         \x20 %s15_pf = getelementptr inbounds i32, ptr addrspace(1) %ids_ptr, i64 %s15_sf64\n\
+         \x20 %s15_vf = load <4 x i32>, ptr addrspace(1) %s15_pf, align 16\n\
+         \x20 br label %s15_proc\n\n\
+         s15_ld_tail:\n\
+         \x20 %s15_lok = icmp slt i32 %s15_s, %n_slots\n\
+         \x20 br i1 %s15_lok, label %s15_lt_in, label %s15_lt_oob\n\n\
+         s15_lt_in:\n\
+         \x20 %s15_st64 = zext i32 %s15_s to i64\n\
+         \x20 %s15_pt = getelementptr inbounds i32, ptr addrspace(1) %ids_ptr, i64 %s15_st64\n\
+         \x20 %s15_vt = load <4 x i32>, ptr addrspace(1) %s15_pt, align 16\n\
+         \x20 br label %s15_proc\n\n\
+         s15_lt_oob:\n\
+         \x20 br label %s15_proc\n\n\
+         s15_proc:\n\
+         \x20 %s15_v = phi <4 x i32> [ %s15_vf, %s15_ld_full ], [ %s15_vt, %s15_lt_in ], [ <i32 2147483647, i32 2147483647, i32 2147483647, i32 2147483647>, %s15_lt_oob ]\n\
+         \x20 %s15_v0 = extractelement <4 x i32> %s15_v, i32 0\n\
+         \x20 %s15_v1 = extractelement <4 x i32> %s15_v, i32 1\n\
+         \x20 %s15_v2 = extractelement <4 x i32> %s15_v, i32 2\n\
+         \x20 %s15_v3 = extractelement <4 x i32> %s15_v, i32 3\n\
+         \x20 %s15_l0 = icmp slt i32 %s15_v0, %expert\n\
+         \x20 %s15_l1 = icmp slt i32 %s15_v1, %expert\n\
+         \x20 %s15_l2 = icmp slt i32 %s15_v2, %expert\n\
+         \x20 %s15_l3 = icmp slt i32 %s15_v3, %expert\n\
+         \x20 %s15_l0z = zext i1 %s15_l0 to i32\n\
+         \x20 %s15_l1z = zext i1 %s15_l1 to i32\n\
+         \x20 %s15_l2z = zext i1 %s15_l2 to i32\n\
+         \x20 %s15_l3z = zext i1 %s15_l3 to i32\n\
+         \x20 %s15_l01 = add i32 %s15_l0z, %s15_l1z\n\
+         \x20 %s15_l23 = add i32 %s15_l2z, %s15_l3z\n\
+         \x20 %s15_ls = add i32 %s15_l01, %s15_l23\n\
+         \x20 %s15_np_out = add i32 %s15_np, %s15_ls\n\
+         \x20 %s15_base_n = add i32 %s15_base, {step_slots}\n\
+         \x20 br label %s15_hdr\n\n\
+         reduce_np:\n\
+         \x20 %np_v = phi i32 [ %s1_np, %s1_done ], [ %s15_np, %s15_hdr ]\n"
+    );
+    let mut np_cur = "%np_v".to_owned();
+    for (step, mask) in [(16, 16415), (8, 8223), (4, 4127), (2, 2079), (1, 1055)] {
+        let _ = write!(
+            out,
+            "  %np_sw_{step} = call i32 @llvm.amdgcn.ds.swizzle(i32 {np_cur}, i32 {mask})\n\
+             \x20 %np_ad_{step} = add i32 {np_cur}, %np_sw_{step}\n"
+        );
+        np_cur = format!("%np_ad_{step}");
+    }
+    let np_total = if is_wave64 {
+        let _ = write!(
+            out,
+            "  %np_bpl = xor i32 %tid, 32\n\
+             \x20 %np_bpa = shl i32 %np_bpl, 2\n\
+             \x20 %np_hi = call i32 @llvm.amdgcn.ds.bpermute(i32 %np_bpa, i32 {np_cur})\n\
+             \x20 %np_tot = add i32 {np_cur}, %np_hi\n"
+        );
+        "%np_tot"
+    } else {
+        np_cur.as_str()
+    };
+    let _ = write!(out, "  br label %s2_enter\n\ns2_enter:\n");
+    let s2_nd = emit_mm_ids_dump_store(
+        out,
+        "s2",
+        np_total,
+        "0",
+        "%s1_itc",
+        "%tid",
+        wave_size,
+        &store_sym,
+        "s2_after",
+    );
+    let _ = write!(
+        out,
+        "s2_after:\n\
+         \x20 br i1 %s1_more_np, label %s3_hdr, label %tile_spec_check\n\n\
+         s3_hdr:\n\
+         \x20 %s3_base = phi i32 [ %s1_base, %s2_after ], [ %s3_base_n, %s3_next ]\n\
+         \x20 %s3_nd = phi i32 [ {s2_nd}, %s2_after ], [ %s3_nd_cur, %s3_next ]\n\
+         \x20 %s3_itc = phi i32 [ 0, %s2_after ], [ %s3_itc_out, %s3_next ]\n\
+         \x20 %s3_go = icmp slt i32 %s3_base, %n_slots\n\
+         \x20 br i1 %s3_go, label %s3_chk_flush, label %s3_tail_flush_chk\n\n\
+         s3_chk_flush:\n\
+         \x20 %s3_need_fl = icmp ugt i32 %s3_itc, {store_limit}\n\
+         \x20 br i1 %s3_need_fl, label %s3f_enter, label %s3_body\n\n\
+         s3f_enter:\n"
+    );
+    let s3f_nd = emit_mm_ids_dump_store(
+        out,
+        "s3f",
+        np_total,
+        "%s3_nd",
+        "%s3_itc",
+        "%tid",
+        wave_size,
+        &store_sym,
+        "s3_body",
+    );
+    let _ = write!(
+        out,
+        "s3_body:\n\
+         \x20 %s3_nd_cur = phi i32 [ %s3_nd, %s3_chk_flush ], [ {s3f_nd}, %s3f_done ]\n\
+         \x20 %s3_itc_cur = phi i32 [ %s3_itc, %s3_chk_flush ], [ 0, %s3f_done ]\n\
+         \x20 %s3_s = add i32 %s3_base, %tid_x4\n\
+         \x20 %s3_fc = add i32 %s3_base, {step_slots}\n\
+         \x20 %s3_full = icmp sle i32 %s3_fc, %n_slots\n\
+         \x20 br i1 %s3_full, label %s3_ld_full, label %s3_ld_tail\n\n\
+         s3_ld_full:\n\
+         \x20 %s3_sf64 = zext i32 %s3_s to i64\n\
+         \x20 %s3_pf = getelementptr inbounds i32, ptr addrspace(1) %ids_ptr, i64 %s3_sf64\n\
+         \x20 %s3_vf = load <4 x i32>, ptr addrspace(1) %s3_pf, align 16\n\
+         \x20 br label %s3_proc\n\n\
+         s3_ld_tail:\n\
+         \x20 %s3_lok = icmp slt i32 %s3_s, %n_slots\n\
+         \x20 br i1 %s3_lok, label %s3_lt_in, label %s3_lt_oob\n\n\
+         s3_lt_in:\n\
+         \x20 %s3_st64 = zext i32 %s3_s to i64\n\
+         \x20 %s3_pt = getelementptr inbounds i32, ptr addrspace(1) %ids_ptr, i64 %s3_st64\n\
+         \x20 %s3_vt = load <4 x i32>, ptr addrspace(1) %s3_pt, align 16\n\
+         \x20 br label %s3_proc\n\n\
+         s3_lt_oob:\n\
+         \x20 br label %s3_proc\n\n\
+         s3_proc:\n\
+         \x20 %s3_v = phi <4 x i32> [ %s3_vf, %s3_ld_full ], [ %s3_vt, %s3_lt_in ], [ <i32 2147483647, i32 2147483647, i32 2147483647, i32 2147483647>, %s3_lt_oob ]\n"
+    );
+    let (s3_itc_out, _) = emit_mm_ids_match_store(
+        out,
+        "s3",
+        "%s3_v",
+        "%expert",
+        "%s3_s",
+        "%s3_itc_cur",
+        "%lt_mask",
+        &store_sym,
+        is_wave64,
+        None,
+        "s3_next",
+    );
+    let _ = write!(
+        out,
+        "  %s3_base_n = add i32 %s3_base, {step_slots}\n\
+         \x20 br label %s3_hdr\n\n\
+         s3_tail_flush_chk:\n\
+         \x20 %s3_has_rem = icmp ugt i32 %s3_itc, 0\n\
+         \x20 br i1 %s3_has_rem, label %s3t_enter, label %tile_spec_check\n\n\
+         s3t_enter:\n"
+    );
+    let s3t_nd = emit_mm_ids_dump_store(
+        out,
+        "s3t",
+        np_total,
+        "%s3_nd",
+        "%s3_itc",
+        "%tid",
+        wave_size,
+        &store_sym,
+        "tile_spec_check",
+    );
+    // Avoid unused register warning when `emit_mm_ids_match_store` formats `%s1_itc_out` / `%s1_np_out`
+    let _ = (s1_itc_out, s1_np_out, s3_itc_out, mask_ty);
+
+    let _ = write!(
+        out,
+        "tile_spec_check:\n\
+         \x20 %ts_np = phi i32 [ 0, %finish_zero ], [ {np_total}, %s2_after ], [ {np_total}, %s3_tail_flush_chk ], [ {np_total}, %s3t_done ]\n\
+         \x20 %ts_nd = phi i32 [ 0, %finish_zero ], [ {s2_nd}, %s2_after ], [ %s3_nd, %s3_tail_flush_chk ], [ {s3t_nd}, %s3t_done ]\n\
+         \x20 %is_l0 = icmp eq i32 %tid, 0\n\
+         \x20 br i1 %is_l0, label %ts_init, label %exit\n\n\
+         ts_init:\n\
+         \x20 %ts_end = add i32 %ts_np, %ts_nd\n\
+         \x20 %ts_min_lt = icmp slt i32 %tw_z, %ts_nd\n\
+         \x20 %ts_min0 = select i1 %ts_min_lt, i32 %tw_z, i32 %ts_nd\n\
+         \x20 %ts_ch0 = add i32 %ts_np, %ts_min0\n\
+         \x20 %tw_zm1 = add i32 %tw_z, -1\n\
+         \x20 %tw_x64 = zext i32 %tw_x to i64\n\
+         \x20 br label %ts_hdr\n\n\
+         ts_hdr:\n\
+         \x20 %ts_cl = phi i32 [ %ts_np, %ts_init ], [ %ts_ch, %ts_body ]\n\
+         \x20 %ts_ch = phi i32 [ %ts_ch0, %ts_init ], [ %ts_ch_n, %ts_body ]\n\
+         \x20 %ts_in = add i32 %ts_cl, %tw_zm1\n\
+         \x20 %ts_in64 = zext i32 %ts_in to i64\n\
+         \x20 %ts_prod = mul i64 %ts_in64, %tw_x64\n\
+         \x20 %ts_hi64 = lshr i64 %ts_prod, 32\n\
+         \x20 %ts_hi = trunc i64 %ts_hi64 to i32\n\
+         \x20 %ts_sum = add i32 %ts_hi, %ts_in\n\
+         \x20 %ts_seam = lshr i32 %ts_sum, %tw_y\n\
+         \x20 %ts_scol = mul i32 %ts_seam, %tw_z\n\
+         \x20 %ts_more = icmp sgt i32 %ts_ch, %ts_scol\n\
+         \x20 br i1 %ts_more, label %ts_body, label %ts_after\n\n\
+         ts_body:\n\
+         \x20 %ts_ch_w = select i1 %is_neg1, i32 %ts_cl, i32 %ts_ch\n\
+         \x20 %ts_v0 = insertelement <4 x i32> undef, i32 %expert, i32 0\n\
+         \x20 %ts_v1 = insertelement <4 x i32> %ts_v0, i32 %ts_cl, i32 1\n\
+         \x20 %ts_v2 = insertelement <4 x i32> %ts_v1, i32 %ts_ch_w, i32 2\n\
+         \x20 %ts_v3 = insertelement <4 x i32> %ts_v2, i32 0, i32 3\n\
+         \x20 %ts_sm64 = zext i32 %ts_seam to i64\n\
+         \x20 %ts_p = getelementptr inbounds <4 x i32>, ptr addrspace(1) %tile_spec_ptr, i64 %ts_sm64\n\
+         \x20 store <4 x i32> %ts_v3, ptr addrspace(1) %ts_p, align 16\n\
+         \x20 %ts_ch_c = add i32 %ts_ch, %tw_z\n\
+         \x20 %ts_ch_lt = icmp slt i32 %ts_ch_c, %ts_end\n\
+         \x20 %ts_ch_n = select i1 %ts_ch_lt, i32 %ts_ch_c, i32 %ts_end\n\
+         \x20 br label %ts_hdr\n\n\
+         ts_after:\n\
+         \x20 br i1 %is_neg1, label %exit, label %ts_extra\n\n\
+         ts_extra:\n\
+         \x20 %ex_in = add i32 %n_slots, %tw_zm1\n\
+         \x20 %ex_in64 = zext i32 %ex_in to i64\n\
+         \x20 %ex_prod = mul i64 %ex_in64, %tw_x64\n\
+         \x20 %ex_hi64 = lshr i64 %ex_prod, 32\n\
+         \x20 %ex_hi = trunc i64 %ex_hi64 to i32\n\
+         \x20 %ex_sum = add i32 %ex_hi, %ex_in\n\
+         \x20 %ex_base = lshr i32 %ex_sum, %tw_y\n\
+         \x20 %ex_idx = add i32 %ex_base, %expert\n\
+         \x20 %ex_i64 = zext i32 %ex_idx to i64\n\
+         \x20 %ex_v0 = insertelement <4 x i32> undef, i32 %expert, i32 0\n\
+         \x20 %ex_v1 = insertelement <4 x i32> %ex_v0, i32 %ts_cl, i32 1\n\
+         \x20 %ex_v2 = insertelement <4 x i32> %ex_v1, i32 %ts_ch, i32 2\n\
+         \x20 %ex_v3 = insertelement <4 x i32> %ex_v2, i32 0, i32 3\n\
+         \x20 %ex_p = getelementptr inbounds <4 x i32>, ptr addrspace(1) %tile_spec_ptr, i64 %ex_i64\n\
+         \x20 store <4 x i32> %ex_v3, ptr addrspace(1) %ex_p, align 16\n\
+         \x20 br label %exit\n\n\
+         exit:\n\
+         \x20 ret void\n\
+         }}\n\n"
+    );
+}
+
 pub(crate) fn append_hybrid_ops_llvm_ir(out: &mut String, target: IsaTarget) {
     emit_bf16_gemv_w64_kernel(out, target, 4);
     emit_topk_moe_w64_kernel(out, target, 4);
@@ -5417,8 +6567,11 @@ pub(crate) fn append_hybrid_ops_llvm_ir(out: &mut String, target: IsaTarget) {
     emit_cvt_v4_kernel(out, 6, true);
     emit_cvt_v4_kernel(out, 6, false);
     emit_quantize_mmq_q8_1_d4_kernel(out, 5);
+    emit_quantize_mmq_q8_1_d4_fanout_kernel(out, 5);
     emit_dsv4_hc_pre_w64_kernel(out, 4);
     emit_dsv4_hc_post_w64_kernel(out, 4);
+    let mm_ids_attr = if target.is_cdna() { 4 } else { 10 };
+    emit_mm_ids_helper_8_kernel(out, target, mm_ids_attr);
 }
 
 #[cfg(test)]
@@ -7124,6 +8277,144 @@ mod tests {
         vy
     }
 
+    /// Bit-exact CPU simulation of `amda_ggml_quantize_mmq_q8_1_d4_fanout` (`scatter=true`).
+    #[allow(clippy::too_many_arguments)]
+    fn sim_quantize_mmq_q8_1_d4_fanout(
+        x: &[f32],
+        ids: &[i32],
+        ne00: i64,
+        s02: i64,
+        ne0: i64,
+        n_tokens: u32,
+        ne1: u32,
+        n_expert_used: u32,
+    ) -> Vec<u8> {
+        let grid_y = (ne0 as u64).div_ceil(512) as u32;
+        let n_blk_row = (ne0 as usize) / 128;
+        let inv127 = 1.0f32 / 127.0f32;
+        let mut vy = vec![0u8; n_blk_row * (ne1 as usize) * 144];
+        for wg_x in 0..n_tokens {
+            let tok = wg_x as i64;
+            for wg_y in 0..grid_y {
+                let mut vals = [[0.0f32; 4]; 128];
+                let mut amax_lane = [0.0f32; 128];
+                let mut active = [false; 128];
+                for tid in 0..128usize {
+                    let i0 = ((i64::from(wg_y) << 7) + tid as i64) << 2;
+                    if i0 >= ne0 || n_expert_used == 0 {
+                        continue;
+                    }
+                    active[tid] = true;
+                    let x_off = tok * s02 + i0;
+                    for c in 0..4usize {
+                        if i0 + (c as i64) < ne00 {
+                            vals[tid][c] = x[(x_off + c as i64) as usize];
+                        }
+                    }
+                    let m01 = vals[tid][0].abs().max(vals[tid][1].abs());
+                    let m23 = vals[tid][2].abs().max(vals[tid][3].abs());
+                    amax_lane[tid] = m01.max(m23);
+                }
+                for step in [4usize, 2, 1] {
+                    let prev = amax_lane;
+                    for tid in 0..128usize {
+                        amax_lane[tid] = prev[tid].max(prev[tid ^ step]);
+                    }
+                }
+                let ids_base = (wg_x as usize) * (n_expert_used as usize);
+                for tid in 0..128usize {
+                    if !active[tid] {
+                        continue;
+                    }
+                    let i0 = ((i64::from(wg_y) << 7) + tid as i64) << 2;
+                    let amax = amax_lane[tid];
+                    let qd = amax * inv127;
+                    let qinv = if amax != 0.0f32 && !amax.is_nan() {
+                        127.0f32 * (1.0f32 / amax)
+                    } else {
+                        0.0f32
+                    };
+                    let mut q = [0i32; 4];
+                    for c in 0..4usize {
+                        q[c] = (vals[tid][c] * qinv).round().clamp(-127.0f32, 127.0f32) as i32;
+                    }
+                    let qpak = (q[0] & 255)
+                        | ((q[1] & 255) << 8)
+                        | ((q[2] & 255) << 16)
+                        | (q[3] << 24);
+                    let ib0 = (i0 as usize) >> 7;
+                    let lane32 = tid & 31;
+                    for slot in 0..n_expert_used as usize {
+                        let id_raw = ids[ids_base + slot];
+                        if (id_raw as u32) >= ne1 {
+                            continue;
+                        }
+                        let blk_idx = ib0 * (ne1 as usize) + (id_raw as usize);
+                        let blk_byte = blk_idx * 144;
+                        let q_byte = blk_byte + (lane32 + 4) * 4;
+                        vy[q_byte..q_byte + 4].copy_from_slice(&(qpak as u32).to_le_bytes());
+                        if (tid & 7) == 0 {
+                            let s_idx = lane32 >> 3;
+                            let d_byte = blk_byte + s_idx * 4;
+                            vy[d_byte..d_byte + 4].copy_from_slice(&qd.to_le_bytes());
+                        }
+                    }
+                }
+            }
+        }
+        vy
+    }
+
+    /// Reference implementation of upstream `quantize_mmq_q8_1<float, D4, scatter=true>` (`ade310008`).
+    #[allow(clippy::too_many_arguments)]
+    fn ref_quantize_mmq_q8_1_d4_fanout(
+        x: &[f32],
+        ids: &[i32],
+        ne00: i64,
+        s02: i64,
+        ne0: i64,
+        n_tokens: u32,
+        ne1: u32,
+        n_expert_used: u32,
+    ) -> Vec<u8> {
+        let n_blk_row = (ne0 as usize) / 128;
+        let mut vy = vec![0u8; n_blk_row * (ne1 as usize) * 144];
+        for tok in 0..n_tokens as usize {
+            let base = tok * (s02 as usize);
+            for ib0 in 0..n_blk_row {
+                for s in 0..4usize {
+                    let mut vals = [0.0f32; 32];
+                    let mut amax = 0.0f32;
+                    for (k, dst) in vals.iter_mut().enumerate() {
+                        let col = ib0 * 128 + s * 32 + k;
+                        if (col as i64) < ne00 {
+                            let v = x[base + col];
+                            *dst = v;
+                            amax = amax.max(v.abs());
+                        }
+                    }
+                    let d = amax / 127.0f32;
+                    let inv = if amax > 0.0f32 { 127.0f32 / amax } else { 0.0f32 };
+                    let qs: [u8; 32] = core::array::from_fn(|k| {
+                        (vals[k] * inv).round().clamp(-127.0f32, 127.0f32) as i8 as u8
+                    });
+                    for slot in 0..n_expert_used as usize {
+                        let id = ids[tok * (n_expert_used as usize) + slot];
+                        if id < 0 || id as u32 >= ne1 {
+                            continue;
+                        }
+                        let blk_byte = (ib0 * (ne1 as usize) + id as usize) * 144;
+                        vy[blk_byte + s * 4..blk_byte + s * 4 + 4]
+                            .copy_from_slice(&d.to_le_bytes());
+                        vy[blk_byte + 16 + s * 32..blk_byte + 16 + s * 32 + 32]
+                            .copy_from_slice(&qs);
+                    }
+                }
+            }
+        }
+        vy
+    }
+
     #[test]
     fn quantize_mmq_q8_1_d4_parse_decode_and_reject() {
         let sym_b0 = "_Z17quantize_mmq_q8_1IfL18mmq_q8_1_ds_layout0ELb0EEvPKT_PKiPvllllliii";
@@ -7140,21 +8431,21 @@ mod tests {
             parse_ggml_quantize_mmq_symbol(sym_b0, &meta11_b0),
             Some(ParsedGgmlQuantizeMmqSymbol {
                 ds_layout: 0,
-                need_check: false,
+                scatter: false,
             })
         );
         assert_eq!(
             parse_ggml_quantize_mmq_symbol(sym_b1, &meta11_b1),
             Some(ParsedGgmlQuantizeMmqSymbol {
                 ds_layout: 0,
-                need_check: true,
+                scatter: true,
             })
         );
         assert_eq!(
             parse_ggml_quantize_mmq_symbol(sym_legacy, &meta10),
             Some(ParsedGgmlQuantizeMmqSymbol {
                 ds_layout: 0,
-                need_check: false,
+                scatter: false,
             })
         );
         assert_eq!(
@@ -7178,7 +8469,7 @@ mod tests {
         // Verify all 4 live llama-b13146 Qwen4-35B-A3B Q8_0 pp512 shapes (arg[10] == 0, ids == NULL).
         let parsed = ParsedGgmlQuantizeMmqSymbol {
             ds_layout: 0,
-            need_check: false,
+            scatter: false,
         };
         for (ne1, gy, ne0) in [
             (512i32, 4u32, 2048i64),
@@ -7209,6 +8500,7 @@ mod tests {
             .expect("live b13146 pp512 shape must decode");
             assert_eq!(dec.grid_dim, [ne1 as u32, gy, 1]);
             assert_eq!(dec.block_dim, [128, 1, 1]);
+            assert_eq!(dec.n_expert_used, 0);
             assert_eq!(u64::from_le_bytes(dec.kernarg[0..8].try_into().unwrap()), 0x1000);
             assert_eq!(u64::from_le_bytes(dec.kernarg[8..16].try_into().unwrap()), 0);
             assert_eq!(u64::from_le_bytes(dec.kernarg[16..24].try_into().unwrap()), 0x8000);
@@ -7217,7 +8509,74 @@ mod tests {
             assert_eq!(u32::from_le_bytes(dec.kernarg[64..68].try_into().unwrap()), ne1 as u32);
             assert_eq!(u32::from_le_bytes(dec.kernarg[68..72].try_into().unwrap()), 1);
             assert_eq!(u32::from_le_bytes(dec.kernarg[72..76].try_into().unwrap()), 1);
+            assert_eq!(u32::from_le_bytes(dec.kernarg[76..80].try_into().unwrap()), 0);
         }
+
+        // Live shape 1: ELb1E (`scatter=true`, `ids != NULL`, `arg[10]=8`)
+        // grid=[512, 4, 1], block=[128, 1, 1], ne00=2048, s01=0, s02=2048, s03=0, ne0=2048, ne1=4096, ne2=1, arg10=8
+        let parsed_b1 = ParsedGgmlQuantizeMmqSymbol {
+            ds_layout: 0,
+            scatter: true,
+        };
+        let ka_live_b1 = pack_ptx_qmmq_ka(
+            0x1000,
+            0x2000,
+            0x8000,
+            2048,
+            0,
+            2048,
+            0,
+            2048,
+            4096,
+            1,
+            Some(8),
+        );
+        let dec_b1 = decode_ggml_quantize_mmq_launch(
+            parsed_b1,
+            &meta11_b1,
+            [512, 4, 1],
+            [128, 1, 1],
+            &ka_live_b1,
+        )
+        .expect("live b13146 ELb1E fanout shape must decode");
+        assert_eq!(dec_b1.grid_dim, [512, 4, 1]);
+        assert_eq!(dec_b1.block_dim, [128, 1, 1]);
+        assert_eq!(dec_b1.s01, 0);
+        assert_eq!(dec_b1.s02, 2048);
+        assert_eq!(dec_b1.ne1, 4096);
+        assert_eq!(dec_b1.n_expert_used, 8);
+        assert_eq!(u32::from_le_bytes(dec_b1.kernarg[76..80].try_into().unwrap()), 8);
+
+        // Live shape 2: ELb0E (`scatter=false`, `ids != NULL`, `arg[10]=0`)
+        // grid=[4096, 1, 1], block=[128, 1, 1], ne00=512, s01=512, s02=4096, s03=2097152, ne0=512, ne1=4096, ne2=1, arg10=0
+        let ka_live_b0_ids = pack_ptx_qmmq_ka(
+            0x1000,
+            0x2000,
+            0x8000,
+            512,
+            512,
+            4096,
+            2_097_152,
+            512,
+            4096,
+            1,
+            Some(0),
+        );
+        let dec_b0_ids = decode_ggml_quantize_mmq_launch(
+            parsed,
+            &meta11_b0,
+            [4096, 1, 1],
+            [128, 1, 1],
+            &ka_live_b0_ids,
+        )
+        .expect("live b13146 ELb0E ids!=NULL shape must decode");
+        assert_eq!(dec_b0_ids.grid_dim, [4096, 1, 1]);
+        assert_eq!(dec_b0_ids.ids_ptr, 0x2000);
+        assert_eq!(dec_b0_ids.s01, 512);
+        assert_eq!(dec_b0_ids.s02, 4096);
+        assert_eq!(dec_b0_ids.s03, 2_097_152);
+        assert_eq!(dec_b0_ids.n_expert_used, 0);
+        assert_eq!(u32::from_le_bytes(dec_b0_ids.kernarg[76..80].try_into().unwrap()), 0);
 
         // Legacy 10-arg defaults ne3 = 1 and accepts multi-batch when ids == NULL
         let ka10 = pack_ptx_qmmq_ka(0x1000, 0, 0x8000, 256, 256, 256 * 8, 0, 256, 8, 3, None);
@@ -7227,40 +8586,73 @@ mod tests {
         assert_eq!(dec10.ne2, 3);
         assert_eq!(dec10.ne3, 1);
 
-        // 11-arg b13146 rejects non-zero arg[10] (expert fanout), non-null ids, or need_check=true
-        let ka_fanout = pack_ptx_qmmq_ka(0x1000, 0, 0x8000, 512, 512, 2048, 0, 512, 4, 1, Some(8));
+        // Reject invalid ELb0E/ELb1E combinations
+        // - ELb0E rejects non-zero arg[10]
+        let ka_fanout_b0 =
+            pack_ptx_qmmq_ka(0x1000, 0x2000, 0x8000, 512, 512, 2048, 0, 512, 4, 1, Some(8));
         assert!(decode_ggml_quantize_mmq_launch(
             parsed,
             &meta11_b0,
             [4, 1, 1],
             [128, 1, 1],
-            &ka_fanout
+            &ka_fanout_b0
         )
         .is_none());
-        let ka_ids11 = pack_ptx_qmmq_ka(0x1000, 0x2000, 0x8000, 512, 512, 0, 0, 512, 4, 1, Some(0));
-        assert!(decode_ggml_quantize_mmq_launch(
-            parsed,
-            &meta11_b0,
-            [4, 1, 1],
-            [128, 1, 1],
-            &ka_ids11
-        )
-        .is_none());
-        let parsed_b1 = ParsedGgmlQuantizeMmqSymbol {
-            ds_layout: 0,
-            need_check: true,
-        };
-        let ka_b1_ok = pack_ptx_qmmq_ka(0x1000, 0, 0x8000, 512, 512, 2048, 0, 512, 4, 1, Some(0));
+        // - ELb1E rejects arg[10] == 0, ids == NULL, ne2 > 1, grid.z > 1, bad grid.y, legacy 10-arg
+        let ka_b1_arg0 = pack_ptx_qmmq_ka(0x1000, 0x2000, 0x8000, 512, 0, 512, 0, 512, 32, 1, Some(0));
         assert!(decode_ggml_quantize_mmq_launch(
             parsed_b1,
-            &make_quantize_mmq_meta(sym_b1, true),
+            &meta11_b1,
             [4, 1, 1],
             [128, 1, 1],
-            &ka_b1_ok
+            &ka_b1_arg0
+        )
+        .is_none());
+        let ka_b1_null_ids = pack_ptx_qmmq_ka(0x1000, 0, 0x8000, 512, 0, 512, 0, 512, 32, 1, Some(8));
+        assert!(decode_ggml_quantize_mmq_launch(
+            parsed_b1,
+            &meta11_b1,
+            [4, 1, 1],
+            [128, 1, 1],
+            &ka_b1_null_ids
+        )
+        .is_none());
+        let ka_b1_ne2 = pack_ptx_qmmq_ka(0x1000, 0x2000, 0x8000, 512, 0, 512, 0, 512, 32, 2, Some(8));
+        assert!(decode_ggml_quantize_mmq_launch(
+            parsed_b1,
+            &meta11_b1,
+            [4, 1, 1],
+            [128, 1, 1],
+            &ka_b1_ne2
+        )
+        .is_none());
+        assert!(decode_ggml_quantize_mmq_launch(
+            parsed_b1,
+            &meta11_b1,
+            [4, 1, 2],
+            [128, 1, 1],
+            &ka_live_b1
+        )
+        .is_none());
+        assert!(decode_ggml_quantize_mmq_launch(
+            parsed_b1,
+            &meta11_b1,
+            [512, 3, 1],
+            [128, 1, 1],
+            &ka_live_b1
+        )
+        .is_none());
+        let ka_b1_10 = pack_ptx_qmmq_ka(0x1000, 0x2000, 0x8000, 512, 0, 512, 0, 512, 32, 1, None);
+        assert!(decode_ggml_quantize_mmq_launch(
+            parsed_b1,
+            &meta10,
+            [4, 1, 1],
+            [128, 1, 1],
+            &ka_b1_10
         )
         .is_none());
 
-        // Legacy 10-arg non-null ids: accepted when ne2==1, rejected when ne2>1
+        // ELb0E non-null ids: accepted when ne2==1 (both 10-arg and 11-arg), rejected when ne2>1
         let ka_ids_ok = pack_ptx_qmmq_ka(0x1000, 0x2000, 0x8000, 512, 512, 0, 0, 512, 4, 1, None);
         assert!(decode_ggml_quantize_mmq_launch(
             parsed,
@@ -7278,6 +8670,16 @@ mod tests {
             [4, 1, 2],
             [128, 1, 1],
             &ka_ids_bad_batch
+        )
+        .is_none());
+        let ka_ids11_bad_batch =
+            pack_ptx_qmmq_ka(0x1000, 0x2000, 0x8000, 512, 512, 2048, 0, 512, 4, 2, Some(0));
+        assert!(decode_ggml_quantize_mmq_launch(
+            parsed,
+            &meta11_b0,
+            [4, 1, 2],
+            [128, 1, 1],
+            &ka_ids11_bad_batch
         )
         .is_none());
 
@@ -7387,12 +8789,113 @@ mod tests {
             let off = (ib0 * 6 + 2) * 144;
             assert!(sim_id[off..off + 144].iter().all(|&b| b == 0));
         }
+
+        // Case 4: ELb0E live shape pattern (ids != NULL, s01=512, s02=4096, s03=2097152, ne2=1, ne3=1)
+        let ids_b0 = [2i32, 0, 3, 1, 2, 0, 3, 1];
+        let sim_b0_ids = sim_quantize_mmq_q8_1_d4(
+            &x_src,
+            Some(&ids_b0),
+            512,
+            512,
+            4096,
+            2_097_152,
+            512,
+            8,
+            1,
+            1,
+        );
+        let ref_b0_ids = ref_quantize_mmq_q8_1_d4(
+            &x_src,
+            Some(&ids_b0),
+            512,
+            512,
+            4096,
+            2_097_152,
+            512,
+            8,
+            1,
+            1,
+        );
+        assert_eq!(sim_b0_ids, ref_b0_ids, "ELb0E ids!=NULL must be bit-exact");
+
+        // Case 5: ELb1E fanout (`scatter=true`, `arg10=8`, `s01=0`, `ne00=ne0=640`)
+        let n_tok = 3u32;
+        let ne_exp = 8u32;
+        let ne1_f = n_tok * ne_exp;
+        let x_f: Vec<f32> = (0..(640 * n_tok as usize)).map(|_| next_f32()).collect();
+        let mut x_f = x_f;
+        for v in &mut x_f[64..96] {
+            *v = 0.0;
+        }
+        // Permuted inverse map covering [0, 24)
+        let ids_f: Vec<i32> = (0..ne1_f as i32).map(|k| (k * 7 + 3) % (ne1_f as i32)).collect();
+        let sim_f = sim_quantize_mmq_q8_1_d4_fanout(&x_f, &ids_f, 640, 640, 640, n_tok, ne1_f, ne_exp);
+        let ref_f = ref_quantize_mmq_q8_1_d4_fanout(&x_f, &ids_f, 640, 640, 640, n_tok, ne1_f, ne_exp);
+        assert_eq!(sim_f.len(), ref_f.len());
+        // Quantized i8 bytes match exactly; fast `*(1/127)` d4 floats match within 1 ULP.
+        let n_blk_f = 640 / 128;
+        for ib in 0..(n_blk_f * ne1_f as usize) {
+            let base = ib * 144;
+            for s in 0..4usize {
+                let ds = f32::from_le_bytes(sim_f[base + s * 4..base + s * 4 + 4].try_into().unwrap());
+                let dr = f32::from_le_bytes(ref_f[base + s * 4..base + s * 4 + 4].try_into().unwrap());
+                let ulp_diff = (ds.to_bits() as i64 - dr.to_bits() as i64).unsigned_abs();
+                assert!(ulp_diff <= 1, "d4 diff {ulp_diff} ULP at blk={ib} sub={s}: {ds} vs {dr}");
+            }
+            assert_eq!(
+                &sim_f[base + 16..base + 144],
+                &ref_f[base + 16..base + 144],
+                "fanout qs mismatch at blk={ib}"
+            );
+        }
+
+        // Case 6: ELb1E fanout edge cases — duplicate ids, negative sentinel, out-of-range id, non-8 arg10, tail ne00 < ne0
+        let ids_edge = [
+            2i32, 2, -1, 99, 0, 1, 5, 3, // token 0: triggers fallback loop (neg & OOB) + duplicate 2
+            4, 4, 4, 6, 7, 8, 9, 10,     // token 1: all valid, duplicates
+        ];
+        for tail_ne00 in [129i64, 130, 131, 256] {
+            let tail_ne0 = ((tail_ne00 + 127) / 128) * 128;
+            let x_e: Vec<f32> = (0..(tail_ne00 as usize * 2)).map(|_| next_f32()).collect();
+            let sim_e = sim_quantize_mmq_q8_1_d4_fanout(&x_e, &ids_edge, tail_ne00, tail_ne00, tail_ne0, 2, 12, 8);
+            let ref_e = ref_quantize_mmq_q8_1_d4_fanout(&x_e, &ids_edge, tail_ne00, tail_ne00, tail_ne0, 2, 12, 8);
+            let n_blk_e = (tail_ne0 as usize) / 128;
+            for ib in 0..(n_blk_e * 12) {
+                let base = ib * 144;
+                assert_eq!(&sim_e[base + 16..base + 144], &ref_e[base + 16..base + 144]);
+                for s in 0..4usize {
+                    let ds = f32::from_le_bytes(sim_e[base + s * 4..base + s * 4 + 4].try_into().unwrap());
+                    let dr = f32::from_le_bytes(ref_e[base + s * 4..base + s * 4 + 4].try_into().unwrap());
+                    assert!((ds.to_bits() as i64 - dr.to_bits() as i64).unsigned_abs() <= 1);
+                }
+            }
+            // Row 11 was never targeted by any valid id: must remain strictly zero.
+            for ib0 in 0..n_blk_e {
+                let off = (ib0 * 12 + 11) * 144;
+                assert!(sim_e[off..off + 144].iter().all(|&b| b == 0));
+            }
+        }
+
+        // Case 7: ELb1E non-8 fanout count (n_expert_used = 3)
+        let ids_n3 = [1i32, -1, 4, 0, 2, 2];
+        let x_n3: Vec<f32> = (0..(512 * 2)).map(|_| next_f32()).collect();
+        let sim_n3 = sim_quantize_mmq_q8_1_d4_fanout(&x_n3, &ids_n3, 512, 512, 512, 2, 6, 3);
+        let ref_n3 = ref_quantize_mmq_q8_1_d4_fanout(&x_n3, &ids_n3, 512, 512, 512, 2, 6, 3);
+        for ib in 0..(4 * 6) {
+            let base = ib * 144;
+            assert_eq!(&sim_n3[base + 16..base + 144], &ref_n3[base + 16..base + 144]);
+            for s in 0..4usize {
+                let ds = f32::from_le_bytes(sim_n3[base + s * 4..base + s * 4 + 4].try_into().unwrap());
+                let dr = f32::from_le_bytes(ref_n3[base + s * 4..base + s * 4 + 4].try_into().unwrap());
+                assert!((ds.to_bits() as i64 - dr.to_bits() as i64).unsigned_abs() <= 1);
+            }
+        }
     }
 
     #[test]
     fn quantize_mmq_q8_1_d4_llvm_ir_validates_all_targets() {
-        assert_eq!(crate::q4_gemv::Q4_GEMV_AOT_TAG, b"; AMDA_Q4_GEMV_MODULE v23");
-        assert_eq!(HYBRID_OPS_KERNEL_COUNT, 15);
+        assert_eq!(crate::q4_gemv::Q4_GEMV_AOT_TAG, b"; AMDA_Q4_GEMV_MODULE v24");
+        assert_eq!(HYBRID_OPS_KERNEL_COUNT, 17);
 
         for target in [
             IsaTarget::Gfx942,
@@ -7400,38 +8903,743 @@ mod tests {
             IsaTarget::Gfx1100,
             IsaTarget::Gfx1200,
         ] {
-            let meta = quantize_mmq_q8_1_d4_kernel_metadata(target);
-            assert_eq!(meta.name, GGML_QUANTIZE_MMQ_Q8_1_D4_KERNEL_NAME);
-            assert_eq!(meta.kernarg_segment_size, 80);
-            assert_eq!(meta.group_segment_fixed_size, 0);
+            let ir = crate::q4_gemv::emit_q4_gemv_module_llvm_ir(target);
+            for (meta, kname, is_fanout) in [
+                (
+                    quantize_mmq_q8_1_d4_kernel_metadata(target),
+                    GGML_QUANTIZE_MMQ_Q8_1_D4_KERNEL_NAME,
+                    false,
+                ),
+                (
+                    quantize_mmq_q8_1_d4_fanout_kernel_metadata(target),
+                    GGML_QUANTIZE_MMQ_Q8_1_D4_FANOUT_KERNEL_NAME,
+                    true,
+                ),
+            ] {
+                assert_eq!(meta.name, kname);
+                assert_eq!(meta.kernarg_segment_size, 80);
+                assert_eq!(meta.group_segment_fixed_size, 0);
+                assert_eq!(meta.private_segment_fixed_size, 0);
+                assert_eq!(meta.max_flat_workgroup_size, 128);
+                assert_eq!(meta.wavefront_size, if target.is_cdna() { 64 } else { 32 });
+
+                let marker = format!("define amdgpu_kernel void @{kname}(");
+                let start = ir
+                    .find(&marker)
+                    .unwrap_or_else(|| panic!("missing {kname} for {target}"));
+                let rest = &ir[start..];
+                let end = rest.find("\n}\n").expect("closing brace for kernel");
+                let fn_ir = &rest[..end + 2];
+
+                assert!(fn_ir.contains(") #5 {"), "expected flat-wg-size=128 attr #5");
+                assert!(
+                    ir.contains("\"amdgpu-flat-work-group-size\"=\"128,128\""),
+                    "attr #5 must declare 128,128 workgroup size"
+                );
+                assert!(!fn_ir.contains("addrspace(3)"), "must use 0 B LDS");
+                assert!(!fn_ir.contains("s.barrier"), "must use 0 barriers");
+                assert!(fn_ir.contains("load <4 x float>, ptr addrspace(1) %xvp, align 4"));
+                assert!(fn_ir.contains("@llvm.round.f32("));
+                assert!(fn_ir.contains("float -127.0") && fn_ir.contains("float 127.0"));
+                if is_fanout {
+                    assert!(fn_ir.contains("@llvm.amdgcn.ds.swizzle(i32 %qmf_mx_ri_4, i32 4127)"));
+                    assert!(fn_ir.contains("@llvm.amdgcn.ds.swizzle(i32 %qmf_mx_ri_2, i32 2079)"));
+                    assert!(fn_ir.contains("@llvm.amdgcn.ds.swizzle(i32 %qmf_mx_ri_1, i32 1055)"));
+                    assert!(
+                        fn_ir.contains("@llvm.amdgcn.rcp.f32("),
+                        "fanout must use fast hardware rcp"
+                    );
+                    assert!(
+                        !fn_ir.contains("fdiv "),
+                        "fanout must avoid IEEE 754 software fdiv"
+                    );
+                    assert!(fn_ir.contains("store i32 %qpak, ptr addrspace(1) %f8_qp_0, align 4"));
+                    assert!(fn_ir.contains("store i32 %qpak, ptr addrspace(1) %qp, align 4"));
+                } else {
+                    assert!(fn_ir.contains("@llvm.amdgcn.ds.swizzle(i32 %qm_mx_ri_4, i32 4127)"));
+                    assert!(fn_ir.contains("@llvm.amdgcn.ds.swizzle(i32 %qm_mx_ri_2, i32 2079)"));
+                    assert!(fn_ir.contains("@llvm.amdgcn.ds.swizzle(i32 %qm_mx_ri_1, i32 1055)"));
+                }
+
+                // Basic structural IR verification: balanced braces, unique labels, all phi preds exist.
+                assert_eq!(fn_ir.matches('{').count(), fn_ir.matches('}').count());
+                let mut labels = std::collections::HashSet::new();
+                for line in fn_ir.lines() {
+                    if let Some(lbl) = line.strip_suffix(':') {
+                        if !lbl.starts_with(' ') && !lbl.starts_with('\t') {
+                            assert!(labels.insert(lbl), "duplicate label {lbl} in {kname} on {target}");
+                        }
+                    }
+                }
+                for line in fn_ir.lines() {
+                    let t = line.trim();
+                    if t.contains("= phi ") {
+                        let mut rest = t;
+                        while let Some(pos) = rest.find(", %") {
+                            let after = &rest[pos + 3..];
+                            let end_lbl = after.find([' ', ']']).unwrap_or(after.len());
+                            let pred = &after[..end_lbl];
+                            assert!(
+                                labels.contains(pred),
+                                "missing phi pred %{pred} in `{t}` ({kname} on {target})"
+                            );
+                            rest = &after[end_lbl..];
+                        }
+                    }
+                }
+                // Verify every `@llvm.*` intrinsic called inside `fn_ir` is declared in the module.
+                let mut scan = fn_ir;
+                while let Some(pos) = scan.find("@llvm.") {
+                    let after = &scan[pos..];
+                    let name_end = after.find('(').expect("intrinsic call paren");
+                    let intr = &after[..name_end];
+                    assert!(
+                        ir.contains(&format!(" {intr}(")),
+                        "undeclared intrinsic {intr} in module for {target}"
+                    );
+                    scan = &after[name_end..];
+                }
+            }
+        }
+    }
+
+    fn mm_ids_init_fastdiv(d: u32) -> [u32; 3] {
+        assert!(d > 0);
+        let mut l = 0u32;
+        while l < 32 && (1u32 << l) < d {
+            l += 1;
+        }
+        assert!(l < 32);
+        let mp = (((1u64 << 32) * ((1u64 << l) - u64::from(d))) / u64::from(d) + 1) as u32;
+        [mp, l, d]
+    }
+
+    fn mm_ids_fastdiv(n: u32, fd: [u32; 3]) -> u32 {
+        let hi = ((u64::from(n) * u64::from(fd[0])) >> 32) as u32;
+        hi.wrapping_add(n) >> fd[1]
+    }
+
+    fn mm_ids_ref_metadata(name: &str, bool_size: u32) -> KernelMetadata {
+        let args = vec![
+            ptr_arg("ids", 0),
+            ptr_arg("ids_src1", 8),
+            ptr_arg("ids_dst", 16),
+            ptr_arg("tile_spec", 24),
+            val32_arg("n_tokens", 32),
+            val32_arg("n_expert_used_var", 36),
+            val32_arg("nchannels_y", 40),
+            KernelArgMetadata {
+                name: "tile_width".to_owned(),
+                offset: 44,
+                size: 12,
+                value_kind: ValueKind::ByValue,
+            },
+            val32_arg("si1", 56),
+            val32_arg("sis1", 60),
+            KernelArgMetadata {
+                name: "write_inverse".to_owned(),
+                offset: 64,
+                size: bool_size,
+                value_kind: ValueKind::ByValue,
+            },
+            val32_arg("ne_store", 68),
+            ptr_arg("dst", 72),
+            val32_arg("n_experts", 80),
+            val32_arg("nrows", 84),
+            i64_arg("stride_channel_dst", 88),
+            i64_arg("stride_col_dst", 96),
+        ];
+        KernelMetadata {
+            symbol: format!("{name}.kd"),
+            name: name.to_owned(),
+            kernarg_segment_size: 104,
+            group_segment_fixed_size: 2560,
+            private_segment_fixed_size: 0,
+            wavefront_size: 32,
+            max_flat_workgroup_size: 32,
+            args,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ref_mm_ids_helper_8(
+        ids: &[i32],
+        n_experts: i32,
+        n_tokens: i32,
+        nchannels_y: i32,
+        tile_width: u32,
+        si1: i32,
+        sis1: i32,
+        write_inverse: bool,
+        nrows: i32,
+        stride_channel_dst: i64,
+        stride_col_dst: i64,
+        grid_x: u32,
+        dst: &mut [f32],
+    ) -> (Vec<i32>, Vec<i32>, Vec<[i32; 4]>) {
+        let n_expert_used = 8i32;
+        let tw = mm_ids_init_fastdiv(tile_width);
+        let n_slots = (n_tokens * n_expert_used) as usize;
+        let n_seams = mm_ids_fastdiv(n_slots as u32 + tw[2] - 1, tw) as usize;
+        let mut ids_src1 = vec![-999i32; n_slots];
+        let mut ids_dst = vec![-999i32; n_slots];
+        let mut tile_spec = vec![[-999i32; 4]; n_seams + n_experts as usize];
+
+        for bx in 0..grid_x {
+            if bx as i32 > n_experts {
+                let nblocks = grid_x - n_experts as u32 - 1;
+                let mut it = (bx - n_experts as u32 - 1) as i32;
+                while it < n_tokens {
+                    for iex in 0..n_expert_used {
+                        if ids[(it * si1 + iex) as usize] >= 0 {
+                            continue;
+                        }
+                        let row_off =
+                            it as i64 * stride_col_dst + iex as i64 * stride_channel_dst;
+                        for i in 0..nrows {
+                            dst[(row_off + i as i64) as usize] = 0.0;
+                        }
+                    }
+                    it += nblocks as i32;
+                }
+                continue;
+            }
+            let expert = if bx as i32 == n_experts { -1 } else { bx as i32 };
+            let mut nex_prev = 0i32;
+            let mut store = Vec::new();
+            for it in 0..n_tokens {
+                for iex in 0..n_expert_used {
+                    let ef = ids[(it * si1 + iex) as usize];
+                    if ef < expert {
+                        nex_prev += 1;
+                    }
+                    if ef == expert {
+                        store.push((it, iex));
+                    }
+                }
+            }
+            for (k, &(it, iex)) in store.iter().enumerate() {
+                let out_i = (nex_prev + k as i32) as usize;
+                ids_dst[out_i] = it * n_expert_used + iex;
+                if write_inverse {
+                    ids_src1[(it * n_expert_used + iex) as usize] = out_i as i32;
+                } else {
+                    ids_src1[out_i] = it * sis1 + (iex % nchannels_y);
+                }
+            }
+            let n_dumped = store.len() as i32;
+            let mut col_low = nex_prev;
+            let mut col_high = nex_prev + (tw[2] as i32).min(n_dumped);
+            while col_high > (mm_ids_fastdiv((col_low + tw[2] as i32 - 1) as u32, tw) * tw[2]) as i32
+            {
+                let seam = mm_ids_fastdiv((col_low + tw[2] as i32 - 1) as u32, tw) as usize;
+                tile_spec[seam] = [
+                    expert,
+                    col_low,
+                    if expert < 0 { col_low } else { col_high },
+                    0,
+                ];
+                col_low = col_high;
+                col_high = (col_high + tw[2] as i32).min(nex_prev + n_dumped);
+            }
+            if expert >= 0 {
+                let idx = mm_ids_fastdiv((n_tokens * n_expert_used) as u32 + tw[2] - 1, tw) as usize
+                    + expert as usize;
+                tile_spec[idx] = [expert, col_low, col_high, 0];
+            }
+        }
+        (ids_src1, ids_dst, tile_spec)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sim_mm_ids_helper_8_native(
+        ids: &[i32],
+        n_experts: i32,
+        n_tokens: i32,
+        nchannels_y: i32,
+        tile_width: u32,
+        sis1: i32,
+        write_inverse: bool,
+        nrows: i32,
+        stride_channel_dst: i64,
+        stride_col_dst: i64,
+        grid_x: u32,
+        wave_size: usize,
+        dst: &mut [f32],
+    ) -> (Vec<i32>, Vec<i32>, Vec<[i32; 4]>) {
+        let tw = mm_ids_init_fastdiv(tile_width);
+        let n_slots = (n_tokens * 8) as usize;
+        let step_slots = wave_size * 4;
+        let store_cap = GGML_MM_IDS_HELPER_8_STORE_CAP as usize;
+        let store_limit = store_cap - step_slots;
+        let n_seams = mm_ids_fastdiv(n_slots as u32 + tw[2] - 1, tw) as usize;
+        let mut ids_src1 = vec![-999i32; n_slots];
+        let mut ids_dst = vec![-999i32; n_slots];
+        let mut tile_spec = vec![[-999i32; 4]; n_seams + n_experts as usize];
+
+        let run_step_match = |base: usize,
+                              expert: i32,
+                              store: &mut [u32],
+                              itc: &mut usize,
+                              mut np_lanes: Option<&mut [i32]>| {
+            let mut my_n = vec![0u32; wave_size];
+            let mut eqs = vec![[false; 4]; wave_size];
+            let mut vals = vec![[i32::MAX; 4]; wave_size];
+            let mut any_e = false;
+            for lane in 0..wave_size {
+                let s = base + lane * 4;
+                if s < n_slots {
+                    vals[lane].copy_from_slice(&ids[s..s + 4]);
+                }
+                if let Some(ref mut npl) = np_lanes.as_deref_mut() {
+                    let lt = vals[lane].iter().filter(|&&v| v < expert).count() as i32;
+                    npl[lane] += lt;
+                }
+                for c in 0..4 {
+                    if vals[lane][c] == expert {
+                        eqs[lane][c] = true;
+                        my_n[lane] += 1;
+                    }
+                }
+                if my_n[lane] != 0 {
+                    any_e = true;
+                }
+            }
+            if any_e {
+                let mut p0 = 0u64;
+                let mut p1 = 0u64;
+                let mut p2 = 0u64;
+                for (lane, &mn) in my_n.iter().enumerate() {
+                    if (mn & 1) != 0 {
+                        p0 |= 1u64 << lane;
+                    }
+                    if (mn & 2) != 0 {
+                        p1 |= 1u64 << lane;
+                    }
+                    if (mn & 4) != 0 {
+                        p2 |= 1u64 << lane;
+                    }
+                }
+                let tot = p0.count_ones() + (p1.count_ones() << 1) + (p2.count_ones() << 2);
+                let base_itc = *itc;
+                assert!(base_itc + tot as usize <= store_cap);
+                for (lane, lane_eqs) in eqs.iter().enumerate().take(wave_size) {
+                    let lt_mask = (1u64 << lane) - 1;
+                    let off = (p0 & lt_mask).count_ones()
+                        + ((p1 & lt_mask).count_ones() << 1)
+                        + ((p2 & lt_mask).count_ones() << 2);
+                    let mut idx = base_itc + off as usize;
+                    let s = base + lane * 4;
+                    for (c, &eq) in lane_eqs.iter().enumerate() {
+                        if eq {
+                            store[idx] = (s + c) as u32;
+                            idx += 1;
+                        }
+                    }
+                }
+                *itc = base_itc + tot as usize;
+            }
+        };
+
+        let dump = |store: &[u32],
+                    itc: usize,
+                    np: i32,
+                    nd: &mut i32,
+                    ids_src1: &mut [i32],
+                    ids_dst: &mut [i32]| {
+            for (k, &slot) in store.iter().take(itc).enumerate() {
+                let out_i = (np + *nd + k as i32) as usize;
+                ids_dst[out_i] = slot as i32;
+                if write_inverse {
+                    ids_src1[slot as usize] = out_i as i32;
+                } else {
+                    let it = (slot >> 3) as i32;
+                    let iex = (slot & 7) as i32;
+                    let m = if nchannels_y == 1 {
+                        0
+                    } else if nchannels_y >= 8 {
+                        iex
+                    } else {
+                        iex % nchannels_y
+                    };
+                    ids_src1[out_i] = it * sis1 + m;
+                }
+            }
+            *nd += itc as i32;
+        };
+
+        for bx in 0..grid_x {
+            if bx as i32 > n_experts {
+                let nblocks = grid_x - n_experts as u32 - 1;
+                let mut it = (bx - n_experts as u32 - 1) as i32;
+                while it < n_tokens && nrows > 0 {
+                    let sb = (it * 8) as usize;
+                    let any_neg = ids[sb..sb + 8].iter().fold(0i32, |a, &b| a | b) < 0;
+                    if any_neg {
+                        for iex in 0..8 {
+                            if ids[sb + iex] < 0 {
+                                let row_off =
+                                    it as i64 * stride_col_dst + iex as i64 * stride_channel_dst;
+                                for i in 0..nrows {
+                                    dst[(row_off + i as i64) as usize] = 0.0;
+                                }
+                            }
+                        }
+                    }
+                    it += nblocks as i32;
+                }
+                continue;
+            }
+            let expert = if bx as i32 == n_experts { -1 } else { bx as i32 };
+            let mut store = vec![0u32; store_cap];
+            let mut np_lanes = vec![0i32; wave_size];
+            let mut itc = 0usize;
+            let mut base = 0usize;
+            while base < n_slots && itc <= store_limit {
+                run_step_match(base, expert, &mut store, &mut itc, Some(&mut np_lanes));
+                base += step_slots;
+            }
+            let base_dumped = base;
+            while base < n_slots {
+                for (lane, np_l) in np_lanes.iter_mut().enumerate().take(wave_size) {
+                    let s = base + lane * 4;
+                    if s < n_slots {
+                        for c in 0..4 {
+                            if ids[s + c] < expert {
+                                *np_l += 1;
+                            }
+                        }
+                    }
+                }
+                base += step_slots;
+            }
+            let nex_prev: i32 = np_lanes.iter().sum();
+            let mut n_dumped = 0i32;
+            dump(&store, itc, nex_prev, &mut n_dumped, &mut ids_src1, &mut ids_dst);
+            if base_dumped < n_slots {
+                let mut b3 = base_dumped;
+                let mut itc3 = 0usize;
+                while b3 < n_slots {
+                    if itc3 > store_limit {
+                        dump(
+                            &store,
+                            itc3,
+                            nex_prev,
+                            &mut n_dumped,
+                            &mut ids_src1,
+                            &mut ids_dst,
+                        );
+                        itc3 = 0;
+                    }
+                    run_step_match(b3, expert, &mut store, &mut itc3, None);
+                    b3 += step_slots;
+                }
+                if itc3 > 0 {
+                    dump(
+                        &store,
+                        itc3,
+                        nex_prev,
+                        &mut n_dumped,
+                        &mut ids_src1,
+                        &mut ids_dst,
+                    );
+                }
+            }
+            let mut col_low = nex_prev;
+            let mut col_high = nex_prev + (tw[2] as i32).min(n_dumped);
+            while col_high > (mm_ids_fastdiv((col_low + tw[2] as i32 - 1) as u32, tw) * tw[2]) as i32
+            {
+                let seam = mm_ids_fastdiv((col_low + tw[2] as i32 - 1) as u32, tw) as usize;
+                tile_spec[seam] = [
+                    expert,
+                    col_low,
+                    if expert < 0 { col_low } else { col_high },
+                    0,
+                ];
+                col_low = col_high;
+                col_high = (col_high + tw[2] as i32).min(nex_prev + n_dumped);
+            }
+            if expert >= 0 {
+                let idx = mm_ids_fastdiv((n_tokens * 8) as u32 + tw[2] - 1, tw) as usize
+                    + expert as usize;
+                tile_spec[idx] = [expert, col_low, col_high, 0];
+            }
+        }
+        (ids_src1, ids_dst, tile_spec)
+    }
+
+    #[test]
+    fn mm_ids_helper_8_symbol_parse_decode_and_guards() {
+        let sym = "_Z13mm_ids_helperILi8EEvPKiPiS2_P25ggml_cuda_mm_id_tile_speciii5uint3iibiPfiill";
+        let meta_b1 = mm_ids_ref_metadata(sym, 1);
+        let parsed = parse_ggml_mm_ids_helper_symbol(sym, &meta_b1).expect("parse b13146 symbol");
+        assert_eq!(parsed.n_expert_used, 8);
+
+        // Reject wrong template arg, wrong arg count, wrong arg size.
+        let sym4 = "_Z13mm_ids_helperILi4EEvPKiPiS2_P25ggml_cuda_mm_id_tile_speciii5uint3iibiPfiill";
+        assert!(parse_ggml_mm_ids_helper_symbol(sym4, &mm_ids_ref_metadata(sym4, 1)).is_none());
+        let sym0 = "_Z13mm_ids_helperILi0EEvPKiPiS2_P25ggml_cuda_mm_id_tile_speciii5uint3iibiPfiill";
+        assert!(parse_ggml_mm_ids_helper_symbol(sym0, &mm_ids_ref_metadata(sym0, 1)).is_none());
+        let mut bad_meta = meta_b1.clone();
+        bad_meta.args.pop();
+        assert!(parse_ggml_mm_ids_helper_symbol(sym, &bad_meta).is_none());
+        let mut bad_tw = meta_b1.clone();
+        bad_tw.args[7].size = 8;
+        assert!(parse_ggml_mm_ids_helper_symbol(sym, &bad_tw).is_none());
+
+        // Valid decode with both 1-byte and 4-byte bool ABI.
+        let tw = mm_ids_init_fastdiv(64);
+        let build_ka = |si1: i32, n_tok: i32, n_ex_var: i32, winv: bool, dst_p: u64, ids_p: u64| {
+            let mut ka = [0u8; 104];
+            ka[0..8].copy_from_slice(&ids_p.to_le_bytes());
+            ka[8..16].copy_from_slice(&0x2000u64.to_le_bytes());
+            ka[16..24].copy_from_slice(&0x3000u64.to_le_bytes());
+            ka[24..32].copy_from_slice(&0x4000u64.to_le_bytes());
+            ka[32..36].copy_from_slice(&n_tok.to_le_bytes());
+            ka[36..40].copy_from_slice(&n_ex_var.to_le_bytes());
+            ka[40..44].copy_from_slice(&1i32.to_le_bytes());
+            ka[44..48].copy_from_slice(&tw[0].to_le_bytes());
+            ka[48..52].copy_from_slice(&tw[1].to_le_bytes());
+            ka[52..56].copy_from_slice(&tw[2].to_le_bytes());
+            ka[56..60].copy_from_slice(&si1.to_le_bytes());
+            ka[60..64].copy_from_slice(&1i32.to_le_bytes());
+            ka[64..68].copy_from_slice(&u32::from(winv).to_le_bytes());
+            ka[68..72].copy_from_slice(&640i32.to_le_bytes());
+            ka[72..80].copy_from_slice(&dst_p.to_le_bytes());
+            ka[80..84].copy_from_slice(&256i32.to_le_bytes());
+            ka[84..88].copy_from_slice(&2048i32.to_le_bytes());
+            ka[88..96].copy_from_slice(&2048i64.to_le_bytes());
+            ka[96..104].copy_from_slice(&(8 * 2048i64).to_le_bytes());
+            ka
+        };
+        let ka_ok = build_ka(8, 512, 8, true, 0x5000, 0x1000);
+        let dec = decode_ggml_mm_ids_helper_launch(
+            parsed,
+            &meta_b1,
+            [561, 1, 1],
+            [32, 1, 1],
+            &ka_ok,
+            64,
+        )
+        .expect("decode valid wave64");
+        assert_eq!(dec.grid_dim, [561, 1, 1]);
+        assert_eq!(dec.block_dim, [64, 1, 1]);
+        assert_eq!(dec.nblocks_zero, 304);
+        assert!(dec.write_inverse);
+        assert_eq!(dec.tile_width, tw);
+        assert_eq!(u32::from_le_bytes(dec.kernarg[88..92].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(dec.kernarg[92..96].try_into().unwrap()), 304);
+
+        let meta_b4 = mm_ids_ref_metadata(sym, 4);
+        assert!(parse_ggml_mm_ids_helper_symbol(sym, &meta_b4).is_some());
+        let dec4 = decode_ggml_mm_ids_helper_launch(
+            parsed,
+            &meta_b4,
+            [561, 1, 1],
+            [32, 1, 1],
+            &ka_ok,
+            32,
+        )
+        .expect("decode valid wave32 4B bool");
+        assert_eq!(dec4.block_dim, [32, 1, 1]);
+
+        // Safety guards: reject strided ids, wrong expert count, unaligned ptr, too many tokens,
+        // short grid, null dst when zero blocks active, zero tile_width.
+        assert!(decode_ggml_mm_ids_helper_launch(
+            parsed,
+            &meta_b1,
+            [561, 1, 1],
+            [32, 1, 1],
+            &build_ka(12, 512, 8, false, 0x5000, 0x1000),
+            64
+        )
+        .is_none());
+        assert!(decode_ggml_mm_ids_helper_launch(
+            parsed,
+            &meta_b1,
+            [561, 1, 1],
+            [32, 1, 1],
+            &build_ka(8, 512, 6, false, 0x5000, 0x1000),
+            64
+        )
+        .is_none());
+        assert!(decode_ggml_mm_ids_helper_launch(
+            parsed,
+            &meta_b1,
+            [561, 1, 1],
+            [32, 1, 1],
+            &build_ka(8, 512, 8, false, 0x5000, 0x1004),
+            64
+        )
+        .is_none());
+        assert!(decode_ggml_mm_ids_helper_launch(
+            parsed,
+            &meta_b1,
+            [561, 1, 1],
+            [32, 1, 1],
+            &build_ka(8, 1 << 22, 8, false, 0x5000, 0x1000),
+            64
+        )
+        .is_none());
+        assert!(decode_ggml_mm_ids_helper_launch(
+            parsed,
+            &meta_b1,
+            [256, 1, 1],
+            [32, 1, 1],
+            &ka_ok,
+            64
+        )
+        .is_none());
+        assert!(decode_ggml_mm_ids_helper_launch(
+            parsed,
+            &meta_b1,
+            [561, 1, 1],
+            [32, 1, 1],
+            &build_ka(8, 512, 8, false, 0, 0x1000),
+            64
+        )
+        .is_none());
+        let mut ka_tw0 = ka_ok;
+        ka_tw0[52..56].copy_from_slice(&0u32.to_le_bytes());
+        assert!(decode_ggml_mm_ids_helper_launch(
+            parsed,
+            &meta_b1,
+            [561, 1, 1],
+            [32, 1, 1],
+            &ka_tw0,
+            64
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn mm_ids_helper_8_bit_exact_cpu_simulation() {
+        // 1. Qwen4-35B-A3B pp512 geometry (n_experts=256, n_tokens=512, grid=561).
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next_u32 = || -> u32 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as u32
+        };
+        let mut q4_ids = Vec::with_capacity(512 * 8);
+        for _ in 0..512 {
+            for _ in 0..8 {
+                let r = next_u32();
+                q4_ids.push(if r % 50 == 0 { -1 } else { (r % 256) as i32 });
+            }
+        }
+        let nrows = 16i32;
+        let sc = nrows as i64;
+        let scol = 8 * sc;
+        for (nch, winv, tw) in [(1, false, 64), (8, false, 64), (1, true, 64), (3, false, 48)] {
+            let mut ref_dst = vec![7.5f32; 512 * 8 * nrows as usize];
+            let ref_out = ref_mm_ids_helper_8(
+                &q4_ids, 256, 512, nch, tw, 8, 1, winv, nrows, sc, scol, 561, &mut ref_dst,
+            );
+            for wave_size in [32usize, 64usize] {
+                let mut sim_dst = vec![7.5f32; 512 * 8 * nrows as usize];
+                let sim_out = sim_mm_ids_helper_8_native(
+                    &q4_ids, 256, 512, nch, tw, 1, winv, nrows, sc, scol, 561, wave_size,
+                    &mut sim_dst,
+                );
+                assert_eq!(sim_out, ref_out, "pp512 mismatch wave={wave_size} nch={nch} winv={winv} tw={tw}");
+                assert_eq!(sim_dst, ref_dst, "pp512 dst zeroing mismatch");
+            }
+        }
+
+        // 2. Tail tokens (0, 1, 7, 15, 16, 17, 31, 32, 33, 513).
+        for n_tok in [0i32, 1, 7, 15, 16, 17, 31, 32, 33, 513] {
+            let ids: Vec<i32> = (0..(n_tok * 8))
+                .map(|i| if i % 19 == 0 { -1 } else { (i * 7 + 3) % 16 })
+                .collect();
+            let grid_x = (16 + 1 + n_tok.min(8)) as u32;
+            let mut ref_dst = vec![3.25f32; (n_tok * 8 * nrows) as usize];
+            let ref_out = ref_mm_ids_helper_8(
+                &ids, 16, n_tok, 2, 32, 8, 3, false, nrows, sc, scol, grid_x, &mut ref_dst,
+            );
+            for wave_size in [32usize, 64usize] {
+                let mut sim_dst = vec![3.25f32; (n_tok * 8 * nrows) as usize];
+                let sim_out = sim_mm_ids_helper_8_native(
+                    &ids, 16, n_tok, 2, 32, 3, false, nrows, sc, scol, grid_x, wave_size,
+                    &mut sim_dst,
+                );
+                assert_eq!(sim_out, ref_out, "tail n_tok={n_tok} wave={wave_size}");
+                assert_eq!(sim_dst, ref_dst, "tail dst n_tok={n_tok} wave={wave_size}");
+            }
+        }
+
+        // 3. Duplicates within same token + all-same-expert collapse forcing Step 1.5 + Step 3 flushes.
+        let mut collapse_ids = vec![3i32; 220 * 8]; // 1760 matches > store_cap (1024)!
+        collapse_ids[0..8].copy_from_slice(&[3, 3, 3, 3, 7, 7, -1, 3]);
+        collapse_ids[8..16].copy_from_slice(&[1, 3, 3, 3, 3, 0, 3, 3]);
+        let mut ref_dst = vec![9.0f32; 220 * 8 * nrows as usize];
+        let ref_out = ref_mm_ids_helper_8(
+            &collapse_ids, 8, 220, 3, 64, 8, 5, false, nrows, sc, scol, 20, &mut ref_dst,
+        );
+        for wave_size in [32usize, 64usize] {
+            let mut sim_dst = vec![9.0f32; 220 * 8 * nrows as usize];
+            let sim_out = sim_mm_ids_helper_8_native(
+                &collapse_ids, 8, 220, 3, 64, 5, false, nrows, sc, scol, 20, wave_size,
+                &mut sim_dst,
+            );
+            assert_eq!(sim_out, ref_out, "collapse/flush mismatch wave={wave_size}");
+            assert_eq!(sim_dst, ref_dst, "collapse/flush dst mismatch wave={wave_size}");
+        }
+        // Also test collapse with write_inverse=true.
+        let mut ref_dst_inv = vec![9.0f32; 220 * 8 * nrows as usize];
+        let ref_inv = ref_mm_ids_helper_8(
+            &collapse_ids, 8, 220, 1, 48, 8, 1, true, nrows, sc, scol, 20, &mut ref_dst_inv,
+        );
+        for wave_size in [32usize, 64usize] {
+            let mut sim_dst_inv = vec![9.0f32; 220 * 8 * nrows as usize];
+            let sim_inv = sim_mm_ids_helper_8_native(
+                &collapse_ids, 8, 220, 1, 48, 1, true, nrows, sc, scol, 20, wave_size,
+                &mut sim_dst_inv,
+            );
+            assert_eq!(sim_inv, ref_inv, "collapse/flush write_inverse wave={wave_size}");
+        }
+    }
+
+    #[test]
+    fn mm_ids_helper_8_llvm_ir_validates_all_targets() {
+        for target in [
+            IsaTarget::Gfx942,
+            IsaTarget::Gfx950,
+            IsaTarget::Gfx1100,
+            IsaTarget::Gfx1200,
+        ] {
+            let meta = mm_ids_helper_8_kernel_metadata(target);
+            assert_eq!(meta.name, GGML_MM_IDS_HELPER_8_KERNEL_NAME);
+            assert_eq!(meta.kernarg_segment_size, 96);
+            assert_eq!(meta.group_segment_fixed_size, 4096);
             assert_eq!(meta.private_segment_fixed_size, 0);
-            assert_eq!(meta.max_flat_workgroup_size, 128);
             assert_eq!(meta.wavefront_size, if target.is_cdna() { 64 } else { 32 });
+            assert_eq!(meta.max_flat_workgroup_size, meta.wavefront_size);
 
             let ir = crate::q4_gemv::emit_q4_gemv_module_llvm_ir(target);
-            let marker = format!("define amdgpu_kernel void @{GGML_QUANTIZE_MMQ_Q8_1_D4_KERNEL_NAME}(");
+            let marker = format!("define amdgpu_kernel void @{GGML_MM_IDS_HELPER_8_KERNEL_NAME}(");
             let start = ir.find(&marker).unwrap_or_else(|| {
-                panic!("missing {GGML_QUANTIZE_MMQ_Q8_1_D4_KERNEL_NAME} for {target}")
+                panic!("missing {GGML_MM_IDS_HELPER_8_KERNEL_NAME} for {target}")
             });
             let rest = &ir[start..];
             let end = rest.find("\n}\n").expect("closing brace for kernel");
             let fn_ir = &rest[..end + 2];
 
-            assert!(fn_ir.contains(") #5 {"), "expected flat-wg-size=128 attr #5");
-            assert!(
-                ir.contains("\"amdgpu-flat-work-group-size\"=\"128,128\""),
-                "attr #5 must declare 128,128 workgroup size"
-            );
-            assert!(!fn_ir.contains("addrspace(3)"), "must use 0 B LDS");
-            assert!(!fn_ir.contains("s.barrier"), "must use 0 barriers");
-            assert!(fn_ir.contains("load <4 x float>, ptr addrspace(1) %xvp, align 4"));
-            assert!(fn_ir.contains("@llvm.amdgcn.ds.swizzle(i32 %qm_mx_ri_4, i32 4127)"));
-            assert!(fn_ir.contains("@llvm.amdgcn.ds.swizzle(i32 %qm_mx_ri_2, i32 2079)"));
-            assert!(fn_ir.contains("@llvm.amdgcn.ds.swizzle(i32 %qm_mx_ri_1, i32 1055)"));
-            assert!(fn_ir.contains("@llvm.round.f32("));
-            assert!(fn_ir.contains("float -127.0") && fn_ir.contains("float 127.0"));
+            if target.is_cdna() {
+                assert!(fn_ir.contains(") #4 {"), "expected 64,64 attr #4 on {target}");
+                assert!(fn_ir.contains("@llvm.amdgcn.ballot.i64("));
+                assert!(fn_ir.contains("@llvm.ctpop.i64("));
+                assert!(fn_ir.contains("@llvm.amdgcn.ds.bpermute("));
+            } else {
+                assert!(fn_ir.contains(") #10 {"), "expected 32,32 attr #10 on {target}");
+                assert!(ir.contains("\"amdgpu-flat-work-group-size\"=\"32,32\""));
+                assert!(fn_ir.contains("@llvm.amdgcn.ballot.i32("));
+                assert!(fn_ir.contains("@llvm.ctpop.i32("));
+            }
+            assert!(!fn_ir.contains("s.barrier"), "single-wave kernel must use 0 barriers");
+            assert!(fn_ir.contains("load <4 x i32>, ptr addrspace(1)"));
+            assert!(fn_ir.contains("store <4 x i32>"));
 
-            // Basic structural IR verification: balanced braces, unique labels, all phi preds exist.
+            // Structural IR check: balanced braces, unique labels, valid phi preds, declared intrinsics.
             assert_eq!(fn_ir.matches('{').count(), fn_ir.matches('}').count());
             let mut labels = std::collections::HashSet::new();
             for line in fn_ir.lines() {
@@ -7449,12 +9657,11 @@ mod tests {
                         let after = &rest[pos + 3..];
                         let end_lbl = after.find([' ', ']']).unwrap_or(after.len());
                         let pred = &after[..end_lbl];
-                        assert!(labels.contains(pred), "missing phi pred %{pred} in `{t}`");
+                        assert!(labels.contains(pred), "missing phi pred %{pred} in `{t}` on {target}");
                         rest = &after[end_lbl..];
                     }
                 }
             }
-            // Verify every `@llvm.*` intrinsic called inside `fn_ir` is declared in the module.
             let mut scan = fn_ir;
             while let Some(pos) = scan.find("@llvm.") {
                 let after = &scan[pos..];
