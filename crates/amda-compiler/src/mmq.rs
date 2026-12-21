@@ -1,10 +1,10 @@
 //! Native AMDGPU Matrix-Core (`v_mfma_i32_16x16x32_i8` / `v_wmma_i32_16x16x16_iu8`) Quantized
 //! Prefill `MMQ` (`mul_mat_q`) LLVM IR emitter and `llama.cpp` ABI interceptor.
 //!
-//! Emits a single multi-entry `amdgcn-amd-amdhsa` HSACO module containing 49 matrix-core MMQ
+//! Emits a single multi-entry `amdgcn-amd-amdhsa` HSACO module containing 56 matrix-core MMQ
 //! kernels across all 7 supported quantized formats (`Q4_0`, `Q4_1`, `Q8_0`, `Q4_K`, `Q5_K`,
-//! `Q6_K`, `IQ4_XS`) and 7 tile geometries (`t64x32`, `t64x64`, `t128x64`, `glu_t64x64`,
-//! `id_t64x32`, `id_t64x64`, `id_glu_t64x32`).
+//! `Q6_K`, `IQ4_XS`) and 8 tile geometries (`t64x32`, `t64x64`, `t128x64`, `glu_t64x64`,
+//! `id_t64x32`, `id_t64x64`, `id_glu_t64x32`, `id_glu_t64x32_sb`).
 
 use crate::error::CompileError;
 use crate::q4_gemv::GgmlMmQuantType;
@@ -14,13 +14,15 @@ use std::fmt::Write as _;
 /// Sentinel string passed to `cuModuleLoadData` to request the native matrix-core MMQ module.
 pub const MMQ_MODULE_SENTINEL: &str = "; AMDA_MMQ_MODULE";
 /// Versioned AOT / artifact-cache key tag for the multi-kernel matrix-core MMQ module.
-pub const MMQ_AOT_TAG: &[u8] = b"; AMDA_MMQ_MODULE v8";
+pub const MMQ_AOT_TAG: &[u8] = b"; AMDA_MMQ_MODULE v9";
 /// Workgroup thread count shared across all native `amda_ggml_mmq_*` kernels (`256` threads).
 pub const GGML_MMQ_THREADS: u32 = 256;
 /// Kernarg segment byte size for `amda_ggml_mmq_*` (`6` pointers + `20` scalars = `128` B).
 pub const GGML_MMQ_KERNARG_BYTES: u32 = 128;
-/// Number of kernels exported by [`emit_mmq_module_llvm_ir`] (`7` tile variants × `7` quant types).
-pub const MMQ_KERNEL_COUNT: usize = 49;
+/// Number of kernels exported by legacy `v8` AOT bundles (`7` tile variants × `7` quant types).
+pub const MMQ_LEGACY_KERNEL_COUNT: usize = 49;
+/// Number of kernels exported by [`emit_mmq_module_llvm_ir`] (`8` tile variants × `7` quant types).
+pub const MMQ_KERNEL_COUNT: usize = 56;
 
 const LDS_ROW_STRIDE_I32: u32 = 36;
 
@@ -94,11 +96,13 @@ pub enum MmqTileVariant {
     IdT64x64,
     /// `64×32×128` MoE-indexed fused `Up + Gate + GLU` tile (`ids_dst` + `tile_spec`).
     IdGluT64x32,
+    /// Single-buffered `64×32×128` MoE-indexed fused `Up + Gate + GLU` tile (`2` WGs/CU on CDNA3).
+    IdGluT64x32Sb,
 }
 
 impl MmqTileVariant {
-    /// All tile variants emitted per quantization format (`7 * 7 = 49` kernels total).
-    pub const ALL: [Self; 7] = [
+    /// All tile variants emitted per quantization format (`8 * 7 = 56` kernels total).
+    pub const ALL: [Self; 8] = [
         Self::T64x32,
         Self::T64x64,
         Self::T128x64,
@@ -106,6 +110,7 @@ impl MmqTileVariant {
         Self::IdT64x32,
         Self::IdT64x64,
         Self::IdGluT64x32,
+        Self::IdGluT64x32Sb,
     ];
 
     /// Short symbol suffix used in exported kernel names.
@@ -118,6 +123,7 @@ impl MmqTileVariant {
             Self::IdT64x32 => "id_t64x32",
             Self::IdT64x64 => "id_t64x64",
             Self::IdGluT64x32 => "id_glu_t64x32",
+            Self::IdGluT64x32Sb => "id_glu_t64x32_sb",
         }
     }
 
@@ -129,7 +135,8 @@ impl MmqTileVariant {
             | Self::GluT64x64
             | Self::IdT64x32
             | Self::IdT64x64
-            | Self::IdGluT64x32 => 64,
+            | Self::IdGluT64x32
+            | Self::IdGluT64x32Sb => 64,
             Self::T128x64 => 128,
         }
     }
@@ -137,26 +144,35 @@ impl MmqTileVariant {
     /// Output column tile width `BN`.
     pub const fn bn(self) -> u32 {
         match self {
-            Self::T64x32 | Self::IdT64x32 | Self::IdGluT64x32 => 32,
+            Self::T64x32 | Self::IdT64x32 | Self::IdGluT64x32 | Self::IdGluT64x32Sb => 32,
             Self::T64x64 | Self::T128x64 | Self::GluT64x64 | Self::IdT64x64 => 64,
         }
     }
 
     /// Whether this variant fuses `x` (`up`) + `x_gate` (`gate`) + `glu_op`.
     pub const fn has_glu(self) -> bool {
-        matches!(self, Self::GluT64x64 | Self::IdGluT64x32)
+        matches!(
+            self,
+            Self::GluT64x64 | Self::IdGluT64x32 | Self::IdGluT64x32Sb
+        )
     }
 
     /// Whether this variant routes columns via MoE `ids_dst` + `tile_spec`.
     pub const fn is_moe(self) -> bool {
-        matches!(self, Self::IdT64x32 | Self::IdT64x64 | Self::IdGluT64x32)
+        matches!(
+            self,
+            Self::IdT64x32 | Self::IdT64x64 | Self::IdGluT64x32 | Self::IdGluT64x32Sb
+        )
     }
 
     const fn sub_mn(self, arch: MmqArch) -> (u32, u32) {
         match (self, arch) {
-            (Self::T64x32 | Self::IdT64x32 | Self::IdGluT64x32, MmqArch::CdnaMfma) => (2, 1),
             (
-                Self::T64x32 | Self::IdT64x32 | Self::IdGluT64x32,
+                Self::T64x32 | Self::IdT64x32 | Self::IdGluT64x32 | Self::IdGluT64x32Sb,
+                MmqArch::CdnaMfma,
+            ) => (2, 1),
+            (
+                Self::T64x32 | Self::IdT64x32 | Self::IdGluT64x32 | Self::IdGluT64x32Sb,
                 MmqArch::Gfx11Wmma | MmqArch::Gfx12Wmma,
             ) => (1, 1),
             (Self::T64x64 | Self::GluT64x64 | Self::IdT64x64, MmqArch::CdnaMfma) => (2, 2),
@@ -224,6 +240,7 @@ impl MmqTileVariant {
 
     const fn uses_double_buffer(self, arch: MmqArch, qtype: GgmlMmQuantType) -> bool {
         matches!(arch, MmqArch::CdnaMfma)
+            && !matches!(self, Self::IdGluT64x32Sb)
             && !((self.has_glu() || matches!(self, Self::T128x64))
                 && matches!(qtype, GgmlMmQuantType::Q6K))
             && self.lds_bytes(qtype) * 2 + self.ids_lds_bytes() <= 65536
@@ -438,7 +455,11 @@ pub fn decode_ggml_mmq_launch_for_target(
             if std::env::var("AMDA_MMQ_MOE_GLU").as_deref() == Ok("0") {
                 return None;
             }
-            MmqTileVariant::IdGluT64x32
+            if is_cdna && std::env::var("AMDA_MMQ_MOE_GLU_DB").as_deref() != Ok("1") {
+                MmqTileVariant::IdGluT64x32Sb
+            } else {
+                MmqTileVariant::IdGluT64x32
+            }
         } else if parsed.upstream_j <= 32 {
             MmqTileVariant::IdT64x32
         } else {
@@ -772,6 +793,7 @@ pub fn emit_mmq_module_llvm_ir(target: IsaTarget) -> Result<String, CompileError
          attributes #1 = {{ nounwind readnone speculatable willreturn }}\n\
          attributes #2 = {{ convergent nounwind }}\n\
          attributes #3 = {{ \"amdgpu-flat-work-group-size\"=\"{GGML_MMQ_THREADS},{GGML_MMQ_THREADS}\" \"amdgpu-waves-per-eu\"=\"1,2\" }}\n\
+         attributes #4 = {{ \"amdgpu-flat-work-group-size\"=\"{GGML_MMQ_THREADS},{GGML_MMQ_THREADS}\" \"amdgpu-waves-per-eu\"=\"2,4\" }}\n\
          !amda.mmq.wave = !{{!0}}\n\
          !0 = !{{i32 {ws}}}\n\
          !1 = distinct !{{!1, !2}}\n\
@@ -845,6 +867,8 @@ fn emit_mmq_kernel(
 
     let kernel_attr = if variant == MmqTileVariant::T128x64 && qtype == GgmlMmQuantType::Q6K {
         "#3"
+    } else if variant == MmqTileVariant::IdGluT64x32Sb && arch == MmqArch::CdnaMfma {
+        "#4"
     } else {
         "#0"
     };
@@ -2791,7 +2815,9 @@ fn emit_cdna_compute_unrolled(
     let bn = variant.bn();
     let num_acc_sets = if variant.has_glu() { 2usize } else { 1usize };
     let mut cur_f = init_f.to_vec();
-    let batch = if (sub_m as usize * sub_n as usize * num_acc_sets) <= 4 {
+    let batch = if variant == MmqTileVariant::IdGluT64x32Sb {
+        2usize
+    } else if (sub_m as usize * sub_n as usize * num_acc_sets) <= 4 {
         4usize
     } else {
         2usize
@@ -3300,172 +3326,430 @@ fn emit_epilogue(
         out.push_str("  %el_shift = shl i32 %lg, 3\n");
     }
 
-    let mut idx = 0usize;
-    for mi in 0..sub_m {
-        for ni in 0..sub_n {
+    let can_vec4 = matches!(arch, MmqArch::CdnaMfma | MmqArch::Gfx12Wmma)
+        && acc_lanes.is_multiple_of(4);
+    if can_vec4 {
+        let _ = write!(
+            out,
+            "  %ep_dst_i64 = ptrtoint ptr addrspace(1) %dst_ptr to i64\n\
+             \x20 %ep_dst_al = and i64 %ep_dst_i64, 15\n\
+             \x20 %ep_dst_aok = icmp eq i64 %ep_dst_al, 0\n\
+             \x20 %ep_scd_al = and i32 %stride_col_dst, 3\n\
+             \x20 %ep_scd_aok = icmp eq i32 %ep_scd_al, 0\n\
+             \x20 %ep_m_al = and i32 %nrows_x, 3\n\
+             \x20 %ep_m_aok = icmp eq i32 %ep_m_al, 0\n\
+             \x20 %ep_vec4_0 = and i1 %ep_dst_aok, %ep_scd_aok\n\
+             \x20 %ep_vec4_1 = and i1 %ep_vec4_0, %ep_m_aok\n"
+        );
+        let mut cur_cond = "%ep_vec4_1";
+        if !variant.is_moe() {
+            out.push_str(
+                "  %ep_db_al = and i64 %dst_batch, 3\n\
+                 \x20 %ep_db_aok = icmp eq i64 %ep_db_al, 0\n\
+                 \x20 %ep_vec4_2 = and i1 %ep_vec4_1, %ep_db_aok\n",
+            );
+            cur_cond = "%ep_vec4_2";
+        }
+        if supports_split_k {
+            let _ = write!(
+                out,
+                "  %ep_not_sk = xor i1 %sk_gt1, true\n\
+                 \x20 %ep_vec4_ok = and i1 {cur_cond}, %ep_not_sk\n"
+            );
+        } else {
+            let _ = writeln!(out, "  %ep_vec4_ok = and i1 {cur_cond}, true");
+        }
+    }
+
+    out.push_str("  br label %epc_0\n\n");
+    for ni in 0..sub_n {
+        let tn = ni * 16;
+        let next_col_lbl = if ni + 1 < sub_n {
+            format!("epc_{}", ni + 1)
+        } else {
+            "exit_ret".to_owned()
+        };
+        let _ = writeln!(out, "epc_{ni}:");
+        // Hoist column bounds check, MoE `lds_ids` load, and column base offset once per column.
+        if variant.is_moe() {
+            let _ = write!(
+                out,
+                "  %epc_{ni}_crel = add i32 %ec_rel0, {tn}\n\
+                 \x20 %epc_{ni}_cok = icmp ult i32 %epc_{ni}_crel, %j_sup\n\
+                 \x20 br i1 %epc_{ni}_cok, label %epc_{ni}_body, label %{next_col_lbl}\n\n\
+                 epc_{ni}_body:\n\
+                 \x20 %epc_{ni}_idp = getelementptr inbounds i32, ptr addrspace(3) @{kname}.lds_ids, i32 %epc_{ni}_crel\n\
+                 \x20 %epc_{ni}_c = load i32, ptr addrspace(3) %epc_{ni}_idp, align 4\n"
+            );
+        } else {
+            let _ = write!(
+                out,
+                "  %epc_{ni}_c = add i32 %ec_col0, {tn}\n\
+                 \x20 %epc_{ni}_cok = icmp ult i32 %epc_{ni}_c, %ncols_dst\n\
+                 \x20 br i1 %epc_{ni}_cok, label %epc_{ni}_body, label %{next_col_lbl}\n\n\
+                 epc_{ni}_body:\n"
+            );
+        }
+        let _ = write!(
+            out,
+            "  %epc_{ni}_c64 = zext i32 %epc_{ni}_c to i64\n\
+             \x20 %epc_{ni}_co = mul i64 %epc_{ni}_c64, %scd64\n\
+             \x20 %epc_{ni}_col_base = add i64 %dst_batch, %epc_{ni}_co\n"
+        );
+
+        for mi in 0..sub_m {
             let tm = mi * 16;
-            let tn = ni * 16;
-            for e in 0..acc_lanes {
-                let p = format!("ep_{mi}_{ni}_{e}");
-                match arch {
-                    MmqArch::CdnaMfma | MmqArch::Gfx12Wmma => {
-                        let off = tm + e;
-                        let _ = write!(
-                            out,
-                            "  %{p}_ra = add i32 %er_base, {off}\n\
-                             \x20 %{p}_r = add i32 %{p}_ra, %el_shift\n"
-                        );
-                    }
-                    MmqArch::Gfx11Wmma => {
-                        let off = tm + 2 * e;
-                        let _ = write!(
-                            out,
-                            "  %{p}_ra = add i32 %er_base, {off}\n\
-                             \x20 %{p}_r = add i32 %{p}_ra, %lg\n"
-                        );
-                    }
-                }
-                if variant.is_moe() {
+            if can_vec4 {
+                let groups = acc_lanes / 4;
+                for g in 0..groups {
+                    let e_base = g * 4;
+                    let off0 = tm + e_base;
+                    let gp = format!("ep_{mi}_{ni}_g{g}");
                     let _ = write!(
                         out,
-                        "  %{p}_crel = add i32 %ec_rel0, {tn}\n\
-                         \x20 %{p}_rok = icmp ult i32 %{p}_r, %nrows_x\n\
-                         \x20 %{p}_cok = icmp ult i32 %{p}_crel, %j_sup\n\
-                         \x20 %{p}_ok = and i1 %{p}_rok, %{p}_cok\n\
-                         \x20 br i1 %{p}_ok, label %{p}_st, label %{p}_nx\n\n\
-                         {p}_st:\n\
-                         \x20 %{p}_up = extractelement <{acc_lanes} x float> %fin_up_{mi}_{ni}, i32 {e}\n\
-                         \x20 %{p}_idp = getelementptr inbounds i32, ptr addrspace(3) @{kname}.lds_ids, i32 %{p}_crel\n\
-                         \x20 %{p}_c = load i32, ptr addrspace(3) %{p}_idp, align 4\n"
+                        "  %{gp}_ra = add i32 %er_base, {off0}\n\
+                         \x20 %{gp}_r0 = add i32 %{gp}_ra, %el_shift\n\
+                         \x20 %{gp}_rlast = add i32 %{gp}_r0, 3\n\
+                         \x20 %{gp}_rlok = icmp ult i32 %{gp}_rlast, %nrows_x\n\
+                         \x20 %{gp}_vok = and i1 %ep_vec4_ok, %{gp}_rlok\n\
+                         \x20 br i1 %{gp}_vok, label %{gp}_vec, label %{gp}_sca\n\n\
+                         {gp}_vec:\n"
                     );
-                } else {
+                    let out_vec4 = if variant.has_glu() {
+                        let mut up_vals = Vec::with_capacity(4);
+                        let mut gt_vals = Vec::with_capacity(4);
+                        for k in 0..4u32 {
+                            let e = e_base + k;
+                            let _ = write!(
+                                out,
+                                "  %{gp}_up_{k} = extractelement <{acc_lanes} x float> %fin_up_{mi}_{ni}, i32 {e}\n\
+                                 \x20 %{gp}_gt_{k} = extractelement <{acc_lanes} x float> %fin_gt_{mi}_{ni}, i32 {e}\n"
+                            );
+                            up_vals.push(format!("%{gp}_up_{k}"));
+                            gt_vals.push(format!("%{gp}_gt_{k}"));
+                        }
+                        emit_mmq_glu_eval_vec4(out, &format!("{gp}_vglu"), &up_vals, &gt_vals)
+                    } else if acc_lanes == 4 {
+                        format!("%fin_up_{mi}_{ni}")
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "  %{gp}_v4 = shufflevector <{acc_lanes} x float> %fin_up_{mi}_{ni}, <{acc_lanes} x float> poison, <4 x i32> <i32 {e_base}, i32 {}, i32 {}, i32 {}>",
+                            e_base + 1,
+                            e_base + 2,
+                            e_base + 3
+                        );
+                        format!("%{gp}_v4")
+                    };
                     let _ = write!(
                         out,
-                        "  %{p}_c = add i32 %ec_col0, {tn}\n\
+                        "  %{gp}_r64 = zext i32 %{gp}_r0 to i64\n\
+                         \x20 %{gp}_di = add i64 %epc_{ni}_col_base, %{gp}_r64\n\
+                         \x20 %{gp}_dp = getelementptr inbounds float, ptr addrspace(1) %dst_ptr, i64 %{gp}_di\n\
+                         \x20 store <4 x float> {out_vec4}, ptr addrspace(1) %{gp}_dp, align 16\n\
+                         \x20 br label %{gp}_done\n\n\
+                         {gp}_sca:\n"
+                    );
+                    for k in 0..4u32 {
+                        let e = e_base + k;
+                        let p = format!("ep_{mi}_{ni}_{e}");
+                        let _ = write!(
+                            out,
+                            "  %{p}_r = add i32 %{gp}_r0, {k}\n\
+                             \x20 %{p}_rok = icmp ult i32 %{p}_r, %nrows_x\n\
+                             \x20 br i1 %{p}_rok, label %{p}_st, label %{p}_nx\n\n\
+                             {p}_st:\n\
+                             \x20 %{p}_up = extractelement <{acc_lanes} x float> %fin_up_{mi}_{ni}, i32 {e}\n"
+                        );
+                        let out_val = if variant.has_glu() {
+                            let _ = writeln!(
+                                out,
+                                "  %{p}_gt = extractelement <{acc_lanes} x float> %fin_gt_{mi}_{ni}, i32 {e}"
+                            );
+                            emit_mmq_glu_eval(out, &p, &format!("%{p}_up"), &format!("%{p}_gt"))
+                        } else {
+                            format!("%{p}_up")
+                        };
+                        let _ = write!(
+                            out,
+                            "  %{p}_r64 = zext i32 %{p}_r to i64\n\
+                             \x20 %{p}_di = add i64 %epc_{ni}_col_base, %{p}_r64\n\
+                             \x20 %{p}_dp = getelementptr inbounds float, ptr addrspace(1) %dst_ptr, i64 %{p}_di\n"
+                        );
+                        if supports_split_k {
+                            let _ = write!(
+                                out,
+                                "  br i1 %sk_gt1, label %{p}_sk_add, label %{p}_direct_st\n\n\
+                                 {p}_sk_add:\n\
+                                 \x20 %{p}_old_sk = atomicrmw fadd ptr addrspace(1) %{p}_dp, float {out_val} syncscope(\"agent\") monotonic, align 4, !amdgpu.no.fine.grained.memory !3\n\
+                                 \x20 br label %{p}_nx\n\n\
+                                 {p}_direct_st:\n\
+                                 \x20 store float {out_val}, ptr addrspace(1) %{p}_dp, align 4\n\
+                                 \x20 br label %{p}_nx\n\n\
+                                 {p}_nx:\n"
+                            );
+                        } else {
+                            let _ = write!(
+                                out,
+                                "  store float {out_val}, ptr addrspace(1) %{p}_dp, align 4\n\
+                                 \x20 br label %{p}_nx\n\n\
+                                 {p}_nx:\n"
+                            );
+                        }
+                    }
+                    let _ = write!(
+                        out,
+                        "  br label %{gp}_done\n\n\
+                         {gp}_done:\n"
+                    );
+                }
+            } else {
+                // `Gfx11Wmma` maps accumulator lanes with row stride 2 (`2 * e + lg`).
+                for e in 0..acc_lanes {
+                    let p = format!("ep_{mi}_{ni}_{e}");
+                    let off = tm + 2 * e;
+                    let _ = write!(
+                        out,
+                        "  %{p}_ra = add i32 %er_base, {off}\n\
+                         \x20 %{p}_r = add i32 %{p}_ra, %lg\n\
                          \x20 %{p}_rok = icmp ult i32 %{p}_r, %nrows_x\n\
-                         \x20 %{p}_cok = icmp ult i32 %{p}_c, %ncols_dst\n\
-                         \x20 %{p}_ok = and i1 %{p}_rok, %{p}_cok\n\
-                         \x20 br i1 %{p}_ok, label %{p}_st, label %{p}_nx\n\n\
+                         \x20 br i1 %{p}_rok, label %{p}_st, label %{p}_nx\n\n\
                          {p}_st:\n\
                          \x20 %{p}_up = extractelement <{acc_lanes} x float> %fin_up_{mi}_{ni}, i32 {e}\n"
                     );
-                }
-                let out_val = if variant.has_glu() {
-                    let _ = writeln!(
-                        out,
-                        "  %{p}_gt = extractelement <{acc_lanes} x float> %fin_gt_{mi}_{ni}, i32 {e}"
-                    );
-                    emit_mmq_glu_eval(out, &p, &format!("%{p}_up"), &format!("%{p}_gt"))
-                } else {
-                    format!("%{p}_up")
-                };
-                let _ = write!(
-                    out,
-                    "  %{p}_r64 = zext i32 %{p}_r to i64\n\
-                     \x20 %{p}_c64 = zext i32 %{p}_c to i64\n\
-                     \x20 %{p}_co = mul i64 %{p}_c64, %scd64\n\
-                     \x20 %{p}_d0 = add i64 %dst_batch, %{p}_co\n\
-                     \x20 %{p}_di = add i64 %{p}_d0, %{p}_r64\n\
-                     \x20 %{p}_dp = getelementptr inbounds float, ptr addrspace(1) %dst_ptr, i64 %{p}_di\n"
-                );
-                if supports_split_k {
+                    let out_val = if variant.has_glu() {
+                        let _ = writeln!(
+                            out,
+                            "  %{p}_gt = extractelement <{acc_lanes} x float> %fin_gt_{mi}_{ni}, i32 {e}"
+                        );
+                        emit_mmq_glu_eval(out, &p, &format!("%{p}_up"), &format!("%{p}_gt"))
+                    } else {
+                        format!("%{p}_up")
+                    };
                     let _ = write!(
                         out,
-                        "  br i1 %sk_gt1, label %{p}_sk_add, label %{p}_direct_st\n\n\
-                         {p}_sk_add:\n\
-                         \x20 %{p}_old_sk = atomicrmw fadd ptr addrspace(1) %{p}_dp, float {out_val} syncscope(\"agent\") monotonic, align 4, !amdgpu.no.fine.grained.memory !3\n\
-                         \x20 br label %{p}_nx\n\n\
-                         {p}_direct_st:\n\
+                        "  %{p}_r64 = zext i32 %{p}_r to i64\n\
+                         \x20 %{p}_di = add i64 %epc_{ni}_col_base, %{p}_r64\n\
+                         \x20 %{p}_dp = getelementptr inbounds float, ptr addrspace(1) %dst_ptr, i64 %{p}_di\n\
                          \x20 store float {out_val}, ptr addrspace(1) %{p}_dp, align 4\n\
                          \x20 br label %{p}_nx\n\n\
                          {p}_nx:\n"
                     );
-                } else {
-                    let _ = write!(
-                        out,
-                        "  store float {out_val}, ptr addrspace(1) %{p}_dp, align 4\n\
-                         \x20 br label %{p}_nx\n\n\
-                         {p}_nx:\n"
-                    );
                 }
-                idx += 1;
             }
         }
+        let _ = writeln!(out, "  br label %{next_col_lbl}\n");
     }
-    let _ = idx;
-    out.push_str("  br label %exit_ret\n\nexit_ret:\n  ret void\n}\n\n");
+    out.push_str("exit_ret:\n  ret void\n}\n\n");
+}
+
+struct GluConsts {
+    l2e: String,
+    s2pi: String,
+    ga: String,
+    alpha: String,
+}
+
+impl GluConsts {
+    fn emit(out: &mut String, pfx: &str) -> Self {
+        let log2e_bits = core::f32::consts::LOG2_E.to_bits() as i32;
+        let sqrt_2_over_pi_bits = 0.797_884_6_f32.to_bits() as i32;
+        let gelu_a_bits = 0.044_715_f32.to_bits() as i32;
+        let oai_alpha_bits = 1.702_f32.to_bits() as i32;
+        let l2e = format!("%{pfx}_l2e");
+        let s2pi = format!("%{pfx}_s2pi");
+        let ga = format!("%{pfx}_ga");
+        let alpha = format!("%{pfx}_alpha");
+        let _ = write!(
+            out,
+            "  {l2e} = bitcast i32 {log2e_bits} to float\n\
+             \x20 {s2pi} = bitcast i32 {sqrt_2_over_pi_bits} to float\n\
+             \x20 {ga} = bitcast i32 {gelu_a_bits} to float\n\
+             \x20 {alpha} = bitcast i32 {oai_alpha_bits} to float\n"
+        );
+        Self {
+            l2e,
+            s2pi,
+            ga,
+            alpha,
+        }
+    }
+}
+
+fn emit_mmq_glu_op_scalar(
+    out: &mut String,
+    pfx: &str,
+    glu_op: u32,
+    up_val: &str,
+    gate_val: &str,
+    c: &GluConsts,
+) -> String {
+    let GluConsts {
+        l2e,
+        s2pi,
+        ga,
+        alpha,
+    } = c;
+    match glu_op {
+        // SwiGLU (glu_op == 2)
+        2 => {
+            let _ = write!(
+                out,
+                "  %{pfx}_ng = fneg float {gate_val}\n\
+                 \x20 %{pfx}_nge = fmul float %{pfx}_ng, {l2e}\n\
+                 \x20 %{pfx}_ex = call float @llvm.exp2.f32(float %{pfx}_nge)\n\
+                 \x20 %{pfx}_den = fadd float 1.0, %{pfx}_ex\n\
+                 \x20 %{pfx}_silu = fdiv float {gate_val}, %{pfx}_den\n\
+                 \x20 %{pfx}_res = fmul float {up_val}, %{pfx}_silu\n"
+            );
+        }
+        // GEGLU (glu_op == 1)
+        1 => {
+            let _ = write!(
+                out,
+                "  %{pfx}_g2 = fmul float {gate_val}, {gate_val}\n\
+                 \x20 %{pfx}_gag2 = call float @llvm.fma.f32(float {ga}, float %{pfx}_g2, float 1.0)\n\
+                 \x20 %{pfx}_gin = fmul float {gate_val}, %{pfx}_gag2\n\
+                 \x20 %{pfx}_gz = fmul float {s2pi}, %{pfx}_gin\n\
+                 \x20 %{pfx}_gzc0 = call float @llvm.maxnum.f32(float %{pfx}_gz, float -16.0)\n\
+                 \x20 %{pfx}_gzc = call float @llvm.minnum.f32(float %{pfx}_gzc0, float 16.0)\n\
+                 \x20 %{pfx}_t2e = fmul float %{pfx}_gzc, {l2e}\n\
+                 \x20 %{pfx}_t2e2 = fmul float %{pfx}_t2e, 2.0\n\
+                 \x20 %{pfx}_e2z = call float @llvm.exp2.f32(float %{pfx}_t2e2)\n\
+                 \x20 %{pfx}_tnum = fsub float %{pfx}_e2z, 1.0\n\
+                 \x20 %{pfx}_tden = fadd float %{pfx}_e2z, 1.0\n\
+                 \x20 %{pfx}_tanh = fdiv float %{pfx}_tnum, %{pfx}_tden\n\
+                 \x20 %{pfx}_1pt = fadd float 1.0, %{pfx}_tanh\n\
+                 \x20 %{pfx}_hg = fmul float 0.5, {gate_val}\n\
+                 \x20 %{pfx}_gelu = fmul float %{pfx}_hg, %{pfx}_1pt\n\
+                 \x20 %{pfx}_res = fmul float {up_val}, %{pfx}_gelu\n"
+            );
+        }
+        // SWIGLU_OAI (glu_op == 3)
+        3 => {
+            let _ = write!(
+                out,
+                "  %{pfx}_ox = call float @llvm.minnum.f32(float {gate_val}, float 7.0)\n\
+                 \x20 %{pfx}_og0 = call float @llvm.minnum.f32(float {up_val}, float 7.0)\n\
+                 \x20 %{pfx}_og = call float @llvm.maxnum.f32(float %{pfx}_og0, float -7.0)\n\
+                 \x20 %{pfx}_onx = fneg float %{pfx}_ox\n\
+                 \x20 %{pfx}_onxa = fmul float %{pfx}_onx, {alpha}\n\
+                 \x20 %{pfx}_onxe = fmul float %{pfx}_onxa, {l2e}\n\
+                 \x20 %{pfx}_oex = call float @llvm.exp2.f32(float %{pfx}_onxe)\n\
+                 \x20 %{pfx}_oden = fadd float 1.0, %{pfx}_oex\n\
+                 \x20 %{pfx}_osig = fdiv float %{pfx}_ox, %{pfx}_oden\n\
+                 \x20 %{pfx}_o1pg = fadd float 1.0, %{pfx}_og\n\
+                 \x20 %{pfx}_res = fmul float %{pfx}_osig, %{pfx}_o1pg\n"
+            );
+        }
+        // SWIGLU_CLAMP (glu_op == 6)
+        6 => {
+            let _ = write!(
+                out,
+                "  %{pfx}_nlim = fneg float %glu_limit\n\
+                 \x20 %{pfx}_cg = call float @llvm.minnum.f32(float {gate_val}, float %glu_limit)\n\
+                 \x20 %{pfx}_cu0 = call float @llvm.minnum.f32(float {up_val}, float %glu_limit)\n\
+                 \x20 %{pfx}_cu = call float @llvm.maxnum.f32(float %{pfx}_cu0, float %{pfx}_nlim)\n\
+                 \x20 %{pfx}_ncg = fneg float %{pfx}_cg\n\
+                 \x20 %{pfx}_ncge = fmul float %{pfx}_ncg, {l2e}\n\
+                 \x20 %{pfx}_cex = call float @llvm.exp2.f32(float %{pfx}_ncge)\n\
+                 \x20 %{pfx}_cden = fadd float 1.0, %{pfx}_cex\n\
+                 \x20 %{pfx}_csilu = fdiv float %{pfx}_cg, %{pfx}_cden\n\
+                 \x20 %{pfx}_res = fmul float %{pfx}_csilu, %{pfx}_cu\n"
+            );
+        }
+        // Default fallback
+        _ => {
+            let _ = writeln!(out, "  %{pfx}_res = fmul float {up_val}, {gate_val}");
+        }
+    }
+    format!("%{pfx}_res")
 }
 
 fn emit_mmq_glu_eval(out: &mut String, pfx: &str, up_val: &str, gate_val: &str) -> String {
-    let log2e_bits = core::f32::consts::LOG2_E.to_bits() as i32;
-    let sqrt_2_over_pi_bits = 0.797_884_6_f32.to_bits() as i32;
-    let gelu_a_bits = 0.044_715_f32.to_bits() as i32;
-    let oai_alpha_bits = 1.702_f32.to_bits() as i32;
+    let consts = GluConsts::emit(out, pfx);
     let _ = write!(
         out,
-        "  %{pfx}_l2e = bitcast i32 {log2e_bits} to float\n\
-         \x20 %{pfx}_s2pi = bitcast i32 {sqrt_2_over_pi_bits} to float\n\
-         \x20 %{pfx}_ga = bitcast i32 {gelu_a_bits} to float\n\
-         \x20 %{pfx}_alpha = bitcast i32 {oai_alpha_bits} to float\n\
-         \x20 ; SwiGLU (glu_op == 2)\n\
-         \x20 %{pfx}_ng = fneg float {gate_val}\n\
-         \x20 %{pfx}_nge = fmul float %{pfx}_ng, %{pfx}_l2e\n\
-         \x20 %{pfx}_ex = call float @llvm.exp2.f32(float %{pfx}_nge)\n\
-         \x20 %{pfx}_den = fadd float 1.0, %{pfx}_ex\n\
-         \x20 %{pfx}_silu = fdiv float {gate_val}, %{pfx}_den\n\
-         \x20 %{pfx}_swiglu = fmul float {up_val}, %{pfx}_silu\n\
-         \x20 ; GEGLU (glu_op == 1)\n\
-         \x20 %{pfx}_g2 = fmul float {gate_val}, {gate_val}\n\
-         \x20 %{pfx}_gag2 = call float @llvm.fma.f32(float %{pfx}_ga, float %{pfx}_g2, float 1.0)\n\
-         \x20 %{pfx}_gin = fmul float {gate_val}, %{pfx}_gag2\n\
-         \x20 %{pfx}_gz = fmul float %{pfx}_s2pi, %{pfx}_gin\n\
-         \x20 %{pfx}_gzc0 = call float @llvm.maxnum.f32(float %{pfx}_gz, float -16.0)\n\
-         \x20 %{pfx}_gzc = call float @llvm.minnum.f32(float %{pfx}_gzc0, float 16.0)\n\
-         \x20 %{pfx}_t2e = fmul float %{pfx}_gzc, %{pfx}_l2e\n\
-         \x20 %{pfx}_t2e2 = fmul float %{pfx}_t2e, 2.0\n\
-         \x20 %{pfx}_e2z = call float @llvm.exp2.f32(float %{pfx}_t2e2)\n\
-         \x20 %{pfx}_tnum = fsub float %{pfx}_e2z, 1.0\n\
-         \x20 %{pfx}_tden = fadd float %{pfx}_e2z, 1.0\n\
-         \x20 %{pfx}_tanh = fdiv float %{pfx}_tnum, %{pfx}_tden\n\
-         \x20 %{pfx}_1pt = fadd float 1.0, %{pfx}_tanh\n\
-         \x20 %{pfx}_hg = fmul float 0.5, {gate_val}\n\
-         \x20 %{pfx}_gelu = fmul float %{pfx}_hg, %{pfx}_1pt\n\
-         \x20 %{pfx}_geglu = fmul float {up_val}, %{pfx}_gelu\n\
-         \x20 ; SWIGLU_OAI (glu_op == 3)\n\
-         \x20 %{pfx}_ox = call float @llvm.minnum.f32(float {gate_val}, float 7.0)\n\
-         \x20 %{pfx}_og0 = call float @llvm.minnum.f32(float {up_val}, float 7.0)\n\
-         \x20 %{pfx}_og = call float @llvm.maxnum.f32(float %{pfx}_og0, float -7.0)\n\
-         \x20 %{pfx}_onx = fneg float %{pfx}_ox\n\
-         \x20 %{pfx}_onxa = fmul float %{pfx}_onx, %{pfx}_alpha\n\
-         \x20 %{pfx}_onxe = fmul float %{pfx}_onxa, %{pfx}_l2e\n\
-         \x20 %{pfx}_oex = call float @llvm.exp2.f32(float %{pfx}_onxe)\n\
-         \x20 %{pfx}_oden = fadd float 1.0, %{pfx}_oex\n\
-         \x20 %{pfx}_osig = fdiv float %{pfx}_ox, %{pfx}_oden\n\
-         \x20 %{pfx}_o1pg = fadd float 1.0, %{pfx}_og\n\
-         \x20 %{pfx}_oai = fmul float %{pfx}_osig, %{pfx}_o1pg\n\
-         \x20 ; SWIGLU_CLAMP (glu_op == 6)\n\
-         \x20 %{pfx}_nlim = fneg float %glu_limit\n\
-         \x20 %{pfx}_cg = call float @llvm.minnum.f32(float {gate_val}, float %glu_limit)\n\
-         \x20 %{pfx}_cu0 = call float @llvm.minnum.f32(float {up_val}, float %glu_limit)\n\
-         \x20 %{pfx}_cu = call float @llvm.maxnum.f32(float %{pfx}_cu0, float %{pfx}_nlim)\n\
-         \x20 %{pfx}_ncg = fneg float %{pfx}_cg\n\
-         \x20 %{pfx}_ncge = fmul float %{pfx}_ncg, %{pfx}_l2e\n\
-         \x20 %{pfx}_cex = call float @llvm.exp2.f32(float %{pfx}_ncge)\n\
-         \x20 %{pfx}_cden = fadd float 1.0, %{pfx}_cex\n\
-         \x20 %{pfx}_csilu = fdiv float %{pfx}_cg, %{pfx}_cden\n\
-         \x20 %{pfx}_clamp = fmul float %{pfx}_csilu, %{pfx}_cu\n\
-         \x20 ; Select op\n\
-         \x20 %{pfx}_def = fmul float {up_val}, {gate_val}\n\
-         \x20 %{pfx}_is_sw = icmp eq i32 %glu_op, 2\n\
-         \x20 %{pfx}_is_ge = icmp eq i32 %glu_op, 1\n\
-         \x20 %{pfx}_is_oa = icmp eq i32 %glu_op, 3\n\
-         \x20 %{pfx}_is_cl = icmp eq i32 %glu_op, 6\n\
-         \x20 %{pfx}_s1 = select i1 %{pfx}_is_cl, float %{pfx}_clamp, float %{pfx}_def\n\
-         \x20 %{pfx}_s2 = select i1 %{pfx}_is_oa, float %{pfx}_oai, float %{pfx}_s1\n\
-         \x20 %{pfx}_s3 = select i1 %{pfx}_is_ge, float %{pfx}_geglu, float %{pfx}_s2\n\
-         \x20 %{pfx}_s4 = select i1 %{pfx}_is_sw, float %{pfx}_swiglu, float %{pfx}_s3\n"
+        "  switch i32 %glu_op, label %{pfx}_glu_def [ i32 2, label %{pfx}_glu_sw i32 1, label %{pfx}_glu_ge i32 3, label %{pfx}_glu_oa i32 6, label %{pfx}_glu_cl ]\n\n"
     );
-    format!("%{pfx}_s4")
+    let mut phi_arms = Vec::with_capacity(5);
+    for (op, arm) in [
+        (2u32, "sw"),
+        (1u32, "ge"),
+        (3u32, "oa"),
+        (6u32, "cl"),
+        (0u32, "def"),
+    ] {
+        let lbl = format!("{pfx}_glu_{arm}");
+        let _ = writeln!(out, "{lbl}:");
+        let res = emit_mmq_glu_op_scalar(
+            out,
+            &format!("{pfx}_{arm}"),
+            op,
+            up_val,
+            gate_val,
+            &consts,
+        );
+        let _ = writeln!(out, "  br label %{pfx}_glu_done\n");
+        phi_arms.push(format!("[ {res}, %{lbl} ]"));
+    }
+    let _ = write!(
+        out,
+        "{pfx}_glu_done:\n\
+         \x20 %{pfx}_glu_res = phi float {}\n",
+        phi_arms.join(", ")
+    );
+    format!("%{pfx}_glu_res")
+}
+
+fn emit_mmq_glu_eval_vec4(
+    out: &mut String,
+    pfx: &str,
+    up_vals: &[String],
+    gate_vals: &[String],
+) -> String {
+    let consts = GluConsts::emit(out, pfx);
+    let _ = write!(
+        out,
+        "  switch i32 %glu_op, label %{pfx}_glu_def [ i32 2, label %{pfx}_glu_sw i32 1, label %{pfx}_glu_ge i32 3, label %{pfx}_glu_oa i32 6, label %{pfx}_glu_cl ]\n\n"
+    );
+    let mut phi_arms = Vec::with_capacity(5);
+    for (op, arm) in [
+        (2u32, "sw"),
+        (1u32, "ge"),
+        (3u32, "oa"),
+        (6u32, "cl"),
+        (0u32, "def"),
+    ] {
+        let lbl = format!("{pfx}_glu_{arm}");
+        let _ = writeln!(out, "{lbl}:");
+        let mut vec_name = "poison".to_owned();
+        for k in 0..4usize {
+            let res = emit_mmq_glu_op_scalar(
+                out,
+                &format!("{pfx}_{arm}_{k}"),
+                op,
+                &up_vals[k],
+                &gate_vals[k],
+                &consts,
+            );
+            let next_vec = format!("%{pfx}_{arm}_v{k}");
+            let _ = writeln!(
+                out,
+                "  {next_vec} = insertelement <4 x float> {vec_name}, float {res}, i32 {k}"
+            );
+            vec_name = next_vec;
+        }
+        let _ = writeln!(out, "  br label %{pfx}_glu_done\n");
+        phi_arms.push(format!("[ {vec_name}, %{lbl} ]"));
+    }
+    let _ = write!(
+        out,
+        "{pfx}_glu_done:\n\
+         \x20 %{pfx}_glu_res = phi <4 x float> {}\n",
+        phi_arms.join(", ")
+    );
+    format!("%{pfx}_glu_res")
 }
 
 #[cfg(test)]
@@ -3653,11 +3937,13 @@ mod tests {
         wr_u64(&mut moe_glu_ka, 1, 0x1111_0000); // x_gate_ptr
         wr_u32(&mut moe_glu_ka, 8, 2); // GGML_GLU_OP_SWIGLU
         wr_u32(&mut moe_glu_ka, 9, 0.0f32.to_bits());
+        let prev_db = std::env::var("AMDA_MMQ_MOE_GLU_DB").ok();
+        std::env::remove_var("AMDA_MMQ_MOE_GLU_DB");
         let dec_moe_glu =
             decode_ggml_mmq_launch_for_target(moe_glu_parsed, &meta, &moe_glu_ka, 304, true)
                 .expect("decode moe glu mmq");
         assert!(dec_moe_glu.is_moe);
-        assert_eq!(dec_moe_glu.variant, MmqTileVariant::IdGluT64x32);
+        assert_eq!(dec_moe_glu.variant, MmqTileVariant::IdGluT64x32Sb);
         assert_eq!(dec_moe_glu.x_gate_ptr, 0x1111_0000);
         assert_eq!(dec_moe_glu.grid_dim, [32, 12, 1]);
         assert_eq!(dec_moe_glu.split_k, 1);
@@ -3682,18 +3968,39 @@ mod tests {
             1
         );
 
-        // J=64 fused MoE GLU uses `IdGluT64x32` with `moe_sub_j = 2`.
+        // `AMDA_MMQ_MOE_GLU_DB=1` selects double-buffered `IdGluT64x32`; `=0` selects single-buffered.
+        std::env::set_var("AMDA_MMQ_MOE_GLU_DB", "1");
+        let dec_moe_glu_db =
+            decode_ggml_mmq_launch_for_target(moe_glu_parsed, &meta, &moe_glu_ka, 304, true)
+                .expect("decode moe glu db");
+        assert_eq!(dec_moe_glu_db.variant, MmqTileVariant::IdGluT64x32);
+        std::env::set_var("AMDA_MMQ_MOE_GLU_DB", "0");
+        let dec_moe_glu_sb =
+            decode_ggml_mmq_launch_for_target(moe_glu_parsed, &meta, &moe_glu_ka, 304, true)
+                .expect("decode moe glu sb");
+        assert_eq!(dec_moe_glu_sb.variant, MmqTileVariant::IdGluT64x32Sb);
+        // Non-CDNA targets keep `IdGluT64x32` (already single-buffered).
+        let dec_moe_glu_rdna =
+            decode_ggml_mmq_launch_for_target(moe_glu_parsed, &meta, &moe_glu_ka, 64, false)
+                .expect("decode moe glu rdna");
+        assert_eq!(dec_moe_glu_rdna.variant, MmqTileVariant::IdGluT64x32);
+
+        // J=64 fused MoE GLU uses `IdGluT64x32Sb` by default with `moe_sub_j = 2`.
         let mut moe_glu64_parsed = moe_glu_parsed;
         moe_glu64_parsed.upstream_j = 64;
         let dec_moe_glu64 =
             decode_ggml_mmq_launch_for_target(moe_glu64_parsed, &meta, &moe_glu_ka, 304, true)
                 .expect("decode moe glu J=64");
-        assert_eq!(dec_moe_glu64.variant, MmqTileVariant::IdGluT64x32);
+        assert_eq!(dec_moe_glu64.variant, MmqTileVariant::IdGluT64x32Sb);
         assert_eq!(dec_moe_glu64.grid_dim, [32, 24, 1]);
         assert_eq!(
             u32::from_le_bytes(dec_moe_glu64.kernarg[120..124].try_into().unwrap()),
             2
         );
+        match prev_db {
+            Some(v) => std::env::set_var("AMDA_MMQ_MOE_GLU_DB", v),
+            None => std::env::remove_var("AMDA_MMQ_MOE_GLU_DB"),
+        }
 
         // Missing x_gate_ptr or unsupported glu_op or non-zero bias/scale pointers reject cleanly.
         let mut bad_ka = moe_glu_ka.clone();
@@ -3732,5 +4039,51 @@ mod tests {
             MmqTileVariant::IdGluT64x32.total_lds_bytes(MmqArch::CdnaMfma, GgmlMmQuantType::Q8_0),
             51_328
         );
+        // Verify single-buffered `IdGluT64x32Sb` fits 2 WGs/CU (<= 32 KiB/WG) across all 7 quant types.
+        for qt in GgmlMmQuantType::MMQ_ALL {
+            let total = MmqTileVariant::IdGluT64x32Sb.total_lds_bytes(MmqArch::CdnaMfma, qt);
+            assert!(
+                !MmqTileVariant::IdGluT64x32Sb.uses_double_buffer(MmqArch::CdnaMfma, qt),
+                "expected single buffer for IdGluT64x32Sb {qt:?}"
+            );
+            assert!(
+                total <= 32_768,
+                "IdGluT64x32Sb {qt:?} LDS {total} exceeds 32 KiB (2 WGs/CU budget)"
+            );
+        }
+        assert_eq!(
+            MmqTileVariant::IdGluT64x32Sb.total_lds_bytes(MmqArch::CdnaMfma, GgmlMmQuantType::Q8_0),
+            25_728
+        );
+    }
+
+    #[test]
+    fn mmq_ir_emits_sb_waves_per_eu_switch_glu_hoisted_ids_and_vec4_store() {
+        let ir = emit_mmq_module_llvm_ir(IsaTarget::Gfx942).expect("emit gfx942 mmq");
+        validate_llvm_ir(&ir).expect("validate gfx942 mmq");
+        assert!(ir.contains("\"amdgpu-waves-per-eu\"=\"2,4\""));
+        assert!(ir.contains(
+            "define amdgpu_kernel void @amda_ggml_mmq_id_glu_t64x32_sb_q8_0("
+        ));
+        assert!(ir.contains("switch i32 %glu_op, label %"));
+        assert!(ir.contains("store <4 x float>"));
+        // Verify `lds_ids` is hoisted to once per column (1 load in `id_glu_t64x32_sb_q8_0`, 2 in `id_t64x64_q8_0`).
+        let count_lds_id_loads = |kname: &str| {
+            let start = ir.find(&format!("define amdgpu_kernel void @{kname}(")).unwrap();
+            let rest = &ir[start..];
+            let end = rest.find("\nexit_ret:\n  ret void\n}").unwrap();
+            let body = &rest[..end];
+            body.matches(&format!("@{kname}.lds_ids, i32 %epc_")).count()
+        };
+        assert_eq!(count_lds_id_loads("amda_ggml_mmq_id_glu_t64x32_sb_q8_0"), 1);
+        assert_eq!(count_lds_id_loads("amda_ggml_mmq_id_glu_t64x32_q8_0"), 1);
+        assert_eq!(count_lds_id_loads("amda_ggml_mmq_id_t64x32_q8_0"), 1);
+        assert_eq!(count_lds_id_loads("amda_ggml_mmq_id_t64x64_q8_0"), 2);
+        // Verify `IdGluT64x32Sb` uses attribute `#4` (`waves-per-eu=2,4`).
+        let sb_sig = ir
+            .lines()
+            .find(|l| l.starts_with("define amdgpu_kernel void @amda_ggml_mmq_id_glu_t64x32_sb_q8_0("))
+            .expect("sb sig");
+        assert!(sb_sig.ends_with("#4 {"), "unexpected sb attr: {sb_sig}");
     }
 }

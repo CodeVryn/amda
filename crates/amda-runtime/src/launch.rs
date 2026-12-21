@@ -45,6 +45,21 @@ pub(crate) const DTOD_U32_KERNEL_NAME: &str = "amda_dtod_u32";
 /// Name of the internal grid-stride 32-bit fill kernel (used for graph MemsetD32 and 4B-aligned MemsetD8).
 pub(crate) const MEMSET_D32_KERNEL_NAME: &str = "amda_memset_d32";
 
+/// Computes the workgroup count for `amda_memset_d32`.
+///
+/// When `dst` is 16-byte aligned, each thread writes 4 words (`st.global.v4.u32`) in the main
+/// loop; when only 4-byte aligned, the kernel falls back to 1 word per thread.
+pub(crate) fn memset_d32_blocks(dst: u64, n_words: u64) -> u32 {
+    let work_items = if dst.is_multiple_of(16) {
+        n_words.div_ceil(4)
+    } else {
+        n_words
+    };
+    work_items
+        .div_ceil(u64::from(DTOD_BLOCK_THREADS))
+        .clamp(1, DTOD_MAX_BLOCKS) as u32
+}
+
 /// Internal PTX module implementing grid-stride device copy and memset kernels.
 ///
 /// All three kernels stay within Tier 0's zero-LLVM AMDGPU ISA fast path so internal module load
@@ -141,8 +156,8 @@ $L_DONE_W:
 )
 {
     .reg .pred %p<2>;
-    .reg .b32 %r<6>;
-    .reg .b64 %rd<9>;
+    .reg .b32 %r<12>;
+    .reg .b64 %rd<10>;
 
     ld.param.u64 %rd1, [dst_ptr];
     ld.param.u32 %r5, [fill_val];
@@ -158,14 +173,51 @@ $L_DONE_W:
     add.u64 %rd4, %rd4, %rd5;
     mul.wide.u32 %rd6, %r4, %r2;
 
-$L_FILL:
+    ld.param.u32 %r6, [dst_ptr];
+    and.b32 %r6, %r6, 15;
+    setp.ne.u32 %p1, %r6, 0;
+    @%p1 bra $L_FILL_SCALAR;
+    ld.param.u32 %r7, [n_words+4];
+    setp.ne.u32 %p1, %r7, 0;
+    @%p1 bra $L_FILL_SCALAR;
+
+    ld.param.u32 %r8, [n_words];
+    shr.u32 %r9, %r8, 2;
+    cvt.u64.u32 %rd2, %r9;
+    mov.u64 %rd9, %rd4;
+
+$L_FILL_V4:
+    setp.ge.u64 %p1, %rd9, %rd2;
+    @%p1 bra $L_FILL_TAIL;
+    shl.b64 %rd7, %rd9, 4;
+    add.u64 %rd8, %rd1, %rd7;
+    st.global.v4.u32 [%rd8], {%r5, %r5, %r5, %r5};
+    add.u64 %rd9, %rd9, %rd6;
+    bra $L_FILL_V4;
+
+$L_FILL_TAIL:
+    and.b32 %r10, %r8, 3;
+    setp.eq.u32 %p1, %r10, 0;
+    @%p1 bra $L_DONE_F;
+    cvt.u64.u32 %rd2, %r10;
+    setp.ge.u64 %p1, %rd4, %rd2;
+    @%p1 bra $L_DONE_F;
+    shl.b32 %r11, %r9, 2;
+    cvt.u64.u32 %rd7, %r11;
+    add.u64 %rd7, %rd7, %rd4;
+    shl.b64 %rd7, %rd7, 2;
+    add.u64 %rd8, %rd1, %rd7;
+    st.global.u32 [%rd8], %r5;
+    bra $L_DONE_F;
+
+$L_FILL_SCALAR:
     setp.ge.u64 %p1, %rd4, %rd3;
     @%p1 bra $L_DONE_F;
     shl.b64 %rd7, %rd4, 2;
     add.u64 %rd8, %rd1, %rd7;
     st.global.u32 [%rd8], %r5;
     add.u64 %rd4, %rd4, %rd6;
-    bra $L_FILL;
+    bra $L_FILL_SCALAR;
 
 $L_DONE_F:
     ret;
@@ -417,6 +469,22 @@ mod tests {
         ring.drain(&backend, &pool);
         assert_eq!(ring.outstanding_fences(), 0);
         assert!(!pool.lock().expect("pool").is_empty());
+    }
+
+    #[test]
+    fn memset_d32_blocks_vectorized_and_unaligned() {
+        // 16B-aligned: 4 words (16B) per thread => 4x fewer blocks than scalar.
+        assert_eq!(memset_d32_blocks(0x1000, 1), 1);
+        assert_eq!(memset_d32_blocks(0x1000, 3), 1);
+        assert_eq!(memset_d32_blocks(0x1000, 520 * 256), 130);
+        assert_eq!(memset_d32_blocks(0x1000, 1024), 1);
+        assert_eq!(memset_d32_blocks(0x1000, 1025), 2);
+        // 4B-aligned only (not 16B-aligned): scalar fallback grid.
+        assert_eq!(memset_d32_blocks(0x1004, 520 * 256), 520);
+        assert_eq!(memset_d32_blocks(0x1008, 256), 1);
+        assert_eq!(memset_d32_blocks(0x100c, 257), 2);
+        // Clamped to DTOD_MAX_BLOCKS.
+        assert_eq!(memset_d32_blocks(0x1000, 1 << 28), DTOD_MAX_BLOCKS as u32);
     }
 
     #[test]

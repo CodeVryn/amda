@@ -3425,8 +3425,10 @@ fn emit_gdn_mma_load_f4_guarded(
 fn emit_gdn_mma_d128_cdna(out: &mut String, attr_idx: u32) {
     const LOG2E_F64: &str = "0x3FF7154760000000";
     let kname = GGML_GDN_MMA_D128_KERNEL_NAME;
-    // Total static LDS = 16384 + 64 + 64 + 1024 + 4*640 + 6*512 + 1024 = 24192 B.
+    // Total static LDS = 16384 + 64 + 64 + 1024 + 4*640 + 4*512 + 1024 + 1024 = 24192 B.
     // `part` (16384 B) is reused as `kt` ([2][4][2][16][20] i16 = 10240 B) between Barrier #2 and #5.
+    // `v_tmp` ([256 x float] = 1024 B) replaces unused `w_hi`/`w_lo` and transposes `V` (Step 2, Wave 2)
+    // and `O` (Step 4, Wave 1) with XOR-swizzled columns (`col ^ g4`) for coalesced <4 x float> global I/O.
     let _ = writeln!(
         out,
         "@{kname}.part = internal addrspace(3) global [4096 x float] undef, align 16\n\
@@ -3439,11 +3441,10 @@ fn emit_gdn_mma_d128_cdna(out: &mut String, attr_idx: u32) {
          @{kname}.inv_lo = internal addrspace(3) global [320 x i16] undef, align 16\n\
          @{kname}.delta_hi = internal addrspace(3) global [256 x i16] undef, align 16\n\
          @{kname}.delta_lo = internal addrspace(3) global [256 x i16] undef, align 16\n\
-         @{kname}.w_hi = internal addrspace(3) global [256 x i16] undef, align 16\n\
-         @{kname}.w_lo = internal addrspace(3) global [256 x i16] undef, align 16\n\
          @{kname}.wd_hi = internal addrspace(3) global [256 x i16] undef, align 16\n\
          @{kname}.wd_lo = internal addrspace(3) global [256 x i16] undef, align 16\n\
-         @{kname}.base_out = internal addrspace(3) global [256 x float] undef, align 16\n\n\
+         @{kname}.base_out = internal addrspace(3) global [256 x float] undef, align 16\n\
+         @{kname}.v_tmp = internal addrspace(3) global [256 x float] undef, align 16\n\n\
          define amdgpu_kernel void @{kname}(\
          ptr addrspace(1) noalias readonly %q_ptr, ptr addrspace(1) noalias readonly %k_ptr, \
          ptr addrspace(1) noalias readonly %v_ptr, ptr addrspace(1) noalias readonly %g_ptr, \
@@ -3516,6 +3517,17 @@ fn emit_gdn_mma_d128_cdna(out: &mut String, attr_idx: u32) {
          \x20 %qk_ok0 = icmp eq i64 %qk_ptr_al, 0\n\
          \x20 %qk_ok1 = icmp eq i64 %sq_al, 0\n\
          \x20 %qk_aligned16 = and i1 %qk_ok0, %qk_ok1\n\
+         \x20 %vi_addr = ptrtoint ptr addrspace(1) %v_ptr to i64\n\
+         \x20 %vi_ptr_al = and i64 %vi_addr, 15\n\
+         \x20 %sv_or0 = or i64 %sv1, %sv2\n\
+         \x20 %sv_or1 = or i64 %sv_or0, %sv3\n\
+         \x20 %sv_al = and i64 %sv_or1, 3\n\
+         \x20 %v_ok0 = icmp eq i64 %vi_ptr_al, 0\n\
+         \x20 %v_ok1 = icmp eq i64 %sv_al, 0\n\
+         \x20 %v_aligned16 = and i1 %v_ok0, %v_ok1\n\
+         \x20 %oi_addr = ptrtoint ptr addrspace(1) %dst_ptr to i64\n\
+         \x20 %oi_ptr_al = and i64 %oi_addr, 15\n\
+         \x20 %o_aligned16 = icmp eq i64 %oi_ptr_al, 0\n\
          \x20 %si_addr = ptrtoint ptr addrspace(1) %curr_state_ptr to i64\n\
          \x20 %so_addr = ptrtoint ptr addrspace(1) %state_ptr to i64\n\
          \x20 %st_or = or i64 %si_addr, %so_addr\n\
@@ -3552,11 +3564,23 @@ fn emit_gdn_mma_d128_cdna(out: &mut String, attr_idx: u32) {
          \x20 %g16 = shl i32 %g, 4\n\
          \x20 %is_diag = icmp eq i32 %l, %inv_row\n\
          \x20 %is_sub = icmp slt i32 %l, %inv_row\n\
+         \x20 %sub = lshr i32 %l, 2\n\
+         \x20 %q_l = and i32 %l, 3\n\
+         \x20 %col4 = shl i32 %q_l, 2\n\
+         \x20 %col4_swz = xor i32 %col4, %g4\n\
+         \x20 %l_swz = xor i32 %l, %g4\n\
+         \x20 %col4_64 = zext i32 %col4 to i64\n\
+         \x20 %r_sub = add i32 %g4, %sub\n\
+         \x20 %r_sub64 = zext i32 %r_sub to i64\n\
+         \x20 %r_sub_16 = shl i32 %r_sub, 4\n\
+         \x20 %vtmp_vec_idx = add i32 %r_sub_16, %col4_swz\n\
+         \x20 %g4_16 = shl i32 %g4, 4\n\
+         \x20 %vtmp_s_base = add i32 %g4_16, %l_swz\n\
          \x20 br label %chunk_loop\n\n\
          chunk_loop:\n\
          \x20 %t0 = phi i64 [ 0, %chunk_loop_pre ], [ %t0_next, %chunk_latch ]\n\
-         \x20 %s0 = phi <4 x float> [ %s_init_0, %chunk_loop_pre ], [ %s0_next, %chunk_latch ]\n\
-         \x20 %s1 = phi <4 x float> [ %s_init_1, %chunk_loop_pre ], [ %s1_next, %chunk_latch ]\n\
+         \x20 %s0 = phi <4 x float> [ %s_init_0, %chunk_loop_pre ], [ %s5s0_3, %chunk_latch ]\n\
+         \x20 %s1 = phi <4 x float> [ %s_init_1, %chunk_loop_pre ], [ %s5s1_3, %chunk_latch ]\n\
          \x20 %loop_ok = icmp slt i64 %t0, %n_tokens\n\
          \x20 br i1 %loop_ok, label %step1_qk, label %store_state\n\n\
          step1_qk:\n\
@@ -3575,9 +3599,27 @@ fn emit_gdn_mma_d128_cdna(out: &mut String, attr_idx: u32) {
     let k0_raw = emit_gdn_mma_load_f4_guarded(out, "k0", "%k_ptr", "%qk_off0", "%t_l_ok", "%qk_aligned16", "q0_done");
     let q1_raw = emit_gdn_mma_load_f4_guarded(out, "q1", "%q_ptr", "%qk_off1", "%t_l_ok", "%qk_aligned16", "k0_done");
     let k1_raw = emit_gdn_mma_load_f4_guarded(out, "k1", "%k_ptr", "%qk_off1", "%t_l_ok", "%qk_aligned16", "q1_done");
+    // Wave 0 prefetches g[0..15] and beta[0..15] before the 12 BF16 MFMAs to hide global load latency.
     let _ = write!(
         out,
-        "  %q0_sc = fmul <4 x float> {q0_raw}, %scale_v4\n\
+        "  br i1 %is_w0, label %step1_pref_chk, label %step1_mfma\n\n\
+         step1_pref_chk:\n\
+         \x20 %pref_ok = icmp slt i32 %lane, %valid\n\
+         \x20 br i1 %pref_ok, label %step1_pref_ld, label %step1_mfma\n\n\
+         step1_pref_ld:\n\
+         \x20 %tl_64 = zext i32 %lane to i64\n\
+         \x20 %tg = add i64 %t0, %tl_64\n\
+         \x20 %tg_sb2 = mul i64 %tg, %sb2\n\
+         \x20 %gb_off = add i64 %goff, %tg_sb2\n\
+         \x20 %g_ldp = getelementptr inbounds float, ptr addrspace(1) %g_ptr, i64 %gb_off\n\
+         \x20 %g_ld = load float, ptr addrspace(1) %g_ldp, align 4\n\
+         \x20 %b_ldp = getelementptr inbounds float, ptr addrspace(1) %beta_ptr, i64 %gb_off\n\
+         \x20 %b_ld = load float, ptr addrspace(1) %b_ldp, align 4\n\
+         \x20 br label %step1_mfma\n\n\
+         step1_mfma:\n\
+         \x20 %g_sc0 = phi float [ 0.0, %k1_done ], [ 0.0, %step1_pref_chk ], [ %g_ld, %step1_pref_ld ]\n\
+         \x20 %b_sc0 = phi float [ 0.0, %k1_done ], [ 0.0, %step1_pref_chk ], [ %b_ld, %step1_pref_ld ]\n\
+         \x20 %q0_sc = fmul <4 x float> {q0_raw}, %scale_v4\n\
          \x20 %q1_sc = fmul <4 x float> {q1_raw}, %scale_v4\n"
     );
     let (q0_h, q0_l) = emit_f32_to_bf16_pair_vec4(out, "q0bf", "%q0_sc");
@@ -3611,22 +3653,7 @@ fn emit_gdn_mma_d128_cdna(out: &mut String, attr_idx: u32) {
     // Wave 0 computes inclusive prefix scan of g[0..15] and caches beta[0..15].
     out.push_str(
         "  br i1 %is_w0, label %step1_prefix, label %step1_b1\n\n\
-         step1_prefix:\n\
-         \x20 %pref_ok = icmp slt i32 %lane, %valid\n\
-         \x20 br i1 %pref_ok, label %step1_pref_ld, label %step1_pref_scan\n\n\
-         step1_pref_ld:\n\
-         \x20 %tl_64 = zext i32 %lane to i64\n\
-         \x20 %tg = add i64 %t0, %tl_64\n\
-         \x20 %tg_sb2 = mul i64 %tg, %sb2\n\
-         \x20 %gb_off = add i64 %goff, %tg_sb2\n\
-         \x20 %g_ldp = getelementptr inbounds float, ptr addrspace(1) %g_ptr, i64 %gb_off\n\
-         \x20 %g_ld = load float, ptr addrspace(1) %g_ldp, align 4\n\
-         \x20 %b_ldp = getelementptr inbounds float, ptr addrspace(1) %beta_ptr, i64 %gb_off\n\
-         \x20 %b_ld = load float, ptr addrspace(1) %b_ldp, align 4\n\
-         \x20 br label %step1_pref_scan\n\n\
-         step1_pref_scan:\n\
-         \x20 %g_sc0 = phi float [ 0.0, %step1_prefix ], [ %g_ld, %step1_pref_ld ]\n\
-         \x20 %b_sc0 = phi float [ 0.0, %step1_prefix ], [ %b_ld, %step1_pref_ld ]\n",
+         step1_prefix:\n",
     );
     let mut g_cur = "%g_sc0".to_owned();
     for step in [1u32, 2, 4, 8] {
@@ -3688,7 +3715,11 @@ fn emit_gdn_mma_d128_cdna(out: &mut String, attr_idx: u32) {
     let _ = write!(
         out,
         "  %w0_pc_p = getelementptr inbounds float, ptr addrspace(3) @{kname}.prefix, i32 %l\n\
-         \x20 %w0_pc = load float, ptr addrspace(3) %w0_pc_p, align 4\n"
+         \x20 %w0_pc = load float, ptr addrspace(3) %w0_pc_p, align 4\n\
+         \x20 %w0_prv_p = getelementptr inbounds float, ptr addrspace(3) @{kname}.prefix, i32 %g4\n\
+         \x20 %w0_prv = load <4 x float>, ptr addrspace(3) %w0_prv_p, align 16\n\
+         \x20 %w0_btv_p = getelementptr inbounds float, ptr addrspace(3) @{kname}.beta, i32 %g4\n\
+         \x20 %w0_btv = load <4 x float>, ptr addrspace(3) %w0_btv_p, align 16\n"
     );
     for i in 0..4u32 {
         let _ = write!(
@@ -3697,10 +3728,8 @@ fn emit_gdn_mma_d128_cdna(out: &mut String, attr_idx: u32) {
              \x20 %w0_ok_v_{i} = icmp slt i32 %w0_r_{i}, %valid\n\
              \x20 %w0_ok_c_{i} = icmp ult i32 %l, %w0_r_{i}\n\
              \x20 %w0_in_{i} = and i1 %w0_ok_v_{i}, %w0_ok_c_{i}\n\
-             \x20 %w0_prp_{i} = getelementptr inbounds float, ptr addrspace(3) @{kname}.prefix, i32 %w0_r_{i}\n\
-             \x20 %w0_pr_{i} = load float, ptr addrspace(3) %w0_prp_{i}, align 4\n\
-             \x20 %w0_btp_{i} = getelementptr inbounds float, ptr addrspace(3) @{kname}.beta, i32 %w0_r_{i}\n\
-             \x20 %w0_bt_{i} = load float, ptr addrspace(3) %w0_btp_{i}, align 4\n\
+             \x20 %w0_pr_{i} = extractelement <4 x float> %w0_prv, i32 {i}\n\
+             \x20 %w0_bt_{i} = extractelement <4 x float> %w0_btv, i32 {i}\n\
              \x20 %w0_df_{i} = fsub float %w0_pr_{i}, %w0_pc\n\
              \x20 %w0_dfc_{i} = select i1 %w0_in_{i}, float %w0_df_{i}, float -1000.0\n\
              \x20 %w0_dl2_{i} = fmul float %w0_dfc_{i}, {LOG2E_F64}\n\
@@ -3723,7 +3752,9 @@ fn emit_gdn_mma_d128_cdna(out: &mut String, attr_idx: u32) {
     let _ = write!(
         out,
         "  %w1_pc_p = getelementptr inbounds float, ptr addrspace(3) @{kname}.prefix, i32 %l\n\
-         \x20 %w1_pc = load float, ptr addrspace(3) %w1_pc_p, align 4\n"
+         \x20 %w1_pc = load float, ptr addrspace(3) %w1_pc_p, align 4\n\
+         \x20 %w1_prv_p = getelementptr inbounds float, ptr addrspace(3) @{kname}.prefix, i32 %g4\n\
+         \x20 %w1_prv = load <4 x float>, ptr addrspace(3) %w1_prv_p, align 16\n"
     );
     for i in 0..4u32 {
         let _ = write!(
@@ -3732,8 +3763,7 @@ fn emit_gdn_mma_d128_cdna(out: &mut String, attr_idx: u32) {
              \x20 %w1_ok_v_{i} = icmp slt i32 %w1_r_{i}, %valid\n\
              \x20 %w1_ok_c_{i} = icmp ule i32 %l, %w1_r_{i}\n\
              \x20 %w1_in_{i} = and i1 %w1_ok_v_{i}, %w1_ok_c_{i}\n\
-             \x20 %w1_prp_{i} = getelementptr inbounds float, ptr addrspace(3) @{kname}.prefix, i32 %w1_r_{i}\n\
-             \x20 %w1_pr_{i} = load float, ptr addrspace(3) %w1_prp_{i}, align 4\n\
+             \x20 %w1_pr_{i} = extractelement <4 x float> %w1_prv, i32 {i}\n\
              \x20 %w1_df_{i} = fsub float %w1_pr_{i}, %w1_pc\n\
              \x20 %w1_dfc_{i} = select i1 %w1_in_{i}, float %w1_df_{i}, float -1000.0\n\
              \x20 %w1_dl2_{i} = fmul float %w1_dfc_{i}, {LOG2E_F64}\n\
@@ -3755,43 +3785,64 @@ fn emit_gdn_mma_d128_cdna(out: &mut String, attr_idx: u32) {
     }
     out.push_str("  br label %step2_b2\n\n");
 
-    // Wave 2: reduce KS -> load V -> lds_delta_hi/lo[64][4]
-    out.push_str("step2_w2:\n");
+    // Wave 2: issue coalesced <4 x float> V load early, reduce KS, transpose V via v_tmp -> lds_delta_hi/lo[64][4]
+    let _ = write!(
+        out,
+        "step2_w2:\n\
+         \x20 %w2_sub_ok = icmp slt i32 %r_sub, %valid\n\
+         \x20 %w2_t_sub = add i64 %t0, %r_sub64\n\
+         \x20 %w2_ts_sub = mul i64 %w2_t_sub, %sv2\n\
+         \x20 %w2_vb_sub = add i64 %voff, %w2_ts_sub\n\
+         \x20 %w2_vi_sub = add i64 %w2_vb_sub, %col4_64\n"
+    );
+    let w2_v4 = emit_gdn_mma_load_f4_guarded(
+        out,
+        "w2v",
+        "%v_ptr",
+        "%w2_vi_sub",
+        "%w2_sub_ok",
+        "%v_aligned16",
+        "step2_w2",
+    );
     let ks_sum = emit_reduce_part(out, "s2ks", 1);
+    let _ = write!(
+        out,
+        "  %w2_prv_p = getelementptr inbounds float, ptr addrspace(3) @{kname}.prefix, i32 %g4\n\
+         \x20 %w2_prv = load <4 x float>, ptr addrspace(3) %w2_prv_p, align 16\n\
+         \x20 %w2_btv_p = getelementptr inbounds float, ptr addrspace(3) @{kname}.beta, i32 %g4\n\
+         \x20 %w2_btv = load <4 x float>, ptr addrspace(3) %w2_btv_p, align 16\n"
+    );
+    for i in 0..4u32 {
+        let _ = write!(
+            out,
+            "  %w2_pr_{i} = extractelement <4 x float> %w2_prv, i32 {i}\n\
+             \x20 %w2_dl2_{i} = fmul float %w2_pr_{i}, {LOG2E_F64}\n\
+             \x20 %w2_ex_{i} = call float @llvm.exp2.f32(float %w2_dl2_{i})\n\
+             \x20 %w2_ks_{i} = extractelement <4 x float> {ks_sum}, i32 {i}\n\
+             \x20 %w2_dk_{i} = fmul float %w2_ex_{i}, %w2_ks_{i}\n"
+        );
+    }
+    let _ = write!(
+        out,
+        "  %w2_vt_wp = getelementptr inbounds float, ptr addrspace(3) @{kname}.v_tmp, i32 %vtmp_vec_idx\n\
+         \x20 store <4 x float> {w2_v4}, ptr addrspace(3) %w2_vt_wp, align 16\n\
+         \x20 fence syncscope(\"wavefront\") acq_rel\n"
+    );
     let mut del_vec = "undef".to_owned();
     for i in 0..4u32 {
+        let row_off = i * 16;
         let _ = write!(
             out,
             "  %w2_r_{i} = add i32 %g4, {i}\n\
              \x20 %w2_in_{i} = icmp slt i32 %w2_r_{i}, %valid\n\
-             \x20 br i1 %w2_in_{i}, label %w2_ld_{i}, label %w2_mrg_{i}\n\n\
-             w2_ld_{i}:\n\
-             \x20 %w2_r64_{i} = zext i32 %w2_r_{i} to i64\n\
-             \x20 %w2_t_{i} = add i64 %t0, %w2_r64_{i}\n\
-             \x20 %w2_ts_{i} = mul i64 %w2_t_{i}, %sv2\n\
-             \x20 %w2_vb_{i} = add i64 %voff, %w2_ts_{i}\n\
-             \x20 %w2_vi_{i} = add i64 %w2_vb_{i}, %l64\n\
-             \x20 %w2_vp_{i} = getelementptr inbounds float, ptr addrspace(1) %v_ptr, i64 %w2_vi_{i}\n\
-             \x20 %w2_vv_{i} = load float, ptr addrspace(1) %w2_vp_{i}, align 4\n\
-             \x20 %w2_prp_{i} = getelementptr inbounds float, ptr addrspace(3) @{kname}.prefix, i32 %w2_r_{i}\n\
-             \x20 %w2_pr_{i} = load float, ptr addrspace(3) %w2_prp_{i}, align 4\n\
-             \x20 %w2_btp_{i} = getelementptr inbounds float, ptr addrspace(3) @{kname}.beta, i32 %w2_r_{i}\n\
-             \x20 %w2_bt_{i} = load float, ptr addrspace(3) %w2_btp_{i}, align 4\n\
-             \x20 %w2_dl2_{i} = fmul float %w2_pr_{i}, {LOG2E_F64}\n\
-             \x20 %w2_ex_{i} = call float @llvm.exp2.f32(float %w2_dl2_{i})\n\
-             \x20 %w2_ks_{i} = extractelement <4 x float> {ks_sum}, i32 {i}\n\
-             \x20 %w2_dk_{i} = fmul float %w2_ex_{i}, %w2_ks_{i}\n\
+             \x20 %w2_vt_ri_{i} = add i32 %vtmp_s_base, {row_off}\n\
+             \x20 %w2_vt_rp_{i} = getelementptr inbounds float, ptr addrspace(3) @{kname}.v_tmp, i32 %w2_vt_ri_{i}\n\
+             \x20 %w2_vv_{i} = load float, ptr addrspace(3) %w2_vt_rp_{i}, align 4\n\
+             \x20 %w2_bt_{i} = extractelement <4 x float> %w2_btv, i32 {i}\n\
              \x20 %w2_sub_{i} = fsub float %w2_vv_{i}, %w2_dk_{i}\n\
              \x20 %w2_dv_{i} = fmul float %w2_bt_{i}, %w2_sub_{i}\n\
-             \x20 br label %w2_mrg_{i}\n\n\
-             w2_mrg_{i}:\n\
-             \x20 %w2_df_{i} = phi float [ 0.0, %{} ], [ %w2_dv_{i}, %w2_ld_{i} ]\n\
-             \x20 %w2_vec_{i} = insertelement <4 x float> {del_vec}, float %w2_df_{i}, i32 {i}\n",
-            if i == 0 {
-                "step2_w2".to_owned()
-            } else {
-                format!("w2_mrg_{}", i - 1)
-            }
+             \x20 %w2_df_{i} = select i1 %w2_in_{i}, float %w2_dv_{i}, float 0.0\n\
+             \x20 %w2_vec_{i} = insertelement <4 x float> {del_vec}, float %w2_df_{i}, i32 {i}\n"
         );
         del_vec = format!("%w2_vec_{i}");
     }
@@ -3808,14 +3859,18 @@ fn emit_gdn_mma_d128_cdna(out: &mut String, attr_idx: u32) {
     // Wave 3: reduce QS -> lds_base_out[64][4]
     out.push_str("step2_w3:\n");
     let qs_sum = emit_reduce_part(out, "s2qs", 0);
+    let _ = write!(
+        out,
+        "  %w3_prv_p = getelementptr inbounds float, ptr addrspace(3) @{kname}.prefix, i32 %g4\n\
+         \x20 %w3_prv = load <4 x float>, ptr addrspace(3) %w3_prv_p, align 16\n"
+    );
     let mut bo_vec = "undef".to_owned();
     for i in 0..4u32 {
         let _ = write!(
             out,
             "  %w3_r_{i} = add i32 %g4, {i}\n\
              \x20 %w3_in_{i} = icmp slt i32 %w3_r_{i}, %valid\n\
-             \x20 %w3_prp_{i} = getelementptr inbounds float, ptr addrspace(3) @{kname}.prefix, i32 %w3_r_{i}\n\
-             \x20 %w3_pr_{i} = load float, ptr addrspace(3) %w3_prp_{i}, align 4\n\
+             \x20 %w3_pr_{i} = extractelement <4 x float> %w3_prv, i32 {i}\n\
              \x20 %w3_prc_{i} = select i1 %w3_in_{i}, float %w3_pr_{i}, float -1000.0\n\
              \x20 %w3_dl2_{i} = fmul float %w3_prc_{i}, {LOG2E_F64}\n\
              \x20 %w3_ex_{i} = call float @llvm.exp2.f32(float %w3_dl2_{i})\n\
@@ -3900,13 +3955,15 @@ fn emit_gdn_mma_d128_cdna(out: &mut String, attr_idx: u32) {
     );
     emit_gdn_wg_barrier(out);
 
-    // Step 4: Wave 0 computes W = M @ delta and W_decayed = W * exp(prefix[valid-1] - prefix[t]).
+    // Step 4: Wave 0 computes W_decayed = (M @ delta) * exp(prefix[valid-1] - prefix[t]) -> wd_hi/lo.
+    //         Wave 1 computes W = M @ delta in registers and O = base_out + P @ W -> dst_ptr
+    //         in parallel (no w_hi/lo LDS round-trip, no Step 5 stall on Wave 0).
     let _ = write!(
         out,
         "  %valid_m1 = sub i32 %valid, 1\n\
          \x20 %pl_pref_p = getelementptr inbounds float, ptr addrspace(3) @{kname}.prefix, i32 %valid_m1\n\
          \x20 %pref_last = load float, ptr addrspace(3) %pl_pref_p, align 4\n\
-         \x20 br i1 %is_w0, label %step4_w0, label %step4_b4\n\n\
+         \x20 switch i32 %wave, label %step4_b4 [ i32 0, label %step4_w0  i32 1, label %step4_w1 ]\n\n\
          step4_w0:\n\
          \x20 %s4_mhp = getelementptr inbounds i16, ptr addrspace(3) @{kname}.inv_hi, i32 %mat_r_off\n\
          \x20 %s4_mlp = getelementptr inbounds i16, ptr addrspace(3) @{kname}.inv_lo, i32 %mat_r_off\n\
@@ -3915,25 +3972,18 @@ fn emit_gdn_mma_d128_cdna(out: &mut String, attr_idx: u32) {
          \x20 %s4_dhp = getelementptr inbounds i16, ptr addrspace(3) @{kname}.delta_hi, i32 %lane4\n\
          \x20 %s4_dlp = getelementptr inbounds i16, ptr addrspace(3) @{kname}.delta_lo, i32 %lane4\n\
          \x20 %s4_dh = load <4 x i16>, ptr addrspace(3) %s4_dhp, align 8\n\
-         \x20 %s4_dl = load <4 x i16>, ptr addrspace(3) %s4_dlp, align 8\n"
+         \x20 %s4_dl = load <4 x i16>, ptr addrspace(3) %s4_dlp, align 8\n\
+         \x20 %s4_prv_p = getelementptr inbounds float, ptr addrspace(3) @{kname}.prefix, i32 %g4\n\
+         \x20 %s4_prv = load <4 x float>, ptr addrspace(3) %s4_prv_p, align 16\n"
     );
     let w_mat = emit_mfma_bf16_pair(out, "s4w", "%s4_mh", "%s4_ml", "%s4_dh", "%s4_dl", "zeroinitializer");
-    let (wh, wl) = emit_f32_to_bf16_pair_vec4(out, "s4wbf", &w_mat);
-    let _ = write!(
-        out,
-        "  %s4_whp = getelementptr inbounds i16, ptr addrspace(3) @{kname}.w_hi, i32 %lane4\n\
-         \x20 %s4_wlp = getelementptr inbounds i16, ptr addrspace(3) @{kname}.w_lo, i32 %lane4\n\
-         \x20 store <4 x i16> {wh}, ptr addrspace(3) %s4_whp, align 8\n\
-         \x20 store <4 x i16> {wl}, ptr addrspace(3) %s4_wlp, align 8\n"
-    );
     let mut wd_vec = "undef".to_owned();
     for i in 0..4u32 {
         let _ = write!(
             out,
             "  %s4_r_{i} = add i32 %g4, {i}\n\
              \x20 %s4_in_{i} = icmp slt i32 %s4_r_{i}, %valid\n\
-             \x20 %s4_prp_{i} = getelementptr inbounds float, ptr addrspace(3) @{kname}.prefix, i32 %s4_r_{i}\n\
-             \x20 %s4_pr_{i} = load float, ptr addrspace(3) %s4_prp_{i}, align 4\n\
+             \x20 %s4_pr_{i} = extractelement <4 x float> %s4_prv, i32 {i}\n\
              \x20 %s4_df_{i} = fsub float %pref_last, %s4_pr_{i}\n\
              \x20 %s4_dfc_{i} = select i1 %s4_in_{i}, float %s4_df_{i}, float -1000.0\n\
              \x20 %s4_dl2_{i} = fmul float %s4_dfc_{i}, {LOG2E_F64}\n\
@@ -3953,59 +4003,76 @@ fn emit_gdn_mma_d128_cdna(out: &mut String, attr_idx: u32) {
          \x20 store <4 x i16> {wdh}, ptr addrspace(3) %s4_wdhp, align 8\n\
          \x20 store <4 x i16> {wdl}, ptr addrspace(3) %s4_wdlp, align 8\n\
          \x20 br label %step4_b4\n\n\
+         step4_w1:\n\
+         \x20 %s41_mhp = getelementptr inbounds i16, ptr addrspace(3) @{kname}.inv_hi, i32 %mat_r_off\n\
+         \x20 %s41_mlp = getelementptr inbounds i16, ptr addrspace(3) @{kname}.inv_lo, i32 %mat_r_off\n\
+         \x20 %s41_mh = load <4 x i16>, ptr addrspace(3) %s41_mhp, align 8\n\
+         \x20 %s41_ml = load <4 x i16>, ptr addrspace(3) %s41_mlp, align 8\n\
+         \x20 %s41_dhp = getelementptr inbounds i16, ptr addrspace(3) @{kname}.delta_hi, i32 %lane4\n\
+         \x20 %s41_dlp = getelementptr inbounds i16, ptr addrspace(3) @{kname}.delta_lo, i32 %lane4\n\
+         \x20 %s41_dh = load <4 x i16>, ptr addrspace(3) %s41_dhp, align 8\n\
+         \x20 %s41_dl = load <4 x i16>, ptr addrspace(3) %s41_dlp, align 8\n"
+    );
+    let w_mat_w1 = emit_mfma_bf16_pair(out, "s4w1", "%s41_mh", "%s41_ml", "%s41_dh", "%s41_dl", "zeroinitializer");
+    let _ = write!(
+        out,
+        "  %s41_php = getelementptr inbounds i16, ptr addrspace(3) @{kname}.p_hi, i32 %mat_r_off\n\
+         \x20 %s41_plp = getelementptr inbounds i16, ptr addrspace(3) @{kname}.p_lo, i32 %mat_r_off\n\
+         \x20 %s41_ph = load <4 x i16>, ptr addrspace(3) %s41_php, align 8\n\
+         \x20 %s41_pl = load <4 x i16>, ptr addrspace(3) %s41_plp, align 8\n\
+         \x20 %s41_bop = getelementptr inbounds float, ptr addrspace(3) @{kname}.base_out, i32 %lane4\n\
+         \x20 %s41_bo = load <4 x float>, ptr addrspace(3) %s41_bop, align 16\n"
+    );
+    let (wh1, wl1) = emit_f32_to_bf16_pair_vec4(out, "s4w1bf", &w_mat_w1);
+    let o_mat = emit_mfma_bf16_pair(out, "s4o", "%s41_ph", "%s41_pl", &wh1, &wl1, "%s41_bo");
+    for i in 0..4u32 {
+        let row_off = i * 16;
+        let _ = write!(
+            out,
+            "  %s41_ov_{i} = extractelement <4 x float> {o_mat}, i32 {i}\n\
+             \x20 %s41_vt_wi_{i} = add i32 %vtmp_s_base, {row_off}\n\
+             \x20 %s41_vt_wp_{i} = getelementptr inbounds float, ptr addrspace(3) @{kname}.v_tmp, i32 %s41_vt_wi_{i}\n\
+             \x20 store float %s41_ov_{i}, ptr addrspace(3) %s41_vt_wp_{i}, align 4\n"
+        );
+    }
+    let _ = write!(
+        out,
+        "  fence syncscope(\"wavefront\") acq_rel\n\
+         \x20 %s41_vt_rp = getelementptr inbounds float, ptr addrspace(3) @{kname}.v_tmp, i32 %vtmp_vec_idx\n\
+         \x20 %s41_ov4 = load <4 x float>, ptr addrspace(3) %s41_vt_rp, align 16\n\
+         \x20 %s41_o_in = icmp slt i32 %r_sub, %valid\n\
+         \x20 br i1 %s41_o_in, label %s41_ost, label %step4_b4\n\n\
+         s41_ost:\n\
+         \x20 %s41_t = add i64 %t0, %r_sub64\n\
+         \x20 %s41_ts = mul i64 %s41_t, %out_stride_t\n\
+         \x20 %s41_ob = add i64 %out_base, %s41_ts\n\
+         \x20 %s41_oi = add i64 %s41_ob, %col4_64\n\
+         \x20 %s41_op = getelementptr inbounds float, ptr addrspace(1) %dst_ptr, i64 %s41_oi\n\
+         \x20 br i1 %o_aligned16, label %s41_ost_vec, label %s41_ost_sca\n\n\
+         s41_ost_vec:\n\
+         \x20 store <4 x float> %s41_ov4, ptr addrspace(1) %s41_op, align 16\n\
+         \x20 br label %step4_b4\n\n\
+         s41_ost_sca:\n\
+         \x20 %s41_oe0 = extractelement <4 x float> %s41_ov4, i32 0\n\
+         \x20 store float %s41_oe0, ptr addrspace(1) %s41_op, align 4\n\
+         \x20 %s41_op1 = getelementptr inbounds float, ptr addrspace(1) %s41_op, i64 1\n\
+         \x20 %s41_oe1 = extractelement <4 x float> %s41_ov4, i32 1\n\
+         \x20 store float %s41_oe1, ptr addrspace(1) %s41_op1, align 4\n\
+         \x20 %s41_op2 = getelementptr inbounds float, ptr addrspace(1) %s41_op, i64 2\n\
+         \x20 %s41_oe2 = extractelement <4 x float> %s41_ov4, i32 2\n\
+         \x20 store float %s41_oe2, ptr addrspace(1) %s41_op2, align 4\n\
+         \x20 %s41_op3 = getelementptr inbounds float, ptr addrspace(1) %s41_op, i64 3\n\
+         \x20 %s41_oe3 = extractelement <4 x float> %s41_ov4, i32 3\n\
+         \x20 store float %s41_oe3, ptr addrspace(1) %s41_op3, align 4\n\
+         \x20 br label %step4_b4\n\n\
          step4_b4:\n"
     );
     emit_gdn_wg_barrier(out);
 
-    // Step 5: Wave 0 computes and stores O = base_out + P @ W.
-    let _ = write!(
-        out,
-        "  br i1 %is_w0, label %step5_w0, label %step5_state\n\n\
-         step5_w0:\n\
-         \x20 %s5_php = getelementptr inbounds i16, ptr addrspace(3) @{kname}.p_hi, i32 %mat_r_off\n\
-         \x20 %s5_plp = getelementptr inbounds i16, ptr addrspace(3) @{kname}.p_lo, i32 %mat_r_off\n\
-         \x20 %s5_ph = load <4 x i16>, ptr addrspace(3) %s5_php, align 8\n\
-         \x20 %s5_pl = load <4 x i16>, ptr addrspace(3) %s5_plp, align 8\n\
-         \x20 %s5_whp = getelementptr inbounds i16, ptr addrspace(3) @{kname}.w_hi, i32 %lane4\n\
-         \x20 %s5_wlp = getelementptr inbounds i16, ptr addrspace(3) @{kname}.w_lo, i32 %lane4\n\
-         \x20 %s5_wh = load <4 x i16>, ptr addrspace(3) %s5_whp, align 8\n\
-         \x20 %s5_wl = load <4 x i16>, ptr addrspace(3) %s5_wlp, align 8\n\
-         \x20 %s5_bop = getelementptr inbounds float, ptr addrspace(3) @{kname}.base_out, i32 %lane4\n\
-         \x20 %s5_bo = load <4 x float>, ptr addrspace(3) %s5_bop, align 16\n"
-    );
-    let o_mat = emit_mfma_bf16_pair(out, "s5o", "%s5_ph", "%s5_pl", "%s5_wh", "%s5_wl", "%s5_bo");
-    for i in 0..4u32 {
-        let prev = if i == 0 {
-            "step5_w0".to_owned()
-        } else {
-            format!("s5_st_next_{i}")
-        };
-        let _ = prev;
-        let _ = write!(
-            out,
-            "  %s5_r_{i} = add i32 %g4, {i}\n\
-             \x20 %s5_in_{i} = icmp slt i32 %s5_r_{i}, %valid\n\
-             \x20 br i1 %s5_in_{i}, label %s5_ost_{i}, label %s5_onx_{i}\n\n\
-             s5_ost_{i}:\n\
-             \x20 %s5_r64_{i} = zext i32 %s5_r_{i} to i64\n\
-             \x20 %s5_t_{i} = add i64 %t0, %s5_r64_{i}\n\
-             \x20 %s5_ts_{i} = mul i64 %s5_t_{i}, %out_stride_t\n\
-             \x20 %s5_ob_{i} = add i64 %out_base, %s5_ts_{i}\n\
-             \x20 %s5_oi_{i} = add i64 %s5_ob_{i}, %l64\n\
-             \x20 %s5_op_{i} = getelementptr inbounds float, ptr addrspace(1) %dst_ptr, i64 %s5_oi_{i}\n\
-             \x20 %s5_ov_{i} = extractelement <4 x float> {o_mat}, i32 {i}\n\
-             \x20 store float %s5_ov_{i}, ptr addrspace(1) %s5_op_{i}, align 4\n\
-             \x20 br label %s5_onx_{i}\n\n\
-             s5_onx_{i}:\n"
-        );
-    }
-    out.push_str("  br label %step5_state\n\n");
-
     // Step 5 (all 4 waves): S_u = exp(prefix[valid-1]) * S_u + K_u^T @ W_decayed
     let _ = write!(
         out,
-        "step5_state:\n\
-         \x20 %de_l2 = fmul float %pref_last, {LOG2E_F64}\n\
+        "  %de_l2 = fmul float %pref_last, {LOG2E_F64}\n\
          \x20 %de_f = call float @llvm.exp2.f32(float %de_l2)\n\
          \x20 %de_i0 = insertelement <4 x float> undef, float %de_f, i32 0\n\
          \x20 %de_v4 = shufflevector <4 x float> %de_i0, <4 x float> undef, <4 x i32> zeroinitializer\n\
@@ -4026,14 +4093,11 @@ fn emit_gdn_mma_d128_cdna(out: &mut String, attr_idx: u32) {
          \x20 %kt1_h = load <4 x i16>, ptr addrspace(3) %kt1_hp, align 8\n\
          \x20 %kt1_l = load <4 x i16>, ptr addrspace(3) %kt1_lp, align 8\n"
     );
-    let s0_next = emit_mfma_bf16_pair(out, "s5s0", "%kt0_h", "%kt0_l", "%s5_wdh", "%s5_wdl", "%s0_dec");
-    let s1_next = emit_mfma_bf16_pair(out, "s5s1", "%kt1_h", "%kt1_l", "%s5_wdh", "%s5_wdl", "%s1_dec");
-    let _ = write!(
-        out,
-        "  %s0_next = fadd <4 x float> {s0_next}, zeroinitializer\n\
-         \x20 %s1_next = fadd <4 x float> {s1_next}, zeroinitializer\n\
-         \x20 br label %chunk_latch\n\n\
-         chunk_latch:\n"
+    let _s0_next = emit_mfma_bf16_pair(out, "s5s0", "%kt0_h", "%kt0_l", "%s5_wdh", "%s5_wdl", "%s0_dec");
+    let _s1_next = emit_mfma_bf16_pair(out, "s5s1", "%kt1_h", "%kt1_l", "%s5_wdh", "%s5_wdl", "%s1_dec");
+    out.push_str(
+        "  br label %chunk_latch\n\n\
+         chunk_latch:\n",
     );
     emit_gdn_wg_barrier(out);
     out.push_str(
@@ -8929,7 +8993,7 @@ mod tests {
 
     #[test]
     fn quantize_mmq_q8_1_d4_llvm_ir_validates_all_targets() {
-        assert_eq!(crate::q4_gemv::Q4_GEMV_AOT_TAG, b"; AMDA_Q4_GEMV_MODULE v25");
+        assert_eq!(crate::q4_gemv::Q4_GEMV_AOT_TAG, b"; AMDA_Q4_GEMV_MODULE v26");
         assert_eq!(HYBRID_OPS_KERNEL_COUNT, 17);
 
         for target in [

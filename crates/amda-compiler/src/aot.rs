@@ -619,7 +619,12 @@ mod tests {
             assert!(mmq_art.cache_hit);
             let parsed_mmq = amda_elf::parse_hsaco(&mmq_art.hsaco).expect("parse MMQ HSACO");
             assert_eq!(parsed_mmq.isa, target);
-            assert_eq!(parsed_mmq.kernels.len(), crate::MMQ_KERNEL_COUNT);
+            assert!(
+                parsed_mmq.kernels.len() == crate::MMQ_KERNEL_COUNT
+                    || parsed_mmq.kernels.len() == crate::MMQ_LEGACY_KERNEL_COUNT,
+                "unexpected MMQ kernel count {} for {target}",
+                parsed_mmq.kernels.len()
+            );
         }
 
         match prev_disable_aot {

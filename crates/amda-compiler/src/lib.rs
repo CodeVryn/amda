@@ -166,7 +166,7 @@ pub use mmq::{
     is_ggml_mmq_fixup_symbol, mmq_matrix_supported, mmq_module_kernel_metadata_list,
     pack_ggml_mmq_kernargs, parse_ggml_mmq_symbol, DecodedGgmlMmqLaunch, MmqTileVariant,
     ParsedGgmlMmqSymbol, GGML_MMQ_KERNARG_BYTES, GGML_MMQ_THREADS, MMQ_AOT_TAG,
-    MMQ_KERNEL_COUNT, MMQ_MODULE_SENTINEL,
+    MMQ_KERNEL_COUNT, MMQ_LEGACY_KERNEL_COUNT, MMQ_MODULE_SENTINEL,
 };
 pub use nccl_xgmi::{
     emit_nccl_xgmi_llvm_ir, is_nccl_xgmi_module_request, nccl_xgmi_kernel_metadata,
@@ -1129,9 +1129,11 @@ impl Compiler {
         };
         let aot_key = ArtifactCache::compute_aot_key(target, CompileTier::Tier1Optimizing, src_tag);
         if let Some(hsaco) = lookup_aot_hsaco(&aot_key) {
-            if parse_hsaco(&hsaco)
-                .is_ok_and(|img| img.isa == target && img.kernels.len() == MMQ_KERNEL_COUNT)
-            {
+            if parse_hsaco(&hsaco).is_ok_and(|img| {
+                img.isa == target
+                    && (img.kernels.len() == MMQ_KERNEL_COUNT
+                        || img.kernels.len() == MMQ_LEGACY_KERNEL_COUNT)
+            }) {
                 self.cache.record_hit();
                 return Ok(CompiledArtifact {
                     tier: CompileTier::Tier1Optimizing,
@@ -1146,9 +1148,11 @@ impl Compiler {
         }
         let key = ArtifactCache::compute_key(target, CompileTier::Tier1Optimizing, src_tag);
         if let Some(hsaco) = self.cache.get(&key) {
-            if parse_hsaco(&hsaco)
-                .is_ok_and(|img| img.isa == target && img.kernels.len() == MMQ_KERNEL_COUNT)
-            {
+            if parse_hsaco(&hsaco).is_ok_and(|img| {
+                img.isa == target
+                    && (img.kernels.len() == MMQ_KERNEL_COUNT
+                        || img.kernels.len() == MMQ_LEGACY_KERNEL_COUNT)
+            }) {
                 return Ok(CompiledArtifact {
                     tier: CompileTier::Tier1Optimizing,
                     hsaco,

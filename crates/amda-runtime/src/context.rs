@@ -5,7 +5,7 @@ use crate::graph::{CapturedAllocsGuard, ExecutableGraph, ExecutionGraph, Promote
 use crate::launch::{
     alloc_kernarg_ring, async_launch_enabled, compute_dtod_min_bytes, KernargRing,
     DTOD_BLOCK_THREADS, DTOD_KERNEL_NAME, DTOD_KERNEL_PTX, DTOD_MAX_BLOCKS, KERNARG_RING_BYTES,
-    MEMSET_D32_KERNEL_NAME,
+    MEMSET_D32_KERNEL_NAME, memset_d32_blocks,
 };
 use crate::memory::{MemoryPool, MemoryStats, VmmAccessProt, VmmRegistry, VMM_GRANULARITY};
 use crate::module::{
@@ -1469,9 +1469,7 @@ impl Context {
             RuntimeError::InvalidArgument("internal memset_d32 kernel missing".to_owned())
         })?;
         let n_u64 = n_words as u64;
-        let blocks = n_u64
-            .div_ceil(u64::from(DTOD_BLOCK_THREADS))
-            .clamp(1, DTOD_MAX_BLOCKS) as u32;
+        let blocks = memset_d32_blocks(dst, n_u64);
         let dst_b = dst.to_le_bytes();
         let val_b = value.to_le_bytes();
         let n_b = n_u64.to_le_bytes();
@@ -2031,8 +2029,7 @@ impl Context {
             )
             .and_then(|dec| {
                 table
-                    .kernels
-                    .get(&(dec.variant, dec.qtype))
+                    .get_with_fallback(dec.variant, dec.qtype)
                     .map(|entry| (entry, dec))
             }),
             _ => None,

@@ -194,11 +194,15 @@ impl MmqNativeTable {
         let code_object = backend.load_code_object(device, &art.hsaco)?;
         let mut kernels = HashMap::with_capacity(amda_compiler::MMQ_KERNEL_COUNT);
         for variant in MmqTileVariant::ALL {
+            let optional = variant == MmqTileVariant::IdGluT64x32Sb;
             for qtype in GgmlMmQuantType::MMQ_ALL {
                 let kname = ggml_mmq_kernel_name(variant, qtype);
                 match backend.get_kernel(code_object, &kname) {
                     Ok((handle, metadata)) => {
                         kernels.insert((variant, qtype), MmvqNativeEntry { handle, metadata });
+                    }
+                    Err(_) if optional => {
+                        // Optional single-buffered variant absent in legacy 49-kernel v8 AOT bundle.
                     }
                     Err(e) => {
                         let _ = backend.unload_code_object(code_object);
@@ -210,6 +214,20 @@ impl MmqNativeTable {
         Ok(Self {
             code_object,
             kernels,
+        })
+    }
+
+    /// Looks up `(variant, qtype)`, falling back from optional `IdGluT64x32Sb` to double-buffered
+    /// `IdGluT64x32` when loaded from a legacy 49-kernel `v8` AOT bundle.
+    pub fn get_with_fallback(
+        &self,
+        variant: MmqTileVariant,
+        qtype: GgmlMmQuantType,
+    ) -> Option<&MmvqNativeEntry> {
+        self.kernels.get(&(variant, qtype)).or_else(|| {
+            (variant == MmqTileVariant::IdGluT64x32Sb)
+                .then(|| self.kernels.get(&(MmqTileVariant::IdGluT64x32, qtype)))
+                .flatten()
         })
     }
 }

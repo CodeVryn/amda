@@ -1333,7 +1333,12 @@ fn m7_native_mmq_module_compiles_zero_spill_on_gfx942_gfx1100_and_gfx1200() {
             .unwrap_or_else(|e| panic!("compile_mmq_module failed for {target}: {e}"));
         let parsed = amda_elf::parse_hsaco(&art.hsaco).expect("parse mmq HSACO");
         assert_eq!(parsed.isa, target);
-        assert_eq!(parsed.kernels.len(), amda_compiler::MMQ_KERNEL_COUNT);
+        assert!(
+            parsed.kernels.len() == amda_compiler::MMQ_KERNEL_COUNT
+                || parsed.kernels.len() == amda_compiler::MMQ_LEGACY_KERNEL_COUNT,
+            "unexpected MMQ kernel count {} for {target}",
+            parsed.kernels.len()
+        );
         for k in &parsed.kernels {
             assert_eq!(
                 k.private_segment_fixed_size, 0,

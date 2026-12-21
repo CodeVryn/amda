@@ -59,6 +59,7 @@ enum MemWidth {
     B16,
     B32,
     B64,
+    B128,
 }
 
 impl MemWidth {
@@ -1093,11 +1094,14 @@ impl Emitter {
             (true, _, MemWidth::B64) => (0x15u32, "global_load_b64"),
             (false, true, MemWidth::B64) => (0x0Du32, "global_load_dwordx2"),
             (false, false, MemWidth::B64) => (0x15u32, "global_load_dwordx2"),
+            (true, _, MemWidth::B128) => (0x17u32, "global_load_b128"),
+            (false, true, MemWidth::B128) => (0x0Eu32, "global_load_dwordx4"),
+            (false, false, MemWidth::B128) => (0x17u32, "global_load_dwordx4"),
         };
-        let dst_fmt = if width == MemWidth::B64 {
-            format!("v[{vdst}:{}]", vdst + 1)
-        } else {
-            format!("v{vdst}")
+        let dst_fmt = match width {
+            MemWidth::B128 => format!("v[{vdst}:{}]", vdst + 3),
+            MemWidth::B64 => format!("v[{vdst}:{}]", vdst + 1),
+            MemWidth::B16 | MemWidth::B32 => format!("v{vdst}"),
         };
         if self.isa.is_gfx12_family() {
             let w0 = 0xEE00_0000 | (op << 14) | 0x7C;
@@ -1133,18 +1137,21 @@ impl Emitter {
         } else {
             0x7F
         };
-        let (op, mnem) = match (gfx11, width) {
-            (true, MemWidth::B16) => (0x19u32, "global_store_b16"),
-            (false, MemWidth::B16) => (0x1Au32, "global_store_short"),
-            (true, MemWidth::B32) => (0x1Au32, "global_store_b32"),
-            (false, MemWidth::B32) => (0x1Cu32, "global_store_dword"),
-            (true, MemWidth::B64) => (0x1Bu32, "global_store_b64"),
-            (false, MemWidth::B64) => (0x1Du32, "global_store_dwordx2"),
+        let (op, mnem) = match (gfx11, gfx10, width) {
+            (true, _, MemWidth::B16) => (0x19u32, "global_store_b16"),
+            (false, _, MemWidth::B16) => (0x1Au32, "global_store_short"),
+            (true, _, MemWidth::B32) => (0x1Au32, "global_store_b32"),
+            (false, _, MemWidth::B32) => (0x1Cu32, "global_store_dword"),
+            (true, _, MemWidth::B64) => (0x1Bu32, "global_store_b64"),
+            (false, _, MemWidth::B64) => (0x1Du32, "global_store_dwordx2"),
+            (true, _, MemWidth::B128) => (0x1Du32, "global_store_b128"),
+            (false, true, MemWidth::B128) => (0x1Eu32, "global_store_dwordx4"),
+            (false, false, MemWidth::B128) => (0x1Fu32, "global_store_dwordx4"),
         };
-        let data_fmt = if width == MemWidth::B64 {
-            format!("v[{vdata}:{}]", vdata + 1)
-        } else {
-            format!("v{vdata}")
+        let data_fmt = match width {
+            MemWidth::B128 => format!("v[{vdata}:{}]", vdata + 3),
+            MemWidth::B64 => format!("v[{vdata}:{}]", vdata + 1),
+            MemWidth::B16 | MemWidth::B32 => format!("v{vdata}"),
         };
         if self.isa.is_gfx12_family() {
             let w0 = 0xEE00_0000 | (op << 14) | 0x7C;
@@ -1171,6 +1178,7 @@ impl Emitter {
     }
 
     fn emit_ds_read(&mut self, vdst: u8, vaddr: u8, offset: i64, width: MemWidth) {
+        debug_assert_ne!(width, MemWidth::B128, "LDS read does not support B128 here");
         let shift = if is_gfx10_plus(self.isa) { 18 } else { 17 };
         let (op, mnem) = if width == MemWidth::B16 {
             (0x3Cu32, "ds_read_u16")
@@ -1188,6 +1196,7 @@ impl Emitter {
     }
 
     fn emit_ds_write(&mut self, vaddr: u8, vdata: u8, offset: i64, width: MemWidth) {
+        debug_assert_ne!(width, MemWidth::B128, "LDS write does not support B128 here");
         let shift = if is_gfx10_plus(self.isa) { 18 } else { 17 };
         let (op, mnem) = if width == MemWidth::B16 {
             (0x1Fu32, "ds_write_b16")
@@ -1284,8 +1293,8 @@ pub fn compile_tier0_native(
                 kernel.name
             )));
         }
-        let alloc = allocate_registers(kernel, target)?;
-        let (machine_code, disasm) = emit_kernel_native(kernel, &alloc, target)?;
+        let mut alloc = allocate_registers(kernel, target)?;
+        let (machine_code, disasm) = emit_kernel_native(kernel, &mut alloc, target)?;
 
         // Align kernel entry offset to 256 bytes (`COMPUTE_PGM_LO` [47:8] hardware alignment)
         while (combined_text.len() % 256) != 0 {
@@ -1335,7 +1344,7 @@ pub fn compile_tier0_native(
 
 fn emit_kernel_native(
     kernel: &IrKernel,
-    alloc: &KernelAllocation,
+    alloc: &mut KernelAllocation,
     isa: IsaTarget,
 ) -> Result<(Vec<u8>, String), CompileError> {
     let mut e = Emitter::new(isa);
@@ -1355,8 +1364,26 @@ fn emit_kernel_native(
         }
     }
 
-    for (inst_idx, inst) in kernel.insts.iter().enumerate() {
-        emit_ir_inst(&mut e, kernel, alloc, inst_idx, inst)?;
+    let vec4_pcs: std::collections::HashSet<u32> = kernel.vec4_global_pcs.iter().copied().collect();
+    let mut scratch_q: Option<u8> = None;
+    let mut inst_idx = 0usize;
+    while inst_idx < kernel.insts.len() {
+        if !vec4_pcs.is_empty()
+            && vec4_pcs.contains(&(inst_idx as u32))
+            && inst_idx + 4 <= kernel.insts.len()
+            && try_emit_vec4_global(
+                &mut e,
+                kernel,
+                alloc,
+                &kernel.insts[inst_idx..inst_idx + 4],
+                &mut scratch_q,
+            )
+        {
+            inst_idx += 4;
+            continue;
+        }
+        emit_ir_inst(&mut e, kernel, alloc, inst_idx, &kernel.insts[inst_idx])?;
+        inst_idx += 1;
     }
 
     let ends_with_unpredicated_return = matches!(
@@ -1368,6 +1395,172 @@ fn emit_kernel_native(
     }
 
     e.finish(&kernel.name)
+}
+
+fn ensure_scratch_quad(alloc: &mut KernelAllocation, scratch_q: &mut Option<u8>) -> Option<u8> {
+    if let Some(q) = *scratch_q {
+        return Some(q);
+    }
+    let aligned = alloc.vgpr_count.div_ceil(4) * 4;
+    if aligned + 4 <= 252 {
+        alloc.vgpr_count = aligned + 4;
+        let q = aligned as u8;
+        *scratch_q = Some(q);
+        Some(q)
+    } else {
+        None
+    }
+}
+
+fn contiguous_vgpr_quad(reg_map: &[PhysReg], vregs: &[u32; 4], require_even: bool) -> Option<u8> {
+    let PhysReg::Vgpr(base) = *reg_map.get(vregs[0] as usize)? else {
+        return None;
+    };
+    if base.checked_add(3).is_none_or(|end| end > 251) {
+        return None;
+    }
+    if require_even && !base.is_multiple_of(2) {
+        return None;
+    }
+    for (i, &vr) in vregs.iter().enumerate().skip(1) {
+        match reg_map.get(vr as usize) {
+            Some(PhysReg::Vgpr(v)) if *v == base + i as u8 => {}
+            _ => return None,
+        }
+    }
+    Some(base)
+}
+
+fn try_emit_vec4_global(
+    e: &mut Emitter,
+    kernel: &IrKernel,
+    alloc: &mut KernelAllocation,
+    group: &[IrInst],
+    scratch_q: &mut Option<u8>,
+) -> bool {
+    if group.iter().any(|i| i.pred.is_some()) {
+        return false;
+    }
+    let require_even = e.isa.is_cdna();
+
+    // Case 1: 4 contiguous global 32-bit loads -> single B128 (`dwordx4` / `b128`) load.
+    if let IrOp::Load {
+        dst: d0,
+        ty: ty0,
+        space: AddressSpace::Global,
+        base: base0,
+        offset: off0,
+    } = &group[0].op
+    {
+        if ty0.byte_size() != 4 {
+            return false;
+        }
+        let mut dsts = [*d0, 0, 0, 0];
+        for i in 1..4 {
+            match &group[i].op {
+                IrOp::Load {
+                    dst,
+                    ty,
+                    space: AddressSpace::Global,
+                    base,
+                    offset,
+                } if *ty == *ty0 && base == base0 && *offset == off0 + (i as i64) * 4 => {
+                    dsts[i] = *dst;
+                }
+                _ => return false,
+            }
+        }
+        let Some(vdst) = contiguous_vgpr_quad(&alloc.reg_map, &dsts, require_even) else {
+            return false;
+        };
+        // Avoid clobbering the base address VGPR pair with the 4-VGPR destination quad.
+        if let IrOperand::Reg(br) = base0 {
+            match alloc.reg_map[*br as usize] {
+                PhysReg::VgprPair(va) if vdst <= va + 1 && va <= vdst + 3 => return false,
+                PhysReg::Vgpr(va) if vdst <= va && va <= vdst + 3 => return false,
+                _ => {}
+            }
+        }
+        if matches!(base0, IrOperand::Reg(r) if e.in_flight_vm_vregs.contains(r)) {
+            e.emit_waitcnt_vm();
+        }
+        e.emit_waitcnt_lgkm();
+        let (vaddr, disp) = prepare_global_addr(e, alloc, kernel.wave_mode, base0, *off0);
+        if vdst <= vaddr + 1 && vaddr <= vdst + 3 {
+            return false;
+        }
+        e.emit_global_load(vdst, vaddr, disp, MemWidth::B128);
+        e.in_flight_vm_vregs.extend_from_slice(&dsts);
+        return true;
+    }
+
+    // Case 2: 4 contiguous global 32-bit stores -> single B128 (`dwordx4` / `b128`) store.
+    if let IrOp::Store {
+        ty: ty0,
+        space: AddressSpace::Global,
+        base: base0,
+        offset: off0,
+        src: src0,
+    } = &group[0].op
+    {
+        if ty0.byte_size() != 4 {
+            return false;
+        }
+        let mut srcs: [&IrOperand; 4] = [src0, src0, src0, src0];
+        for i in 1..4 {
+            match &group[i].op {
+                IrOp::Store {
+                    ty,
+                    space: AddressSpace::Global,
+                    base,
+                    offset,
+                    src,
+                } if *ty == *ty0 && base == base0 && *offset == off0 + (i as i64) * 4 => {
+                    srcs[i] = src;
+                }
+                _ => return false,
+            }
+        }
+        let fast_quad = match (srcs[0], srcs[1], srcs[2], srcs[3]) {
+            (
+                IrOperand::Reg(r0),
+                IrOperand::Reg(r1),
+                IrOperand::Reg(r2),
+                IrOperand::Reg(r3),
+            ) => contiguous_vgpr_quad(&alloc.reg_map, &[*r0, *r1, *r2, *r3], require_even),
+            _ => None,
+        };
+        let vdata = if let Some(q) = fast_quad {
+            e.emit_waitcnt_all();
+            q
+        } else {
+            let Some(q) = ensure_scratch_quad(alloc, scratch_q) else {
+                return false;
+            };
+            e.emit_waitcnt_all();
+            for (i, src) in srcs.iter().enumerate() {
+                let dst_v = q + i as u8;
+                let (enc, lit, desc) = load_operand_into_src0_with_scratch(
+                    e,
+                    alloc,
+                    kernel.wave_mode,
+                    src,
+                    false,
+                    SCRATCH_S1,
+                    dst_v,
+                );
+                if enc != 256 + u32::from(dst_v) {
+                    e.emit_v_mov_b32(dst_v, enc, lit, &desc);
+                }
+            }
+            q
+        };
+        let (vaddr, disp) = prepare_global_addr(e, alloc, kernel.wave_mode, base0, *off0);
+        e.emit_global_store(vaddr, vdata, disp, MemWidth::B128);
+        return true;
+    }
+
+    false
 }
 
 fn kernel_tid_usage(kernel: &IrKernel) -> (bool, bool) {
@@ -5545,8 +5738,8 @@ mod tests {
             )
             {
                 .reg .pred %p<2>;
-                .reg .b32 %r<6>;
-                .reg .b64 %rd<9>;
+                .reg .b32 %r<12>;
+                .reg .b64 %rd<10>;
 
                 ld.param.u64 %rd1, [dst_ptr];
                 ld.param.u32 %r5, [fill_val];
@@ -5562,14 +5755,51 @@ mod tests {
                 add.u64 %rd4, %rd4, %rd5;
                 mul.wide.u32 %rd6, %r4, %r2;
 
-            $L_FILL:
+                ld.param.u32 %r6, [dst_ptr];
+                and.b32 %r6, %r6, 15;
+                setp.ne.u32 %p1, %r6, 0;
+                @%p1 bra $L_FILL_SCALAR;
+                ld.param.u32 %r7, [n_words+4];
+                setp.ne.u32 %p1, %r7, 0;
+                @%p1 bra $L_FILL_SCALAR;
+
+                ld.param.u32 %r8, [n_words];
+                shr.u32 %r9, %r8, 2;
+                cvt.u64.u32 %rd2, %r9;
+                mov.u64 %rd9, %rd4;
+
+            $L_FILL_V4:
+                setp.ge.u64 %p1, %rd9, %rd2;
+                @%p1 bra $L_FILL_TAIL;
+                shl.b64 %rd7, %rd9, 4;
+                add.u64 %rd8, %rd1, %rd7;
+                st.global.v4.u32 [%rd8], {%r5, %r5, %r5, %r5};
+                add.u64 %rd9, %rd9, %rd6;
+                bra $L_FILL_V4;
+
+            $L_FILL_TAIL:
+                and.b32 %r10, %r8, 3;
+                setp.eq.u32 %p1, %r10, 0;
+                @%p1 bra $L_DONE_F;
+                cvt.u64.u32 %rd2, %r10;
+                setp.ge.u64 %p1, %rd4, %rd2;
+                @%p1 bra $L_DONE_F;
+                shl.b32 %r11, %r9, 2;
+                cvt.u64.u32 %rd7, %r11;
+                add.u64 %rd7, %rd7, %rd4;
+                shl.b64 %rd7, %rd7, 2;
+                add.u64 %rd8, %rd1, %rd7;
+                st.global.u32 [%rd8], %r5;
+                bra $L_DONE_F;
+
+            $L_FILL_SCALAR:
                 setp.ge.u64 %p1, %rd4, %rd3;
                 @%p1 bra $L_DONE_F;
                 shl.b64 %rd7, %rd4, 2;
                 add.u64 %rd8, %rd1, %rd7;
                 st.global.u32 [%rd8], %r5;
                 add.u64 %rd4, %rd4, %rd6;
-                bra $L_FILL;
+                bra $L_FILL_SCALAR;
 
             $L_DONE_F:
                 ret;
@@ -5578,9 +5808,19 @@ mod tests {
 
         let ptx = parse_ptx(DTOD_MEMSET_PTX).expect("parse dtod/memset PTX");
         let compiler = Compiler::with_cache_dir(None);
-        for target in [IsaTarget::Gfx942, IsaTarget::Gfx1100, IsaTarget::Gfx1200] {
+        for target in [
+            IsaTarget::Gfx942,
+            IsaTarget::Gfx1030,
+            IsaTarget::Gfx1100,
+            IsaTarget::Gfx1200,
+        ] {
             let ir = lower_ptx_to_ir(&ptx, target).expect("lower dtod/memset IR");
             let native = compile_tier0_native(&ir, target).expect("Tier 0 dtod/memset compile");
+            let (exp_load_b128, exp_store_b128) = if is_gfx11_plus(target) {
+                ("global_load_b128", "global_store_b128")
+            } else {
+                ("global_load_dwordx4", "global_store_dwordx4")
+            };
             for nk in &native.kernels {
                 verify_encoded_machine_code(&nk.machine_code, target)
                     .expect("verify_encoded_machine_code on 64-bit shift kernel");
@@ -5591,6 +5831,22 @@ mod tests {
                     target,
                     nk.disasm
                 );
+                assert!(
+                    nk.disasm.contains(exp_store_b128),
+                    "{} on {:?} should emit {exp_store_b128}:\n{}",
+                    nk.name,
+                    target,
+                    nk.disasm
+                );
+                if nk.name == "amda_dtod_v4_u32" {
+                    assert!(
+                        nk.disasm.contains(exp_load_b128),
+                        "{} on {:?} should emit {exp_load_b128}:\n{}",
+                        nk.name,
+                        target,
+                        nk.disasm
+                    );
+                }
             }
             let art = compiler
                 .compile_ptx_with_policy(DTOD_MEMSET_PTX, target, TierPolicy::ForceTier0)
@@ -5777,9 +6033,11 @@ mod tests {
         e.emit_global_load(0, 2, 16, MemWidth::B32);
         e.emit_global_load(0, 2, -16, MemWidth::B32);
         e.emit_global_load(0, 2, 16, MemWidth::B64);
+        e.emit_global_load(0, 2, 16, MemWidth::B128);
         e.emit_global_store(2, 0, 16, MemWidth::B32);
+        e.emit_global_store(2, 0, 16, MemWidth::B128);
         assert_eq!(
-            &e.dwords[base_glob..base_glob + 10],
+            &e.dwords[base_glob..base_glob + 14],
             &[
                 0xDC28_8010,
                 0x007D_0002,
@@ -5789,7 +6047,11 @@ mod tests {
                 0x007D_0002,
                 0xDC34_8010,
                 0x007D_0002,
+                0xDC38_8010,
+                0x007D_0002,
                 0xDC70_8010,
+                0x007D_0002,
+                0xDC78_8010,
                 0x007D_0002,
             ]
         );
@@ -5896,5 +6158,69 @@ mod tests {
             err.to_string().contains("backward divergent branch"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn b128_global_load_store_exact_encodings_all_gens() {
+        // GFX9 (CDNA): load op=0x17 (byte2=0x5c), store op=0x1F (byte2=0x7c), saddr=0x7F
+        let mut e9 = Emitter::new(IsaTarget::Gfx942);
+        e9.emit_global_load(0, 2, 16, MemWidth::B128);
+        e9.emit_global_store(2, 0, 16, MemWidth::B128);
+        assert_eq!(
+            &e9.dwords,
+            &[0xDC5C_8010, 0x007F_0002, 0xDC7C_8010, 0x007F_0002]
+        );
+        e9.emit_s_endpgm();
+        let (code9, dis9) = e9.finish("b128_gfx942").expect("finish gfx942");
+        verify_encoded_machine_code(&code9, IsaTarget::Gfx942).expect("verify gfx942");
+        assert!(dis9.contains("global_load_dwordx4 v[0:3], v[2:3], off offset:16"));
+        assert!(dis9.contains("global_store_dwordx4 v[2:3], v[0:3], off offset:16"));
+
+        // GFX10 (RDNA2): load op=0x0E (byte2=0x38), store op=0x1E (byte2=0x78), saddr=0x7D
+        let mut e10 = Emitter::new(IsaTarget::Gfx1030);
+        e10.emit_global_load(0, 2, 16, MemWidth::B128);
+        e10.emit_global_store(2, 0, 16, MemWidth::B128);
+        assert_eq!(
+            &e10.dwords,
+            &[0xDC38_8010, 0x007D_0002, 0xDC78_8010, 0x007D_0002]
+        );
+        e10.emit_s_endpgm();
+        let (code10, _) = e10.finish("b128_gfx1030").expect("finish gfx1030");
+        verify_encoded_machine_code(&code10, IsaTarget::Gfx1030).expect("verify gfx1030");
+
+        // GFX11 (RDNA3): load op=0x17, store op=0x1D, seg=2<<16, saddr=0x7C
+        let mut e11 = Emitter::new(IsaTarget::Gfx1100);
+        e11.emit_global_load(0, 2, 16, MemWidth::B128);
+        e11.emit_global_store(2, 0, 16, MemWidth::B128);
+        assert_eq!(
+            &e11.dwords,
+            &[0xDC5E_0010, 0x007C_0002, 0xDC76_0010, 0x007C_0002]
+        );
+        e11.emit_s_endpgm();
+        let (code11, dis11) = e11.finish("b128_gfx1100").expect("finish gfx1100");
+        verify_encoded_machine_code(&code11, IsaTarget::Gfx1100).expect("verify gfx1100");
+        assert!(dis11.contains("global_load_b128 v[0:3], v[2:3], off offset:16"));
+        assert!(dis11.contains("global_store_b128 v[2:3], v[0:3], off offset:16"));
+
+        // GFX12 (RDNA4): 96-bit VFLAT, load op=0x17, store op=0x1D, saddr=0x7C
+        let mut e12 = Emitter::new(IsaTarget::Gfx1200);
+        e12.emit_global_load(0, 2, 16, MemWidth::B128);
+        e12.emit_global_store(2, 0, 16, MemWidth::B128);
+        assert_eq!(
+            &e12.dwords,
+            &[
+                0xEE05_C07C,
+                0x0000_0000,
+                0x0000_1002,
+                0xEE07_407C,
+                0x0000_0000,
+                0x0000_1002,
+            ]
+        );
+        e12.emit_s_endpgm();
+        let (code12, dis12) = e12.finish("b128_gfx1200").expect("finish gfx1200");
+        verify_encoded_machine_code(&code12, IsaTarget::Gfx1200).expect("verify gfx1200");
+        assert!(dis12.contains("global_load_b128 v[0:3], v[2:3], off offset:16"));
+        assert!(dis12.contains("global_store_b128 v[2:3], v[0:3], off offset:16"));
     }
 }

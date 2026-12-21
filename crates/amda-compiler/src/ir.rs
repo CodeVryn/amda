@@ -91,7 +91,7 @@ fn find_or_push_wg_attr(custom_wg_sizes: &mut Vec<(u32, u32)>, min_wg: u32, max_
     idx
 }
 
-const IR_BINARY_MAGIC: [u8; 8] = *b"AMDAIR03";
+const IR_BINARY_MAGIC: [u8; 8] = *b"AMDAIR04";
 
 /// Strongly typed scalar values in AMDA IR.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -942,6 +942,11 @@ pub struct IrKernel {
     pub const_data: Vec<u8>,
     /// Direct LLVM intrinsic / `<2 x half>` spans for Tier 1 codegen.
     pub(crate) llvm_spans: Vec<LlvmSpan>,
+    /// Starting PCs of 4-instruction runs lowered from 16-byte-aligned non-volatile
+    /// `ld.global.v4.{b32,u32,s32,f32}` / `st.global.v4.{b32,u32,s32,f32}` instructions.
+    /// Consumed by Tier 0 to emit native `B128` (`dwordx4`) global loads/stores without
+    /// altering Tier 1 LLVM IR emission.
+    pub(crate) vec4_global_pcs: Vec<u32>,
 }
 
 /// Lowered AMDA IR module containing one or more kernels.
@@ -1238,6 +1243,7 @@ fn lower_kernel(
     // 5. Lower instructions with address space inference and `.func` inlining
     let mut insts = Vec::with_capacity(ptx_k.statements.len());
     let mut llvm_spans = Vec::new();
+    let mut vec4_global_pcs = Vec::new();
     let mut carry_reg: Option<u32> = None;
 
     // Spill any address-taken kernel parameters (`mov.u64 %rd, param_struct`) into `.local`
@@ -1302,6 +1308,7 @@ fn lower_kernel(
         private_bytes: &mut private_bytes,
         carry_reg: &mut carry_reg,
         llvm_spans: &mut llvm_spans,
+        vec4_global_pcs: &mut vec4_global_pcs,
         bar_red_shared_offset,
         inline_counter: 0,
     };
@@ -1362,6 +1369,7 @@ fn lower_kernel(
         metadata,
         const_data,
         llvm_spans,
+        vec4_global_pcs,
     })
 }
 
@@ -1393,6 +1401,7 @@ struct LowerCtx<'a> {
     private_bytes: &'a mut u32,
     carry_reg: &'a mut Option<u32>,
     llvm_spans: &'a mut Vec<LlvmSpan>,
+    vec4_global_pcs: &'a mut Vec<u32>,
     bar_red_shared_offset: Option<u32>,
     inline_counter: u32,
 }
@@ -1799,6 +1808,7 @@ fn lower_instruction(
                         });
                     }
                 } else {
+                    let start_pc = out.len() as u32;
                     for (i, dname) in dst_names.iter().enumerate() {
                         let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dname, inst_ty);
                         emit_load_maybe_widen(
@@ -1812,6 +1822,14 @@ fn lower_instruction(
                             ctx,
                             out,
                         );
+                    }
+                    if vec_len == 4
+                        && space == AddressSpace::Global
+                        && inst_ty.byte_size() == 4
+                        && pred.is_none()
+                        && out.len() == start_pc as usize + 4
+                    {
+                        ctx.vec4_global_pcs.push(start_pc);
                     }
                 }
             } else {
@@ -1952,6 +1970,13 @@ fn lower_instruction(
                             srcs,
                         },
                     });
+                } else if vec_len == 4
+                    && space == AddressSpace::Global
+                    && inst_ty.byte_size() == 4
+                    && pred.is_none()
+                    && out.len() == start_pc as usize + 4
+                {
+                    ctx.vec4_global_pcs.push(start_pc);
                 }
             } else {
                 let src_op = inst.operands.get(1).ok_or_else(|| {
@@ -3300,6 +3325,7 @@ fn inline_ptx_call(
         private_bytes: ctx.private_bytes,
         carry_reg: &mut callee_carry,
         llvm_spans: ctx.llvm_spans,
+        vec4_global_pcs: ctx.vec4_global_pcs,
         bar_red_shared_offset: ctx.bar_red_shared_offset,
         inline_counter: ctx.inline_counter,
     };
@@ -11791,6 +11817,11 @@ fn write_kernel(w: &mut BinWriter, k: &IrKernel) {
         w.u32(sp.end_pc);
         write_custom_op(w, &sp.op);
     }
+
+    w.u32(k.vec4_global_pcs.len() as u32);
+    for &pc in &k.vec4_global_pcs {
+        w.u32(pc);
+    }
 }
 
 fn read_kernel(r: &mut BinReader<'_>, target: IsaTarget) -> Result<IrKernel, CompileError> {
@@ -11869,6 +11900,12 @@ fn read_kernel(r: &mut BinReader<'_>, target: IsaTarget) -> Result<IrKernel, Com
         });
     }
 
+    let vec4_count = r.u32()? as usize;
+    let mut vec4_global_pcs = Vec::with_capacity(vec4_count.min(16384));
+    for _ in 0..vec4_count {
+        vec4_global_pcs.push(r.u32()?);
+    }
+
     let metadata = KernelMetadata {
         name: name.clone(),
         symbol: format!("{name}.kd"),
@@ -11891,6 +11928,7 @@ fn read_kernel(r: &mut BinReader<'_>, target: IsaTarget) -> Result<IrKernel, Com
         metadata,
         const_data,
         llvm_spans,
+        vec4_global_pcs,
     })
 }
 
