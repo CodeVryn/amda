@@ -605,10 +605,13 @@ impl<'a> Builder<'a> {
         if k32 {
             return Err(err(format!("unsupported mma shape/types: {}", mods.join("."))));
         }
+        let tf32 = mods == [
+            "sync", "aligned", "m16n8k8", "row", "col", "f32", "tf32", "tf32", "f32",
+        ];
         let types: Vec<&str> = mods
             .iter()
             .copied()
-            .filter(|m| matches!(*m, "f32" | "f16" | "bf16"))
+            .filter(|m| matches!(*m, "f32" | "f16" | "bf16" | "tf32"))
             .collect();
         // Expect `.f32.{f16|bf16}.{f16|bf16}.f32` or `.f16.f16.f16.f16`.
         let f16_accum = types == ["f16", "f16", "f16", "f16"];
@@ -617,7 +620,7 @@ impl<'a> Builder<'a> {
             && types[3] == "f32"
             && matches!(types[1], "f16" | "bf16")
             && types[1] == types[2];
-        if !(f16_accum || f32_accum) {
+        if !(tf32 || f16_accum || f32_accum) {
             return Err(err(format!("unsupported mma types: {}", mods.join("."))));
         }
         let bf16 = types[1] == "bf16";
@@ -633,8 +636,8 @@ impl<'a> Builder<'a> {
                 _ => Err(err(format!("mma {what} fragment must have {n} registers"))),
             }
         };
-        let a_n = if k16 { 4 } else { 2 };
-        let b_n = if k16 { 2 } else { 1 };
+        let a_n = if k16 || tf32 { 4 } else { 2 };
+        let b_n = if k16 || tf32 { 2 } else { 1 };
         let cd_n = if f16_accum { 2 } else { 4 };
         let d = regs_of(inst.operands.first(), cd_n, "D")?;
         let a = regs_of(inst.operands.get(1), a_n, "A")?;
@@ -661,8 +664,19 @@ impl<'a> Builder<'a> {
         self.emit("shl", &["b32"], vec![reg(&col0), reg(&t), imm(3)]);
         self.emit("add", &["u32"], vec![reg(&col1), reg(&col0), imm(4)]);
 
-        let kpairs = if k16 { 8 } else { 4 };
-        for kp in 0..kpairs {
+        // TF32 has one element per register. Like packed K16, A0/A1
+        // cover rows g/g+8 and A2/A3 repeat those rows for the upper K half.
+        // Producers handle rounding. Ignore the low 13 bits without rounding again.
+        let (mut a, mut b) = (a, b);
+        if tf32 {
+            for src in a.iter_mut().chain(&mut b) {
+                let bits = self.tmp(PtxType::B32);
+                self.emit("and", &["b32"], vec![reg(&bits), reg(src), imm(0xffff_e000)]);
+                *src = bits;
+            }
+        }
+        let steps = if k16 || tf32 { 8 } else { 4 };
+        for kp in 0..steps {
             let sub = i128::from(kp & 3);
             let hi_k = kp >= 4;
             let (a_g, a_g8) = if hi_k { (&a[2], &a[3]) } else { (&a[0], &a[1]) };
@@ -682,6 +696,19 @@ impl<'a> Builder<'a> {
             self.shfl_idx(&va8, &a_g8, &la);
             self.shfl_idx(&vb0, &b_reg, &lb0);
             self.shfl_idx(&vb1, &b_reg, &lb1);
+            if tf32 {
+                let values = [&va, &va8, &vb0, &vb1].map(|bits| {
+                    let value = self.tmp(PtxType::F32);
+                    self.emit("mov", &["b32"], vec![reg(&value), reg(bits)]);
+                    value
+                });
+                for (i, dst) in acc.iter().enumerate() {
+                    let x = &values[i / 2];
+                    let y = &values[2 + i % 2];
+                    self.emit("fma", &["rn", "f32"], vec![reg(dst), reg(x), reg(y), reg(dst)]);
+                }
+                continue;
+            }
             let (a0, a1) = self.unpack_pair(&va, bf16);
             let (a80, a81) = self.unpack_pair(&va8, bf16);
             let (b00, b01) = self.unpack_pair(&vb0, bf16);
@@ -923,6 +950,46 @@ impl<'a> Builder<'a> {
 mod tests {
     use super::*;
     use crate::ptx::parse_ptx;
+
+    #[test]
+    fn tf32_mma_uses_scalar_fragments_on_gfx1030() {
+        let src = r#"
+        .version 7.8
+        .target sm_80
+        .address_size 64
+        .visible .entry k() {
+            .reg .b32 %r<6>;
+            .reg .f32 %f<4>;
+            mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32
+                {%f0,%f1,%f2,%f3}, {%r0,%r1,%r2,%r3}, {%r4,%r5}, {%f0,%f1,%f2,%f3};
+            ret;
+        }
+        "#;
+        let module = parse_ptx(src).unwrap();
+        let legal = legalize_sm80(&module).unwrap();
+        assert!(!module_needs_sm80_legalization(&legal));
+        let count = |op: &str| {
+            legal.kernels[0]
+                .statements
+                .iter()
+                .filter(|s| matches!(s, PtxStatement::Instruction(i) if i.opcode == op))
+                .count()
+        };
+        assert_eq!(count("shfl"), 32);
+        assert_eq!(count("fma"), 32);
+        assert_eq!(count("cvt"), 0);
+        crate::lower_ptx_to_ir(&module, amda_elf::IsaTarget::Gfx1030).unwrap();
+
+        for bad in [
+            src.replace("m16n8k8", "m16n8k16"),
+            src.replace("row.col", "col.row"),
+            src.replace("tf32.tf32", "tf32.f16"),
+            src.replace(",%r3}", "}"),
+            src.replace(",%r5}", "}"),
+        ] {
+            assert!(legalize_sm80(&parse_ptx(&bad).unwrap()).is_err());
+        }
+    }
 
     #[test]
     fn detects_and_expands_sm80_instructions() {
