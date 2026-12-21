@@ -58,6 +58,8 @@ pub fn register_cuda_dispatch(table: CudaDispatchTable) {
 #[cfg(unix)]
 extern "C" {
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn dlopen(filename: *const c_char, flags: core::ffi::c_int) -> *mut c_void;
+    fn dlclose(handle: *mut c_void) -> core::ffi::c_int;
 }
 
 #[cfg(target_os = "macos")]
@@ -65,9 +67,88 @@ const RTLD_DEFAULT_PTR: *mut c_void = (-2isize) as *mut c_void;
 #[cfg(not(target_os = "macos"))]
 const RTLD_DEFAULT_PTR: *mut c_void = core::ptr::null_mut();
 
+#[cfg(target_os = "macos")]
+const RTLD_NOLOAD: core::ffi::c_int = 0x10;
+#[cfg(all(unix, not(target_os = "macos")))]
+const RTLD_NOLOAD: core::ffi::c_int = 0x4;
+#[cfg(unix)]
+const RTLD_LAZY: core::ffi::c_int = 0x1;
+
+/// File names under which the AMDA CUDA runtime/driver library is installed. All of them
+/// point at the same library, which exports both the `cuda*` and the `cu*` entry points.
+#[cfg(target_os = "macos")]
+const CUDA_LIB_NAMES: &[&core::ffi::CStr] = &[
+    c"libcudart.12.dylib",
+    c"libcudart.13.dylib",
+    c"libcudart.11.0.dylib",
+    c"libcudart.11.dylib",
+    c"libcudart.dylib",
+    c"libcuda.1.dylib",
+    c"libcuda.dylib",
+    c"libamda_cuda.dylib",
+];
+#[cfg(all(unix, not(target_os = "macos")))]
+const CUDA_LIB_NAMES: &[&core::ffi::CStr] = &[
+    c"libcudart.so.12",
+    c"libcudart.so.13",
+    c"libcudart.so.11.0",
+    c"libcudart.so.11",
+    c"libcudart.so",
+    c"libcuda.so.1",
+    c"libcuda.so",
+    c"libamda_cuda.so",
+];
+
+#[cfg(unix)]
+static CUDA_LIB_HANDLE: core::sync::atomic::AtomicPtr<c_void> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// Looks `name` up in the first library of `libs` that is already loaded and exports it.
+/// `RTLD_NOLOAD` never maps a library that is not loaded yet, so this cannot create a second
+/// copy of the CUDA runtime state. Returns the symbol and the handle that holds it.
+#[cfg(unix)]
+unsafe fn dlsym_in_loaded_lib(
+    libs: &[&core::ffi::CStr],
+    name: &core::ffi::CStr,
+) -> Option<(*mut c_void, *mut c_void)> {
+    for lib in libs {
+        let handle = dlopen(lib.as_ptr(), RTLD_LAZY | RTLD_NOLOAD);
+        if handle.is_null() {
+            continue;
+        }
+        let ptr = dlsym(handle, name.as_ptr());
+        if !ptr.is_null() {
+            return Some((ptr, handle));
+        }
+        dlclose(handle);
+    }
+    None
+}
+
+/// Fallback for when the CUDA library was loaded `RTLD_LOCAL` (e.g. as a dependency of a
+/// Python extension module), so its symbols are not visible through `RTLD_DEFAULT`.
+#[cfg(unix)]
+unsafe fn dlsym_loaded_cuda_lib(name: &core::ffi::CStr) -> *mut c_void {
+    let cached = CUDA_LIB_HANDLE.load(core::sync::atomic::Ordering::Acquire);
+    if !cached.is_null() {
+        return dlsym(cached, name.as_ptr());
+    }
+    match dlsym_in_loaded_lib(CUDA_LIB_NAMES, name) {
+        Some((ptr, handle)) => {
+            // A racing thread can only store a handle to the same, already loaded library.
+            CUDA_LIB_HANDLE.store(handle, core::sync::atomic::Ordering::Release);
+            ptr
+        }
+        None => core::ptr::null_mut(),
+    }
+}
+
 #[cfg(unix)]
 unsafe fn resolve_dyn_symbol<T: Copy>(name: &core::ffi::CStr) -> Option<T> {
-    let ptr = dlsym(RTLD_DEFAULT_PTR, name.as_ptr());
+    let mut ptr = dlsym(RTLD_DEFAULT_PTR, name.as_ptr());
+    if ptr.is_null() {
+        ptr = dlsym_loaded_cuda_lib(name);
+    }
     if ptr.is_null() {
         None
     } else {
@@ -7393,6 +7474,21 @@ mod tests {
     use amda_elf::IsaTarget;
 
     static BLAS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn dlsym_in_loaded_lib_uses_only_already_loaded_libraries() {
+        unsafe {
+            // libc.so.6 is always loaded; a missing name is skipped.
+            let (ptr, handle) =
+                dlsym_in_loaded_lib(&[c"libamda-missing.so.0", c"libc.so.6"], c"getpid")
+                    .expect("getpid through the loaded libc.so.6");
+            assert_eq!(ptr, dlsym(RTLD_DEFAULT_PTR, c"getpid".as_ptr()));
+            dlclose(handle);
+            assert!(dlsym_in_loaded_lib(&[c"libc.so.6"], c"amda_missing_symbol").is_none());
+            assert!(dlsym_in_loaded_lib(&[c"libamda-missing.so.0"], c"getpid").is_none());
+        }
+    }
 
     #[allow(clippy::too_many_arguments)]
     fn cpu_col_gemm_batch(
