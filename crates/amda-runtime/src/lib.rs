@@ -6131,4 +6131,546 @@ mod tests {
         ctx.free(vy).unwrap();
         ctx.unload_module(module).unwrap();
     }
+
+    static Q8_1_FUSION_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct EnvVarGuard {
+        key: &'static str,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, val: &str) -> Self {
+            let prev = std::env::var_os(key);
+            std::env::set_var(key, val);
+            Self { key, prev }
+        }
+
+        fn remove(key: &'static str) -> Self {
+            let prev = std::env::var_os(key);
+            std::env::remove_var(key);
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match self.prev.take() {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    type RecordedDispatch = (String, [u32; 3], [u32; 3], u32, Vec<u8>);
+
+    struct Track2PacketRecorder {
+        inner: Arc<MockBackend>,
+        next_id: std::sync::atomic::AtomicU64,
+        native_objs:
+            std::sync::Mutex<std::collections::HashMap<u64, Vec<(u64, amda_elf::KernelMetadata)>>>,
+        native_kernels: std::sync::Mutex<std::collections::HashMap<u64, amda_elf::KernelMetadata>>,
+        dispatched: std::sync::Mutex<Vec<RecordedDispatch>>,
+    }
+
+    impl Track2PacketRecorder {
+        fn new(inner: Arc<MockBackend>, start_id: u64) -> Arc<Self> {
+            Arc::new(Self {
+                inner,
+                next_id: std::sync::atomic::AtomicU64::new(start_id),
+                native_objs: std::sync::Mutex::new(std::collections::HashMap::new()),
+                native_kernels: std::sync::Mutex::new(std::collections::HashMap::new()),
+                dispatched: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    impl amda_hal::DeviceBackend for Track2PacketRecorder {
+        fn devices(&self) -> &[amda_hal::DeviceInfo] { self.inner.devices() }
+        fn alloc_vram(&self, d: usize, sz: usize, al: usize) -> Result<u64, amda_hal::HalError> { self.inner.alloc_vram(d, sz, al) }
+        fn free_vram(&self, d: usize, ptr: u64) -> Result<(), amda_hal::HalError> { self.inner.free_vram(d, ptr) }
+        fn register_userptr(&self, d: usize, p: *mut u8, sz: usize) -> Result<u64, amda_hal::HalError> { self.inner.register_userptr(d, p, sz) }
+        fn unregister_userptr(&self, d: usize, gp: u64) -> Result<(), amda_hal::HalError> { self.inner.unregister_userptr(d, gp) }
+        fn copy_htod(&self, d: usize, dst: u64, src: &[u8]) -> Result<(), amda_hal::HalError> { self.inner.copy_htod(d, dst, src) }
+        fn copy_dtoh(&self, d: usize, dst: &mut [u8], src: u64) -> Result<(), amda_hal::HalError> { self.inner.copy_dtoh(d, dst, src) }
+        fn copy_dtod(&self, d: usize, dst: u64, src: u64, len: usize) -> Result<(), amda_hal::HalError> { self.inner.copy_dtod(d, dst, src, len) }
+        fn create_queue(&self, d: usize, sz: usize) -> Result<amda_hal::QueueId, amda_hal::HalError> { self.inner.create_queue(d, sz) }
+        fn destroy_queue(&self, q: amda_hal::QueueId) -> Result<(), amda_hal::HalError> { self.inner.destroy_queue(q) }
+        fn create_signal(&self, init: i64) -> Result<amda_hal::SignalId, amda_hal::HalError> { self.inner.create_signal(init) }
+        fn destroy_signal(&self, s: amda_hal::SignalId) -> Result<(), amda_hal::HalError> { self.inner.destroy_signal(s) }
+        fn signal_load(&self, s: amda_hal::SignalId) -> Result<i64, amda_hal::HalError> { self.inner.signal_load(s) }
+        fn signal_store(&self, s: amda_hal::SignalId, v: i64) -> Result<(), amda_hal::HalError> { self.inner.signal_store(s, v) }
+        fn signal_wait(&self, s: amda_hal::SignalId, exp: i64) -> Result<(), amda_hal::HalError> { self.inner.signal_wait(s, exp) }
+        fn load_code_object(&self, d: usize, hsaco: &[u8]) -> Result<amda_hal::CodeObjectId, amda_hal::HalError> {
+            let parsed = amda_elf::parse_hsaco(hsaco).map_err(|e| amda_hal::HalError::InvalidCodeObject(e.to_string()))?;
+            if parsed.amda_ir_payload.is_some() {
+                return self.inner.load_code_object(d, hsaco);
+            }
+            let oid = self.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut list = Vec::with_capacity(parsed.kernels.len());
+            let mut nk = self.native_kernels.lock().unwrap();
+            for km in parsed.kernels {
+                let kid = self.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                nk.insert(kid, km.clone());
+                list.push((kid, km));
+            }
+            self.native_objs.lock().unwrap().insert(oid, list);
+            Ok(amda_hal::CodeObjectId(oid))
+        }
+        fn unload_code_object(&self, obj: amda_hal::CodeObjectId) -> Result<(), amda_hal::HalError> {
+            if let Some(list) = self.native_objs.lock().unwrap().remove(&obj.0) {
+                let mut nk = self.native_kernels.lock().unwrap();
+                for (kid, _) in list { nk.remove(&kid); }
+                return Ok(());
+            }
+            self.inner.unload_code_object(obj)
+        }
+        fn get_kernel(&self, obj: amda_hal::CodeObjectId, name: &str) -> Result<(amda_hal::KernelHandle, amda_elf::KernelMetadata), amda_hal::HalError> {
+            if let Some(list) = self.native_objs.lock().unwrap().get(&obj.0) {
+                for (kid, km) in list {
+                    if km.name == name { return Ok((amda_hal::KernelHandle(*kid), km.clone())); }
+                }
+                return Err(amda_hal::HalError::KernelNotFound(name.to_owned()));
+            }
+            self.inner.get_kernel(obj, name)
+        }
+        fn submit_aql_packet(&self, q: amda_hal::QueueId, pkt_bytes: &[u8; 64]) -> Result<(), amda_hal::HalError> {
+            let (pt, _, _, _) = amda_hal::decode_aql_header(u16::from_le_bytes([pkt_bytes[0], pkt_bytes[1]]));
+            if pt == amda_hal::AqlPacketType::KernelDispatch as u8 {
+                let pkt = amda_hal::KernelDispatchPacket::from_bytes(pkt_bytes);
+                if let Some(km) = self.native_kernels.lock().unwrap().get(&pkt.kernel_object) {
+                    let mut ka = vec![0u8; km.kernarg_segment_size as usize];
+                    self.inner.copy_dtoh(0, &mut ka, pkt.kernarg_address)?;
+                    self.dispatched.lock().unwrap().push((
+                        km.name.clone(),
+                        [pkt.grid_size_x, pkt.grid_size_y, pkt.grid_size_z],
+                        [u32::from(pkt.workgroup_size_x), u32::from(pkt.workgroup_size_y), u32::from(pkt.workgroup_size_z)],
+                        pkt.group_segment_size,
+                        ka,
+                    ));
+                    if pkt.completion_signal != 0 {
+                        self.signal_store(amda_hal::SignalId(pkt.completion_signal), 0)?;
+                    }
+                    return Ok(());
+                }
+            }
+            self.inner.submit_aql_packet(q, pkt_bytes)
+        }
+    }
+
+    #[test]
+    fn track2_max_fused_quantize_ncols_8192_and_rejection() {
+        let _lock = Q8_1_FUSION_ENV_LOCK.lock().unwrap();
+        let _g_ncols = EnvVarGuard::remove("AMDA_MAX_FUSED_QUANTIZE_NCOLS");
+        let _g_rows = EnvVarGuard::remove("AMDA_MAX_FUSED_QUANTIZE_ROWS");
+        let _g_moe = EnvVarGuard::remove("AMDA_DISABLE_MOE_Q8_1_FUSION");
+
+        let mock = Arc::new(MockBackend::with_isa(IsaTarget::Gfx942));
+        let rec = Track2PacketRecorder::new(Arc::clone(&mock), 0x9700_0000);
+        let rt = Runtime::with_backend(Arc::clone(&rec) as Arc<dyn amda_hal::DeviceBackend>);
+        let ctx = rt.create_context(0).unwrap();
+        ctx.set_force_mmvq_fastpath(true);
+
+        let quant_name = "_Z13quantize_q8_1IfEvPKT_Pvlllllj5uint3";
+        let mmvq_name = "_Z13mul_mat_vec_qIL9ggml_type8ELi1ELb1ELb1ELb0EEvPKvS2_PKi31ggml_cuda_mm_fusion_args_devicePvS0_j5uint3jjjS7_jjjS7_jjjj";
+        let ptx = format!(
+            ".version 8.0\n.target sm_80\n.address_size 64\n\
+             .visible .entry {quant_name}(\n\
+               .param .u64 q0, .param .u64 q1, .param .u64 q2, .param .u64 q3,\n\
+               .param .u64 q4, .param .u64 q5, .param .u64 q6, .param .u32 q7,\n\
+               .param .align 4 .b8 q8[12]\n\
+             ) {{ ret; }}\n\
+             .visible .entry {mmvq_name}(\n\
+               .param .u64 vx, .param .u64 vy, .param .u64 ids,\n\
+               .param .align 8 .b8 fus[80], .param .u64 dst, .param .u32 td,\n\
+               .param .u32 ncols_x, .param .align 4 .b8 nch[12],\n\
+               .param .u32 srx, .param .u32 scy, .param .u32 scd,\n\
+               .param .align 4 .b8 cr[12], .param .u32 scx, .param .u32 scyy, .param .u32 scdd,\n\
+               .param .align 4 .b8 sr[12], .param .u32 ssx, .param .u32 ssy, .param .u32 ssd,\n\
+               .param .u32 isd\n\
+             ) {{ ret; }}\n"
+        );
+        let module = ctx.load_module(ptx.as_bytes()).unwrap();
+        let f_quant = module.get_function(quant_name).unwrap();
+        let f_mmvq = module.get_function(mmvq_name).unwrap();
+
+        let make_quant_ka = |x: u64, vy: u64, ne00: u64| {
+            let mut u3_one = [0u8; 12];
+            u3_one[8..12].copy_from_slice(&1u32.to_le_bytes());
+            pack_kernargs(
+                &f_quant.metadata,
+                &[
+                    &x.to_le_bytes(),
+                    &vy.to_le_bytes(),
+                    &ne00.to_le_bytes(),
+                    &ne00.to_le_bytes(),
+                    &ne00.to_le_bytes(),
+                    &ne00.to_le_bytes(),
+                    &ne00.to_le_bytes(),
+                    &1u32.to_le_bytes(),
+                    &u3_one,
+                ],
+            )
+            .unwrap()
+        };
+        let make_mmvq_ka = |vx: u64, vy: u64, dst: u64, ncols: u32, nrows: u32| {
+            let meta = &f_mmvq.metadata;
+            let mut ka = vec![0u8; meta.kernarg_segment_size as usize];
+            let wr = |b: &mut [u8], i: usize, bytes: &[u8]| {
+                let off = meta.args[i].offset as usize;
+                b[off..off + bytes.len()].copy_from_slice(bytes);
+            };
+            wr(&mut ka, 0, &vx.to_le_bytes());
+            wr(&mut ka, 1, &vy.to_le_bytes());
+            wr(&mut ka, 4, &dst.to_le_bytes());
+            wr(&mut ka, 5, &0u32.to_le_bytes());
+            wr(&mut ka, 6, &ncols.to_le_bytes());
+            let nch_off = meta.args[7].offset as usize + 8;
+            ka[nch_off..nch_off + 4].copy_from_slice(&1u32.to_le_bytes());
+            wr(&mut ka, 8, &(ncols / 32).to_le_bytes());
+            wr(&mut ka, 10, &nrows.to_le_bytes());
+            let cr_off = meta.args[11].offset as usize + 8;
+            ka[cr_off..cr_off + 4].copy_from_slice(&1u32.to_le_bytes());
+            let sr_off = meta.args[15].offset as usize + 8;
+            ka[sr_off..sr_off + 4].copy_from_slice(&1u32.to_le_bytes());
+            ka
+        };
+        let build_single = |x: u64, vy: u64, vx: u64, dst: u64, ncols: u32, nrows: u32| {
+            let mut g = ExecutionGraph::new();
+            let n_q = g
+                .add_kernel_node(
+                    &f_quant,
+                    [ncols / 256, 1, 1],
+                    [256, 1, 1],
+                    0,
+                    make_quant_ka(x, vy, u64::from(ncols)),
+                    &[],
+                )
+                .unwrap();
+            g.add_kernel_node(
+                &f_mmvq,
+                [nrows, 1, 1],
+                [32, 4, 1],
+                0,
+                make_mmvq_ka(vx, vy, dst, ncols, nrows),
+                &[n_q],
+            )
+            .unwrap();
+            g
+        };
+
+        let x1 = 0x1000_0000u64;
+        let x2 = 0x1010_0000u64;
+        let vy = 0x1100_0000u64;
+        let vx = 0x1200_0000u64;
+        let vx2 = 0x1400_0000u64;
+        let dst = 0x1600_0000u64;
+        let dst2 = 0x1610_0000u64;
+
+        // 1) Default `MAX_FUSED_QUANTIZE_NCOLS = 5120`: `ncols = 8192` is rejected.
+        let g_8192 = build_single(x1, vy, vx, dst, 8192, 256);
+        let exec_def_8192 = ctx.instantiate_graph_with_fusion(&g_8192, true).unwrap();
+        assert_eq!(exec_def_8192.fused_pairs(), 0, "ncols=8192 must reject under default cap 5120");
+        assert_eq!(exec_def_8192.step_count(), 2);
+
+        // 2) Env override `AMDA_MAX_FUSED_QUANTIZE_NCOLS=8192` enables `ncols = 8192` fusion
+        //    with `9232 B` dynamic LDS, fast in-place update, and rejects `8224`.
+        let exec = {
+            let _g = EnvVarGuard::set("AMDA_MAX_FUSED_QUANTIZE_NCOLS", "8192");
+            let exec = ctx.instantiate_graph_with_fusion(&g_8192, true).unwrap();
+            assert_eq!(exec.fused_pairs(), 1, "ncols=8192 must fuse into W64 mmvq under env cap 8192");
+            assert_eq!(exec.step_count(), 1);
+            ctx.launch_graph(&exec, None).unwrap();
+            ctx.synchronize().unwrap();
+            {
+                let dispatched = rec.dispatched.lock().unwrap();
+                assert_eq!(dispatched.len(), 1);
+                let (ref name, grid, block, smem, ref ka) = dispatched[0];
+                assert_eq!(name, "amda_ggml_mmvq_w64_q8_0");
+                assert_eq!(grid, [256 * 64, 1, 1]);
+                assert_eq!(block, [64, 1, 1]);
+                assert_eq!(smem, 16 + 256 * 36);
+                assert_eq!(u64::from_le_bytes(ka[8..16].try_into().unwrap()), x1);
+                assert_eq!(u32::from_le_bytes(ka[108..112].try_into().unwrap()), 1);
+            }
+
+            // Fast in-place update patches `x_ptr` and keeps `flags == 1` and `9232 B` LDS.
+            rec.dispatched.lock().unwrap().clear();
+            let g_8192_upd = build_single(x2, vy, vx, dst, 8192, 256);
+            assert!(ctx.try_update_graph_in_place(&exec, &g_8192_upd).unwrap());
+            ctx.launch_graph(&exec, None).unwrap();
+            ctx.synchronize().unwrap();
+            {
+                let dispatched = rec.dispatched.lock().unwrap();
+                assert_eq!(dispatched.len(), 1);
+                let (_, _, _, smem, ref ka) = dispatched[0];
+                assert_eq!(smem, 16 + 256 * 36);
+                assert_eq!(u64::from_le_bytes(ka[8..16].try_into().unwrap()), x2);
+                assert_eq!(u32::from_le_bytes(ka[108..112].try_into().unwrap()), 1);
+            }
+
+            // `ncols = 8192 + 32` is rejected by env cap `8192`.
+            let g_8224 = build_single(x1, vy, vx, dst, 8224, 256);
+            let exec_8224 = ctx.instantiate_graph_with_fusion(&g_8224, true).unwrap();
+            assert_eq!(exec_8224.fused_pairs(), 0, "ncols=8224 must be rejected at env cap 8192");
+            assert_eq!(exec_8224.step_count(), 2);
+            exec
+        };
+
+        // 3) Back at default `5120`, fast-update rejects the `ncols=8192` fused graph.
+        assert!(
+            !ctx.try_update_graph_in_place(&exec, &g_8192).unwrap(),
+            "fast-update must reject fused ncols=8192 under default cap 5120"
+        );
+
+        // 4) QKV2 (`512 + 512 = 1024 <= 1216`) rejects at default `5120`, fuses at env `8192`,
+        //    and rejects at `8224`.
+        let build_qkv2 = |ncols: u32| {
+            let mut g = ExecutionGraph::new();
+            let n_q = g
+                .add_kernel_node(
+                    &f_quant,
+                    [ncols / 256, 1, 1],
+                    [256, 1, 1],
+                    0,
+                    make_quant_ka(x1, vy, u64::from(ncols)),
+                    &[],
+                )
+                .unwrap();
+            let n_0 = g
+                .add_kernel_node(
+                    &f_mmvq,
+                    [512, 1, 1],
+                    [32, 4, 1],
+                    0,
+                    make_mmvq_ka(vx, vy, dst, ncols, 512),
+                    &[n_q],
+                )
+                .unwrap();
+            g.add_kernel_node(
+                &f_mmvq,
+                [512, 1, 1],
+                [32, 4, 1],
+                0,
+                make_mmvq_ka(vx2, vy, dst2, ncols, 512),
+                &[n_0],
+            )
+            .unwrap();
+            g
+        };
+        let exec_qkv_def = ctx.instantiate_graph_with_fusion(&build_qkv2(8192), true).unwrap();
+        assert_eq!(exec_qkv_def.fused_pairs(), 1, "qkv2 must NOT absorb quantize_q8_1 at ncols=8192 under default cap 5120");
+        assert_eq!(exec_qkv_def.step_count(), 2);
+        {
+            let _g = EnvVarGuard::set("AMDA_MAX_FUSED_QUANTIZE_NCOLS", "8192");
+            rec.dispatched.lock().unwrap().clear();
+            let exec_qkv_ok = ctx.instantiate_graph_with_fusion(&build_qkv2(8192), true).unwrap();
+            assert_eq!(exec_qkv_ok.fused_pairs(), 2, "qkv2 must absorb quantize_q8_1 at ncols=8192");
+            assert_eq!(exec_qkv_ok.step_count(), 1);
+            ctx.launch_graph(&exec_qkv_ok, None).unwrap();
+            ctx.synchronize().unwrap();
+            {
+                let dispatched = rec.dispatched.lock().unwrap();
+                assert_eq!(dispatched[0].0, "amda_ggml_mmvq_qkv3_w64_q8_0");
+                assert_eq!(dispatched[0].3, 16 + 256 * 36);
+                assert_eq!(u64::from_le_bytes(dispatched[0].4[0..8].try_into().unwrap()), x1);
+                assert_eq!(u32::from_le_bytes(dispatched[0].4[108..112].try_into().unwrap()), 1);
+            }
+            let exec_qkv_rej = ctx.instantiate_graph_with_fusion(&build_qkv2(8224), true).unwrap();
+            assert_eq!(exec_qkv_rej.fused_pairs(), 1, "qkv2 must NOT absorb quantize_q8_1 at ncols=8224");
+            assert_eq!(exec_qkv_rej.step_count(), 2);
+        }
+
+        // 5) `nrows = 2048` rejects under default `MAX_FUSED_QUANTIZE_ROWS = 1216`, fuses under env overrides.
+        let g_r2048 = build_single(x1, vy, vx, dst, 8192, 2048);
+        let exec_r_def = ctx.instantiate_graph_with_fusion(&g_r2048, true).unwrap();
+        assert_eq!(exec_r_def.fused_pairs(), 0);
+        {
+            let _g_n = EnvVarGuard::set("AMDA_MAX_FUSED_QUANTIZE_NCOLS", "8192");
+            let _g_r = EnvVarGuard::set("AMDA_MAX_FUSED_QUANTIZE_ROWS", "2048");
+            let exec_r_ovr = ctx.instantiate_graph_with_fusion(&g_r2048, true).unwrap();
+            assert_eq!(exec_r_ovr.fused_pairs(), 1, "nrows=2048 must fuse with AMDA_MAX_FUSED_QUANTIZE_ROWS=2048");
+            assert_eq!(exec_r_ovr.step_count(), 1);
+        }
+
+        ctx.unload_module(module).unwrap();
+    }
+
+    #[test]
+    fn track2_moe_quantize_q8_1_mmvq_fusion_and_guards() {
+        let _lock = Q8_1_FUSION_ENV_LOCK.lock().unwrap();
+        let _g_ncols = EnvVarGuard::remove("AMDA_MAX_FUSED_QUANTIZE_NCOLS");
+        let _g_rows = EnvVarGuard::remove("AMDA_MAX_FUSED_QUANTIZE_ROWS");
+        let _g_moe = EnvVarGuard::remove("AMDA_DISABLE_MOE_Q8_1_FUSION");
+
+        let mock = Arc::new(MockBackend::with_isa(IsaTarget::Gfx942));
+        let rec = Track2PacketRecorder::new(Arc::clone(&mock), 0x9800_0000);
+        let rt = Runtime::with_backend(Arc::clone(&rec) as Arc<dyn amda_hal::DeviceBackend>);
+        let ctx = rt.create_context(0).unwrap();
+        ctx.set_force_mmvq_fastpath(true);
+
+        let quant_name = "_Z13quantize_q8_1IfEvPKT_Pvlllllj5uint3";
+        let mmvq_name = "_Z13mul_mat_vec_qIL9ggml_type2ELi1ELb1ELb1ELb0EEvPKvS2_PKi31ggml_cuda_mm_fusion_args_devicePvS0_j5uint3jjjS7_jjjS7_jjjj";
+        let ptx = format!(
+            ".version 8.0\n.target sm_80\n.address_size 64\n\
+             .visible .entry {quant_name}(\n\
+               .param .u64 q0, .param .u64 q1, .param .u64 q2, .param .u64 q3,\n\
+               .param .u64 q4, .param .u64 q5, .param .u64 q6, .param .u32 q7,\n\
+               .param .align 4 .b8 q8[12]\n\
+             ) {{ ret; }}\n\
+             .visible .entry {mmvq_name}(\n\
+               .param .u64 vx, .param .u64 vy, .param .u64 ids,\n\
+               .param .align 8 .b8 fus[80], .param .u64 dst, .param .u32 td,\n\
+               .param .u32 ncols_x, .param .align 4 .b8 nch[12],\n\
+               .param .u32 srx, .param .u32 scy, .param .u32 scd,\n\
+               .param .align 4 .b8 cr[12], .param .u32 scx, .param .u32 scyy, .param .u32 scdd,\n\
+               .param .align 4 .b8 sr[12], .param .u32 ssx, .param .u32 ssy, .param .u32 ssd,\n\
+               .param .u32 isd\n\
+             ) {{ ret; }}\n"
+        );
+        let module = ctx.load_module(ptx.as_bytes()).unwrap();
+        let f_quant = module.get_function(quant_name).unwrap();
+        let f_mmvq = module.get_function(mmvq_name).unwrap();
+
+        let make_quant_ka = |x: u64, vy: u64, ne00: u64| {
+            let mut u3_one = [0u8; 12];
+            u3_one[8..12].copy_from_slice(&1u32.to_le_bytes());
+            pack_kernargs(
+                &f_quant.metadata,
+                &[
+                    &x.to_le_bytes(),
+                    &vy.to_le_bytes(),
+                    &ne00.to_le_bytes(),
+                    &ne00.to_le_bytes(),
+                    &ne00.to_le_bytes(),
+                    &ne00.to_le_bytes(),
+                    &ne00.to_le_bytes(),
+                    &1u32.to_le_bytes(),
+                    &u3_one,
+                ],
+            )
+            .unwrap()
+        };
+        let make_moe_ka = |vx: u64, vy: u64, ids: u64, dst: u64, ncols: u32, nrows: u32, nch_y: u32| {
+            let meta = &f_mmvq.metadata;
+            let mut ka = vec![0u8; meta.kernarg_segment_size as usize];
+            let wr = |b: &mut [u8], i: usize, bytes: &[u8]| {
+                let off = meta.args[i].offset as usize;
+                b[off..off + bytes.len()].copy_from_slice(bytes);
+            };
+            wr(&mut ka, 0, &vx.to_le_bytes());
+            wr(&mut ka, 1, &vy.to_le_bytes());
+            wr(&mut ka, 2, &ids.to_le_bytes());
+            wr(&mut ka, 4, &dst.to_le_bytes());
+            wr(&mut ka, 5, &0u32.to_le_bytes());
+            wr(&mut ka, 6, &ncols.to_le_bytes());
+            let nch_off = meta.args[7].offset as usize + 8;
+            ka[nch_off..nch_off + 4].copy_from_slice(&nch_y.to_le_bytes());
+            wr(&mut ka, 8, &(ncols / 32).to_le_bytes());
+            wr(&mut ka, 10, &nrows.to_le_bytes());
+            let cr_off = meta.args[11].offset as usize + 8;
+            ka[cr_off..cr_off + 4].copy_from_slice(&1u32.to_le_bytes());
+            wr(&mut ka, 14, &nrows.to_le_bytes()); // stride_channel_dst
+            let sr_off = meta.args[15].offset as usize + 8;
+            ka[sr_off..sr_off + 4].copy_from_slice(&1u32.to_le_bytes());
+            ka
+        };
+        let build_moe = |x: u64, vy: u64, vx: u64, ids: u64, dst: u64, ncols: u32, nrows: u32, nch_y: u32| {
+            let mut g = ExecutionGraph::new();
+            let n_q = g
+                .add_kernel_node(
+                    &f_quant,
+                    [ncols / 256, 1, 1],
+                    [256, 1, 1],
+                    0,
+                    make_quant_ka(x, vy, u64::from(ncols)),
+                    &[],
+                )
+                .unwrap();
+            g.add_kernel_node(
+                &f_mmvq,
+                [nrows, 8, 1],
+                [32, 4, 1],
+                0,
+                make_moe_ka(vx, vy, ids, dst, ncols, nrows, nch_y),
+                &[n_q],
+            )
+            .unwrap();
+            g
+        };
+
+        let x1 = 0x2000_0000u64;
+        let x2 = 0x2010_0000u64;
+        let vy = 0x2100_0000u64;
+        let vx = 0x2200_0000u64;
+        let ids = 0x2300_0000u64;
+        let dst = 0x2400_0000u64;
+
+        // 1) W64 MoE (`nrows=256, ids!=NULL, nchannels_y=1`) fuses cleanly and keeps `grid=[256,8,1]`.
+        let g_moe = build_moe(x1, vy, vx, ids, dst, 2048, 256, 1);
+        let exec = ctx.instantiate_graph_with_fusion(&g_moe, true).unwrap();
+        assert_eq!(exec.fused_pairs(), 1, "W64 MoE (nchannels_y=1) must fuse with quantize_q8_1");
+        assert_eq!(exec.step_count(), 1);
+        ctx.launch_graph(&exec, None).unwrap();
+        ctx.synchronize().unwrap();
+        {
+            let dispatched = rec.dispatched.lock().unwrap();
+            assert_eq!(dispatched.len(), 1);
+            let (ref name, grid, block, smem, ref ka) = dispatched[0];
+            assert_eq!(name, "amda_ggml_mmvq_w64_q4_0");
+            assert_eq!(grid, [256 * 64, 8, 1]);
+            assert_eq!(block, [64, 1, 1]);
+            assert_eq!(smem, 16 + 64 * 36);
+            assert_eq!(u64::from_le_bytes(ka[8..16].try_into().unwrap()), x1);
+            assert_eq!(u32::from_le_bytes(ka[108..112].try_into().unwrap()), 1);
+            assert_eq!(u64::from_le_bytes(ka[112..120].try_into().unwrap()), ids);
+        }
+
+        // 2) Fast in-place update patches `x_ptr` cleanly on fused MoE node.
+        rec.dispatched.lock().unwrap().clear();
+        let g_moe_upd = build_moe(x2, vy, vx, ids, dst, 2048, 256, 1);
+        assert!(ctx.try_update_graph_in_place(&exec, &g_moe_upd).unwrap());
+        ctx.launch_graph(&exec, None).unwrap();
+        ctx.synchronize().unwrap();
+        {
+            let dispatched = rec.dispatched.lock().unwrap();
+            assert_eq!(u64::from_le_bytes(dispatched[0].4[8..16].try_into().unwrap()), x2);
+            assert_eq!(u32::from_le_bytes(dispatched[0].4[108..112].try_into().unwrap()), 1);
+        }
+
+        // 3) Kill-switch `AMDA_DISABLE_MOE_Q8_1_FUSION=1` disables MoE fusion and rejects fast-update.
+        {
+            let _g = EnvVarGuard::set("AMDA_DISABLE_MOE_Q8_1_FUSION", "1");
+            assert!(!ctx.try_update_graph_in_place(&exec, &g_moe).unwrap());
+            let exec_off = ctx.instantiate_graph_with_fusion(&g_moe, true).unwrap();
+            assert_eq!(exec_off.fused_pairs(), 0);
+            assert_eq!(exec_off.step_count(), 2);
+        }
+
+        // 4) `nchannels_y = 8` MUST be rejected (`flags=1` uses 36 B Q8_1 stride, not F32 stride).
+        let exec_nch = ctx
+            .instantiate_graph_with_fusion(&build_moe(x1, vy, vx, ids, dst, 2048, 256, 8), true)
+            .unwrap();
+        assert_eq!(exec_nch.fused_pairs(), 0, "MoE nchannels_y>1 must NOT fuse");
+        assert_eq!(exec_nch.step_count(), 2);
+
+        // 5) `nrows = 512` selects W256 (no `flags=1` LDS quantize stage) -> MUST be rejected.
+        let exec_w256 = ctx
+            .instantiate_graph_with_fusion(&build_moe(x1, vy, vx, ids, dst, 2048, 512, 1), true)
+            .unwrap();
+        assert_eq!(exec_w256.fused_pairs(), 0, "W256 MoE must NOT fuse");
+        assert_eq!(exec_w256.step_count(), 2);
+
+        // 6) `x_ptr` aliasing `ids` or `dst` -> MUST be rejected.
+        let exec_alias_ids = ctx
+            .instantiate_graph_with_fusion(&build_moe(ids, vy, vx, ids, dst, 2048, 256, 1), true)
+            .unwrap();
+        assert_eq!(exec_alias_ids.fused_pairs(), 0, "x_ptr aliasing ids_ptr must NOT fuse");
+        let exec_alias_dst = ctx
+            .instantiate_graph_with_fusion(&build_moe(dst + 4096, vy, vx, ids, dst, 2048, 256, 1), true)
+            .unwrap();
+        assert_eq!(exec_alias_dst.fused_pairs(), 0, "x_ptr aliasing multi-expert dst must NOT fuse");
+
+        ctx.unload_module(module).unwrap();
+    }
 }

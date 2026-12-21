@@ -219,12 +219,27 @@ struct GraphFusionFlags {
     mmq_glu_fusion: bool,
     mmvq_qkv_fusion: bool,
     quantize_mmvq_fusion: bool,
+    moe_q8_1_fusion: bool,
+    max_fused_quantize_rows: u32,
+    max_fused_quantize_ncols: u32,
     rope_qk_set_rows_fusion: bool,
     tp_collective_fusion: bool,
 }
 
 impl GraphFusionFlags {
     fn from_env() -> Self {
+        let max_fused_quantize_ncols = std::env::var("AMDA_MAX_FUSED_QUANTIZE_NCOLS")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|&v| v > 0)
+            .map_or(MAX_FUSED_QUANTIZE_NCOLS, |v| {
+                v.min(amda_compiler::q4_gemv::GGML_MMVQ_MAX_LDS_NCOLS)
+            });
+        let max_fused_quantize_rows = std::env::var("AMDA_MAX_FUSED_QUANTIZE_ROWS")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(MAX_FUSED_QUANTIZE_ROWS);
         Self {
             dup_quant_elision: std::env::var("AMDA_DISABLE_DUP_QUANT_ELISION").as_deref()
                 != Ok("1"),
@@ -232,6 +247,9 @@ impl GraphFusionFlags {
             mmvq_qkv_fusion: std::env::var("AMDA_DISABLE_MMVQ_QKV_FUSION").as_deref() != Ok("1"),
             quantize_mmvq_fusion: std::env::var("AMDA_DISABLE_QUANTIZE_MMVQ_FUSION").as_deref()
                 != Ok("1"),
+            moe_q8_1_fusion: std::env::var("AMDA_DISABLE_MOE_Q8_1_FUSION").as_deref() != Ok("1"),
+            max_fused_quantize_rows,
+            max_fused_quantize_ncols,
             rope_qk_set_rows_fusion: std::env::var("AMDA_DISABLE_ROPE_QK_SET_ROWS_FUSION")
                 .as_deref()
                 != Ok("1"),
@@ -1812,7 +1830,7 @@ impl ExecutionGraph {
         let mut q0_opt: Option<(usize, DecodedQuantizeQ8_1)> = None;
         if allow_quant_fuse {
             if let Some(q0) = decode_ggml_quantize_q8_1_node(&self.nodes[start_idx]) {
-                if q0.ne00 <= MAX_FUSED_QUANTIZE_NCOLS {
+                if q0.ne00 <= flags.max_fused_quantize_ncols {
                     if cur + 1 >= topo.len() || topo[cur + 1] != start_idx + 1 {
                         return Ok(None);
                     }
@@ -2068,8 +2086,8 @@ impl ExecutionGraph {
         let mut fused_x_src: Option<u64> = None;
         let mut fused_quant_recipe: Option<FusedQkvQuantizeRecipe> = None;
         if let Some((q0_idx, ref q0)) = q0_opt {
-            if total_rows > MAX_FUSED_QUANTIZE_ROWS
-                || q0.ne00 > MAX_FUSED_QUANTIZE_NCOLS
+            if total_rows > flags.max_fused_quantize_rows
+                || q0.ne00 > flags.max_fused_quantize_ncols
                 || !validate_qkv_quantize_no_alias(
                     q0,
                     &dec0_eff,
@@ -3120,7 +3138,7 @@ impl ExecutionGraph {
         }
         let q0 = decode_ggml_quantize_q8_1_node(&self.nodes[q_idx])?;
         let (orig_handle, parsed_mmvq, dec) = decode_graph_node_mmvq(&self.nodes[m_idx])?;
-        if !validate_single_quantize_mmvq_pair(&q0, &dec)
+        if !validate_single_quantize_mmvq_pair(&q0, &dec, flags)
             || !self.is_vy_dead_after(topo, pos + 2, q0.vy_ptr, q0.vy_written_bytes())
         {
             return None;
@@ -8269,19 +8287,57 @@ fn decode_ggml_rope_node(node: &GraphNode) -> Option<DecodedGgmlRope> {
 fn validate_single_quantize_mmvq_pair(
     q0: &DecodedQuantizeQ8_1,
     dec: &DecodedGgmlMmvqLaunch,
+    flags: &GraphFusionFlags,
 ) -> bool {
-    if dec.is_moe
-        || dec.grid_dim[1] != 1
-        || dec.grid_dim[2] != 1
+    if dec.grid_dim[2] != 1
         || dec.vy_ptr != q0.vy_ptr
         || dec.ncols_x != q0.ne00
-        || dec.nrows_dst > MAX_FUSED_QUANTIZE_ROWS
-        || q0.ne00 > MAX_FUSED_QUANTIZE_NCOLS
+        || dec.nrows_dst > flags.max_fused_quantize_rows
+        || q0.ne00 > flags.max_fused_quantize_ncols
     {
         return false;
     }
     let x_iv = q0.x_interval();
     if x_iv.overlaps(q0.vy_interval()) {
+        return false;
+    }
+    if dec.is_moe {
+        if !flags.moe_q8_1_fusion || dec.ids_ptr == 0 || dec.width != MmvqWaveWidth::W64 {
+            return false;
+        }
+        // In `amda_ggml_mmvq_w64_*` (`flags = 1`), `%y_row_ptr` uses Q8_1 stride (`36 B/blk`),
+        // so inline `F32 -> Q8_1` staging is only valid when every expert reads offset `0`
+        // (`nchannels_y == 1` and `grid_dim[2] == 1`).
+        let nchannels_y = read_ka_u32(&dec.kernarg, 144).unwrap_or(0);
+        if nchannels_y != 1 {
+            return false;
+        }
+        let stride_channel_dst = read_ka_u32(&dec.kernarg, 80).unwrap_or(0);
+        let dst_elems = u64::from(dec.grid_dim[1].saturating_sub(1))
+            .saturating_mul(u64::from(stride_channel_dst))
+            .saturating_add(u64::from(dec.nrows_dst));
+        let dst_bytes = dst_elems.saturating_mul(4);
+        if x_iv.overlaps(ByteInterval::from_base_len(dec.dst_ptr, dst_bytes)) {
+            return false;
+        }
+        let ids_bytes = u64::from(dec.grid_dim[1]).saturating_mul(4);
+        if x_iv.overlaps(ByteInterval::from_base_len(dec.ids_ptr, ids_bytes)) {
+            return false;
+        }
+        if dec.shared_up_ptr != 0 {
+            let shared_dst_ptr = read_ka_u64(&dec.kernarg, 136).unwrap_or(0);
+            let shared_stride = read_ka_u32(&dec.kernarg, 148).unwrap_or(0);
+            let sh_rows = shared_stride.max(dec.nrows_dst);
+            let sh_bytes = u64::from(sh_rows).saturating_mul(4);
+            if shared_dst_ptr != 0
+                && x_iv.overlaps(ByteInterval::from_base_len(shared_dst_ptr, sh_bytes))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+    if dec.grid_dim[1] != 1 {
         return false;
     }
     let dst_iv = ByteInterval::from_base_len(dec.dst_ptr, u64::from(dec.nrows_dst).saturating_mul(4));
@@ -9760,6 +9816,7 @@ impl ExecutableGraph {
             return Ok(Some(false));
         }
 
+        let fusion_flags = GraphFusionFlags::from_env();
         let mut guard = self.state.lock().expect("exec graph state lock");
         let nodes = &new_graph.nodes;
         let lookup_prom =
@@ -11331,7 +11388,7 @@ impl ExecutableGraph {
                                         return Ok(Some(false));
                                     };
                                     if q0.orig_handle != q_orig_h
-                                        || !validate_single_quantize_mmvq_pair(&q0, &dec)
+                                        || !validate_single_quantize_mmvq_pair(&q0, &dec, &fusion_flags)
                                         || !new_graph.is_vy_dead_after(
                                             &self.expected_topo,
                                             after_pos,
@@ -11512,8 +11569,8 @@ impl ExecutableGraph {
                                     if q0.orig_handle != q0_h
                                         || dec0.vy_ptr != q0.vy_ptr
                                         || dec0.ncols_x != q0.ne00
-                                        || total_rows > MAX_FUSED_QUANTIZE_ROWS
-                                        || q0.ne00 > MAX_FUSED_QUANTIZE_NCOLS
+                                        || total_rows > fusion_flags.max_fused_quantize_rows
+                                        || q0.ne00 > fusion_flags.max_fused_quantize_ncols
                                         || !validate_qkv_quantize_no_alias(
                                             &q0,
                                             &dec0,

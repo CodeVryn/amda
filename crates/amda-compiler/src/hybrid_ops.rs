@@ -120,8 +120,8 @@ pub const GGML_QUANTIZE_MMQ_Q8_1_D4_FANOUT_KERNARG_BYTES: u32 = 80;
 
 /// Exported kernel symbol for native Wave64/Wave32 `mm_ids_helper<8>`.
 pub const GGML_MM_IDS_HELPER_8_KERNEL_NAME: &str = "amda_ggml_mm_ids_helper_8";
-/// Kernarg byte size for [`GGML_MM_IDS_HELPER_8_KERNEL_NAME`] (`5` ptrs + `2` i64 + `10` i32 = `96` B).
-pub const GGML_MM_IDS_HELPER_8_KERNARG_BYTES: u32 = 96;
+/// Kernarg byte size for [`GGML_MM_IDS_HELPER_8_KERNEL_NAME`] (`5` ptrs + `2` i64 + `11` i32 = `100` B).
+pub const GGML_MM_IDS_HELPER_8_KERNARG_BYTES: u32 = 100;
 /// Static LDS slot capacity (`u32` matched indices) for [`GGML_MM_IDS_HELPER_8_KERNEL_NAME`].
 pub const GGML_MM_IDS_HELPER_8_STORE_CAP: u32 = 1024;
 /// Static LDS byte size (`1024 × 4` B = `4096` B) for [`GGML_MM_IDS_HELPER_8_KERNEL_NAME`].
@@ -2501,7 +2501,9 @@ pub fn decode_ggml_mm_ids_helper_launch(
         || ((ids_src1_ptr | ids_dst_ptr | dst_ptr) & 3) != 0
         || !(0..(1 << 22)).contains(&n_tokens)
         || n_expert_used_var != 8
-        || si1 != 8
+        || si1 < 8
+        || (si1 & 3) != 0
+        || si1 > (1 << 20)
         || nchannels_y < 1
         || tw_z == 0
         || tw_z > i32::MAX as u32
@@ -2543,6 +2545,7 @@ pub fn decode_ggml_mm_ids_helper_launch(
     ka[84..88].copy_from_slice(&tw_z.to_le_bytes());
     ka[88..92].copy_from_slice(&winv_u32.to_le_bytes());
     ka[92..96].copy_from_slice(&nblocks_zero.to_le_bytes());
+    ka[96..100].copy_from_slice(&(si1 as u32).to_le_bytes());
 
     Some(DecodedGgmlMmIdsHelperLaunch {
         ids_ptr,
@@ -2594,6 +2597,7 @@ pub(crate) fn mm_ids_helper_8_kernel_metadata(target: IsaTarget) -> KernelMetada
             val32_arg("tw_z", 84),
             val32_arg("write_inverse", 88),
             val32_arg("nblocks_zero", 92),
+            val32_arg("si1", 96),
         ],
     }
 }
@@ -6163,11 +6167,12 @@ fn emit_mm_ids_helper_8_kernel(out: &mut String, target: IsaTarget, attr_idx: u3
          i32 %n_tokens, i32 %n_experts, i32 %nchannels_y, \
          i32 %sis1, i32 %nrows, \
          i32 %tw_x, i32 %tw_y, i32 %tw_z, \
-         i32 %write_inverse, i32 %nblocks_zero) #{attr_idx} {{\n\
+         i32 %write_inverse, i32 %nblocks_zero, i32 %si1) #{attr_idx} {{\n\
          entry:\n\
          \x20 %tid = call i32 @llvm.amdgcn.workitem.id.x()\n\
          \x20 %wg_x = call i32 @llvm.amdgcn.workgroup.id.x()\n\
          \x20 %n_slots = shl i32 %n_tokens, 3\n\
+         \x20 %si1_64 = zext i32 %si1 to i64\n\
          \x20 %is_zblk = icmp sgt i32 %wg_x, %n_experts\n\
          \x20 br i1 %is_zblk, label %zero_entry, label %expert_entry\n\n\
          zero_entry:\n\
@@ -6179,8 +6184,8 @@ fn emit_mm_ids_helper_8_kernel(out: &mut String, target: IsaTarget, attr_idx: u3
          \x20 br i1 %z_go, label %zero_tok_loop, label %exit\n\n\
          zero_tok_loop:\n\
          \x20 %z_it = phi i32 [ %z_it0, %zero_entry ], [ %z_it_next, %zero_tok_latch ]\n\
-         \x20 %z_sb = shl i32 %z_it, 3\n\
-         \x20 %z_sb64 = zext i32 %z_sb to i64\n\
+         \x20 %z_it64_ids = zext i32 %z_it to i64\n\
+         \x20 %z_sb64 = mul i64 %z_it64_ids, %si1_64\n\
          \x20 %z_p0 = getelementptr inbounds i32, ptr addrspace(1) %ids_ptr, i64 %z_sb64\n\
          \x20 %z_v0 = load <4 x i32>, ptr addrspace(1) %z_p0, align 16\n\
          \x20 %z_p1 = getelementptr inbounds i32, ptr addrspace(1) %z_p0, i64 4\n\
@@ -6279,7 +6284,12 @@ fn emit_mm_ids_helper_8_kernel(out: &mut String, target: IsaTarget, attr_idx: u3
          \x20 %s1_full = icmp sle i32 %s1_fc, %n_slots\n\
          \x20 br i1 %s1_full, label %s1_ld_full, label %s1_ld_tail\n\n\
          s1_ld_full:\n\
-         \x20 %s1_sf64 = zext i32 %s1_s to i64\n\
+         \x20 %s1_it_f = lshr i32 %s1_s, 3\n\
+         \x20 %s1_ex_f = and i32 %s1_s, 4\n\
+         \x20 %s1_it64_f = zext i32 %s1_it_f to i64\n\
+         \x20 %s1_ex64_f = zext i32 %s1_ex_f to i64\n\
+         \x20 %s1_rb64_f = mul i64 %s1_it64_f, %si1_64\n\
+         \x20 %s1_sf64 = add i64 %s1_rb64_f, %s1_ex64_f\n\
          \x20 %s1_pf = getelementptr inbounds i32, ptr addrspace(1) %ids_ptr, i64 %s1_sf64\n\
          \x20 %s1_vf = load <4 x i32>, ptr addrspace(1) %s1_pf, align 16\n\
          \x20 br label %s1_proc\n\n\
@@ -6287,7 +6297,12 @@ fn emit_mm_ids_helper_8_kernel(out: &mut String, target: IsaTarget, attr_idx: u3
          \x20 %s1_lok = icmp slt i32 %s1_s, %n_slots\n\
          \x20 br i1 %s1_lok, label %s1_lt_in, label %s1_lt_oob\n\n\
          s1_lt_in:\n\
-         \x20 %s1_st64 = zext i32 %s1_s to i64\n\
+         \x20 %s1_it_t = lshr i32 %s1_s, 3\n\
+         \x20 %s1_ex_t = and i32 %s1_s, 4\n\
+         \x20 %s1_it64_t = zext i32 %s1_it_t to i64\n\
+         \x20 %s1_ex64_t = zext i32 %s1_ex_t to i64\n\
+         \x20 %s1_rb64_t = mul i64 %s1_it64_t, %si1_64\n\
+         \x20 %s1_st64 = add i64 %s1_rb64_t, %s1_ex64_t\n\
          \x20 %s1_pt = getelementptr inbounds i32, ptr addrspace(1) %ids_ptr, i64 %s1_st64\n\
          \x20 %s1_vt = load <4 x i32>, ptr addrspace(1) %s1_pt, align 16\n\
          \x20 br label %s1_proc\n\n\
@@ -6328,7 +6343,12 @@ fn emit_mm_ids_helper_8_kernel(out: &mut String, target: IsaTarget, attr_idx: u3
          \x20 %s15_full = icmp sle i32 %s15_fc, %n_slots\n\
          \x20 br i1 %s15_full, label %s15_ld_full, label %s15_ld_tail\n\n\
          s15_ld_full:\n\
-         \x20 %s15_sf64 = zext i32 %s15_s to i64\n\
+         \x20 %s15_it_f = lshr i32 %s15_s, 3\n\
+         \x20 %s15_ex_f = and i32 %s15_s, 4\n\
+         \x20 %s15_it64_f = zext i32 %s15_it_f to i64\n\
+         \x20 %s15_ex64_f = zext i32 %s15_ex_f to i64\n\
+         \x20 %s15_rb64_f = mul i64 %s15_it64_f, %si1_64\n\
+         \x20 %s15_sf64 = add i64 %s15_rb64_f, %s15_ex64_f\n\
          \x20 %s15_pf = getelementptr inbounds i32, ptr addrspace(1) %ids_ptr, i64 %s15_sf64\n\
          \x20 %s15_vf = load <4 x i32>, ptr addrspace(1) %s15_pf, align 16\n\
          \x20 br label %s15_proc\n\n\
@@ -6336,7 +6356,12 @@ fn emit_mm_ids_helper_8_kernel(out: &mut String, target: IsaTarget, attr_idx: u3
          \x20 %s15_lok = icmp slt i32 %s15_s, %n_slots\n\
          \x20 br i1 %s15_lok, label %s15_lt_in, label %s15_lt_oob\n\n\
          s15_lt_in:\n\
-         \x20 %s15_st64 = zext i32 %s15_s to i64\n\
+         \x20 %s15_it_t = lshr i32 %s15_s, 3\n\
+         \x20 %s15_ex_t = and i32 %s15_s, 4\n\
+         \x20 %s15_it64_t = zext i32 %s15_it_t to i64\n\
+         \x20 %s15_ex64_t = zext i32 %s15_ex_t to i64\n\
+         \x20 %s15_rb64_t = mul i64 %s15_it64_t, %si1_64\n\
+         \x20 %s15_st64 = add i64 %s15_rb64_t, %s15_ex64_t\n\
          \x20 %s15_pt = getelementptr inbounds i32, ptr addrspace(1) %ids_ptr, i64 %s15_st64\n\
          \x20 %s15_vt = load <4 x i32>, ptr addrspace(1) %s15_pt, align 16\n\
          \x20 br label %s15_proc\n\n\
@@ -6434,7 +6459,12 @@ fn emit_mm_ids_helper_8_kernel(out: &mut String, target: IsaTarget, attr_idx: u3
          \x20 %s3_full = icmp sle i32 %s3_fc, %n_slots\n\
          \x20 br i1 %s3_full, label %s3_ld_full, label %s3_ld_tail\n\n\
          s3_ld_full:\n\
-         \x20 %s3_sf64 = zext i32 %s3_s to i64\n\
+         \x20 %s3_it_f = lshr i32 %s3_s, 3\n\
+         \x20 %s3_ex_f = and i32 %s3_s, 4\n\
+         \x20 %s3_it64_f = zext i32 %s3_it_f to i64\n\
+         \x20 %s3_ex64_f = zext i32 %s3_ex_f to i64\n\
+         \x20 %s3_rb64_f = mul i64 %s3_it64_f, %si1_64\n\
+         \x20 %s3_sf64 = add i64 %s3_rb64_f, %s3_ex64_f\n\
          \x20 %s3_pf = getelementptr inbounds i32, ptr addrspace(1) %ids_ptr, i64 %s3_sf64\n\
          \x20 %s3_vf = load <4 x i32>, ptr addrspace(1) %s3_pf, align 16\n\
          \x20 br label %s3_proc\n\n\
@@ -6442,7 +6472,12 @@ fn emit_mm_ids_helper_8_kernel(out: &mut String, target: IsaTarget, attr_idx: u3
          \x20 %s3_lok = icmp slt i32 %s3_s, %n_slots\n\
          \x20 br i1 %s3_lok, label %s3_lt_in, label %s3_lt_oob\n\n\
          s3_lt_in:\n\
-         \x20 %s3_st64 = zext i32 %s3_s to i64\n\
+         \x20 %s3_it_t = lshr i32 %s3_s, 3\n\
+         \x20 %s3_ex_t = and i32 %s3_s, 4\n\
+         \x20 %s3_it64_t = zext i32 %s3_it_t to i64\n\
+         \x20 %s3_ex64_t = zext i32 %s3_ex_t to i64\n\
+         \x20 %s3_rb64_t = mul i64 %s3_it64_t, %si1_64\n\
+         \x20 %s3_st64 = add i64 %s3_rb64_t, %s3_ex64_t\n\
          \x20 %s3_pt = getelementptr inbounds i32, ptr addrspace(1) %ids_ptr, i64 %s3_st64\n\
          \x20 %s3_vt = load <4 x i32>, ptr addrspace(1) %s3_pt, align 16\n\
          \x20 br label %s3_proc\n\n\
@@ -8894,7 +8929,7 @@ mod tests {
 
     #[test]
     fn quantize_mmq_q8_1_d4_llvm_ir_validates_all_targets() {
-        assert_eq!(crate::q4_gemv::Q4_GEMV_AOT_TAG, b"; AMDA_Q4_GEMV_MODULE v24");
+        assert_eq!(crate::q4_gemv::Q4_GEMV_AOT_TAG, b"; AMDA_Q4_GEMV_MODULE v25");
         assert_eq!(HYBRID_OPS_KERNEL_COUNT, 17);
 
         for target in [
@@ -9443,14 +9478,24 @@ mod tests {
         .expect("decode valid wave32 4B bool");
         assert_eq!(dec4.block_dim, [32, 1, 1]);
 
-        // Safety guards: reject strided ids, wrong expert count, unaligned ptr, too many tokens,
-        // short grid, null dst when zero blocks active, zero tile_width.
+        // Safety guards: reject unaligned/too-small si1, wrong expert count, unaligned ptr,
+        // too many tokens, short grid, null dst when zero blocks active, zero tile_width.
+        let dec_s256 = decode_ggml_mm_ids_helper_launch(
+            parsed,
+            &meta_b1,
+            [561, 1, 1],
+            [32, 1, 1],
+            &build_ka(256, 512, 8, false, 0x5000, 0x1000),
+            64,
+        )
+        .expect("decode live b13146 si1=256");
+        assert_eq!(u32::from_le_bytes(dec_s256.kernarg[96..100].try_into().unwrap()), 256);
         assert!(decode_ggml_mm_ids_helper_launch(
             parsed,
             &meta_b1,
             [561, 1, 1],
             [32, 1, 1],
-            &build_ka(12, 512, 8, false, 0x5000, 0x1000),
+            &build_ka(10, 512, 8, false, 0x5000, 0x1000),
             64
         )
         .is_none());
@@ -9609,7 +9654,7 @@ mod tests {
         ] {
             let meta = mm_ids_helper_8_kernel_metadata(target);
             assert_eq!(meta.name, GGML_MM_IDS_HELPER_8_KERNEL_NAME);
-            assert_eq!(meta.kernarg_segment_size, 96);
+            assert_eq!(meta.kernarg_segment_size, 100);
             assert_eq!(meta.group_segment_fixed_size, 4096);
             assert_eq!(meta.private_segment_fixed_size, 0);
             assert_eq!(meta.wavefront_size, if target.is_cdna() { 64 } else { 32 });
