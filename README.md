@@ -82,8 +82,8 @@ You can also install a standalone `.deb`, run the installer script on any `x86_6
 
 ```bash
 # Direct .deb on Debian / Ubuntu
-curl -LO https://github.com/cleett/amda/releases/download/261217.64/amda_261217.64_amd64.deb
-sudo apt install ./amda_261217.64_amd64.deb
+curl -LO https://github.com/cleett/amda/releases/download/261221.77/amda_261221.77_amd64.deb
+sudo apt install ./amda_261221.77_amd64.deb
 
 # Generic Linux x86_64 installer
 curl -fsSL https://raw.githubusercontent.com/cleett/amda/main/scripts/install.sh | bash
