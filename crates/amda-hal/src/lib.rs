@@ -1141,6 +1141,20 @@ local_mem_size 0
     }
 
     #[test]
+    fn gfx1030_scratch_descriptor() {
+        let address = 0x0000_0123_4567_0000;
+        let size = 32 * 1024 * 1024;
+        assert_eq!(
+            kfd::scratch_descriptor_for_isa(IsaTarget::Gfx1030, address, size),
+            [0x4567_0000, 0x8000_0123, 0x0200_0000, 0x2181_4fac]
+        );
+        assert_eq!(
+            kfd::scratch_descriptor_for_isa(IsaTarget::Gfx942, address, size),
+            kfd::build_scratch_resource_descriptor(address, size)
+        );
+    }
+
+    #[test]
     fn kfd_scratch_tmpring_and_resource_descriptor_encoding() {
         // 32 KiB/lane * 64 lanes = 2 MiB/wave:
         // On GFX942 (1024B unit): wavesize = 2048 (`0x800`), waves = 32 -> `(0x800 << 12) | 32`

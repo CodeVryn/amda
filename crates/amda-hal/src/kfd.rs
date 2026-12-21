@@ -540,6 +540,26 @@ pub const fn build_scratch_resource_descriptor(
     ]
 }
 
+pub(crate) const fn scratch_descriptor_for_isa(
+    isa: IsaTarget,
+    address: u64,
+    bytes: usize,
+) -> [u32; 4] {
+    let mut descriptor = build_scratch_resource_descriptor(address, bytes);
+    if matches!(isa, IsaTarget::Gfx1030) {
+        // GFX10 buffer resource (V#) layout, per the public ROCR-Runtime register definitions.
+        // Word 1: SWIZZLE_ENABLE moved to bit 31 (bit 30 is CACHE_SWIZZLE on GFX10).
+        // Word 3: GFX10 FORMAT / RESOURCE_LEVEL / OOB_SELECT; the CP supplies INDEX_STRIDE.
+        descriptor[1] = ((address >> 32) as u32 & 0xffff) | (1 << 31);
+        descriptor[3] = 0xfac // XYZW
+            | (0x14 << 12) // FORMAT_32_UINT
+            | (1 << 23) // ADD_TID_ENABLE
+            | (1 << 24) // RESOURCE_LEVEL
+            | (2 << 28); // OOB_SELECT
+    }
+    descriptor
+}
+
 /// Patches a 64-byte `AmdhsaKernelDescriptor` so `kernel_code_entry_byte_offset` (`[16..24]`)
 /// points from `kd_gpu_va` directly to `text_entry_gpu_va` in GPU virtual memory.
 pub fn patch_kernel_descriptor_entry_offset(
@@ -4270,7 +4290,7 @@ pub mod linux {
                 per_wave64_bytes,
                 rt.num_shader_engines as u32,
             );
-            let scratch_rsrc = build_scratch_resource_descriptor(scratch.gpu_va, scratch.bytes);
+            let scratch_rsrc = scratch_descriptor_for_isa(rt.isa, scratch.gpu_va, scratch.bytes);
 
             unsafe {
                 core::ptr::write_bytes(ring_alloc.host_addr as *mut u8, 0, ring_bytes);
