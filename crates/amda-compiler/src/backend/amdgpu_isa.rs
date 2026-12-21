@@ -53,6 +53,9 @@ const SCRATCH_V0: u8 = 4;
 const SCRATCH_V1: u8 = 5;
 const SCRATCH_V2: u8 = 6;
 const SCRATCH_V3: u8 = 7;
+/// Scalar source encodings of the GFX12 trap temporaries that hold the workgroup IDs.
+const TTMP7: u8 = 0x73;
+const TTMP9: u8 = 0x75;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MemWidth {
@@ -1362,6 +1365,15 @@ fn emit_kernel_native(
         } else if uses_x {
             e.emit_vop3(bfe_op, "v_bfe_u32", 0, 256, 128, 128 + 10, "v0, 0, 10 ; tid.x");
         }
+    }
+
+    // GFX12 passes the workgroup IDs in TTMP9 (x) and TTMP7 (y in [15:0], z in [31:16]).
+    // Copy them to s4..s6, where the other targets have them.
+    if isa.is_gfx12_family() {
+        let (and_op, lshr_op) = (e.sop2_and_b32_op(), e.sop2_lshr_b32_op());
+        e.emit_s_mov_b32(4, u32::from(TTMP9), false, "ttmp9 ; ctaid.x");
+        e.emit_sop2_lit(and_op, "s_and_b32", 5, TTMP7, 0xFFFF, "ttmp7, 0xffff ; ctaid.y");
+        e.emit_sop2(lshr_op, "s_lshr_b32", 6, TTMP7, 128 + 16, "ttmp7, 16 ; ctaid.z");
     }
 
     let vec4_pcs: std::collections::HashSet<u32> = kernel.vec4_global_pcs.iter().copied().collect();
@@ -5530,6 +5542,45 @@ mod tests {
                     assert!(objdump_txt.contains("global_atomic_swap"));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn tier0_reads_gfx12_workgroup_ids_from_ttmp() {
+        let src = r#"
+.version 8.0
+.target sm_80
+.address_size 64
+.visible .entry ids(.param .u64 out) {
+    .reg .u64 %a;
+    .reg .u32 %x, %y, %z;
+    ld.param.u64 %a, [out];
+    mov.u32 %x, %ctaid.x;
+    mov.u32 %y, %ctaid.y;
+    mov.u32 %z, %ctaid.z;
+    st.global.u32 [%a], %x;
+    st.global.u32 [%a+4], %y;
+    st.global.u32 [%a+8], %z;
+    ret;
+}
+"#;
+        let ptx = parse_ptx(src).unwrap();
+        // llvm-mc -mcpu=gfx1201: s_mov_b32 s4, ttmp9; s_and_b32 s5, ttmp7, 0xffff;
+        // s_lshr_b32 s6, ttmp7, 16
+        let copy = [0xBE84_0075u32, 0x8B05_FF73, 0x0000_FFFF, 0x8506_9073];
+        for (target, expected) in [
+            (IsaTarget::Gfx1200, true),
+            (IsaTarget::Gfx1201, true),
+            (IsaTarget::Gfx1100, false),
+        ] {
+            let ir = lower_ptx_to_ir(&ptx, target).unwrap();
+            let native = compile_tier0_native(&ir, target).unwrap();
+            let code: Vec<u32> = native.kernels[0]
+                .machine_code
+                .chunks_exact(4)
+                .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+                .collect();
+            assert_eq!(code.windows(4).any(|w| w == copy), expected, "{target}");
         }
     }
 
