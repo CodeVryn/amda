@@ -387,6 +387,46 @@ fn kernel_requires_tier1(kernel: &IrKernel, target: IsaTarget) -> bool {
     false
 }
 
+/// Returns `true` when `kernel` contains a backward divergent branch (loop back-edge).
+/// Tier 0 only implements forward structured `EXEC` save/mask skips, so a backward divergent
+/// branch zeroes `EXEC` and spins forever when all active lanes take the back-edge (#38).
+pub(crate) fn has_backward_divergent_branch(kernel: &IrKernel) -> bool {
+    let mut has_any_branch = false;
+    let mut label_pcs = HashMap::new();
+    for (pc, inst) in kernel.insts.iter().enumerate() {
+        match &inst.op {
+            IrOp::Label(lbl) => {
+                label_pcs.insert(lbl.as_str(), pc);
+            }
+            IrOp::Branch(_) => {
+                has_any_branch = true;
+            }
+            _ => {}
+        }
+    }
+    if !has_any_branch {
+        return false;
+    }
+
+    let div = analyze_divergence(kernel);
+    for (pc, inst) in kernel.insts.iter().enumerate() {
+        if let IrOp::Branch(lbl) = &inst.op {
+            let br_div = inst
+                .pred
+                .and_then(|pg| div.get(pg.reg as usize).copied())
+                .unwrap_or(Divergence::Uniform);
+            if br_div == Divergence::Divergent {
+                match label_pcs.get(lbl.as_str()) {
+                    Some(&target_pc) if target_pc <= pc => return true,
+                    None => return true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    false
+}
+
 fn has_complex_divergent_cfg(kernel: &IrKernel) -> bool {
     let mut has_any_branch = false;
     let mut label_pcs = HashMap::new();

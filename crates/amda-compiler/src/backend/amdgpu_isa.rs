@@ -1278,6 +1278,12 @@ pub fn compile_tier0_native(
                 kernel.name
             )));
         }
+        if crate::tier::has_backward_divergent_branch(kernel) {
+            return Err(CompileError::LoweringError(format!(
+                "kernel '{}' uses a backward divergent branch (loop back-edge), which is not supported by Tier 0 native codegen; install LLVM (llc + ld.lld) for Tier 1 (AMDA_TIER=1)",
+                kernel.name
+            )));
+        }
         let alloc = allocate_registers(kernel, target)?;
         let (machine_code, disasm) = emit_kernel_native(kernel, &alloc, target)?;
 
@@ -5839,5 +5845,51 @@ mod tests {
                 assert!(objdump_txt.contains("Disassembly of section .text:"));
             }
         }
+    }
+
+    #[test]
+    fn tier0_rejects_backward_divergent_loop_cfg() {
+        const DIVERGENT_LOOP_PTX: &str = r#"
+            .version 7.8
+            .target sm_80
+            .address_size 64
+            .visible .entry row_sum_loop(
+                .param .u64 x_ptr,
+                .param .u64 out_ptr,
+                .param .u32 n
+            ) {
+                .reg .pred %p<2>;
+                .reg .f32 %f<3>;
+                .reg .u32 %r<5>;
+                .reg .u64 %rd<5>;
+                ld.param.u64 %rd1, [x_ptr];
+                ld.param.u64 %rd2, [out_ptr];
+                ld.param.u32 %r1, [n];
+                mov.u32 %r2, %tid.x;
+                mov.u32 %r3, %ntid.x;
+                mov.f32 %f1, 0f00000000;
+            $L_LOOP:
+                setp.ge.u32 %p1, %r2, %r1;
+                @%p1 bra $L_DONE;
+                mul.wide.u32 %rd3, %r2, 4;
+                add.u64 %rd4, %rd1, %rd3;
+                ld.global.f32 %f2, [%rd4];
+                add.f32 %f1, %f1, %f2;
+                add.u32 %r2, %r2, %r3;
+                setp.lt.u32 %p2, %r2, %r1;
+                @%p2 bra $L_LOOP;
+            $L_DONE:
+                st.global.f32 [%rd2], %f1;
+                ret;
+            }
+        "#;
+        let parsed = parse_ptx(DIVERGENT_LOOP_PTX).expect("parse loop PTX");
+        let ir = lower_ptx_to_ir(&parsed, IsaTarget::Gfx1030).expect("lower loop IR");
+        let err = compile_tier0_native(&ir, IsaTarget::Gfx1030)
+            .expect_err("Tier 0 must reject backward divergent loop instead of hanging");
+        assert!(
+            err.to_string().contains("backward divergent branch"),
+            "unexpected error: {err}"
+        );
     }
 }
