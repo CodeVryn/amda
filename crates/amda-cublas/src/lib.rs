@@ -734,12 +734,17 @@ struct FastKernels {
     q4_native_fn: usize,
     q4_ptx_module: usize,
     q4_ptx_fn: usize,
+    /// Native CDNA FP32 MFMA Split-K GEMM module (`0` when unavailable or disabled).
+    f32_mfma_module: usize,
+    f32_mfma_splitk: usize,
+    f32_splitk_reduce_flat: usize,
 }
 
 /// NUL-terminated request understood by the AMDA driver's module loader.
 const TILE_GEMM_MODULE_REQUEST: &str = "; AMDA_TILE_GEMM_MODULE v9\0";
 const FLASH_ATTN_MODULE_REQUEST: &str = "; AMDA_FLASH_ATTN_MODULE v7\0";
 const Q4_GEMV_MODULE_REQUEST: &str = "; AMDA_Q4_GEMV_MODULE v1\0";
+const F32_MFMA_MODULE_REQUEST: &str = "; AMDA_F32_MFMA_MODULE v1\0";
 const TILE128_MN: u32 = 128;
 const TILE256_M: u32 = 256;
 const TILE256_N: u32 = 224;
@@ -1604,6 +1609,8 @@ impl FastKernels {
                 let fk = Self::load_flash_attn(api);
                 let (q4_native_module, q4_native_fn, q4_ptx_module, q4_ptx_fn) =
                     Self::load_q4_gemv(api);
+                let (f32_mfma_module, f32_mfma_splitk, f32_splitk_reduce_flat) =
+                    Self::load_f32_mfma(api);
                 let get_from = |mod_handle: usize, kname: &str| -> usize {
                     if mod_handle == 0 {
                         return 0;
@@ -1695,6 +1702,9 @@ impl FastKernels {
                     q4_native_fn,
                     q4_ptx_module,
                     q4_ptx_fn,
+                    f32_mfma_module,
+                    f32_mfma_splitk,
+                    f32_splitk_reduce_flat,
                 }
             }
             _ => {
@@ -1871,6 +1881,37 @@ impl FastKernels {
         )
     }
 
+    fn load_f32_mfma(api: &CudaDispatchTable) -> (usize, usize, usize) {
+        if std::env::var("AMDA_CUBLAS_NO_MFMA").as_deref() == Ok("1")
+            || std::env::var("AMDA_DISABLE_F32_MFMA").as_deref() == Ok("1")
+        {
+            return (0, 0, 0);
+        }
+        let mut module: CUmodule = core::ptr::null_mut();
+        if (api.cu_module_load_data)(
+            &mut module,
+            F32_MFMA_MODULE_REQUEST.as_ptr() as *const c_void,
+        ) != CUDA_SUCCESS
+        {
+            return (0, 0, 0);
+        }
+        let get = |name: &core::ffi::CStr| -> usize {
+            let mut func: CUfunction = core::ptr::null_mut();
+            if (api.cu_module_get_function)(&mut func, module, name.as_ptr()) == CUDA_SUCCESS {
+                func as usize
+            } else {
+                0
+            }
+        };
+        let gemm = get(c"amda_f32_mfma_gemm_64x64_splitk");
+        if gemm == 0 {
+            let _ = (api.cu_module_unload)(module);
+            return (0, 0, 0);
+        }
+        let reduce = get(c"amda_f32_splitk_reduce_flat");
+        (module as usize, gemm, reduce)
+    }
+
     fn unload(&self, api: &CudaDispatchTable) {
         if self.module != 0 {
             let _ = (api.cu_module_unload)(self.module as CUmodule);
@@ -1886,6 +1927,9 @@ impl FastKernels {
         }
         if self.q4_ptx_module != 0 {
             let _ = (api.cu_module_unload)(self.q4_ptx_module as CUmodule);
+        }
+        if self.f32_mfma_module != 0 {
+            let _ = (api.cu_module_unload)(self.f32_mfma_module as CUmodule);
         }
     }
 }
@@ -3315,6 +3359,122 @@ fn dispatch_gemm_with_stream(
                     if matches!(prec, GemmPrecision::F32)
                         && beta == 0.0
                         && gz == 1
+                        && k > 0
+                        && fast.f32_mfma_splitk != 0
+                        && std::env::var("AMDA_DISABLE_F32_MFMA").as_deref() != Ok("1")
+                    {
+                        let n_tiles = (m as u32).div_ceil(64) * (n as u32).div_ceil(64);
+                        let mut chosen_sk: u32 = 1;
+                        let mut chosen_ws: u64 = 0;
+                        if (m as u32).is_multiple_of(4)
+                            && fast.f32_splitk_reduce_flat != 0
+                            && n_tiles < (cu_count / 2).max(1)
+                            && (k as u32) >= 512
+                        {
+                            if let Some((ws_p, _, nwgs)) = sk_ws {
+                                let ws_bytes = (nwgs as usize * STREAMK_PARTIAL_ELEMS * 4)
+                                    .max(ASM_SPLITK_WS_BYTES);
+                                let mn_bytes = (m as usize) * (n as usize) * 4;
+                                if mn_bytes > 0 {
+                                    let max_sk_ws = (ws_bytes / mn_bytes).min(32) as u32;
+                                    // Prefer >=256 K-elements per split for balanced tiles (e.g.
+                                    // split_k=8 -> 256 WGs, exact 256/WG on [256,512]x[2048]).
+                                    let sk = (cu_count / n_tiles.max(1))
+                                        .min((k as u32) / 256)
+                                        .min(max_sk_ws)
+                                        .max(1);
+                                    if sk > 1 {
+                                        chosen_sk = sk;
+                                        chosen_ws = ws_p;
+                                    }
+                                }
+                            }
+                        }
+                        let mut da_ptr = d_a as u64;
+                        let mut db_ptr = d_b as u64;
+                        let mut out_ptr = if chosen_sk > 1 { chosen_ws } else { d_c as u64 };
+                        let mut sk_m = m as u32;
+                        let mut sk_n = n as u32;
+                        let mut sk_k = k as u32;
+                        let mut sk_lda = lda as u32;
+                        let mut sk_ldb = ldb as u32;
+                        let mut sk_ldc = ldc as u32;
+                        let mut sk_ta = ta_flag;
+                        let mut sk_tb = tb_flag;
+                        let mut sk_split_k = chosen_sk;
+                        let mut sk_alpha = alpha;
+                        let mut sk_params: [*mut c_void; 13] = [
+                            (&mut da_ptr as *mut u64).cast(),
+                            (&mut db_ptr as *mut u64).cast(),
+                            (&mut out_ptr as *mut u64).cast(),
+                            (&mut sk_m as *mut u32).cast(),
+                            (&mut sk_n as *mut u32).cast(),
+                            (&mut sk_k as *mut u32).cast(),
+                            (&mut sk_lda as *mut u32).cast(),
+                            (&mut sk_ldb as *mut u32).cast(),
+                            (&mut sk_ldc as *mut u32).cast(),
+                            (&mut sk_ta as *mut u32).cast(),
+                            (&mut sk_tb as *mut u32).cast(),
+                            (&mut sk_split_k as *mut u32).cast(),
+                            (&mut sk_alpha as *mut f32).cast(),
+                        ];
+                        let rc1 = (api.cu_launch_kernel)(
+                            fast.f32_mfma_splitk as CUfunction,
+                            (m as u32).div_ceil(64),
+                            (n as u32).div_ceil(64),
+                            chosen_sk,
+                            fast_kernels::FAST_BLOCK_THREADS,
+                            1,
+                            1,
+                            0,
+                            stream as CUstream,
+                            sk_params.as_mut_ptr(),
+                            core::ptr::null_mut(),
+                        );
+                        if rc1 != CUDA_SUCCESS {
+                            return Err(CublasStatusT::CUBLAS_STATUS_EXECUTION_FAILED);
+                        }
+                        if chosen_sk == 1 {
+                            return Ok(());
+                        }
+                        let mut dc_ptr = d_c as u64;
+                        let mut red_m = m as u32;
+                        let mut red_n = n as u32;
+                        let mut red_ldc = ldc as u32;
+                        let mut red_split_k = chosen_sk;
+                        let mut red_alpha = alpha;
+                        let red_gx = ((red_m / 4) * red_n).div_ceil(256).max(1);
+                        let mut red_params: [*mut c_void; 7] = [
+                            (&mut out_ptr as *mut u64).cast(),
+                            (&mut dc_ptr as *mut u64).cast(),
+                            (&mut red_m as *mut u32).cast(),
+                            (&mut red_n as *mut u32).cast(),
+                            (&mut red_ldc as *mut u32).cast(),
+                            (&mut red_split_k as *mut u32).cast(),
+                            (&mut red_alpha as *mut f32).cast(),
+                        ];
+                        let rc2 = (api.cu_launch_kernel)(
+                            fast.f32_splitk_reduce_flat as CUfunction,
+                            red_gx,
+                            1,
+                            1,
+                            256,
+                            1,
+                            1,
+                            0,
+                            stream as CUstream,
+                            red_params.as_mut_ptr(),
+                            core::ptr::null_mut(),
+                        );
+                        return if rc2 == CUDA_SUCCESS {
+                            Ok(())
+                        } else {
+                            Err(CublasStatusT::CUBLAS_STATUS_EXECUTION_FAILED)
+                        };
+                    }
+                    if matches!(prec, GemmPrecision::F32)
+                        && beta == 0.0
+                        && gz == 1
                         && (m as u32).is_multiple_of(4)
                         && fast.tiled_f32_splitk != 0
                         && fast.splitk_reduce_flat != 0
@@ -3654,8 +3814,8 @@ fn dispatch_gemm_with_stream(
         || fn_ps != 0
         || has_any_asm
         || (matches!(prec, GemmPrecision::F32)
-            && fast.tiled_f32_splitk != 0
-            && fast.splitk_reduce_flat != 0))
+            && ((fast.f32_mfma_splitk != 0 && fast.f32_splitk_reduce_flat != 0)
+                || (fast.tiled_f32_splitk != 0 && fast.splitk_reduce_flat != 0))))
         && gz == 1;
     let sk_ws = if has_ws_sk {
         cached_sk_ws.or_else(|| ensure_streamk_workspace(handle as usize, ext, cu_count))

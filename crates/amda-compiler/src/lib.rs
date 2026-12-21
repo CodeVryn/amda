@@ -11,6 +11,7 @@ pub mod cdna4_asm_gemm;
 pub mod clang;
 pub mod deflate;
 pub mod error;
+pub mod f32_mfma;
 pub mod fatbin;
 pub mod fusion;
 pub mod ggml_fingerprint;
@@ -71,6 +72,14 @@ pub use cdna4_asm_gemm::{
     CDNA4_ASM_GEMM_VARIANTS,
 };
 pub use error::CompileError;
+pub use f32_mfma::{
+    emit_f32_mfma_module_llvm_ir, f32_mfma_gemm_kernel_args,
+    f32_mfma_module_kernel_metadata_list, f32_mfma_supported, f32_splitk_reduce_flat_kernel_args,
+    is_f32_mfma_module_request, F32_MFMA_BLOCK_THREADS, F32_MFMA_CACHE_TAG,
+    F32_MFMA_GEMM_64X64_SPLITK, F32_MFMA_GEMM_KERNARG_BYTES, F32_MFMA_KERNEL_COUNT,
+    F32_MFMA_LDS_BYTES, F32_MFMA_MODULE_SENTINEL, F32_MFMA_TILE_MN, F32_SPLITK_REDUCE_FLAT,
+    F32_SPLITK_REDUCE_KERNARG_BYTES,
+};
 pub use fatbin::{
     build_compressed_ptx_fatbin_from_payload, build_hybrid_fatbin, build_lz4_ptx_fatbin,
     build_uncompressed_ptx_fatbin, build_zlib_ptx_fatbin, build_zstd_ptx_fatbin,
@@ -96,6 +105,7 @@ pub use hybrid_ops::{
     is_ggml_concat_non_cont_u32_symbol, is_ggml_cvt_f16_to_f32_v4_symbol,
     is_ggml_cvt_f32_to_f16_v4_symbol, is_ggml_dequant_iq4_xs_f16_symbol,
     is_ggml_dequant_q4_k_f16_symbol, is_ggml_dequant_q5_k_f16_symbol,
+    pack_ggml_rms_norm_f32_w64_kernargs, pack_ggml_unary_gated_mmq_d4_kernargs,
     pack_ggml_unary_gated_q8_1_kernargs, parse_ggml_bf16_gemv_symbol,
     parse_ggml_dsv4_hc_post_symbol, parse_ggml_dsv4_hc_pre_symbol, parse_ggml_gdn_mma_symbol,
     parse_ggml_gdn_symbol, parse_ggml_mm_ids_helper_symbol, parse_ggml_quantize_mmq_symbol,
@@ -126,10 +136,12 @@ pub use hybrid_ops::{
     GGML_MM_IDS_HELPER_8_STORE_CAP, GGML_QUANTIZE_MMQ_Q8_1_D4_FANOUT_KERNARG_BYTES,
     GGML_QUANTIZE_MMQ_Q8_1_D4_FANOUT_KERNEL_NAME, GGML_QUANTIZE_MMQ_Q8_1_D4_FANOUT_THREADS,
     GGML_QUANTIZE_MMQ_Q8_1_D4_KERNARG_BYTES, GGML_QUANTIZE_MMQ_Q8_1_D4_KERNEL_NAME,
-    GGML_QUANTIZE_MMQ_Q8_1_D4_THREADS,
-    GGML_TOPK_MOE_W64_KERNARG_BYTES, GGML_TOPK_MOE_W64_KERNEL_NAME, GGML_TOPK_MOE_W64_THREADS,
-    GGML_UNARY_GATED_Q8_1_KERNARG_BYTES, GGML_UNARY_GATED_Q8_1_KERNEL_NAME,
-    GGML_UNARY_GATED_Q8_1_THREADS, HYBRID_OPS_KERNEL_COUNT,
+    GGML_QUANTIZE_MMQ_Q8_1_D4_THREADS, GGML_RMS_NORM_F32_W64_KERNARG_BYTES,
+    GGML_RMS_NORM_F32_W64_KERNEL_NAME, GGML_TOPK_MOE_W64_KERNARG_BYTES,
+    GGML_TOPK_MOE_W64_KERNEL_NAME, GGML_TOPK_MOE_W64_THREADS,
+    GGML_UNARY_GATED_MMQ_D4_KERNARG_BYTES, GGML_UNARY_GATED_MMQ_D4_KERNEL_NAME,
+    GGML_UNARY_GATED_MMQ_D4_THREADS, GGML_UNARY_GATED_Q8_1_KERNARG_BYTES,
+    GGML_UNARY_GATED_Q8_1_KERNEL_NAME, GGML_UNARY_GATED_Q8_1_THREADS, HYBRID_OPS_KERNEL_COUNT,
 };
 pub use ir::{
     analyze_kernel_fusion, detect_readonly_global_ptr_params, emit_llvm_ir,
@@ -154,6 +166,7 @@ pub use q4_gemv::{
     GGML_RMS_NORM_Q8_1_KERNEL_NAME, GGML_RMS_NORM_Q8_1_LDS_BYTES,
     GGML_ROPE_QK_SET_ROWS_V_KERNARG_BYTES, GGML_ROPE_QK_SET_ROWS_V_KERNEL_NAME,
     GGML_ROPE_QK_SET_ROWS_V_THREADS, Q4_GEMV_AOT_TAG, Q4_GEMV_KERNARG_BYTES, Q4_GEMV_KERNEL_COUNT,
+    Q4_GEMV_LEGACY_KERNEL_COUNT,
     Q4_GEMV_KERNEL_NAME, Q4_GEMV_LDS_BYTES, Q4_GEMV_MODULE_SENTINEL, Q4_GEMV_ROWS_PER_BLOCK,
 };
 pub use llvm_toolchain::{
@@ -166,7 +179,7 @@ pub use mmq::{
     is_ggml_mmq_fixup_symbol, mmq_matrix_supported, mmq_module_kernel_metadata_list,
     pack_ggml_mmq_kernargs, parse_ggml_mmq_symbol, DecodedGgmlMmqLaunch, MmqTileVariant,
     ParsedGgmlMmqSymbol, GGML_MMQ_KERNARG_BYTES, GGML_MMQ_THREADS, MMQ_AOT_TAG,
-    MMQ_KERNEL_COUNT, MMQ_LEGACY_KERNEL_COUNT, MMQ_MODULE_SENTINEL,
+    MMQ_KERNEL_COUNT, MMQ_LEGACY_KERNEL_COUNT, MMQ_MODULE_SENTINEL, MMQ_V9_KERNEL_COUNT,
 };
 pub use nccl_xgmi::{
     emit_nccl_xgmi_llvm_ir, is_nccl_xgmi_module_request, nccl_xgmi_kernel_metadata,
@@ -919,6 +932,9 @@ impl Compiler {
         if is_nccl_xgmi_module_request(data) {
             return self.compile_nccl_xgmi_module(target);
         }
+        if is_f32_mfma_module_request(data) {
+            return self.compile_f32_mfma_module(target);
+        }
         let wrap_hsaco = |bytes: Vec<u8>| -> Result<CompiledArtifact, CompileError> {
             let parsed = parse_hsaco(&bytes)
                 .map_err(|e| CompileError::InvalidFatbin(format!("invalid HSACO: {e}")))?;
@@ -1131,8 +1147,10 @@ impl Compiler {
         if let Some(hsaco) = lookup_aot_hsaco(&aot_key) {
             if parse_hsaco(&hsaco).is_ok_and(|img| {
                 img.isa == target
-                    && (img.kernels.len() == MMQ_KERNEL_COUNT
-                        || img.kernels.len() == MMQ_LEGACY_KERNEL_COUNT)
+                    && matches!(
+                        img.kernels.len(),
+                        MMQ_KERNEL_COUNT | MMQ_V9_KERNEL_COUNT | MMQ_LEGACY_KERNEL_COUNT
+                    )
             }) {
                 self.cache.record_hit();
                 return Ok(CompiledArtifact {
@@ -1150,8 +1168,10 @@ impl Compiler {
         if let Some(hsaco) = self.cache.get(&key) {
             if parse_hsaco(&hsaco).is_ok_and(|img| {
                 img.isa == target
-                    && (img.kernels.len() == MMQ_KERNEL_COUNT
-                        || img.kernels.len() == MMQ_LEGACY_KERNEL_COUNT)
+                    && matches!(
+                        img.kernels.len(),
+                        MMQ_KERNEL_COUNT | MMQ_V9_KERNEL_COUNT | MMQ_LEGACY_KERNEL_COUNT
+                    )
             }) {
                 return Ok(CompiledArtifact {
                     tier: CompileTier::Tier1Optimizing,
@@ -1256,6 +1276,74 @@ impl Compiler {
                 metas.push(m);
             }
         }
+        let descriptors = patch_metadata_from_linked_descriptors(&llvm_hsaco, &mut metas);
+        let hsaco =
+            amda_elf::append_amda_sections_to_hsaco(&llvm_hsaco, &metas, None).unwrap_or(llvm_hsaco);
+        let text_len = parse_hsaco(&hsaco)
+            .ok()
+            .and_then(|img| img.sections.iter().find(|s| s.name == ".text").map(|s| s.data.len()))
+            .unwrap_or(0);
+        let regalloc = synthesize_regalloc_from_descriptors(
+            target,
+            &descriptors,
+            text_len,
+            &empty_ir(),
+            Some(&metas),
+        );
+        self.cache.put(key, &hsaco)?;
+        Ok(CompiledArtifact {
+            tier: CompileTier::Tier1Optimizing,
+            hsaco,
+            llvm_ir: Some(llvm),
+            native_asm: None,
+            regalloc,
+            ir: empty_ir(),
+            cache_hit: false,
+        })
+    }
+
+    /// Compiles the standalone CDNA FP32 MFMA Split-K GEMM & flat reduction module
+    /// (`; AMDA_F32_MFMA_MODULE v1`) lazily through external LLVM + disk cache without modifying
+    /// `core_builtin.amda-aot` or bumping `TILE_GEMM_AOT_TAG`.
+    pub fn compile_f32_mfma_module(
+        &self,
+        target: IsaTarget,
+    ) -> Result<CompiledArtifact, CompileError> {
+        if !f32_mfma_supported(target) {
+            return Err(CompileError::LoweringError(format!(
+                "FP32 MFMA module requires CDNA matrix cores (target {target})"
+            )));
+        }
+        let empty_ir = || IrModule {
+            target,
+            kernels: Vec::new(),
+        };
+        let key = ArtifactCache::compute_key(target, CompileTier::Tier1Optimizing, F32_MFMA_CACHE_TAG);
+        if let Some(hsaco) = self.cache.get(&key) {
+            if parse_hsaco(&hsaco)
+                .is_ok_and(|img| img.isa == target && img.kernels.len() == F32_MFMA_KERNEL_COUNT)
+            {
+                return Ok(CompiledArtifact {
+                    tier: CompileTier::Tier1Optimizing,
+                    hsaco,
+                    llvm_ir: None,
+                    native_asm: None,
+                    regalloc: Vec::new(),
+                    ir: empty_ir(),
+                    cache_hit: true,
+                });
+            }
+        }
+        if !crate::cache::tier1_has_external_llvm() {
+            return Err(CompileError::LoweringError(
+                "FP32 MFMA module requires external LLVM (llc + ld.lld)".to_owned(),
+            ));
+        }
+        let llvm = emit_f32_mfma_module_llvm_ir(target).ok_or_else(|| {
+            CompileError::LoweringError(format!("unsupported FP32 MFMA target {target}"))
+        })?;
+        let llvm_hsaco = compile_llvm_ir_to_hsaco(&llvm, target)?;
+        let mut metas = f32_mfma_module_kernel_metadata_list();
         let descriptors = patch_metadata_from_linked_descriptors(&llvm_hsaco, &mut metas);
         let hsaco =
             amda_elf::append_amda_sections_to_hsaco(&llvm_hsaco, &metas, None).unwrap_or(llvm_hsaco);

@@ -1,10 +1,10 @@
 //! Native AMDGPU Matrix-Core (`v_mfma_i32_16x16x32_i8` / `v_wmma_i32_16x16x16_iu8`) Quantized
 //! Prefill `MMQ` (`mul_mat_q`) LLVM IR emitter and `llama.cpp` ABI interceptor.
 //!
-//! Emits a single multi-entry `amdgcn-amd-amdhsa` HSACO module containing 56 matrix-core MMQ
+//! Emits a single multi-entry `amdgcn-amd-amdhsa` HSACO module containing 63 matrix-core MMQ
 //! kernels across all 7 supported quantized formats (`Q4_0`, `Q4_1`, `Q8_0`, `Q4_K`, `Q5_K`,
-//! `Q6_K`, `IQ4_XS`) and 8 tile geometries (`t64x32`, `t64x64`, `t128x64`, `glu_t64x64`,
-//! `id_t64x32`, `id_t64x64`, `id_glu_t64x32`, `id_glu_t64x32_sb`).
+//! `Q6_K`, `IQ4_XS`) and 9 tile geometries (`t64x32`, `t64x64`, `t128x64`, `t128x64_sb`,
+//! `glu_t64x64`, `id_t64x32`, `id_t64x64`, `id_glu_t64x32`, `id_glu_t64x32_sb`).
 
 use crate::error::CompileError;
 use crate::q4_gemv::GgmlMmQuantType;
@@ -14,15 +14,17 @@ use std::fmt::Write as _;
 /// Sentinel string passed to `cuModuleLoadData` to request the native matrix-core MMQ module.
 pub const MMQ_MODULE_SENTINEL: &str = "; AMDA_MMQ_MODULE";
 /// Versioned AOT / artifact-cache key tag for the multi-kernel matrix-core MMQ module.
-pub const MMQ_AOT_TAG: &[u8] = b"; AMDA_MMQ_MODULE v9";
+pub const MMQ_AOT_TAG: &[u8] = b"; AMDA_MMQ_MODULE v10";
 /// Workgroup thread count shared across all native `amda_ggml_mmq_*` kernels (`256` threads).
 pub const GGML_MMQ_THREADS: u32 = 256;
 /// Kernarg segment byte size for `amda_ggml_mmq_*` (`6` pointers + `20` scalars = `128` B).
 pub const GGML_MMQ_KERNARG_BYTES: u32 = 128;
 /// Number of kernels exported by legacy `v8` AOT bundles (`7` tile variants × `7` quant types).
 pub const MMQ_LEGACY_KERNEL_COUNT: usize = 49;
-/// Number of kernels exported by [`emit_mmq_module_llvm_ir`] (`8` tile variants × `7` quant types).
-pub const MMQ_KERNEL_COUNT: usize = 56;
+/// Number of kernels exported by `v9` AOT bundles (`8` tile variants × `7` quant types).
+pub const MMQ_V9_KERNEL_COUNT: usize = 56;
+/// Number of kernels exported by [`emit_mmq_module_llvm_ir`] (`9` tile variants × `7` quant types).
+pub const MMQ_KERNEL_COUNT: usize = 63;
 
 const LDS_ROW_STRIDE_I32: u32 = 36;
 
@@ -88,6 +90,8 @@ pub enum MmqTileVariant {
     T64x64,
     /// `128×64×128` unfused tile (`256` threads) for high arithmetic intensity on RDNA `pp512+`.
     T128x64,
+    /// Single-buffered `128×64×128` unfused tile (`2` WGs/CU on CDNA3 when LDS `<= 32 KiB`).
+    T128x64Sb,
     /// `64×64×128` fused `Up + Gate + GLU` tile sharing one `Y` (`block_q8_1_mmq`) HBM load.
     GluT64x64,
     /// `64×32×128` MoE-indexed tile (`ids_dst` + `tile_spec`) for grouped expert GEMM (`J <= 32`).
@@ -101,11 +105,12 @@ pub enum MmqTileVariant {
 }
 
 impl MmqTileVariant {
-    /// All tile variants emitted per quantization format (`8 * 7 = 56` kernels total).
-    pub const ALL: [Self; 8] = [
+    /// All tile variants emitted per quantization format (`9 * 7 = 63` kernels total).
+    pub const ALL: [Self; 9] = [
         Self::T64x32,
         Self::T64x64,
         Self::T128x64,
+        Self::T128x64Sb,
         Self::GluT64x64,
         Self::IdT64x32,
         Self::IdT64x64,
@@ -119,6 +124,7 @@ impl MmqTileVariant {
             Self::T64x32 => "t64x32",
             Self::T64x64 => "t64x64",
             Self::T128x64 => "t128x64",
+            Self::T128x64Sb => "t128x64_sb",
             Self::GluT64x64 => "glu_t64x64",
             Self::IdT64x32 => "id_t64x32",
             Self::IdT64x64 => "id_t64x64",
@@ -137,7 +143,7 @@ impl MmqTileVariant {
             | Self::IdT64x64
             | Self::IdGluT64x32
             | Self::IdGluT64x32Sb => 64,
-            Self::T128x64 => 128,
+            Self::T128x64 | Self::T128x64Sb => 128,
         }
     }
 
@@ -145,7 +151,7 @@ impl MmqTileVariant {
     pub const fn bn(self) -> u32 {
         match self {
             Self::T64x32 | Self::IdT64x32 | Self::IdGluT64x32 | Self::IdGluT64x32Sb => 32,
-            Self::T64x64 | Self::T128x64 | Self::GluT64x64 | Self::IdT64x64 => 64,
+            Self::T64x64 | Self::T128x64 | Self::T128x64Sb | Self::GluT64x64 | Self::IdT64x64 => 64,
         }
     }
 
@@ -180,8 +186,8 @@ impl MmqTileVariant {
                 Self::T64x64 | Self::GluT64x64 | Self::IdT64x64,
                 MmqArch::Gfx11Wmma | MmqArch::Gfx12Wmma,
             ) => (1, 2),
-            (Self::T128x64, MmqArch::CdnaMfma) => (4, 2),
-            (Self::T128x64, MmqArch::Gfx11Wmma | MmqArch::Gfx12Wmma) => (2, 2),
+            (Self::T128x64 | Self::T128x64Sb, MmqArch::CdnaMfma) => (4, 2),
+            (Self::T128x64 | Self::T128x64Sb, MmqArch::Gfx11Wmma | MmqArch::Gfx12Wmma) => (2, 2),
         }
     }
 
@@ -240,7 +246,7 @@ impl MmqTileVariant {
 
     const fn uses_double_buffer(self, arch: MmqArch, qtype: GgmlMmQuantType) -> bool {
         matches!(arch, MmqArch::CdnaMfma)
-            && !matches!(self, Self::IdGluT64x32Sb)
+            && !matches!(self, Self::IdGluT64x32Sb | Self::T128x64Sb)
             && !((self.has_glu() || matches!(self, Self::T128x64))
                 && matches!(qtype, GgmlMmQuantType::Q6K))
             && self.lds_bytes(qtype) * 2 + self.ids_lds_bytes() <= 65536
@@ -469,7 +475,15 @@ pub fn decode_ggml_mmq_launch_for_target(
         MmqTileVariant::GluT64x64
     } else if is_cdna {
         if ncols_dst >= 256 && nrows_x >= 8192 {
-            MmqTileVariant::T128x64
+            if std::env::var("AMDA_MMQ_DENSE_SB").as_deref() != Ok("0")
+                && MmqTileVariant::T128x64.uses_double_buffer(MmqArch::CdnaMfma, parsed.qtype)
+                && MmqTileVariant::T128x64Sb.total_lds_bytes(MmqArch::CdnaMfma, parsed.qtype)
+                    <= 32_768
+            {
+                MmqTileVariant::T128x64Sb
+            } else {
+                MmqTileVariant::T128x64
+            }
         } else if (ncols_dst >= 256 && nrows_x >= 512) || (ncols_dst >= 128 && nrows_x >= 1024) {
             MmqTileVariant::T64x64
         } else {
@@ -567,9 +581,28 @@ pub fn decode_ggml_mmq_launch_for_target(
         if use_glu { glu_limit } else { 0.0 },
     );
     if is_moe {
+        let moe_n_seams = if parsed.upstream_j == 16
+            && moe_sub_j == 1
+            && variant.bn() == 32
+            && std::env::var("AMDA_MMQ_MOE_COALESCE").as_deref() != Ok("0")
+        {
+            let n_seams_est = ncols_y.div_ceil(16);
+            if n_seams_est >= 1
+                && ntj_arg > n_seams_est
+                && (ntj_arg - n_seams_est) >= 2
+                && (ntj_arg - n_seams_est) <= 4096
+            {
+                n_seams_est
+            } else {
+                0
+            }
+        } else {
+            0
+        };
         ka[104..112].copy_from_slice(&ids_dst_ptr.to_le_bytes());
         ka[112..120].copy_from_slice(&tile_spec_ptr.to_le_bytes());
         ka[120..124].copy_from_slice(&moe_sub_j.to_le_bytes());
+        ka[124..128].copy_from_slice(&moe_n_seams.to_le_bytes());
     }
 
     Some(DecodedGgmlMmqLaunch {
@@ -865,9 +898,15 @@ fn emit_mmq_kernel(
         );
     }
 
-    let kernel_attr = if variant == MmqTileVariant::T128x64 && qtype == GgmlMmQuantType::Q6K {
+    let kernel_attr = if matches!(variant, MmqTileVariant::T128x64 | MmqTileVariant::T128x64Sb)
+        && qtype == GgmlMmQuantType::Q6K
+    {
         "#3"
-    } else if variant == MmqTileVariant::IdGluT64x32Sb && arch == MmqArch::CdnaMfma {
+    } else if (variant == MmqTileVariant::IdGluT64x32Sb
+        || (variant == MmqTileVariant::T128x64Sb
+            && variant.total_lds_bytes(arch, qtype) <= 32_768))
+        && arch == MmqArch::CdnaMfma
+    {
         "#4"
     } else {
         "#0"
@@ -895,7 +934,8 @@ fn emit_mmq_kernel(
     let acc_lanes = if arch == MmqArch::CdnaMfma { 4u32 } else { 8u32 };
     let supports_split_k = arch == MmqArch::CdnaMfma && !variant.has_glu() && !variant.is_moe();
     let unroll_ksub = arch == MmqArch::CdnaMfma
-        && !((variant.has_glu() || matches!(variant, MmqTileVariant::T128x64))
+        && !((variant.has_glu()
+            || matches!(variant, MmqTileVariant::T128x64 | MmqTileVariant::T128x64Sb))
             && qtype == GgmlMmQuantType::Q6K);
 
     // Entry: guard empty M/N so row-0/col-0 are valid for branchless loads, then WGM=8 swizzle or MoE tile_spec
@@ -920,13 +960,167 @@ fn emit_mmq_kernel(
              \x20 %ts_v = load <4 x i32>, ptr addrspace(1) %ts_p, align 4\n\
              \x20 %expert = extractelement <4 x i32> %ts_v, i32 0\n\
              \x20 %col_low_ts = extractelement <4 x i32> %ts_v, i32 1\n\
-             \x20 %col_high_ts = extractelement <4 x i32> %ts_v, i32 2\n\
-             \x20 %sub_off = mul i32 %j_sub, {bn}\n\
-             \x20 %sub_low = add i32 %col_low_ts, %sub_off\n\
-             \x20 %sub_high_raw = add i32 %sub_low, {bn}\n\
-             \x20 %use_raw_hi = icmp slt i32 %sub_high_raw, %col_high_ts\n\
-             \x20 %sub_high = select i1 %use_raw_hi, i32 %sub_high_raw, i32 %col_high_ts\n\
-             \x20 %has_cols = icmp slt i32 %sub_low, %sub_high\n\
+             \x20 %col_high_ts = extractelement <4 x i32> %ts_v, i32 2\n"
+        );
+        if bn == 32 {
+            // Option B: Expert-Coalesced J=32 for upstream ELi16E (`%_moe_pad == n_seams > 0`).
+            // Leaves `tile_spec` bit-exact with upstream `mm_ids_helper_8`:
+            //   tile_spec[0..n_seams]           = seam entries (`s = ceil_div(cl, 16)`, width <= 16)
+            //   tile_spec[n_seams..n_seams+E]   = extra entries (indexed by `n_seams + expert`)
+            let _ = write!(
+                out,
+                "  %has_ts_cols = icmp slt i32 %col_low_ts, %col_high_ts\n\
+                 \x20 br i1 %has_ts_cols, label %moe_coal_chk, label %exit_ret\n\n\
+                 moe_coal_chk:\n\
+                 \x20 %coal_on = icmp ugt i32 %_moe_pad, 0\n\
+                 \x20 %exp_nn = icmp sge i32 %expert, 0\n\
+                 \x20 %coal_go = and i1 %coal_on, %exp_nn\n\
+                 \x20 br i1 %coal_go, label %moe_coal_dispatch, label %moe_sub_calc\n\n\
+                 moe_coal_dispatch:\n\
+                 \x20 %is_seam_jt = icmp ult i32 %jt, %_moe_pad\n\
+                 \x20 br i1 %is_seam_jt, label %moe_seam_par_pre, label %moe_extra_chk\n\n\
+                 moe_seam_par_pre:\n\
+                 \x20 br label %moe_seam_par_hdr\n\n\
+                 moe_seam_par_hdr:\n\
+                 \x20 %sp_k = phi i32 [ %jt, %moe_seam_par_pre ], [ %sp_km1, %moe_seam_par_step ]\n\
+                 \x20 %sp_lo = phi i32 [ %col_low_ts, %moe_seam_par_pre ], [ %sp_p_lo, %moe_seam_par_step ]\n\
+                 \x20 %sp_odd = phi i1 [ false, %moe_seam_par_pre ], [ %sp_odd_n, %moe_seam_par_step ]\n\
+                 \x20 %sp_gt0 = icmp ugt i32 %sp_k, 0\n\
+                 \x20 br i1 %sp_gt0, label %moe_seam_par_load, label %moe_seam_par_done\n\n\
+                 moe_seam_par_load:\n\
+                 \x20 %sp_km1 = sub i32 %sp_k, 1\n\
+                 \x20 %sp_km1_64 = zext i32 %sp_km1 to i64\n\
+                 \x20 %sp_pp = getelementptr inbounds <4 x i32>, ptr addrspace(1) %tile_spec_ptr, i64 %sp_km1_64\n\
+                 \x20 %sp_pv = load <4 x i32>, ptr addrspace(1) %sp_pp, align 4\n\
+                 \x20 %sp_p_ex = extractelement <4 x i32> %sp_pv, i32 0\n\
+                 \x20 %sp_p_lo = extractelement <4 x i32> %sp_pv, i32 1\n\
+                 \x20 %sp_p_hi = extractelement <4 x i32> %sp_pv, i32 2\n\
+                 \x20 %sp_m0 = icmp eq i32 %sp_p_ex, %expert\n\
+                 \x20 %sp_m1 = icmp eq i32 %sp_p_hi, %sp_lo\n\
+                 \x20 %sp_m2 = icmp slt i32 %sp_p_lo, %sp_p_hi\n\
+                 \x20 %sp_m01 = and i1 %sp_m0, %sp_m1\n\
+                 \x20 %sp_match = and i1 %sp_m01, %sp_m2\n\
+                 \x20 br i1 %sp_match, label %moe_seam_par_step, label %moe_seam_par_done\n\n\
+                 moe_seam_par_step:\n\
+                 \x20 %sp_odd_n = xor i1 %sp_odd, true\n\
+                 \x20 br label %moe_seam_par_hdr\n\n\
+                 moe_seam_par_done:\n\
+                 \x20 br i1 %sp_odd, label %exit_ret, label %moe_seam_merge_next\n\n\
+                 moe_seam_merge_next:\n\
+                 \x20 %sn_idx = add i32 %jt, 1\n\
+                 \x20 %sn_in = icmp ult i32 %sn_idx, %_moe_pad\n\
+                 \x20 br i1 %sn_in, label %moe_seam_next_ld, label %moe_seam_merge_ex\n\n\
+                 moe_seam_next_ld:\n\
+                 \x20 %sn_idx64 = zext i32 %sn_idx to i64\n\
+                 \x20 %sn_p = getelementptr inbounds <4 x i32>, ptr addrspace(1) %tile_spec_ptr, i64 %sn_idx64\n\
+                 \x20 %sn_v = load <4 x i32>, ptr addrspace(1) %sn_p, align 4\n\
+                 \x20 %sn_ex = extractelement <4 x i32> %sn_v, i32 0\n\
+                 \x20 %sn_lo = extractelement <4 x i32> %sn_v, i32 1\n\
+                 \x20 %sn_hi = extractelement <4 x i32> %sn_v, i32 2\n\
+                 \x20 %sn_m0 = icmp eq i32 %sn_ex, %expert\n\
+                 \x20 %sn_m1 = icmp eq i32 %sn_lo, %col_high_ts\n\
+                 \x20 %sn_m2 = icmp slt i32 %sn_lo, %sn_hi\n\
+                 \x20 %sn_span = sub i32 %sn_hi, %col_low_ts\n\
+                 \x20 %sn_m3 = icmp sle i32 %sn_span, 32\n\
+                 \x20 %sn_m01 = and i1 %sn_m0, %sn_m1\n\
+                 \x20 %sn_m23 = and i1 %sn_m2, %sn_m3\n\
+                 \x20 %sn_ok = and i1 %sn_m01, %sn_m23\n\
+                 \x20 br i1 %sn_ok, label %moe_seam_take_next, label %moe_seam_merge_ex\n\n\
+                 moe_seam_take_next:\n\
+                 \x20 br label %moe_sub_calc\n\n\
+                 moe_seam_merge_ex:\n\
+                 \x20 %ntj_eff = lshr i32 %tile_mn_pack, 16\n\
+                 \x20 %n_exp_c = sub i32 %ntj_eff, %_moe_pad\n\
+                 \x20 %sx_in = icmp ult i32 %expert, %n_exp_c\n\
+                 \x20 br i1 %sx_in, label %moe_seam_ex_ld, label %moe_sub_calc\n\n\
+                 moe_seam_ex_ld:\n\
+                 \x20 %sx_idx = add i32 %_moe_pad, %expert\n\
+                 \x20 %sx_idx64 = zext i32 %sx_idx to i64\n\
+                 \x20 %sx_p = getelementptr inbounds <4 x i32>, ptr addrspace(1) %tile_spec_ptr, i64 %sx_idx64\n\
+                 \x20 %sx_v = load <4 x i32>, ptr addrspace(1) %sx_p, align 4\n\
+                 \x20 %sx_ex = extractelement <4 x i32> %sx_v, i32 0\n\
+                 \x20 %sx_lo = extractelement <4 x i32> %sx_v, i32 1\n\
+                 \x20 %sx_hi = extractelement <4 x i32> %sx_v, i32 2\n\
+                 \x20 %sx_m0 = icmp eq i32 %sx_ex, %expert\n\
+                 \x20 %sx_m1 = icmp eq i32 %sx_lo, %col_high_ts\n\
+                 \x20 %sx_m2 = icmp slt i32 %sx_lo, %sx_hi\n\
+                 \x20 %sx_span = sub i32 %sx_hi, %col_low_ts\n\
+                 \x20 %sx_m3 = icmp sle i32 %sx_span, 32\n\
+                 \x20 %sx_m01 = and i1 %sx_m0, %sx_m1\n\
+                 \x20 %sx_m23 = and i1 %sx_m2, %sx_m3\n\
+                 \x20 %sx_ok = and i1 %sx_m01, %sx_m23\n\
+                 \x20 %sx_hi_sel = select i1 %sx_ok, i32 %sx_hi, i32 %col_high_ts\n\
+                 \x20 br label %moe_sub_calc\n\n\
+                 moe_extra_chk:\n\
+                 \x20 %ex_lo_ge16 = icmp sge i32 %col_low_ts, 16\n\
+                 \x20 br i1 %ex_lo_ge16, label %moe_extra_slast, label %moe_sub_calc\n\n\
+                 moe_extra_slast:\n\
+                 \x20 %ex_lm1 = sub i32 %col_low_ts, 1\n\
+                 \x20 %ex_sl = lshr i32 %ex_lm1, 4\n\
+                 \x20 %ex_sl_in = icmp ult i32 %ex_sl, %_moe_pad\n\
+                 \x20 br i1 %ex_sl_in, label %moe_extra_ld, label %moe_sub_calc\n\n\
+                 moe_extra_ld:\n\
+                 \x20 %ex_sl64 = zext i32 %ex_sl to i64\n\
+                 \x20 %ex_sp = getelementptr inbounds <4 x i32>, ptr addrspace(1) %tile_spec_ptr, i64 %ex_sl64\n\
+                 \x20 %ex_sv = load <4 x i32>, ptr addrspace(1) %ex_sp, align 4\n\
+                 \x20 %ex_s_ex = extractelement <4 x i32> %ex_sv, i32 0\n\
+                 \x20 %ex_s_lo = extractelement <4 x i32> %ex_sv, i32 1\n\
+                 \x20 %ex_s_hi = extractelement <4 x i32> %ex_sv, i32 2\n\
+                 \x20 %ex_m0 = icmp eq i32 %ex_s_ex, %expert\n\
+                 \x20 %ex_m1 = icmp eq i32 %ex_s_hi, %col_low_ts\n\
+                 \x20 %ex_m2 = icmp slt i32 %ex_s_lo, %ex_s_hi\n\
+                 \x20 %ex_span = sub i32 %col_high_ts, %ex_s_lo\n\
+                 \x20 %ex_m3 = icmp sle i32 %ex_span, 32\n\
+                 \x20 %ex_m01 = and i1 %ex_m0, %ex_m1\n\
+                 \x20 %ex_m23 = and i1 %ex_m2, %ex_m3\n\
+                 \x20 %ex_ok = and i1 %ex_m01, %ex_m23\n\
+                 \x20 br i1 %ex_ok, label %moe_extra_par_hdr, label %moe_sub_calc\n\n\
+                 moe_extra_par_hdr:\n\
+                 \x20 %ep_k = phi i32 [ %ex_sl, %moe_extra_ld ], [ %ep_km1, %moe_extra_par_step ]\n\
+                 \x20 %ep_lo = phi i32 [ %ex_s_lo, %moe_extra_ld ], [ %ep_p_lo, %moe_extra_par_step ]\n\
+                 \x20 %ep_odd = phi i1 [ false, %moe_extra_ld ], [ %ep_odd_n, %moe_extra_par_step ]\n\
+                 \x20 %ep_gt0 = icmp ugt i32 %ep_k, 0\n\
+                 \x20 br i1 %ep_gt0, label %moe_extra_par_load, label %moe_extra_par_done\n\n\
+                 moe_extra_par_load:\n\
+                 \x20 %ep_km1 = sub i32 %ep_k, 1\n\
+                 \x20 %ep_km1_64 = zext i32 %ep_km1 to i64\n\
+                 \x20 %ep_pp = getelementptr inbounds <4 x i32>, ptr addrspace(1) %tile_spec_ptr, i64 %ep_km1_64\n\
+                 \x20 %ep_pv = load <4 x i32>, ptr addrspace(1) %ep_pp, align 4\n\
+                 \x20 %ep_p_ex = extractelement <4 x i32> %ep_pv, i32 0\n\
+                 \x20 %ep_p_lo = extractelement <4 x i32> %ep_pv, i32 1\n\
+                 \x20 %ep_p_hi = extractelement <4 x i32> %ep_pv, i32 2\n\
+                 \x20 %ep_m0 = icmp eq i32 %ep_p_ex, %expert\n\
+                 \x20 %ep_m1 = icmp eq i32 %ep_p_hi, %ep_lo\n\
+                 \x20 %ep_m2 = icmp slt i32 %ep_p_lo, %ep_p_hi\n\
+                 \x20 %ep_m01 = and i1 %ep_m0, %ep_m1\n\
+                 \x20 %ep_match = and i1 %ep_m01, %ep_m2\n\
+                 \x20 br i1 %ep_match, label %moe_extra_par_step, label %moe_extra_par_done\n\n\
+                 moe_extra_par_step:\n\
+                 \x20 %ep_odd_n = xor i1 %ep_odd, true\n\
+                 \x20 br label %moe_extra_par_hdr\n\n\
+                 moe_extra_par_done:\n\
+                 \x20 br i1 %ep_odd, label %moe_sub_calc, label %exit_ret\n\n\
+                 moe_sub_calc:\n\
+                 \x20 %col_high_eff = phi i32 [ %col_high_ts, %moe_coal_chk ], [ %sn_hi, %moe_seam_take_next ], [ %col_high_ts, %moe_seam_merge_ex ], [ %sx_hi_sel, %moe_seam_ex_ld ], [ %col_high_ts, %moe_extra_chk ], [ %col_high_ts, %moe_extra_slast ], [ %col_high_ts, %moe_extra_ld ], [ %col_high_ts, %moe_extra_par_done ]\n\
+                 \x20 %sub_off = mul i32 %j_sub, {bn}\n\
+                 \x20 %sub_low = add i32 %col_low_ts, %sub_off\n\
+                 \x20 %sub_high_raw = add i32 %sub_low, {bn}\n\
+                 \x20 %use_raw_hi = icmp slt i32 %sub_high_raw, %col_high_eff\n\
+                 \x20 %sub_high = select i1 %use_raw_hi, i32 %sub_high_raw, i32 %col_high_eff\n"
+            );
+        } else {
+            let _ = write!(
+                out,
+                "  %sub_off = mul i32 %j_sub, {bn}\n\
+                 \x20 %sub_low = add i32 %col_low_ts, %sub_off\n\
+                 \x20 %sub_high_raw = add i32 %sub_low, {bn}\n\
+                 \x20 %use_raw_hi = icmp slt i32 %sub_high_raw, %col_high_ts\n\
+                 \x20 %sub_high = select i1 %use_raw_hi, i32 %sub_high_raw, i32 %col_high_ts\n"
+            );
+        }
+        let _ = write!(
+            out,
+            "  %has_cols = icmp slt i32 %sub_low, %sub_high\n\
              \x20 br i1 %has_cols, label %moe_active, label %exit_ret\n\n\
              moe_active:\n\
              \x20 %j_sup = sub i32 %sub_high, %sub_low\n\
@@ -1320,38 +1514,23 @@ fn emit_mmq_kernel(
             }
         }
         let yf = emit_prefetch_y_tile(out, "sb", "%kb", bn, col_limit_var);
-        emit_store_y_tile(out, &kname, "sb_ys", qtype, bn, "0", "0", &yf);
-        for p in 0..(bm / 64) {
-            let xp_u = emit_prefetch_x_pass(out, "sb_u", p, qtype, bm, "%x_ptr", "%kb");
-            emit_store_x_tile(
+        let xf_up = emit_prefetch_x_tile(out, "sb_u", qtype, bm, "%x_ptr", "%kb");
+        let xf_gt = if variant.has_glu() {
+            Some(emit_prefetch_x_tile(
                 out,
-                &kname,
-                &format!("sb_us_p{p}"),
+                "sb_g",
                 qtype,
                 bm,
-                "",
-                "0",
-                "0",
-                "0",
-                &[xp_u],
-            );
-        }
-        if variant.has_glu() {
-            for p in 0..(bm / 64) {
-                let xp_g = emit_prefetch_x_pass(out, "sb_g", p, qtype, bm, "%x_gate_ptr", "%kb");
-                emit_store_x_tile(
-                    out,
-                    &kname,
-                    &format!("sb_gs_p{p}"),
-                    qtype,
-                    bm,
-                    "_g",
-                    "0",
-                    "0",
-                    "0",
-                    &[xp_g],
-                );
-            }
+                "%x_gate_ptr",
+                "%kb",
+            ))
+        } else {
+            None
+        };
+        emit_store_y_tile(out, &kname, "sb_ys", qtype, bn, "0", "0", &yf);
+        emit_store_x_tile(out, &kname, "sb_us", qtype, bm, "", "0", "0", "0", &xf_up);
+        if let Some(ref xf_g) = xf_gt {
+            emit_store_x_tile(out, &kname, "sb_gs", qtype, bm, "_g", "0", "0", "0", xf_g);
         }
         out.push_str(
             "  fence syncscope(\"workgroup\") release\n\
@@ -3891,13 +4070,46 @@ mod tests {
         wr_u3(&mut ka, 12, 112);
         wr_u32(&mut ka, 15, 112);
 
-        // Tall MLP Gate/Up on CDNA pp512 (`nrows_x = 18944`) selects double-buffered `T128x64`.
+        // Tall MLP Gate/Up on CDNA pp512 (`nrows_x = 18944`) selects single-buffered `T128x64Sb`
+        // by default (`61,440 → 30,720 B` LDS = 2 WGs/CU) and `T128x64` when `AMDA_MMQ_DENSE_SB=0`.
         wr_u32(&mut ka, 13, 18944);
         wr_u32(&mut ka, 17, 18944);
+        let prev_dense_sb = std::env::var("AMDA_MMQ_DENSE_SB").ok();
+        std::env::remove_var("AMDA_MMQ_DENSE_SB");
         let dec512_mlp = decode_ggml_mmq_launch_for_target(parsed, &meta, &ka, 304, true)
             .expect("decode cdna mlp pp512");
-        assert_eq!(dec512_mlp.variant, MmqTileVariant::T128x64);
+        assert_eq!(dec512_mlp.variant, MmqTileVariant::T128x64Sb);
         assert_eq!(dec512_mlp.grid_dim, [148, 8, 1]);
+        std::env::set_var("AMDA_MMQ_DENSE_SB", "0");
+        let dec512_mlp_db = decode_ggml_mmq_launch_for_target(parsed, &meta, &ka, 304, true)
+            .expect("decode cdna mlp pp512 db");
+        assert_eq!(dec512_mlp_db.variant, MmqTileVariant::T128x64);
+        assert_eq!(dec512_mlp_db.grid_dim, [148, 8, 1]);
+        match prev_dense_sb {
+            Some(v) => std::env::set_var("AMDA_MMQ_DENSE_SB", v),
+            None => std::env::remove_var("AMDA_MMQ_DENSE_SB"),
+        }
+        assert_eq!(
+            MmqTileVariant::T128x64.total_lds_bytes(MmqArch::CdnaMfma, GgmlMmQuantType::Q8_0),
+            61_440
+        );
+        assert_eq!(
+            MmqTileVariant::T128x64Sb.total_lds_bytes(MmqArch::CdnaMfma, GgmlMmQuantType::Q8_0),
+            30_720
+        );
+        assert_eq!(
+            MmqTileVariant::T128x64Sb.total_lds_bytes(MmqArch::CdnaMfma, GgmlMmQuantType::Q4_0),
+            30_720
+        );
+        assert_eq!(
+            MmqTileVariant::T128x64Sb.total_lds_bytes(MmqArch::CdnaMfma, GgmlMmQuantType::Iq4Xs),
+            30_720
+        );
+        assert_eq!(
+            MmqTileVariant::T128x64Sb.total_lds_bytes(MmqArch::CdnaMfma, GgmlMmQuantType::Q6K),
+            32_768
+        );
+        assert!(!MmqTileVariant::T128x64Sb.uses_double_buffer(MmqArch::CdnaMfma, GgmlMmQuantType::Q8_0));
 
         // MoE `mul_mat_q` (`ids_dst != 0 && tile_spec != 0`, Q8_0, upstream_j = 16) selects `IdT64x32`.
         let moe_name = "_Z9mul_mat_qIL9ggml_type8ELi16ELb0EL9ggml_prec30ELb0ELb0EL14mmq_iter_order0EEvPKcS3_PKiS6_PK25ggml_cuda_mm_id_tile_specPfSB_PKf11ggml_glu_opfff";
@@ -3926,6 +4138,63 @@ mod tests {
             u32::from_le_bytes(dec_moe.kernarg[120..124].try_into().unwrap()),
             1
         );
+        // `n_experts = 1 * 1 = 1 < 2`, so coalescing is safely disabled (`_moe_pad = 0`).
+        assert_eq!(
+            u32::from_le_bytes(dec_moe.kernarg[124..128].try_into().unwrap()),
+            0
+        );
+
+        // Realistic Qwen4-35B-A3B pp512 MoE launch (`n_experts = 256`, `n_slots = 4096`, `n_seams = 256`, `ntj_arg = 512`).
+        let mut q4_moe_ka = moe_ka.clone();
+        wr_u32(&mut q4_moe_ka, 14, 4096); // ncols_dst
+        wr_u32(&mut q4_moe_ka, 16, 4096); // ncols_y
+        wr_u3(&mut q4_moe_ka, 18, 32);    // channel_ratio
+        wr_u3(&mut q4_moe_ka, 19, 8);     // nchannels_y -> 32 * 8 = 256 experts
+        wr_u3(&mut q4_moe_ka, 28, 512);   // ntj_arg = n_seams(256) + n_experts(256)
+        let prev_coal = std::env::var("AMDA_MMQ_MOE_COALESCE").ok();
+        std::env::remove_var("AMDA_MMQ_MOE_COALESCE");
+        let dec_q4_coal =
+            decode_ggml_mmq_launch_for_target(moe_parsed, &meta, &q4_moe_ka, 304, true)
+                .expect("decode qwen4 moe coalesce");
+        assert_eq!(
+            u32::from_le_bytes(dec_q4_coal.kernarg[124..128].try_into().unwrap()),
+            256
+        );
+        std::env::set_var("AMDA_MMQ_MOE_COALESCE", "0");
+        let dec_q4_noc =
+            decode_ggml_mmq_launch_for_target(moe_parsed, &meta, &q4_moe_ka, 304, true)
+                .expect("decode qwen4 moe no coalesce");
+        assert_eq!(
+            u32::from_le_bytes(dec_q4_noc.kernarg[124..128].try_into().unwrap()),
+            0
+        );
+        // Real b13146 `mul_mat_id` ABI passes `channel_ratio = 1, nchannels_y = 1, ncols_y = n_slots = 4096, ntj = 512`.
+        // `n_seams = ncols_y.div_ceil(16) = 256` must STILL coalesce cleanly!
+        std::env::remove_var("AMDA_MMQ_MOE_COALESCE");
+        let mut real_b13146_ka = q4_moe_ka.clone();
+        wr_u3(&mut real_b13146_ka, 18, 1);
+        wr_u3(&mut real_b13146_ka, 19, 1);
+        let dec_real =
+            decode_ggml_mmq_launch_for_target(moe_parsed, &meta, &real_b13146_ka, 304, true)
+                .expect("decode real b13146 moe coalesce");
+        assert_eq!(
+            u32::from_le_bytes(dec_real.kernarg[124..128].try_into().unwrap()),
+            256
+        );
+        // `ntj <= n_seams + 1` (insufficient expert entries) rejects safely to `0`.
+        let mut bad_ntj_ka = real_b13146_ka.clone();
+        wr_u3(&mut bad_ntj_ka, 28, 257);
+        let dec_bad_ntj =
+            decode_ggml_mmq_launch_for_target(moe_parsed, &meta, &bad_ntj_ka, 304, true)
+                .expect("decode bad ntj moe");
+        assert_eq!(
+            u32::from_le_bytes(dec_bad_ntj.kernarg[124..128].try_into().unwrap()),
+            0
+        );
+        match prev_coal {
+            Some(v) => std::env::set_var("AMDA_MMQ_MOE_COALESCE", v),
+            None => std::env::remove_var("AMDA_MMQ_MOE_COALESCE"),
+        }
 
         // Fused MoE GLU `mul_mat_q` (`has_fusion=true`, `x_gate != 0`, `ids_dst != 0`, `tile_spec != 0`, `glu_op=2`).
         let moe_glu_name = "_Z9mul_mat_qIL9ggml_type8ELi16ELb0EL9ggml_prec30ELb1ELb0EL14mmq_iter_order0EEvPKcS4_PKiS6_PK25ggml_cuda_mm_id_tile_specPfSA_PKf11ggml_glu_opfSC_SC_5uint3iiiiiSE_SE_iiiSE_SE_iiiSE_SE_";
@@ -4079,11 +4348,340 @@ mod tests {
         assert_eq!(count_lds_id_loads("amda_ggml_mmq_id_glu_t64x32_q8_0"), 1);
         assert_eq!(count_lds_id_loads("amda_ggml_mmq_id_t64x32_q8_0"), 1);
         assert_eq!(count_lds_id_loads("amda_ggml_mmq_id_t64x64_q8_0"), 2);
-        // Verify `IdGluT64x32Sb` uses attribute `#4` (`waves-per-eu=2,4`).
+        // Verify `IdGluT64x32Sb` and `T128x64Sb` Q8_0 use attribute `#4` (`waves-per-eu=2,4`),
+        // while `T128x64Sb` Q6K keeps `#3` (`waves-per-eu=1,2`).
         let sb_sig = ir
             .lines()
             .find(|l| l.starts_with("define amdgpu_kernel void @amda_ggml_mmq_id_glu_t64x32_sb_q8_0("))
             .expect("sb sig");
         assert!(sb_sig.ends_with("#4 {"), "unexpected sb attr: {sb_sig}");
+        let d_sb_sig = ir
+            .lines()
+            .find(|l| l.starts_with("define amdgpu_kernel void @amda_ggml_mmq_t128x64_sb_q8_0("))
+            .expect("dense sb sig");
+        assert!(d_sb_sig.ends_with("#4 {"), "unexpected dense sb attr: {d_sb_sig}");
+        let d_sb_q6_sig = ir
+            .lines()
+            .find(|l| l.starts_with("define amdgpu_kernel void @amda_ggml_mmq_t128x64_sb_q6_k("))
+            .expect("dense sb q6k sig");
+        assert!(d_sb_q6_sig.ends_with("#3 {"), "unexpected dense sb q6k attr: {d_sb_q6_sig}");
+
+        // Verify SB prefetch serialization fix: ALL global prefetches precede ALL LDS stores.
+        let fn_body = |kname: &str| {
+            let start = ir.find(&format!("define amdgpu_kernel void @{kname}(")).unwrap();
+            let rest = &ir[start..];
+            let end = rest.find("\nexit_ret:\n  ret void\n}").unwrap();
+            &rest[..end]
+        };
+        let glu_sb_body = fn_body("amda_ggml_mmq_id_glu_t64x32_sb_q8_0");
+        let last_glu_pf = [
+            "%sb_ys_lv =",
+            "%sb_yq_lv_0 =",
+            "%sb_u_0_wv0 =",
+            "%sb_g_0_wv0 =",
+            "%sb_g_0_w8 =",
+        ]
+        .iter()
+        .map(|s| glu_sb_body.find(s).unwrap_or_else(|| panic!("missing {s}")))
+        .max()
+        .unwrap();
+        let first_glu_st = [
+            "%sb_ys_ys_dp =",
+            "%sb_ys_yqi_0 =",
+            "%sb_us_0_ast =",
+            "%sb_gs_0_ast =",
+        ]
+        .iter()
+        .map(|s| glu_sb_body.find(s).unwrap_or_else(|| panic!("missing {s}")))
+        .min()
+        .unwrap();
+        assert!(
+            last_glu_pf < first_glu_st,
+            "IdGluT64x32Sb prefetches ({last_glu_pf}) must all precede LDS stores ({first_glu_st})"
+        );
+
+        let d_sb_body = fn_body("amda_ggml_mmq_t128x64_sb_q8_0");
+        let last_d_pf = [
+            "%sb_ys_lv =",
+            "%sb_yq_lv_1 =",
+            "%sb_u_0_wv0 =",
+            "%sb_u_1_wv0 =",
+            "%sb_u_1_w8 =",
+        ]
+        .iter()
+        .map(|s| d_sb_body.find(s).unwrap_or_else(|| panic!("missing {s}")))
+        .max()
+        .unwrap();
+        let first_d_st = [
+            "%sb_ys_ys_dp =",
+            "%sb_ys_yqi_0 =",
+            "%sb_us_0_ast =",
+            "%sb_us_1_ast =",
+        ]
+        .iter()
+        .map(|s| d_sb_body.find(s).unwrap_or_else(|| panic!("missing {s}")))
+        .min()
+        .unwrap();
+        assert!(
+            last_d_pf < first_d_st,
+            "T128x64Sb prefetches ({last_d_pf}) must all precede LDS stores ({first_d_st})"
+        );
+
+        // Verify Option B coalescing IR is emitted on `bn == 32` MoE kernels and omitted on `IdT64x64`.
+        for kname in [
+            "amda_ggml_mmq_id_glu_t64x32_sb_q8_0",
+            "amda_ggml_mmq_id_glu_t64x32_q8_0",
+            "amda_ggml_mmq_id_t64x32_q8_0",
+        ] {
+            let b = fn_body(kname);
+            assert!(b.contains("moe_coal_chk:"), "{kname} missing moe_coal_chk");
+            assert!(b.contains("moe_seam_par_hdr:"), "{kname} missing moe_seam_par_hdr");
+            assert!(b.contains("moe_extra_par_hdr:"), "{kname} missing moe_extra_par_hdr");
+            assert!(b.contains("%col_high_eff = phi i32"), "{kname} missing col_high_eff phi");
+        }
+        assert!(!fn_body("amda_ggml_mmq_id_t64x64_q8_0").contains("moe_coal_chk:"));
+    }
+
+    #[test]
+    fn moe_option_b_coalesce_exact_coverage_across_all_tile_patterns() {
+        // Builds exact upstream `mm_ids_helper_8` `tile_spec` (`tw_z = 16`) for given expert counts.
+        // Negative counts represent `-1` dummy slots inserted at that sorted position.
+        fn build_tile_spec(n_experts: i32, runs: &[(i32, usize)]) -> (usize, usize, Vec<[i32; 4]>, Vec<bool>) {
+            let tw_z = 16usize;
+            let n_slots: usize = runs.iter().map(|(_, c)| *c).sum();
+            let n_seams = n_slots.div_ceil(tw_z);
+            let mut tile_spec = vec![[-999i32, 0, 0, 0]; n_seams + n_experts as usize];
+            let mut is_valid_slot = vec![false; n_slots];
+            let mut seen_exp = vec![false; n_experts as usize];
+            let mut cur = 0usize;
+            for &(expert, count) in runs {
+                let end = cur + count;
+                if expert >= 0 {
+                    seen_exp[expert as usize] = true;
+                    for v in &mut is_valid_slot[cur..end] {
+                        *v = true;
+                    }
+                }
+                let mut cl = cur;
+                let mut ch = cur + tw_z.min(count);
+                while ch > cl.div_ceil(tw_z) * tw_z {
+                    let seam = cl.div_ceil(tw_z);
+                    tile_spec[seam] = [
+                        expert,
+                        cl as i32,
+                        if expert < 0 { cl as i32 } else { ch as i32 },
+                        0,
+                    ];
+                    cl = ch;
+                    ch = (ch + tw_z).min(end);
+                }
+                if expert >= 0 {
+                    tile_spec[n_seams + expert as usize] = [expert, cl as i32, ch as i32, 0];
+                }
+                cur = end;
+            }
+            for e in 0..n_experts as usize {
+                if !seen_exp[e] {
+                    tile_spec[n_seams + e] = [e as i32, 0, 0, 0];
+                }
+            }
+            (n_slots, n_seams, tile_spec, is_valid_slot)
+        }
+
+        // Exact Rust mirror of the emitted Option B LLVM IR entry logic (`bn = 32, moe_sub_j = 1`).
+        fn sim_option_b_entry(
+            tile_spec: &[[i32; 4]],
+            n_seams: u32,
+            n_experts: u32,
+            jt: u32,
+        ) -> Option<(i32, i32, i32)> {
+            let [expert, col_low_ts, col_high_ts, _] = tile_spec[jt as usize];
+            if col_low_ts >= col_high_ts {
+                return None;
+            }
+            let parity_is_odd = |start_k: u32, start_lo: i32| -> bool {
+                let mut k = start_k;
+                let mut lo = start_lo;
+                let mut odd = false;
+                while k > 0 {
+                    let [pex, plo, phi, _] = tile_spec[(k - 1) as usize];
+                    if pex == expert && phi == lo && plo < phi {
+                        odd = !odd;
+                        lo = plo;
+                        k -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                odd
+            };
+            let mut col_high_eff = col_high_ts;
+            if n_seams > 0 && expert >= 0 {
+                if jt < n_seams {
+                    if parity_is_odd(jt, col_low_ts) {
+                        return None;
+                    }
+                    let mut merged_next = false;
+                    let sn = jt + 1;
+                    if sn < n_seams {
+                        let [nex, nlo, nhi, _] = tile_spec[sn as usize];
+                        if nex == expert && nlo == col_high_ts && nlo < nhi && nhi - col_low_ts <= 32 {
+                            col_high_eff = nhi;
+                            merged_next = true;
+                        }
+                    }
+                    if !merged_next && (expert as u32) < n_experts {
+                        let [xex, xlo, xhi, _] = tile_spec[(n_seams + expert as u32) as usize];
+                        if xex == expert && xlo == col_high_ts && xlo < xhi && xhi - col_low_ts <= 32 {
+                            col_high_eff = xhi;
+                        }
+                    }
+                } else if col_low_ts >= 16 {
+                    let sl = ((col_low_ts - 1) as u32) >> 4;
+                    if sl < n_seams {
+                        let [sex, slo, shi, _] = tile_spec[sl as usize];
+                        if sex == expert
+                            && shi == col_low_ts
+                            && slo < shi
+                            && col_high_ts - slo <= 32
+                            && !parity_is_odd(sl, slo)
+                        {
+                            return None;
+                        }
+                    }
+                }
+            }
+            let sub_low = col_low_ts;
+            let sub_high = (sub_low + 32).min(col_high_eff);
+            (sub_low < sub_high).then_some((expert, sub_low, sub_high))
+        }
+
+        let verify_case = |label: &str, n_experts: i32, runs: &[(i32, usize)], coal: bool| -> (usize, usize) {
+            let (n_slots, n_seams, ts, is_valid) = build_tile_spec(n_experts, runs);
+            let mut slot_owner = vec![-2i32; n_slots];
+            let mut cur = 0usize;
+            for &(e, c) in runs {
+                for s in &mut slot_owner[cur..cur + c] {
+                    *s = e;
+                }
+                cur += c;
+            }
+            let mut hit_count = vec![0u32; n_slots];
+            let mut active_ctas = 0usize;
+            let n_seams_arg = if coal { n_seams as u32 } else { 0 };
+            for jt in 0..ts.len() as u32 {
+                if let Some((ex, lo, hi)) = sim_option_b_entry(&ts, n_seams_arg, n_experts as u32, jt) {
+                    active_ctas += 1;
+                    assert!(ex >= 0, "{label}: negative expert {ex}");
+                    let width = hi - lo;
+                    assert!(
+                        (1..=32).contains(&width),
+                        "{label}: CTA width {width} out of 1..=32 for [{lo}, {hi})"
+                    );
+                    for col in lo..hi {
+                        let idx = col as usize;
+                        assert_eq!(slot_owner[idx], ex, "{label}: col {idx} wrong expert");
+                        hit_count[idx] += 1;
+                    }
+                }
+            }
+            for idx in 0..n_slots {
+                let expected = u32::from(is_valid[idx]);
+                assert_eq!(
+                    hit_count[idx], expected,
+                    "{label}: col {idx} hit {} times (expected {expected})",
+                    hit_count[idx]
+                );
+            }
+            (active_ctas, n_seams)
+        };
+
+        // Empty (0 cols)
+        let (c0, _) = verify_case("empty", 8, &[], true);
+        assert_eq!(c0, 0);
+
+        // Sweep every single expert size 1..=64 both at offset 0 and across every seam phase 0..16.
+        for size in 1..=64usize {
+            for prefix in 0..16usize {
+                let mut runs = Vec::new();
+                if prefix > 0 {
+                    runs.push((0, prefix));
+                }
+                runs.push((1, size));
+                runs.push((2, 7));
+                let (c_coal, _) = verify_case(&format!("s{size}_p{prefix}_coal"), 4, &runs, true);
+                let (c_raw, _) = verify_case(&format!("s{size}_p{prefix}_raw"), 4, &runs, false);
+                assert!(c_coal <= c_raw, "s{size}_p{prefix}: coalescing must not add CTAs");
+            }
+        }
+
+        // Targeted 1..16, 17..32, 33..48, 33..64, extra-tile boundary merges, and -1 dummy slots.
+        let (c17, _) = verify_case("single_17_from_0", 4, &[(0, 17)], true);
+        assert_eq!(c17, 1, "17 cols from 0 must merge seam[0]+extra[0] into 1 CTA");
+        let (c31, _) = verify_case("single_31_from_0", 4, &[(0, 31)], true);
+        assert_eq!(c31, 1, "31 cols from 0 must merge seam[0]+extra[0] into 1 CTA");
+        let (c32, _) = verify_case("single_32_from_0", 4, &[(0, 32)], true);
+        assert_eq!(c32, 1, "32 cols from 0 must merge seam[0]+seam[1] into 1 CTA");
+        let (c33, _) = verify_case("single_33_from_0", 4, &[(0, 33)], true);
+        assert_eq!(c33, 2, "33 cols from 0 must emit 2 CTAs (32 + 1)");
+        let (c48, _) = verify_case("single_48_from_0", 4, &[(0, 48)], true);
+        assert_eq!(c48, 2, "48 cols from 0 must emit 2 CTAs (32 + 16)");
+        let (c64, _) = verify_case("single_64_from_0", 4, &[(0, 64)], true);
+        assert_eq!(c64, 2, "64 cols from 0 must emit 2 CTAs (32 + 32)");
+        let (c65, _) = verify_case("single_65_from_0", 4, &[(0, 65)], true);
+        assert_eq!(c65, 3, "65 cols from 0 must emit 3 CTAs (32 + 32 + 1)");
+
+        // Mixed `-1` dummy slots at start, middle, and end (note `-1` sorts before `0` in `mm_ids_helper_8`).
+        verify_case(
+            "with_neg1_and_gaps",
+            16,
+            &[
+                (-1, 5),
+                (0, 12),
+                (1, 25),
+                (3, 1),
+                (4, 32),
+                (5, 47),
+                (7, 16),
+                (8, 58),
+                (12, 95),
+                (15, 19),
+            ],
+            true,
+        );
+
+        // Realistic deterministic pseudo-random Qwen4-35B-A3B pp512 (`256` experts, `4096` slots)
+        // and pp128 (`256` experts, `1024` slots) checks.
+        for (label, n_tokens) in [("qwen4_pp128", 128usize), ("qwen4_pp512", 512usize)] {
+            let n_experts = 256usize;
+            let n_slots = n_tokens * 8;
+            let mut counts = vec![0usize; n_experts];
+            let mut state = 0x9E37_79B9_7F4A_7C15u64 ^ n_tokens as u64;
+            for _ in 0..n_slots {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                counts[(state as usize) % n_experts] += 1;
+            }
+            let runs: Vec<(i32, usize)> = counts
+                .into_iter()
+                .enumerate()
+                .filter(|(_, c)| *c > 0)
+                .map(|(e, c)| (e as i32, c))
+                .collect();
+            let (c_coal, _) = verify_case(label, n_experts as i32, &runs, true);
+            let (c_raw, _) = verify_case(&format!("{label}_raw"), n_experts as i32, &runs, false);
+            if n_tokens >= 512 {
+                assert!(
+                    c_coal < c_raw,
+                    "{label}: expected fewer CTAs with Option B ({c_coal} vs {c_raw})"
+                );
+            } else {
+                assert!(
+                    c_coal <= c_raw,
+                    "{label}: coalescing must not add CTAs ({c_coal} vs {c_raw})"
+                );
+            }
+        }
     }
 }

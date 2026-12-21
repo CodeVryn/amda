@@ -1565,7 +1565,8 @@ impl Context {
     pub fn load_module(&self, data: &[u8]) -> Result<LoadedModule, RuntimeError> {
         if (amda_compiler::is_tile_gemm_module_request(data)
             || amda_compiler::is_flash_attn_module_request(data)
-            || amda_compiler::is_q4_gemv_module_request(data))
+            || amda_compiler::is_q4_gemv_module_request(data)
+            || amda_compiler::is_f32_mfma_module_request(data))
             && self.device_info.backend_name != "kfd"
         {
             // Matrix-Core (MFMA/WMMA) modules are native LLVM machine code without an `.amda.ir`

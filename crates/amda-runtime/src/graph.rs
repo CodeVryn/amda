@@ -22,6 +22,7 @@ use amda_compiler::{
     pack_fused_kernargs, pack_ggml_fattn_combine_q8_1_kernargs, pack_ggml_mmq_kernargs,
     pack_ggml_mmvq_glu_q8_1_kernargs, pack_ggml_mmvq_qkv3_kernargs,
     pack_ggml_rms_norm_q8_1_kernargs, pack_ggml_rope_qk_set_rows_v_kernargs,
+    pack_ggml_rms_norm_f32_w64_kernargs, pack_ggml_unary_gated_mmq_d4_kernargs,
     pack_ggml_unary_gated_q8_1_kernargs, patch_ggml_fattn_dst_ptr, CompileTier, Compiler,
     DecodedGgmlBf16GemvLaunch, DecodedGgmlCvtV4Launch, DecodedGgmlDequantF16Launch,
     DecodedGgmlDsv4HcPostLaunch, DecodedGgmlDsv4HcPreLaunch, DecodedGgmlGdnMmaLaunch,
@@ -2696,6 +2697,83 @@ impl ExecutionGraph {
         ))
     }
 
+    /// Fuses `unary_gated_op_kernel<op_silu, float>` + `quantize_mmq_q8_1<float, D4, scatter=false>`
+    /// (`ids == NULL`) into a single `amda_ggml_unary_gated_mmq_q8_1_d4` dispatch, eliding the dead
+    /// `F32` temp store when possible.
+    fn try_fuse_unary_gated_quantize_mmq_d4_staged(
+        &self,
+        topo: &[usize],
+        pos: usize,
+        mmvq_table: &MmvqNativeTable,
+        flags: &GraphFusionFlags,
+    ) -> Option<(StagedStep, usize)> {
+        if !flags.quantize_mmvq_fusion
+            || std::env::var("AMDA_DISABLE_UNARY_GATED_MMQ_D4").as_deref() == Ok("1")
+        {
+            return None;
+        }
+        let entry = mmvq_table.unary_gated_mmq_d4.as_ref()?;
+        let ug_idx = topo[pos];
+        if pos + 1 >= topo.len() || topo[pos + 1] != ug_idx + 1 {
+            return None;
+        }
+        let q_idx = topo[pos + 1];
+        if !self.is_linear_span(ug_idx, q_idx) {
+            return None;
+        }
+        let ug = decode_ggml_unary_gated_silu_node(&self.nodes[ug_idx])?;
+        let (q_orig_handle, q_meta, q_dims) =
+            decode_ggml_quantize_mmq_for_ug_fusion(&self.nodes[q_idx])?;
+        if !validate_unary_gated_quantize_mmq_pair(&ug, &q_dims) {
+            return None;
+        }
+        let dst_iv = ByteInterval::from_base_len(ug.dst_ptr, ug.k.saturating_mul(4));
+        let skip_dst_f32 = self.is_f32_temp_dead_after(topo, pos + 2, dst_iv, &[]);
+        let flat_contiguous = q_dims.ne1 == 1
+            && u64::from(q_dims.ne00) == ug.k
+            && ug.o0 == ug.n
+            && ug.o1 == ug.n;
+        let (eff_o0, eff_o1) = if flat_contiguous {
+            (q_dims.ne00, q_dims.ne00)
+        } else {
+            (ug.o0 as u32, ug.o1 as u32)
+        };
+        let ka = pack_ggml_unary_gated_mmq_d4_kernargs(
+            ug.x_ptr,
+            ug.g_ptr,
+            if skip_dst_f32 { 0 } else { ug.dst_ptr },
+            q_dims.vy_ptr,
+            q_dims.ne00,
+            q_dims.ne1,
+            eff_o0,
+            eff_o1,
+            q_dims.ne0,
+            q_dims.s01,
+        );
+        let access = unary_gated_mmq_d4_access_profile(&ug, &q_dims, !skip_dst_f32);
+        let _ = q_meta;
+        Some((
+            StagedStep::Kernel {
+                kernel_handle: entry.handle,
+                metadata: entry.metadata.clone(),
+                grid_dim: [q_dims.ne1, q_dims.ne0.div_ceil(512), 1],
+                block_dim: [amda_compiler::GGML_UNARY_GATED_MMQ_D4_THREADS, 1, 1],
+                shared_mem: 0,
+                kernarg_bytes: ka.to_vec(),
+                access,
+                recipe: Box::new(PacketRecipeKind::NativeUnaryGatedMmqD4 {
+                    ug_idx,
+                    ug_orig_handle: ug.orig_handle,
+                    qmmq_idx: q_idx,
+                    qmmq_orig_handle: q_orig_handle,
+                    dst_dead_after_pos: pos + 2,
+                    native_meta: entry.metadata.clone(),
+                }),
+            },
+            2,
+        ))
+    }
+
     /// Fuses a 1D `flash_attn_combine_results<D>` launch immediately followed by `quantize_q8_1`
     /// into a multi-CU (`grid = [n_heads, 1, 1]`, `block = [128, 1, 1]`) `amda_ggml_fattn_combine_q8_1`
     /// dispatch. When `vkq_parts_ptr` aliases `vy_q8_1_ptr` in `ggml`'s VMM pool and the following
@@ -4133,6 +4211,19 @@ impl ExecutionGraph {
                             live_quant = Some((q_src_idx, pos, q0_live));
                             continue;
                         }
+                        if let Some((fused_ug_d4, consumed)) = self
+                            .try_fuse_unary_gated_quantize_mmq_d4_staged(
+                                &topo,
+                                pos,
+                                table,
+                                &fusion_flags,
+                            )
+                        {
+                            staged_steps.push(fused_ug_d4);
+                            fused_pairs += consumed - 1;
+                            pos += consumed;
+                            continue;
+                        }
                     }
                     if let Some(comp) = compiler {
                         if let Some((fused_tp, consumed)) = self.try_fuse_tp_collective_staged(
@@ -5354,6 +5445,7 @@ enum NativeSimpleOpKind {
     Dsv4HcPost(ParsedGgmlDsv4HcPostSymbol),
     QuantizeMmqD4(ParsedGgmlQuantizeMmqSymbol),
     MmIdsHelper8(ParsedGgmlMmIdsHelperSymbol, u32),
+    RmsNormF32W64 { wave64: bool },
 }
 
 fn quantize_mmq_access_profile(dec: &DecodedGgmlQuantizeMmqLaunch) -> StepAccessProfile {
@@ -5548,6 +5640,14 @@ enum PacketRecipeKind {
         ug_orig_handle: KernelHandle,
         quant_idx: usize,
         quant_orig_handle: KernelHandle,
+        dst_dead_after_pos: usize,
+        native_meta: KernelMetadata,
+    },
+    NativeUnaryGatedMmqD4 {
+        ug_idx: usize,
+        ug_orig_handle: KernelHandle,
+        qmmq_idx: usize,
+        qmmq_orig_handle: KernelHandle,
         dst_dead_after_pos: usize,
         native_meta: KernelMetadata,
     },
@@ -6231,6 +6331,11 @@ fn packet_recipe_unchanged(
         | PacketRecipeKind::NativeUnaryGatedQ8_1 {
             ug_idx: rms_idx,
             quant_idx,
+            ..
+        }
+        | PacketRecipeKind::NativeUnaryGatedMmqD4 {
+            ug_idx: rms_idx,
+            qmmq_idx: quant_idx,
             ..
         } => !changed_nodes[*rms_idx] && !changed_nodes[*quant_idx],
         PacketRecipeKind::NativeRopeQkSetRowsV {
@@ -7194,6 +7299,268 @@ fn unary_gated_q8_1_access_profile(
     StepAccessProfile::exact(reads, writes)
 }
 
+#[derive(Debug, Clone, Copy)]
+struct DecodedQuantizeMmqUgDims {
+    x_ptr: u64,
+    vy_ptr: u64,
+    ne00: u32,
+    s01: u32,
+    ne0: u32,
+    ne1: u32,
+    vy_bytes: u64,
+}
+
+fn decode_ggml_quantize_mmq_for_ug_fusion(
+    node: &GraphNode,
+) -> Option<(KernelHandle, &KernelMetadata, DecodedQuantizeMmqUgDims)> {
+    let GraphNode::KernelLaunch {
+        kernel_handle,
+        quantize_mmq_symbol: Some(parsed),
+        metadata,
+        grid_dim,
+        block_dim,
+        kernarg_bytes,
+        ..
+    } = node
+    else {
+        return None;
+    };
+    if parsed.scatter {
+        return None;
+    }
+    let dec =
+        decode_ggml_quantize_mmq_launch(*parsed, metadata, *grid_dim, *block_dim, kernarg_bytes)?;
+    if dec.ids_ptr != 0 || dec.ne2 != 1 || dec.ne3 != 1 {
+        return None;
+    }
+    let ne00 = u32::try_from(dec.ne00).ok()?;
+    let ne0 = u32::try_from(dec.ne0).ok()?;
+    let s01 = u32::try_from(dec.s01).ok()?;
+    let vy_bytes = (dec.ne0 as u64)
+        .div_ceil(128)
+        .saturating_mul(144)
+        .saturating_mul(u64::from(dec.ne1));
+    Some((
+        *kernel_handle,
+        metadata,
+        DecodedQuantizeMmqUgDims {
+            x_ptr: dec.x_ptr,
+            vy_ptr: dec.vy_ptr,
+            ne00,
+            s01,
+            ne0,
+            ne1: dec.ne1,
+            vy_bytes,
+        },
+    ))
+}
+
+fn validate_unary_gated_quantize_mmq_pair(
+    ug: &DecodedUnaryGatedSilu,
+    q: &DecodedQuantizeMmqUgDims,
+) -> bool {
+    let exact_rows = u64::from(q.ne00) == ug.n
+        && ug.k == u64::from(q.ne00).saturating_mul(u64::from(q.ne1))
+        && (q.ne1 == 1 || q.s01 == q.ne00);
+    let flat_contiguous = q.ne1 == 1
+        && u64::from(q.ne00) == ug.k
+        && ug.o0 == ug.n
+        && ug.o1 == ug.n
+        && q.ne0 >= q.ne00;
+    if q.x_ptr != ug.dst_ptr
+        || (!exact_rows && !flat_contiguous)
+        || q.ne0 < 128
+        || (q.ne0 & 127) != 0
+        || q.ne0 < q.ne00
+        || ug.o0 > u64::from(u32::MAX)
+        || ug.o1 > u64::from(u32::MAX)
+    {
+        return false;
+    }
+    let vy_iv = ByteInterval::from_base_len(q.vy_ptr, q.vy_bytes);
+    let x_iv = ug.x_interval();
+    let g_iv = ug.g_interval();
+    let dst_iv = ug.dst_interval();
+    !vy_iv.overlaps(x_iv) && !vy_iv.overlaps(g_iv) && !vy_iv.overlaps(dst_iv)
+}
+
+fn unary_gated_mmq_d4_access_profile(
+    ug: &DecodedUnaryGatedSilu,
+    q: &DecodedQuantizeMmqUgDims,
+    write_dst_f32: bool,
+) -> StepAccessProfile {
+    let reads = vec![ug.x_interval(), ug.g_interval()];
+    let mut writes = vec![ByteInterval::from_base_len(q.vy_ptr, q.vy_bytes)];
+    if write_dst_f32 {
+        writes.push(ug.dst_interval());
+    }
+    StepAccessProfile::exact(reads, writes)
+}
+
+#[allow(clippy::type_complexity)]
+fn decode_ggml_rms_norm_f32_w64_launch(
+    metadata: &KernelMetadata,
+    ir_kernel: Option<&IrKernel>,
+    grid_dim: [u32; 3],
+    kernarg_bytes: &[u8],
+    is_wave64: bool,
+) -> Option<([u32; 3], [u32; 3], Vec<u8>, StepAccessProfile)> {
+    if grid_dim[0] == 0 || grid_dim[1] == 0 || grid_dim[2] != 1 {
+        return None;
+    }
+    let map = amda_compiler::fingerprint_ggml_rms_norm_f32(&metadata.name, metadata, ir_kernel)?;
+    let a = &metadata.args;
+    let x_ptr = read_ka_u64(kernarg_bytes, a[map.x_idx].offset as usize)?;
+    let dst_ptr = read_ka_u64(kernarg_bytes, a[map.dst_idx].offset as usize)?;
+    let ncols = read_ka_u32(kernarg_bytes, a[map.ncols_idx].offset as usize)?;
+    let nchannels = read_ka_u32(kernarg_bytes, a[map.nchannels_idx].offset as usize)?;
+    let nsamples = read_ka_u32(kernarg_bytes, a[map.nsamples_idx].offset as usize)?;
+    let stride_row = read_ka_u64(kernarg_bytes, a[map.stride_row_idx].offset as usize)? as i64;
+    let stride_ch = read_ka_u64(kernarg_bytes, a[map.stride_row_idx + 1].offset as usize)? as i64;
+    let eps = f32::from_bits(read_ka_u32(kernarg_bytes, a[map.eps_idx].offset as usize)?);
+    let nrows = grid_dim[0];
+    if x_ptr == 0
+        || dst_ptr == 0
+        || ncols < 4
+        || !ncols.is_multiple_of(4)
+        || nchannels != grid_dim[1]
+        || nsamples != 1
+        || stride_row < 0
+        || stride_ch < 0
+        || (nrows > 1 && stride_row < i64::from(ncols))
+    {
+        return None;
+    }
+    let (mul_ptr, mul_sr, mul_sc, mul_bytes) = if map.do_mul {
+        let p = read_ka_u64(kernarg_bytes, a[map.mul_ptr_idx].offset as usize)?;
+        let sr = read_ka_u64(kernarg_bytes, a[map.mul_stride_row_idx].offset as usize)? as i64;
+        let sc = read_ka_u64(kernarg_bytes, a[map.mul_stride_row_idx + 1].offset as usize)? as i64;
+        let m_nc = read_ka_u32(kernarg_bytes, a[map.mul_ncols_u3_idx].offset as usize + 8)?;
+        let m_nr = read_ka_u32(kernarg_bytes, a[map.mul_nrows_u3_idx].offset as usize + 8)?;
+        let m_nch = read_ka_u32(kernarg_bytes, a[map.mul_nrows_u3_idx + 1].offset as usize + 8)?;
+        let m_ns = read_ka_u32(kernarg_bytes, a[map.mul_nrows_u3_idx + 2].offset as usize + 8)?;
+        if p == 0
+            || m_nc != ncols
+            || (m_nr != 1 && m_nr != nrows)
+            || (m_nch != 1 && m_nch != nchannels)
+            || m_ns != 1
+            || sr < 0
+            || sc < 0
+        {
+            return None;
+        }
+        let eff_sr = if m_nr == 1 { 0 } else { sr };
+        let eff_sc = if m_nch == 1 { 0 } else { sc };
+        let span = u64::from(m_nch.saturating_sub(1))
+            .saturating_mul(eff_sc as u64)
+            .saturating_add(u64::from(m_nr.saturating_sub(1)).saturating_mul(eff_sr as u64))
+            .saturating_add(u64::from(ncols))
+            .saturating_mul(4);
+        (p, eff_sr, eff_sc, span)
+    } else {
+        (0, 0, 0, 0)
+    };
+    let (add_ptr, add_sr, add_sc, add_bytes) = if map.do_add {
+        let p = read_ka_u64(kernarg_bytes, a[map.add_ptr_idx].offset as usize)?;
+        let sr = read_ka_u64(kernarg_bytes, a[map.add_stride_row_idx].offset as usize)? as i64;
+        let sc = read_ka_u64(kernarg_bytes, a[map.add_stride_row_idx + 1].offset as usize)? as i64;
+        let a_nc = read_ka_u32(kernarg_bytes, a[map.add_ncols_u3_idx].offset as usize + 8)?;
+        let a_nr = read_ka_u32(kernarg_bytes, a[map.add_nrows_u3_idx].offset as usize + 8)?;
+        let a_nch = read_ka_u32(kernarg_bytes, a[map.add_nrows_u3_idx + 1].offset as usize + 8)?;
+        let a_ns = read_ka_u32(kernarg_bytes, a[map.add_nrows_u3_idx + 2].offset as usize + 8)?;
+        if p == 0
+            || a_nc != ncols
+            || (a_nr != 1 && a_nr != nrows)
+            || (a_nch != 1 && a_nch != nchannels)
+            || a_ns != 1
+            || sr < 0
+            || sc < 0
+        {
+            return None;
+        }
+        let eff_sr = if a_nr == 1 { 0 } else { sr };
+        let eff_sc = if a_nch == 1 { 0 } else { sc };
+        let span = u64::from(a_nch.saturating_sub(1))
+            .saturating_mul(eff_sc as u64)
+            .saturating_add(u64::from(a_nr.saturating_sub(1)).saturating_mul(eff_sr as u64))
+            .saturating_add(u64::from(ncols))
+            .saturating_mul(4);
+        (p, eff_sr, eff_sc, span)
+    } else {
+        (0, 0, 0, 0)
+    };
+    let scale_out = if map.do_scale {
+        f32::from_bits(read_ka_u32(kernarg_bytes, a[map.scale_out_idx].offset as usize)?)
+    } else {
+        1.0
+    };
+    if map.convert_dst_idx.is_some() {
+        return None;
+    }
+    let eff_sr_x = if nrows > 1 { stride_row } else { 0 };
+    let eff_sc_x = if nchannels > 1 { stride_ch } else { 0 };
+    let x_bytes = u64::from(nchannels.saturating_sub(1))
+        .saturating_mul(eff_sc_x as u64)
+        .saturating_add(u64::from(nrows.saturating_sub(1)).saturating_mul(eff_sr_x as u64))
+        .saturating_add(u64::from(ncols))
+        .saturating_mul(4);
+    let dst_bytes = u64::from(nchannels)
+        .saturating_mul(u64::from(nrows))
+        .saturating_mul(u64::from(ncols))
+        .saturating_mul(4);
+    let x_iv = ByteInterval::from_base_len(x_ptr, x_bytes);
+    let dst_iv = ByteInterval::from_base_len(dst_ptr, dst_bytes);
+    let exact_inplace = x_ptr == dst_ptr
+        && (nrows == 1 || eff_sr_x == i64::from(ncols))
+        && (nchannels == 1 || eff_sc_x == i64::from(nrows) * i64::from(ncols));
+    if dst_iv.overlaps(x_iv) && !exact_inplace {
+        return None;
+    }
+    if mul_ptr != 0 && dst_iv.overlaps(ByteInterval::from_base_len(mul_ptr, mul_bytes)) {
+        return None;
+    }
+    if add_ptr != 0 && dst_iv.overlaps(ByteInterval::from_base_len(add_ptr, add_bytes)) {
+        return None;
+    }
+    let pair_mode = is_wave64 && ncols <= 128 && nrows.is_multiple_of(2);
+    let mut flags = 0u32;
+    if pair_mode {
+        flags |= 1;
+    }
+    if map.do_add && map.do_scale {
+        flags |= 2;
+    }
+    let ka = pack_ggml_rms_norm_f32_w64_kernargs(
+        x_ptr,
+        dst_ptr,
+        mul_ptr,
+        add_ptr,
+        eff_sr_x,
+        eff_sc_x,
+        mul_sr,
+        mul_sc,
+        add_sr,
+        add_sc,
+        ncols,
+        nrows,
+        nchannels,
+        eps,
+        scale_out,
+        flags,
+    );
+    let wave = if is_wave64 { 64 } else { 32 };
+    let grid_x = if pair_mode { nrows / 2 } else { nrows };
+    let mut reads = vec![x_iv];
+    if mul_ptr != 0 {
+        reads.push(ByteInterval::from_base_len(mul_ptr, mul_bytes));
+    }
+    if add_ptr != 0 {
+        reads.push(ByteInterval::from_base_len(add_ptr, add_bytes));
+    }
+    let access = StepAccessProfile::exact(reads, vec![dst_iv]);
+    Some(([grid_x, nchannels, 1], [wave, 1, 1], ka.to_vec(), access))
+}
+
 #[allow(clippy::type_complexity)]
 fn try_decode_simple_native_override(
     node: &GraphNode,
@@ -7226,6 +7593,7 @@ fn try_decode_simple_native_override(
         quantize_mmq_symbol,
         mm_ids_helper_symbol,
         metadata,
+        ir_kernel,
         grid_dim,
         block_dim,
         kernarg_bytes,
@@ -7524,6 +7892,30 @@ fn try_decode_simple_native_override(
             NativeSimpleOpKind::MmIdsHelper8(parsed, native_threads),
             StepAccessProfile::unknown(),
         ));
+    }
+    if metadata.name.starts_with("_Z12rms_norm_f32I")
+        && std::env::var("AMDA_ENABLE_RMS_NORM_2D").as_deref() == Ok("1")
+    {
+        if let Some(entry) = table.rms_norm_f32_w64.as_ref() {
+            let wave64 = entry.metadata.wavefront_size == 64;
+            if let Some((ng, nb, nka, access)) = decode_ggml_rms_norm_f32_w64_launch(
+                metadata,
+                ir_kernel.as_deref(),
+                *grid_dim,
+                kernarg_bytes,
+                wave64,
+            ) {
+                return Some((
+                    entry.handle,
+                    entry.metadata.clone(),
+                    ng,
+                    nb,
+                    nka,
+                    NativeSimpleOpKind::RmsNormF32W64 { wave64 },
+                    access,
+                ));
+            }
+        }
     }
     None
 }
@@ -10283,6 +10675,84 @@ impl ExecutableGraph {
                                     !skip_dst_f32,
                                 ));
                             }
+                            PacketRecipeKind::NativeUnaryGatedMmqD4 {
+                                ug_idx,
+                                ug_orig_handle,
+                                qmmq_idx,
+                                qmmq_orig_handle,
+                                dst_dead_after_pos,
+                                native_meta,
+                            } => {
+                                let Some(ug) =
+                                    nodes.get(*ug_idx).and_then(decode_ggml_unary_gated_silu_node)
+                                else {
+                                    return Ok(Some(false));
+                                };
+                                let Some((q_orig_handle, _, q_dims)) = nodes
+                                    .get(*qmmq_idx)
+                                    .and_then(decode_ggml_quantize_mmq_for_ug_fusion)
+                                else {
+                                    return Ok(Some(false));
+                                };
+                                if ug.orig_handle != *ug_orig_handle
+                                    || q_orig_handle != *qmmq_orig_handle
+                                    || !validate_unary_gated_quantize_mmq_pair(&ug, &q_dims)
+                                {
+                                    return Ok(Some(false));
+                                }
+                                let dst_iv = ByteInterval::from_base_len(
+                                    ug.dst_ptr,
+                                    ug.k.saturating_mul(4),
+                                );
+                                let skip_dst_f32 = new_graph.is_f32_temp_dead_after(
+                                    &self.expected_topo,
+                                    *dst_dead_after_pos,
+                                    dst_iv,
+                                    &[],
+                                );
+                                let flat_contiguous = q_dims.ne1 == 1
+                                    && u64::from(q_dims.ne00) == ug.k
+                                    && ug.o0 == ug.n
+                                    && ug.o1 == ug.n;
+                                let (eff_o0, eff_o1) = if flat_contiguous {
+                                    (q_dims.ne00, q_dims.ne00)
+                                } else {
+                                    (ug.o0 as u32, ug.o1 as u32)
+                                };
+                                let ka = pack_ggml_unary_gated_mmq_d4_kernargs(
+                                    ug.x_ptr,
+                                    ug.g_ptr,
+                                    if skip_dst_f32 { 0 } else { ug.dst_ptr },
+                                    q_dims.vy_ptr,
+                                    q_dims.ne00,
+                                    q_dims.ne1,
+                                    eff_o0,
+                                    eff_o1,
+                                    q_dims.ne0,
+                                    q_dims.s01,
+                                );
+                                if !write_ka(&ka) {
+                                    return Ok(Some(false));
+                                }
+                                let cur_handle = KernelHandle(u64::from_le_bytes([
+                                    pkt[32], pkt[33], pkt[34], pkt[35], pkt[36], pkt[37], pkt[38],
+                                    pkt[39],
+                                ]));
+                                patch_packet_geometry_and_ka(
+                                    pkt,
+                                    cur_handle,
+                                    native_meta,
+                                    [q_dims.ne1, q_dims.ne0.div_ceil(512), 1],
+                                    [amda_compiler::GGML_UNARY_GATED_MMQ_D4_THREADS, 1, 1],
+                                    0,
+                                    ka_va,
+                                )?;
+                                set_access(unary_gated_mmq_d4_access_profile(
+                                    &ug,
+                                    &q_dims,
+                                    !skip_dst_f32,
+                                ));
+                            }
                             PacketRecipeKind::NativeRmsNormQ8_1Direct {
                                 rms_idx,
                                 rms_orig_handle,
@@ -10941,6 +11411,7 @@ impl ExecutableGraph {
                                     quantize_mmq_symbol,
                                     mm_ids_helper_symbol,
                                     metadata,
+                                    ir_kernel,
                                     grid_dim,
                                     block_dim,
                                     kernarg_bytes,
@@ -11290,6 +11761,20 @@ impl ExecutableGraph {
                                             dec.kernarg.to_vec(),
                                             StepAccessProfile::unknown(),
                                         )
+                                    }
+                                    NativeSimpleOpKind::RmsNormF32W64 { wave64 } => {
+                                        let Some((ng, nb, nka, access)) =
+                                            decode_ggml_rms_norm_f32_w64_launch(
+                                                metadata,
+                                                ir_kernel.as_deref(),
+                                                *grid_dim,
+                                                kernarg_bytes,
+                                                wave64,
+                                            )
+                                        else {
+                                            return Ok(Some(false));
+                                        };
+                                        (ng, nb, nka, access)
                                     }
                                     NativeSimpleOpKind::Dsv4HcPre(exp) => {
                                         if *dsv4_hc_pre_symbol != Some(exp) {
@@ -12264,6 +12749,7 @@ impl ExecutableGraph {
                 Some(
                     PacketRecipeKind::NativeRmsNormQ8_1 { native_meta, .. }
                     | PacketRecipeKind::NativeUnaryGatedQ8_1 { native_meta, .. }
+                    | PacketRecipeKind::NativeUnaryGatedMmqD4 { native_meta, .. }
                     | PacketRecipeKind::NativeRmsNormQ8_1Direct { native_meta, .. }
                     | PacketRecipeKind::NativeFattnCombineQ8_1 { native_meta, .. }
                     | PacketRecipeKind::NativeMmvqGluQ8_1 { native_meta, .. }

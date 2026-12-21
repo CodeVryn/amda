@@ -25,8 +25,9 @@ use amda_compiler::{
     GGML_FATTN_COMBINE_Q8_1_KERNEL_NAME, GGML_FATTN_MFMA_F16, GGML_FATTN_MFMA_F16_D256,
     GGML_GDN_F32_D128_KERNEL_NAME, GGML_GDN_MMA_D128_KERNEL_NAME,
     GGML_MM_IDS_HELPER_8_KERNEL_NAME, GGML_QUANTIZE_MMQ_Q8_1_D4_FANOUT_KERNEL_NAME,
-    GGML_QUANTIZE_MMQ_Q8_1_D4_KERNEL_NAME, GGML_RMS_NORM_Q8_1_KERNEL_NAME,
-    GGML_ROPE_QK_SET_ROWS_V_KERNEL_NAME, GGML_TOPK_MOE_W64_KERNEL_NAME,
+    GGML_QUANTIZE_MMQ_Q8_1_D4_KERNEL_NAME, GGML_RMS_NORM_F32_W64_KERNEL_NAME,
+    GGML_RMS_NORM_Q8_1_KERNEL_NAME, GGML_ROPE_QK_SET_ROWS_V_KERNEL_NAME,
+    GGML_TOPK_MOE_W64_KERNEL_NAME, GGML_UNARY_GATED_MMQ_D4_KERNEL_NAME,
     GGML_UNARY_GATED_Q8_1_KERNEL_NAME, WARP_PACK64_SUFFIX,
 };
 use amda_elf::{parse_hsaco, IsaTarget, KernelMetadata};
@@ -73,6 +74,10 @@ pub struct MmvqNativeTable {
     pub quantize_mmq_q8_1_d4_fanout: Option<MmvqNativeEntry>,
     /// Optional until `Q4_GEMV_AOT_TAG` rebuild (`v24`) includes `amda_ggml_mm_ids_helper_8`.
     pub mm_ids_helper_8: Option<MmvqNativeEntry>,
+    /// Optional until `Q4_GEMV_AOT_TAG` rebuild includes `amda_ggml_unary_gated_mmq_q8_1_d4`.
+    pub unary_gated_mmq_d4: Option<MmvqNativeEntry>,
+    /// Optional until `Q4_GEMV_AOT_TAG` rebuild includes `amda_ggml_rms_norm_f32_w64`.
+    pub rms_norm_f32_w64: Option<MmvqNativeEntry>,
 }
 
 impl MmvqNativeTable {
@@ -146,6 +151,14 @@ impl MmvqNativeTable {
         let quantize_mmq_q8_1_d4_fanout =
             Some(load_extra(GGML_QUANTIZE_MMQ_Q8_1_D4_FANOUT_KERNEL_NAME)?);
         let mm_ids_helper_8 = Some(load_extra(GGML_MM_IDS_HELPER_8_KERNEL_NAME)?);
+        let load_optional = |name: &str| -> Option<MmvqNativeEntry> {
+            backend
+                .get_kernel(code_object, name)
+                .ok()
+                .map(|(handle, metadata)| MmvqNativeEntry { handle, metadata })
+        };
+        let unary_gated_mmq_d4 = load_optional(GGML_UNARY_GATED_MMQ_D4_KERNEL_NAME);
+        let rms_norm_f32_w64 = load_optional(GGML_RMS_NORM_F32_W64_KERNEL_NAME);
         Ok(Self {
             code_object,
             single,
@@ -171,6 +184,8 @@ impl MmvqNativeTable {
             quantize_mmq_q8_1_d4,
             quantize_mmq_q8_1_d4_fanout,
             mm_ids_helper_8,
+            unary_gated_mmq_d4,
+            rms_norm_f32_w64,
         })
     }
 }
@@ -194,7 +209,10 @@ impl MmqNativeTable {
         let code_object = backend.load_code_object(device, &art.hsaco)?;
         let mut kernels = HashMap::with_capacity(amda_compiler::MMQ_KERNEL_COUNT);
         for variant in MmqTileVariant::ALL {
-            let optional = variant == MmqTileVariant::IdGluT64x32Sb;
+            let optional = matches!(
+                variant,
+                MmqTileVariant::IdGluT64x32Sb | MmqTileVariant::T128x64Sb
+            );
             for qtype in GgmlMmQuantType::MMQ_ALL {
                 let kname = ggml_mmq_kernel_name(variant, qtype);
                 match backend.get_kernel(code_object, &kname) {
@@ -202,7 +220,7 @@ impl MmqNativeTable {
                         kernels.insert((variant, qtype), MmvqNativeEntry { handle, metadata });
                     }
                     Err(_) if optional => {
-                        // Optional single-buffered variant absent in legacy 49-kernel v8 AOT bundle.
+                        // Optional single-buffered variant absent in legacy 49/56-kernel v8/v9 AOT bundles.
                     }
                     Err(e) => {
                         let _ = backend.unload_code_object(code_object);
@@ -217,17 +235,21 @@ impl MmqNativeTable {
         })
     }
 
-    /// Looks up `(variant, qtype)`, falling back from optional `IdGluT64x32Sb` to double-buffered
-    /// `IdGluT64x32` when loaded from a legacy 49-kernel `v8` AOT bundle.
+    /// Looks up `(variant, qtype)`, falling back from optional single-buffered variants
+    /// (`IdGluT64x32Sb`, `T128x64Sb`) to their double-buffered counterparts when loaded from a
+    /// legacy `49`/`56`-kernel `v8`/`v9` AOT bundle.
     pub fn get_with_fallback(
         &self,
         variant: MmqTileVariant,
         qtype: GgmlMmQuantType,
     ) -> Option<&MmvqNativeEntry> {
         self.kernels.get(&(variant, qtype)).or_else(|| {
-            (variant == MmqTileVariant::IdGluT64x32Sb)
-                .then(|| self.kernels.get(&(MmqTileVariant::IdGluT64x32, qtype)))
-                .flatten()
+            let fallback = match variant {
+                MmqTileVariant::IdGluT64x32Sb => MmqTileVariant::IdGluT64x32,
+                MmqTileVariant::T128x64Sb => MmqTileVariant::T128x64,
+                _ => return None,
+            };
+            self.kernels.get(&(fallback, qtype))
         })
     }
 }
@@ -353,7 +375,8 @@ impl LoadedModule {
         let eager_forced = std::env::var("AMDA_EAGER_MODULE_COMPILE").as_deref() == Ok("1")
             || amda_compiler::is_tile_gemm_module_request(data)
             || amda_compiler::is_flash_attn_module_request(data)
-            || amda_compiler::is_q4_gemv_module_request(data);
+            || amda_compiler::is_q4_gemv_module_request(data)
+            || amda_compiler::is_f32_mfma_module_request(data);
         let prefer_native_hsaco = backend
             .devices()
             .get(device)

@@ -15,7 +15,7 @@ use std::fmt::Write as _;
 /// Sentinel string passed to `cuModuleLoadData` to request the native quantized GEMV module.
 pub const Q4_GEMV_MODULE_SENTINEL: &str = "; AMDA_Q4_GEMV_MODULE";
 /// Versioned AOT / artifact-cache key tag for the multi-kernel quantized GEMV module.
-pub const Q4_GEMV_AOT_TAG: &[u8] = b"; AMDA_Q4_GEMV_MODULE v26";
+pub const Q4_GEMV_AOT_TAG: &[u8] = b"; AMDA_Q4_GEMV_MODULE v27";
 /// Maximum contraction width `K` (`ncols_x`) supported by native `mmvq` (`909 * 32 = 29,088`).
 pub const GGML_MMVQ_MAX_LDS_NCOLS: u32 = 29_088;
 /// Exported kernel symbol name for native `Q4_0 × F32 -> F32` GEMV.
@@ -86,6 +86,8 @@ const Q4_DATALAYOUT: &str = concat!(
 
 /// `AMDA_Q4_GEMV_MODULE` kernel count (`1` + `16` mmvq + `16` qkv3 + `1` rms + `1` fattn_combine + `8` glu_q8_1 + `1` rope + hybrid_ops).
 pub const Q4_GEMV_KERNEL_COUNT: usize = 44 + crate::hybrid_ops::HYBRID_OPS_KERNEL_COUNT;
+/// Legacy `v26` embedded AOT kernel count (prior to optional `unary_gated_mmq_q8_1_d4` and `rms_norm_f32_w64`).
+pub const Q4_GEMV_LEGACY_KERNEL_COUNT: usize = 44 + 17;
 
 /// Supported `ggml_type` quantized weight formats for native `mul_mat_vec_q` acceleration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -3957,6 +3959,7 @@ pub fn emit_q4_gemv_module_llvm_ir(target: IsaTarget) -> String {
          declare float @llvm.round.f32(float) #1\n\
          declare float @llvm.sqrt.f32(float) #1\n\
          declare float @llvm.amdgcn.rcp.f32(float) #1\n\
+         declare float @llvm.amdgcn.rsq.f32(float) #1\n\
          declare float @llvm.exp2.f32(float) #1\n\
          declare float @llvm.log2.f32(float) #1\n\
          declare float @llvm.sin.f32(float) #1\n\
