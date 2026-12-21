@@ -1313,6 +1313,22 @@ fn select_gemm_strategy(
             return GemmStrategy::Asm128x64;
         }
         if caps.has_asm_256x128 && n <= 512 && m > 8192 {
+            // On 256 CUs (MI355X), e.g. 18944x512 gives 74x4 = 296 WGs (1.16 waves) with 256x128
+            // vs 74x3 = 222 WGs (1.00 wave, 87% fill, +26% measured) with 256x224.
+            if cu_count == 256 && t_256x128 > cu {
+                let t_256x224 = u64::from(m.div_ceil(256))
+                    .saturating_mul(u64::from(n.div_ceil(224)))
+                    .saturating_mul(u64::from(batch.max(1)));
+                if caps.has_asm_256 && t_256x224 <= cu {
+                    return GemmStrategy::Asm256x224;
+                }
+                let t_256x256 = u64::from(m.div_ceil(256))
+                    .saturating_mul(u64::from(n.div_ceil(256)))
+                    .saturating_mul(u64::from(batch.max(1)));
+                if caps.has_asm_256x256 && t_256x256 <= cu {
+                    return GemmStrategy::Asm256x256;
+                }
+            }
             return GemmStrategy::Asm256x128;
         }
         if caps.has_asm_128 && n <= 512 && m > 8192 {
@@ -1717,14 +1733,18 @@ impl FastKernels {
             AsmShapeIdx::S128x64,
             AsmShapeIdx::S64x64,
         ] {
-            for dtype in [
-                AsmDtypeIdx::F16,
-                AsmDtypeIdx::Bf16,
-                AsmDtypeIdx::E4m3E4m3,
-                AsmDtypeIdx::E4m3E5m2,
-                AsmDtypeIdx::E5m2E4m3,
-                AsmDtypeIdx::E5m2E5m2,
-            ] {
+            let dtypes: &[AsmDtypeIdx] = match shape {
+                AsmShapeIdx::S256x256 | AsmShapeIdx::S256x224 | AsmShapeIdx::S128x128 => &[
+                    AsmDtypeIdx::F16,
+                    AsmDtypeIdx::Bf16,
+                    AsmDtypeIdx::E4m3E4m3,
+                    AsmDtypeIdx::E4m3E5m2,
+                    AsmDtypeIdx::E5m2E4m3,
+                    AsmDtypeIdx::E5m2E5m2,
+                ],
+                _ => &[AsmDtypeIdx::F16, AsmDtypeIdx::Bf16],
+            };
+            for &dtype in dtypes {
                 let kname = format!("amda_asm_gemm_{}_{}", shape.tag(), dtype.suffix());
                 if let Ok(cname) = CString::new(kname) {
                     asm_handles[shape as usize][dtype as usize] = get(&cname);
@@ -10687,6 +10707,15 @@ mod tests {
         assert_eq!(
             select_gemm_strategy(3200, 3200, 4096, 1, 256, caps),
             GemmStrategy::Asm256x224
+        );
+        // Tall-skinny 18944x512x3584: avoid 296-WG (1.16-wave) tail on 256 CUs; keep 304 CUs untouched.
+        assert_eq!(
+            select_gemm_strategy(18944, 512, 3584, 1, 256, caps),
+            GemmStrategy::Asm256x224
+        );
+        assert_eq!(
+            select_gemm_strategy(18944, 512, 3584, 1, 304, caps),
+            GemmStrategy::Asm256x128
         );
     }
 

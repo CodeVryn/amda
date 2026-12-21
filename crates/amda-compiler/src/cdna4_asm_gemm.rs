@@ -1,20 +1,17 @@
 //! Phase 1 CDNA4 (`gfx950` / MI355X) AMDGPU Assembly (`.s`) GEMM Microkernels.
 //!
-//! Unified 8-wave (`512` threads, `4x2` wave grid) single-buffered LDS `SIA3` + `s_setprio`
-//! microkernels across the 6 canonical tile shapes, mirroring the exact 120-byte kernarg ABI
-//! ([`amda_asm_gemm_kernel_args`]) and symbol naming (`amda_asm_gemm_{shape}_{dtype}`) of
-//! [`crate::cdna3_asm_gemm`], upgraded for CDNA4 double-rate MFMA and native OCP FP8:
-//! * FP16 / BF16 (`4` VGPRs = `1 × ds_read_b128` per operand, double-buffered operands):
-//!   - `amda_asm_gemm_256x256_{f16,bf16}`: `v_mfma_f32_32x32x16_{f16,bf16}`, `BK=128B` SB `64 KiB` LDS.
-//!   - `amda_asm_gemm_256x224_{f16,bf16}`: `v_mfma_f32_16x16x32_{f16,bf16}`, `BK=128B` SB `64 KiB` LDS.
-//!   - `amda_asm_gemm_256x128_{f16,bf16}`: `v_mfma_f32_16x16x32_{f16,bf16}`, `BK=128B` SB `48 KiB` LDS.
-//!   - `amda_asm_gemm_128x128_{f16,bf16}`: `v_mfma_f32_16x16x32_{f16,bf16}`, `BK=128B` SB `32 KiB` LDS.
-//!   - `amda_asm_gemm_128x64_{f16,bf16}`:  `v_mfma_f32_16x16x32_{f16,bf16}`, `BK=256B` SB `48 KiB` LDS.
-//!   - `amda_asm_gemm_64x64_{f16,bf16}`:   `v_mfma_f32_16x16x32_{f16,bf16}`, `BK=256B` SB `32 KiB` LDS.
-//! * OCP FP8 (`8` VGPRs = `2 × ds_read_b128` per operand, **NO** SWAR `-0.0` sanitizer, **NO** `alpha * 4.0`):
-//!   - `amda_asm_gemm_256x256_{e4m3_e4m3,e4m3_e5m2,e5m2_e4m3,e5m2_e5m2}`: `v_mfma_f32_32x32x64_f8f6f4 cbsz:{0|1} blgp:{0|1}`.
-//!   - `amda_asm_gemm_256x224_{e4m3_e4m3,e4m3_e5m2,e5m2_e4m3,e5m2_e5m2}`: `v_mfma_f32_16x16x128_f8f6f4 cbsz:{0|1} blgp:{0|1}`.
-//!   - `amda_asm_gemm_128x128_{e4m3_e4m3,e4m3_e5m2,e5m2_e4m3,e5m2_e5m2}`: `v_mfma_f32_16x16x128_f8f6f4 cbsz:{0|1} blgp:{0|1}`.
+//! Unified 8-wave (`512` threads, `4x2` wave grid) `SIA4` microkernels across the 6 canonical tile
+//! shapes, mirroring the exact 120-byte kernarg ABI ([`amda_asm_gemm_kernel_args`]) and symbol
+//! naming (`amda_asm_gemm_{shape}_{dtype}`) of [`crate::cdna3_asm_gemm`], tuned for CDNA4:
+//! * Direct global→LDS DMA (`buffer_load_dwordx4 ... offen lds` with pre-swizzled global column
+//!   offsets and per-wave `m0` base) — removes the 32-VGPR staging buffer and all `ds_write_b128`s.
+//! * Double-buffered LDS (`128 KiB <= 160 KiB/CU` for `256x256`/`256x224`, `96 KiB` for `256x128`,
+//!   `64 KiB` for `128x128`/`64x64`; single-buffered `48 KiB` on `128x64` to preserve 3 WGs/CU) with
+//!   a **single `s_barrier` per K-iteration**.
+//! * Double-buffered operand VGPRs (`op_slots = 2`) for all FP16/BF16 kernels **and** `256x256`
+//!   OCP FP8 (`248 <= 256` VGPRs), removing `s_nop 15` and cold `lgkmcnt(0)` stalls.
+//! * IEEE round-to-nearest-even FP16 epilogue conversion (`v_cvt_pk_f16_f32`).
+//! * OCP FP8 (`cbsz`/`blgp`, **NO** SWAR `-0.0` sanitizer, **NO** `alpha * 4.0`).
 
 use crate::cdna3_asm_gemm::{
     amda_asm_gemm_kernel_args, AsmGemmDtype, AsmGemmShape, AMDA_ASM_GEMM_KERNARG_BYTES,
@@ -25,6 +22,19 @@ use std::fmt::Write as _;
 
 /// Canonical `(shape, dtype)` variants emitted for `gfx950` (24 kernels).
 pub const CDNA4_ASM_GEMM_VARIANTS: [(AsmGemmShape, AsmGemmDtype); 24] = CDNA3_ASM_GEMM_VARIANTS;
+
+/// Whether `shape` uses double-buffered LDS on CDNA4 (`160 KiB/CU`).
+///
+/// `Tile128x64` stays single-buffered (`48 KiB`) so 3 WGs/CU (`144 KiB <= 160 KiB`) can reside.
+pub const fn cdna4_is_double_buffered(shape: AsmGemmShape) -> bool {
+    !matches!(shape, AsmGemmShape::Tile128x64)
+}
+
+/// Total LDS bytes reserved per workgroup for `shape` on CDNA4 (`gfx950`).
+pub const fn cdna4_lds_bytes(shape: AsmGemmShape) -> u32 {
+    let stages = if cdna4_is_double_buffered(shape) { 2 } else { 1 };
+    shape.lds_stage_bytes() * stages
+}
 
 /// Returns the canonical symbol name for `(shape, dtype)`.
 pub fn cdna4_asm_gemm_kernel_name(shape: AsmGemmShape, dtype: AsmGemmDtype) -> String {
@@ -42,7 +52,7 @@ pub fn cdna4_asm_gemm_kernel_metadata_list() -> Vec<KernelMetadata> {
                 symbol: format!("{name}.kd"),
                 name,
                 kernarg_segment_size: AMDA_ASM_GEMM_KERNARG_BYTES,
-                group_segment_fixed_size: shape.lds_bytes(),
+                group_segment_fixed_size: cdna4_lds_bytes(shape),
                 private_segment_fixed_size: 0,
                 wavefront_size: 64,
                 max_flat_workgroup_size: shape.threads(),
@@ -196,9 +206,13 @@ fn emit_single_kernel(out: &mut String, kid: usize, shape: AsmGemmShape, dtype: 
         (true, true) => bk_bytes / 64,
         (true, false) => bk_bytes / 128,
     };
-    // Single-buffer operands for FP8 (8 VGPRs/operand) so 256x256/256x224 fit <= 256 regs (1 WG/CU)
-    // and 128x128 fits <= 128 regs (2 WGs/CU). Double-buffer operands for FP16/BF16 (4 VGPRs/operand).
-    let op_slots = if is_fp8 { 1u32 } else { 2u32 };
+    let is_db = cdna4_is_double_buffered(shape);
+    let lds_stage_bytes = shape.lds_stage_bytes();
+    // Double-buffer operands for all FP16/BF16 tiles AND for Tile256x256 FP8 (direct global->LDS
+    // drops the 32-VGPR staging buffer so 24 + 96 = 120, total_vregs = 248 <= 256).
+    // Tile256x224 FP8 stays single-buffered (2x88+16+112=304 > 256); Tile128x128 FP8 stays
+    // single-buffered (96 <= 128 VGPRs) to keep 2 WGs/CU occupancy.
+    let op_slots = if !is_fp8 || is_32 { 2u32 } else { 1u32 };
 
     assert!(a_chunks <= 4 && b_chunks <= 4 && (1..=4).contains(&k_pairs));
     let gld_a_voff_base = 2u32;
@@ -207,10 +221,10 @@ fn emit_single_kernel(out: &mut String, kid: usize, shape: AsmGemmShape, dtype: 
     let rd_lds_b_base = rd_lds_a_base + k_pairs * dsr_per_op;
     let coords_end = rd_lds_b_base + k_pairs * dsr_per_op;
 
-    // Align global load buffer and operand buffers to 8 VGPRs so both 4- and 8-VGPR tuples are aligned.
+    // Align operand buffers to 8 VGPRs so both 4- and 8-VGPR tuples are aligned.
+    // Direct global->LDS DMA (`buffer_load_dwordx4 ... offen lds`) eliminates `gld_slot_regs`.
     let gld0_base = coords_end.next_multiple_of(8);
-    let gld_slot_regs = total_gld * 4;
-    let op_base = gld0_base + gld_slot_regs;
+    let op_base = gld0_base;
     assert!(op_base.is_multiple_of(4));
     if is_fp8 {
         assert!(op_base.is_multiple_of(8));
@@ -226,6 +240,7 @@ fn emit_single_kernel(out: &mut String, kid: usize, shape: AsmGemmShape, dtype: 
         accum_off.is_multiple_of(4) && accum_off >= 64 && total_vregs <= 256,
         "{name}: accum_off={accum_off} acc_regs={acc_regs} total_vregs={total_vregs}"
     );
+    let _ = total_gld;
 
     let _ = writeln!(
         out,
@@ -431,6 +446,9 @@ fn emit_single_kernel(out: &mut String, kid: usize, shape: AsmGemmShape, dtype: 
          \x20 s_mov_b32 s58, 0x7fc00000\n",
     );
 
+    // Pre-swizzle the global column offset so linear per-lane `buffer_load_dwordx4 ... offen lds`
+    // writes into LDS already bank-conflict-free (`LDS[r, c] = global[r, c ^ (r & 7)]`).
+    // Because XOR is self-inverse, the `ds_read_b128` XOR coordinate reads back exact logical order.
     let t0 = gld0_base;
     let t1 = gld0_base + 1;
     let t2 = gld0_base + 2;
@@ -438,16 +456,18 @@ fn emit_single_kernel(out: &mut String, kid: usize, shape: AsmGemmShape, dtype: 
     let chunk_mask = chunks_per_row - 1;
     let _ = write!(
         out,
-        "  v_lshrrev_b32_e32 v{t0}, {chunks_shift}, v0\n\
+        "  v_lshrrev_b32_e32 v{t0}, 6, v0\n\
+         \x20 s_nop 0\n\
+         \x20 v_readfirstlane_b32 s80, v{t0}\n\
+         \x20 s_lshl_b32 s80, s80, 10\n\
+         \x20 s_mov_b32 s86, {lds_stage_bytes}\n\
+         \x20 s_add_u32 s81, s80, s86\n\
+         \x20 v_lshrrev_b32_e32 v{t0}, {chunks_shift}, v0\n\
          \x20 v_and_b32_e32 v{t1}, {chunk_mask}, v0\n\
          \x20 v_and_b32_e32 v{t2}, 7, v{t0}\n\
-         \x20 v_xor_b32_e32 v{t2}, v{t1}, v{t2}\n\
-         \x20 v_lshlrev_b32_e32 v{t2}, 4, v{t2}\n\
-         \x20 v_lshlrev_b32_e32 v{t3}, {bk_shift}, v{t0}\n\
-         \x20 v_or_b32_e32 v1, v{t3}, v{t2}\n"
+         \x20 v_xor_b32_e32 v{t1}, v{t1}, v{t2}\n\
+         \x20 v_lshlrev_b32_e32 v{t1}, 4, v{t1}\n"
     );
-
-    let _ = writeln!(out, "  v_lshlrev_b32_e32 v{t1}, 4, v{t1}");
     for c in 0..a_chunks {
         let roff = c * step_rows;
         let _ = write!(
@@ -540,54 +560,64 @@ fn emit_single_kernel(out: &mut String, kid: usize, shape: AsmGemmShape, dtype: 
         }
     }
 
-    let gld_ops = || -> Vec<String> {
-        let mut ops = Vec::with_capacity(total_gld as usize);
+    // Each `buffer_load_dwordx4 ... offen lds` writes 512 * 16 = 8192 B across the 8 waves
+    // (`1024 B` per wave starting at `m0`). Bundling `s_mov/s_add m0` + `s_nop 0` with the load
+    // inside one `String` ensures `interleave_ops` never separates `m0` setup from its load.
+    let gld_lds_ops = |buf: u32| -> Vec<String> {
+        let buf_m0 = if buf == 0 { "s80" } else { "s81" };
+        let mut ops = Vec::with_capacity((a_chunks + b_chunks) as usize);
         for c in 0..a_chunks {
-            let vdst = gld0_base + c * 4;
+            let voff = gld_a_voff_base + c;
+            let m0_setup = if c == 0 {
+                format!("  s_mov_b32 m0, {buf_m0}\n")
+            } else {
+                format!("  s_add_u32 m0, {buf_m0}, {}\n", c * 8192)
+            };
             ops.push(format!(
-                "  buffer_load_dwordx4 v[{vdst}:{}], v{}, s[60:63], s55 offen\n",
-                vdst + 3,
-                gld_a_voff_base + c
+                "{m0_setup}  s_nop 0\n  buffer_load_dwordx4 v{voff}, s[60:63], s55 offen lds\n"
             ));
         }
         for c in 0..b_chunks {
-            let vdst = gld0_base + a_chunks * 4 + c * 4;
+            let voff = gld_b_voff_base + c;
+            let lds_off = sb_off + c * 8192;
             ops.push(format!(
-                "  buffer_load_dwordx4 v[{vdst}:{}], v{}, s[64:67], s55 offen\n",
-                vdst + 3,
-                gld_b_voff_base + c
+                "  s_add_u32 m0, {buf_m0}, {lds_off}\n  s_nop 0\n  buffer_load_dwordx4 v{voff}, s[64:67], s55 offen lds\n"
             ));
         }
         ops
     };
 
-    let dsw_ops = |lds_base: u32| -> Vec<String> {
-        let mut ops = Vec::with_capacity(total_gld as usize);
-        for c in 0..a_chunks {
-            let vsrc = gld0_base + c * 4;
-            let off = lds_base + c * step_rows * bk_bytes;
-            ops.push(format!(
-                "  ds_write_b128 v1, v[{vsrc}:{}] offset:{off}\n",
-                vsrc + 3
-            ));
+    // Toggle `rd_lds_a`/`rd_lds_b` between stage 0 (`+0`) and stage 1 (`+lds_stage_bytes`).
+    // Works for both power-of-two (65536, 32768) and non-power-of-two (49152) stage sizes while
+    // keeping every `ds_read_b128` immediate `offset:` strictly within 16 bits (`<= 45056`).
+    let emit_flip_rd_stage = |out: &mut String, to_stage: u32| {
+        if !is_db {
+            return;
         }
-        for c in 0..b_chunks {
-            let vsrc = gld0_base + a_chunks * 4 + c * 4;
-            let off = lds_base + sb_off + c * step_rows * bk_bytes;
-            ops.push(format!(
-                "  ds_write_b128 v1, v[{vsrc}:{}] offset:{off}\n",
-                vsrc + 3
-            ));
+        let n_coords = k_pairs * dsr_per_op;
+        if to_stage == 1 {
+            for idx in 0..n_coords {
+                let _ = writeln!(out, "  v_add_u32_e32 v{}, s86, v{}", rd_lds_a_base + idx, rd_lds_a_base + idx);
+            }
+            for idx in 0..n_coords {
+                let _ = writeln!(out, "  v_add_u32_e32 v{}, s86, v{}", rd_lds_b_base + idx, rd_lds_b_base + idx);
+            }
+        } else {
+            for idx in 0..n_coords {
+                let _ = writeln!(out, "  v_subrev_u32_e32 v{}, s86, v{}", rd_lds_a_base + idx, rd_lds_a_base + idx);
+            }
+            for idx in 0..n_coords {
+                let _ = writeln!(out, "  v_subrev_u32_e32 v{}, s86, v{}", rd_lds_b_base + idx, rd_lds_b_base + idx);
+            }
         }
-        ops
     };
 
-    let dsr_stage_ops = |pair: u32, reg_slot: u32, lds_base: u32| -> Vec<String> {
+    let dsr_stage_ops = |pair: u32, reg_slot: u32| -> Vec<String> {
         let p_reg = op_base + reg_slot * pair_stride;
         let sub_stride = mfma_mn * bk_bytes;
         let mut ops = Vec::with_capacity(((m_sub + n_sub) * dsr_per_op) as usize);
         for mi in 0..m_sub {
-            let off = lds_base + mi * sub_stride;
+            let off = mi * sub_stride;
             for h in 0..dsr_per_op {
                 let vdst = p_reg + mi * op_regs + h * 4;
                 ops.push(format!(
@@ -598,7 +628,7 @@ fn emit_single_kernel(out: &mut String, kid: usize, shape: AsmGemmShape, dtype: 
             }
         }
         for ni in 0..n_sub {
-            let off = lds_base + sb_off + ni * sub_stride;
+            let off = sb_off + ni * sub_stride;
             for h in 0..dsr_per_op {
                 let vdst = p_reg + pair_a_regs + ni * op_regs + h * 4;
                 ops.push(format!(
@@ -641,204 +671,190 @@ fn emit_single_kernel(out: &mut String, kid: usize, shape: AsmGemmShape, dtype: 
         ops
     };
 
-    // ==================== SINGLE-BUFFERED LDS `SIA3` K-LOOP PIPELINE ====================
-    for op in gld_ops() {
+    // ==================== CDNA4 DIRECT-TO-LDS `SIA4` K-LOOP PIPELINE ====================
+    // Prologue: load tile 0 directly into LDS buf 0, wait, barrier, issue pair 0 `ds_read`.
+    for op in gld_lds_ops(0) {
         out.push_str(&op);
     }
     let _ = writeln!(out, "  s_add_u32 s55, s55, {bk_bytes}");
-    out.push_str("  s_waitcnt vmcnt(0)\n");
-    for op in dsw_ops(0) {
+    out.push_str("  s_waitcnt vmcnt(0)\n  s_barrier\n");
+    for op in dsr_stage_ops(0, 0) {
         out.push_str(&op);
     }
-    out.push_str("  s_waitcnt lgkmcnt(0)\n  s_barrier\n");
-    for op in dsr_stage_ops(0, 0, 0) {
-        out.push_str(&op);
-    }
-    let _ = write!(
-        out,
-        "  s_cmp_eq_u32 s56, 1\n\
-         \x20 s_cbranch_scc1 {lpfx}_drain\n"
-    );
+    if is_db {
+        // Handle single-tile K (T == 1) without issuing an OOB prefetch into buf 1.
+        let _ = write!(
+            out,
+            "  s_cmp_eq_u32 s56, 1\n\
+             \x20 s_cbranch_scc1 {lpfx}_drain_0\n"
+        );
+        // Prefetch tile 1 directly into LDS buf 1 while tile 0 computes.
+        for op in gld_lds_ops(1) {
+            out.push_str(&op);
+        }
+        let _ = write!(
+            out,
+            "  s_add_u32 s55, s55, {bk_bytes}\n\
+             \x20 s_sub_u32 s56, s56, 1\n"
+        );
 
-    if op_slots == 1 {
-        // FP8 single-buffered operand pipeline (`k_pairs == 1` or `2`):
-        // avoids VGPR bloat so 256x256/256x224 stay <= 256 regs and 128x128 stays <= 128 regs.
-        let _ = writeln!(out, "{lpfx}_loop:");
-        if k_pairs == 1 {
+        let emit_db_stage = |out: &mut String, cur_buf: u32, do_gld: bool| {
+            let nxt_buf = cur_buf ^ 1;
+            if op_slots == 2 {
+                for pair in 0..(k_pairs - 1) {
+                    let cur_slot = pair & 1;
+                    let nxt_slot = cur_slot ^ 1;
+                    out.push_str("  s_waitcnt lgkmcnt(0)\n  s_setprio 1\n");
+                    let mf = mfma_ops(cur_slot);
+                    let rds = dsr_stage_ops(pair + 1, nxt_slot);
+                    interleave_ops(out, &mf, &rds);
+                    out.push_str("  s_setprio 0\n");
+                }
+                let last_slot = (k_pairs - 1) & 1;
+                // Wait for this wave's final `ds_read` of `cur_buf` AND `nxt_buf` DMA,
+                // then execute a single `s_barrier` covering both edges at once.
+                out.push_str("  s_waitcnt lgkmcnt(0)\n  s_waitcnt vmcnt(0)\n  s_barrier\n");
+                emit_flip_rd_stage(out, nxt_buf);
+                out.push_str("  s_setprio 1\n");
+                let mf = mfma_ops(last_slot);
+                let r0 = dsr_stage_ops(0, 0);
+                let g2 = if do_gld { gld_lds_ops(cur_buf) } else { Vec::new() };
+                let mut comb = Vec::with_capacity(r0.len() + g2.len());
+                for i in 0..r0.len().max(g2.len()) {
+                    if i < g2.len() {
+                        comb.push(g2[i].clone());
+                    }
+                    if i < r0.len() {
+                        comb.push(r0[i].clone());
+                    }
+                }
+                interleave_ops(out, &mf, &comb);
+                out.push_str("  s_setprio 0\n");
+            } else {
+                // Single-buffered operand FP8 tiles (`Tile256x224`, `Tile128x128`, `k_pairs == 1`).
+                assert_eq!(k_pairs, 1);
+                out.push_str("  s_waitcnt lgkmcnt(0)\n  s_setprio 1\n");
+                for m in &mfma_ops(0) {
+                    out.push_str(m);
+                }
+                out.push_str("  s_setprio 0\n  s_waitcnt vmcnt(0)\n  s_barrier\n");
+                emit_flip_rd_stage(out, nxt_buf);
+                out.push_str("  s_nop 4\n");
+                if do_gld {
+                    for op in gld_lds_ops(cur_buf) {
+                        out.push_str(&op);
+                    }
+                }
+                for op in dsr_stage_ops(0, 0) {
+                    out.push_str(&op);
+                }
+            }
+            if do_gld {
+                let _ = write!(
+                    out,
+                    "  s_add_u32 s55, s55, {bk_bytes}\n\
+                     \x20 s_sub_u32 s56, s56, 1\n"
+                );
+            }
+        };
+
+        let emit_drain = |out: &mut String, label: &str| {
+            let _ = writeln!(out, "{label}:");
+            if op_slots == 2 {
+                for pair in 0..k_pairs {
+                    let cur_slot = pair & 1;
+                    let nxt_slot = cur_slot ^ 1;
+                    out.push_str("  s_waitcnt lgkmcnt(0)\n  s_setprio 1\n");
+                    let mf = mfma_ops(cur_slot);
+                    if pair + 1 < k_pairs {
+                        let rds = dsr_stage_ops(pair + 1, nxt_slot);
+                        interleave_ops(out, &mf, &rds);
+                    } else {
+                        interleave_ops(out, &mf, &[]);
+                    }
+                    out.push_str("  s_setprio 0\n");
+                }
+            } else {
+                assert_eq!(k_pairs, 1);
+                out.push_str("  s_waitcnt lgkmcnt(0)\n  s_setprio 1\n");
+                for m in &mfma_ops(0) {
+                    out.push_str(m);
+                }
+                out.push_str("  s_setprio 0\n");
+            }
+            let _ = writeln!(out, "  s_branch {lpfx}_epi");
+        };
+
+        let _ = write!(
+            out,
+            "{lpfx}_loop_s0:\n\
+             \x20 s_cmp_eq_u32 s56, 1\n\
+             \x20 s_cbranch_scc1 {lpfx}_last_s0\n"
+        );
+        emit_db_stage(out, 0, true);
+        let _ = write!(
+            out,
+            "  s_cmp_eq_u32 s56, 1\n\
+             \x20 s_cbranch_scc1 {lpfx}_last_s1\n"
+        );
+        emit_db_stage(out, 1, true);
+        let _ = writeln!(out, "  s_branch {lpfx}_loop_s0");
+
+        let _ = writeln!(out, "{lpfx}_last_s0:");
+        emit_db_stage(out, 0, false);
+        let _ = writeln!(out, "  s_branch {lpfx}_drain_1");
+
+        let _ = writeln!(out, "{lpfx}_last_s1:");
+        emit_db_stage(out, 1, false);
+        emit_drain(out, &format!("{lpfx}_drain_0"));
+        emit_drain(out, &format!("{lpfx}_drain_1"));
+    } else {
+        // Single-buffered direct-LDS (`Tile128x64`, `48 KiB` so 3 WGs/CU fit in 160 KiB).
+        assert_eq!(op_slots, 2);
+        let _ = write!(
+            out,
+            "  s_cmp_eq_u32 s56, 1\n\
+             \x20 s_cbranch_scc1 {lpfx}_drain\n\
+             {lpfx}_loop:\n"
+        );
+        for pair in 0..(k_pairs - 1) {
+            let cur_slot = pair & 1;
+            let nxt_slot = cur_slot ^ 1;
             out.push_str("  s_waitcnt lgkmcnt(0)\n  s_setprio 1\n");
-            let mf = mfma_ops(0);
-            let g2 = gld_ops();
-            interleave_ops(out, &mf, &g2);
+            let mf = mfma_ops(cur_slot);
+            let rds = dsr_stage_ops(pair + 1, nxt_slot);
+            interleave_ops(out, &mf, &rds);
             out.push_str("  s_setprio 0\n");
-            let _ = writeln!(out, "  s_add_u32 s55, s55, {bk_bytes}");
-            out.push_str("  s_barrier\n  s_waitcnt vmcnt(0)\n");
-            for op in dsw_ops(0) {
-                out.push_str(&op);
-            }
-            out.push_str("  s_waitcnt lgkmcnt(0)\n  s_barrier\n");
-            for op in dsr_stage_ops(0, 0, 0) {
-                out.push_str(&op);
-            }
-        } else {
-            // `k_pairs == 2` (`Tile256x256` FP8 with `32x32x64_f8f6f4`).
-            assert_eq!(k_pairs, 2);
-            out.push_str("  s_waitcnt lgkmcnt(0)\n  s_setprio 1\n");
-            let mf0 = mfma_ops(0);
-            let g2 = gld_ops();
-            interleave_ops(out, &mf0, &g2);
-            out.push_str("  s_setprio 0\n");
-            let _ = writeln!(out, "  s_add_u32 s55, s55, {bk_bytes}");
-            // Separate previous MFMA srcA/srcB reads from overwriting single operand buffer.
-            out.push_str("  s_nop 15\n");
-            for op in dsr_stage_ops(1, 0, 0) {
-                out.push_str(&op);
-            }
-            out.push_str("  s_waitcnt lgkmcnt(0)\n  s_setprio 1\n");
-            let mf1 = mfma_ops(0);
-            for m in &mf1 {
-                out.push_str(m);
-            }
-            out.push_str("  s_setprio 0\n  s_barrier\n  s_waitcnt vmcnt(0)\n");
-            for op in dsw_ops(0) {
-                out.push_str(&op);
-            }
-            out.push_str("  s_waitcnt lgkmcnt(0)\n  s_barrier\n");
-            for op in dsr_stage_ops(0, 0, 0) {
-                out.push_str(&op);
-            }
+        }
+        let last_slot = (k_pairs - 1) & 1;
+        out.push_str("  s_waitcnt lgkmcnt(0)\n  s_barrier\n  s_setprio 1\n");
+        let mf_last = mfma_ops(last_slot);
+        let g_next = gld_lds_ops(0);
+        interleave_ops(out, &mf_last, &g_next);
+        out.push_str("  s_setprio 0\n");
+        let _ = write!(
+            out,
+            "  s_add_u32 s55, s55, {bk_bytes}\n\
+             \x20 s_waitcnt vmcnt(0)\n\
+             \x20 s_barrier\n"
+        );
+        for op in dsr_stage_ops(0, 0) {
+            out.push_str(&op);
         }
         let _ = write!(
             out,
             "  s_sub_u32 s56, s56, 1\n\
              \x20 s_cmp_gt_u32 s56, 1\n\
-             \x20 s_cbranch_scc1 {lpfx}_loop\n"
+             \x20 s_cbranch_scc1 {lpfx}_loop\n\
+             {lpfx}_drain:\n"
         );
-        let _ = writeln!(out, "{lpfx}_drain:");
         for pair in 0..k_pairs {
+            let cur_slot = pair & 1;
+            let nxt_slot = cur_slot ^ 1;
             out.push_str("  s_waitcnt lgkmcnt(0)\n  s_setprio 1\n");
-            for m in &mfma_ops(0) {
-                out.push_str(m);
-            }
-            out.push_str("  s_setprio 0\n");
+            let mf = mfma_ops(cur_slot);
             if pair + 1 < k_pairs {
-                out.push_str("  s_nop 15\n");
-                for op in dsr_stage_ops(pair + 1, 0, 0) {
-                    out.push_str(&op);
-                }
-            }
-        }
-        let _ = writeln!(out, "  s_branch {lpfx}_epi");
-    } else {
-        // FP16/BF16 double-buffered operand `SIA3` pipeline (`k_pairs == 2` or `4`).
-        let emit_dsw_and_mf1 = |out: &mut String, last_cur: u32, tail_ops: &[String]| {
-            out.push_str("  s_waitcnt lgkmcnt(0)\n  s_barrier\n  s_waitcnt vmcnt(0)\n  s_setprio 1\n");
-            let mf = mfma_ops(last_cur);
-            let mid = mf.len() / 2;
-            let dsw = dsw_ops(0);
-            interleave_ops(out, &mf[..mid], &dsw);
-            out.push_str("  s_setprio 0\n  s_waitcnt lgkmcnt(0)\n  s_barrier\n  s_setprio 1\n");
-            interleave_ops(out, &mf[mid..], tail_ops);
-            out.push_str("  s_setprio 0\n");
-        };
-
-        if k_pairs == 4 {
-            let _ = writeln!(out, "{lpfx}_loop:");
-            out.push_str("  s_waitcnt lgkmcnt(0)\n  s_setprio 1\n");
-            let mf_p0 = mfma_ops(0);
-            let r1 = dsr_stage_ops(1, 1, 0);
-            let g2 = gld_ops();
-            let mut comb_p0 = Vec::with_capacity(r1.len() + g2.len());
-            for i in 0..r1.len().max(g2.len()) {
-                if i < r1.len() {
-                    comb_p0.push(r1[i].clone());
-                }
-                if i < g2.len() {
-                    comb_p0.push(g2[i].clone());
-                }
-            }
-            interleave_ops(out, &mf_p0, &comb_p0);
-            out.push_str("  s_setprio 0\n");
-            let _ = writeln!(out, "  s_add_u32 s55, s55, {bk_bytes}");
-
-            for pair in 1..(k_pairs - 1) {
-                let cur = pair & 1;
-                let nxt = cur ^ 1;
-                out.push_str("  s_waitcnt lgkmcnt(0)\n  s_setprio 1\n");
-                let mf = mfma_ops(cur);
-                let rds = dsr_stage_ops(pair + 1, nxt, 0);
-                interleave_ops(out, &mf, &rds);
-                out.push_str("  s_setprio 0\n");
-            }
-            let last_cur = (k_pairs - 1) & 1;
-            let r0 = dsr_stage_ops(0, 0, 0);
-            emit_dsw_and_mf1(out, last_cur, &r0);
-            let _ = write!(
-                out,
-                "  s_sub_u32 s56, s56, 1\n\
-                 \x20 s_cmp_gt_u32 s56, 1\n\
-                 \x20 s_cbranch_scc1 {lpfx}_loop\n"
-            );
-        } else {
-            assert_eq!(k_pairs, 2);
-            for op in gld_ops() {
-                out.push_str(&op);
-            }
-            let _ = write!(
-                out,
-                "  s_add_u32 s55, s55, {bk_bytes}\n\
-                 \x20 s_sub_u32 s56, s56, 1\n\
-                 \x20 s_cmp_eq_u32 s56, 1\n\
-                 \x20 s_cbranch_scc1 {lpfx}_penult\n\
-                 \x20 s_sub_u32 s56, s56, 1\n"
-            );
-
-            let emit_body_tail = |out: &mut String, do_gld: bool| {
-                for pair in 0..(k_pairs - 1) {
-                    let cur = pair & 1;
-                    let nxt = cur ^ 1;
-                    out.push_str("  s_waitcnt lgkmcnt(0)\n  s_setprio 1\n");
-                    let mf = mfma_ops(cur);
-                    let rds = dsr_stage_ops(pair + 1, nxt, 0);
-                    interleave_ops(out, &mf, &rds);
-                    out.push_str("  s_setprio 0\n");
-                }
-                let last_cur = (k_pairs - 1) & 1;
-                let r0 = dsr_stage_ops(0, 0, 0);
-                let g2 = if do_gld { gld_ops() } else { Vec::new() };
-                let mut comb = Vec::with_capacity(r0.len() + g2.len());
-                for i in 0..r0.len().max(g2.len()) {
-                    if i < r0.len() {
-                        comb.push(r0[i].clone());
-                    }
-                    if i < g2.len() {
-                        comb.push(g2[i].clone());
-                    }
-                }
-                emit_dsw_and_mf1(out, last_cur, &comb);
-            };
-
-            let _ = writeln!(out, "{lpfx}_loop:");
-            emit_body_tail(out, true);
-            let _ = write!(
-                out,
-                "  s_add_u32 s55, s55, {bk_bytes}\n\
-                 \x20 s_sub_u32 s56, s56, 1\n\
-                 \x20 s_cmp_gt_u32 s56, 0\n\
-                 \x20 s_cbranch_scc1 {lpfx}_loop\n"
-            );
-
-            let _ = writeln!(out, "{lpfx}_penult:");
-            emit_body_tail(out, false);
-        }
-
-        let _ = writeln!(out, "{lpfx}_drain:");
-        for pair in 0..k_pairs {
-            let cur = pair & 1;
-            let nxt = cur ^ 1;
-            out.push_str("  s_waitcnt lgkmcnt(0)\n  s_setprio 1\n");
-            let mf = mfma_ops(cur);
-            if pair + 1 < k_pairs {
-                let rds = dsr_stage_ops(pair + 1, nxt, 0);
+                let rds = dsr_stage_ops(pair + 1, nxt_slot);
                 interleave_ops(out, &mf, &rds);
             } else {
                 interleave_ops(out, &mf, &[]);
@@ -1094,8 +1110,8 @@ fn emit_single_kernel(out: &mut String, kid: usize, shape: AsmGemmShape, dtype: 
     let emit_cvts = |out: &mut String, mode: &str| {
         if mode == "f16" {
             out.push_str(
-                "  v_cvt_pkrtz_f16_f32 v36, v32, v33\n\
-                 \x20 v_cvt_pkrtz_f16_f32 v37, v34, v35\n",
+                "  v_cvt_pk_f16_f32 v36, v32, v33\n\
+                 \x20 v_cvt_pk_f16_f32 v37, v34, v35\n",
             );
         } else {
             out.push_str("  v_mov_b32_e32 v37, s58\n");
@@ -1379,7 +1395,7 @@ fn emit_single_kernel(out: &mut String, kid: usize, shape: AsmGemmShape, dtype: 
          \x20 .amdhsa_dx10_clamp 1\n\
          \x20 .amdhsa_ieee_mode 1\n\
          .end_amdhsa_kernel\n\n",
-        shape.lds_bytes()
+        cdna4_lds_bytes(shape)
     );
 }
 
@@ -1401,12 +1417,23 @@ mod tests {
         assert!(asm.contains("v_mfma_f32_16x16x32_bf16"));
         assert!(asm.contains("v_mfma_f32_32x32x64_f8f6f4"));
         assert!(asm.contains("v_mfma_f32_16x16x128_f8f6f4"));
+        assert!(asm.contains("buffer_load_dwordx4"));
+        assert!(asm.contains("offen lds"));
+        assert!(!asm.contains("ds_write_b128"), "CDNA4 SIA4 must DMA directly to LDS");
+        assert!(asm.contains("v_cvt_pk_f16_f32"), "CDNA4 FP16 epilogue must use RNE conversion");
+        assert!(!asm.contains("v_cvt_pkrtz_f16_f32"), "CDNA4 FP16 epilogue must not truncate");
         assert!(asm.contains("cbsz:0 blgp:0"));
         assert!(asm.contains("cbsz:0 blgp:1"));
         assert!(asm.contains("cbsz:1 blgp:0"));
         assert!(asm.contains("cbsz:1 blgp:1"));
         assert!(!asm.contains("0x7f7f7f7f"), "CDNA4 OCP FP8 must not emit FNUZ SWAR");
         assert!(!asm.contains("s_bitcmp1_b32 s37, 8"), "CDNA4 OCP FP8 must not branch on FNUZ sanitize flag");
+        assert_eq!(cdna4_lds_bytes(AsmGemmShape::Tile256x256), 131_072);
+        assert_eq!(cdna4_lds_bytes(AsmGemmShape::Tile256x224), 131_072);
+        assert_eq!(cdna4_lds_bytes(AsmGemmShape::Tile256x128), 98_304);
+        assert_eq!(cdna4_lds_bytes(AsmGemmShape::Tile128x128), 65_536);
+        assert_eq!(cdna4_lds_bytes(AsmGemmShape::Tile128x64), 49_152);
+        assert_eq!(cdna4_lds_bytes(AsmGemmShape::Tile64x64), 65_536);
         assert_eq!(cdna4_asm_gemm_kernel_metadata_list().len(), 24);
     }
 
