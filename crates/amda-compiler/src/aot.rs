@@ -31,7 +31,7 @@ pub static CORE_BUILTIN_AOT_BYTES: &[u8] = include_bytes!("../assets/core_builti
 /// Matches [`crate::cache::ArtifactCache::compute_key`] when external LLVM is active (`llvm = 1`),
 /// remaining invariant even when `AMDA_DISABLE_EXTERNAL_LLVM=1` or `llc` is absent at runtime.
 pub fn compute_aot_key(epoch: &str, target: IsaTarget, tier: CompileTier, source: &[u8]) -> [u8; 32] {
-    let mut buf = Vec::with_capacity(epoch.len() + 26 + source.len());
+    let mut buf = Vec::with_capacity(epoch.len() + 42 + source.len());
     buf.extend_from_slice(epoch.as_bytes());
     buf.push(0);
     buf.extend_from_slice(target.as_str().as_bytes());
@@ -41,6 +41,9 @@ pub fn compute_aot_key(epoch: &str, target: IsaTarget, tier: CompileTier, source
     if tier == CompileTier::Tier1Optimizing {
         buf.push(1u8);
         buf.push(0);
+    }
+    if target == IsaTarget::Gfx1030 && tier == CompileTier::Tier1Optimizing {
+        buf.extend_from_slice(b"gfx1030-llvm-v2\0");
     }
     buf.extend_from_slice(source);
     sha256(&buf)

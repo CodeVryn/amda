@@ -2349,4 +2349,84 @@ mod tests {
         assert!(llvm.contains("or i64"), "missing i64 combine in:\n{llvm}");
         validate_llvm_ir(&llvm).expect("copysign LLVM IR must validate");
     }
+
+    #[test]
+    fn llvm_ir_disables_unaligned_access_mode_only_on_gfx1030() {
+        const MINIMAL_PTX: &str = r#"
+            .version 8.0
+            .target sm_80
+            .address_size 64
+            .visible .entry noop_k(.param .u64 out_ptr) {
+                .reg .u64 %rd<2>;
+                ld.param.u64 %rd1, [out_ptr];
+                st.global.u32 [%rd1], 0;
+                ret;
+            }
+        "#;
+        let parsed = parse_ptx(MINIMAL_PTX).expect("parse minimal PTX");
+        for &target in IsaTarget::ALL {
+            let ir = lower_ptx_to_ir(&parsed, target).expect("lower minimal IR");
+            let llvm = emit_llvm_ir(&ir, target);
+            assert_eq!(
+                llvm.contains("-unaligned-access-mode"),
+                target == IsaTarget::Gfx1030,
+                "expected -unaligned-access-mode only on gfx1030, mismatch for {target}"
+            );
+            if target == IsaTarget::Gfx1030 {
+                validate_llvm_ir(&llvm).expect("gfx1030 LLVM IR must validate");
+            }
+        }
+    }
+
+    #[test]
+    fn gfx1030_tier1_cache_and_aot_keys_include_llvm_salt() {
+        let src = b"noop_k";
+        let unsalted_gfx1030 = {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(COMPILER_CACHE_EPOCH.as_bytes());
+            buf.push(0);
+            buf.extend_from_slice(IsaTarget::Gfx1030.as_str().as_bytes());
+            buf.push(0);
+            buf.push(CompileTier::Tier1Optimizing.as_tag());
+            buf.push(0);
+            buf.push(1u8);
+            buf.push(0);
+            buf.extend_from_slice(src);
+            sha256(&buf)
+        };
+        let aot_gfx1030 =
+            ArtifactCache::compute_aot_key(IsaTarget::Gfx1030, CompileTier::Tier1Optimizing, src);
+        assert_ne!(
+            aot_gfx1030, unsalted_gfx1030,
+            "gfx1030 Tier 1 AOT key must be salted for -unaligned-access-mode"
+        );
+        let key_gfx1030 =
+            ArtifactCache::compute_key(IsaTarget::Gfx1030, CompileTier::Tier1Optimizing, src);
+        assert_ne!(
+            key_gfx1030, unsalted_gfx1030,
+            "gfx1030 Tier 1 cache key must invalidate stale unsalted entries"
+        );
+        if crate::cache::tier1_has_external_llvm() {
+            assert_eq!(key_gfx1030, aot_gfx1030);
+        }
+
+        // Non-gfx1030 targets must keep their exact unsalted Tier 1 AOT/cache keys.
+        let unsalted_gfx942 = {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(COMPILER_CACHE_EPOCH.as_bytes());
+            buf.push(0);
+            buf.extend_from_slice(IsaTarget::Gfx942.as_str().as_bytes());
+            buf.push(0);
+            buf.push(CompileTier::Tier1Optimizing.as_tag());
+            buf.push(0);
+            buf.push(1u8);
+            buf.push(0);
+            buf.extend_from_slice(src);
+            sha256(&buf)
+        };
+        assert_eq!(
+            ArtifactCache::compute_aot_key(IsaTarget::Gfx942, CompileTier::Tier1Optimizing, src),
+            unsalted_gfx942
+        );
+    }
 }

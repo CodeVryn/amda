@@ -15,7 +15,7 @@ use std::fmt::Write as _;
 /// Sentinel string passed to `cuModuleLoadData` to request the native quantized GEMV module.
 pub const Q4_GEMV_MODULE_SENTINEL: &str = "; AMDA_Q4_GEMV_MODULE";
 /// Versioned AOT / artifact-cache key tag for the multi-kernel quantized GEMV module.
-pub const Q4_GEMV_AOT_TAG: &[u8] = b"; AMDA_Q4_GEMV_MODULE v18";
+pub const Q4_GEMV_AOT_TAG: &[u8] = b"; AMDA_Q4_GEMV_MODULE v19";
 /// Maximum contraction width `K` (`ncols_x`) supported by native `mmvq` (`909 * 32 = 29,088`).
 pub const GGML_MMVQ_MAX_LDS_NCOLS: u32 = 29_088;
 /// Exported kernel symbol name for native `Q4_0 × F32 -> F32` GEMV.
@@ -2050,8 +2050,10 @@ fn emit_quant_block_dot_multi(
                      \x20 %{rtag}_w_bbyte = mul i64 %{rtag}_gblk, 210\n\
                      \x20 %{rtag}_ql_abs = add i64 %{rtag}_w_bbyte, %{pfx}_ql_off\n\
                      \x20 %{rtag}_ql_al = and i64 %{rtag}_ql_abs, -4\n\
+                     \x20 %{rtag}_ql_al_hi = add i64 %{rtag}_ql_al, 8\n\
                      \x20 %{rtag}_qh_abs = add i64 %{rtag}_w_bbyte, %{pfx}_qh_off\n\
-                     \x20 %{rtag}_qh_al = and i64 %{rtag}_qh_abs, -4\n",
+                     \x20 %{rtag}_qh_al = and i64 %{rtag}_qh_abs, -4\n\
+                     \x20 %{rtag}_qh_al_hi = add i64 %{rtag}_qh_al, 8\n",
                     row.x_row_blk
                 );
                 let emit_one_w = |out: &mut String, tag: &str, base: &str, cur_acc: &str| -> String {
@@ -2064,16 +2066,28 @@ fn emit_quant_block_dot_multi(
                          \x20 %{tag}_scptr = getelementptr inbounds i8, ptr addrspace(1) %{tag}_bptr, i64 %{pfx}_sc_off\n\
                          \x20 %{tag}_sc8 = load i8, ptr addrspace(1) %{tag}_scptr, align 1\n\
                          \x20 %{tag}_sci = sext i8 %{tag}_sc8 to i32\n\
-                         \x20 %{tag}_qlptr = getelementptr inbounds i8, ptr addrspace(1) {base}, i64 %{rtag}_ql_abs\n\
-                         \x20 %{tag}_qhptr = getelementptr inbounds i8, ptr addrspace(1) {base}, i64 %{rtag}_qh_abs\n\
-                         \x20 %{tag}_qlv16 = load <4 x i16>, ptr addrspace(1) %{tag}_qlptr, align 2\n\
-                         \x20 %{tag}_qhv16 = load <4 x i16>, ptr addrspace(1) %{tag}_qhptr, align 2\n\
-                         \x20 %{tag}_qlv = bitcast <4 x i16> %{tag}_qlv16 to <2 x i32>\n\
-                         \x20 %{tag}_qhv = bitcast <4 x i16> %{tag}_qhv16 to <2 x i32>\n\
-                         \x20 %{tag}_qlw0 = extractelement <2 x i32> %{tag}_qlv, i32 0\n\
-                         \x20 %{tag}_qlw1 = extractelement <2 x i32> %{tag}_qlv, i32 1\n\
-                         \x20 %{tag}_qhw0 = extractelement <2 x i32> %{tag}_qhv, i32 0\n\
-                         \x20 %{tag}_qhw1 = extractelement <2 x i32> %{tag}_qhv, i32 1\n"
+                         \x20 %{tag}_qlptr = getelementptr inbounds i8, ptr addrspace(1) {base}, i64 %{rtag}_ql_al\n\
+                         \x20 %{tag}_qlhptr = getelementptr inbounds i8, ptr addrspace(1) {base}, i64 %{rtag}_ql_al_hi\n\
+                         \x20 %{tag}_qhptr = getelementptr inbounds i8, ptr addrspace(1) {base}, i64 %{rtag}_qh_al\n\
+                         \x20 %{tag}_qhhptr = getelementptr inbounds i8, ptr addrspace(1) {base}, i64 %{rtag}_qh_al_hi\n\
+                         \x20 %{tag}_qlv = load <2 x i32>, ptr addrspace(1) %{tag}_qlptr, align 4\n\
+                         \x20 %{tag}_qlh16 = load i16, ptr addrspace(1) %{tag}_qlhptr, align 2\n\
+                         \x20 %{tag}_qlh32 = zext i16 %{tag}_qlh16 to i32\n\
+                         \x20 %{tag}_qlr0 = extractelement <2 x i32> %{tag}_qlv, i32 0\n\
+                         \x20 %{tag}_qlr1 = extractelement <2 x i32> %{tag}_qlv, i32 1\n\
+                         \x20 %{tag}_qlo0 = call i32 @llvm.fshl.i32(i32 %{tag}_qlr1, i32 %{tag}_qlr0, i32 16)\n\
+                         \x20 %{tag}_qlo1 = call i32 @llvm.fshl.i32(i32 %{tag}_qlh32, i32 %{tag}_qlr1, i32 16)\n\
+                         \x20 %{tag}_qlw0 = select i1 %{rtag}_is_odd, i32 %{tag}_qlo0, i32 %{tag}_qlr0\n\
+                         \x20 %{tag}_qlw1 = select i1 %{rtag}_is_odd, i32 %{tag}_qlo1, i32 %{tag}_qlr1\n\
+                         \x20 %{tag}_qhv = load <2 x i32>, ptr addrspace(1) %{tag}_qhptr, align 4\n\
+                         \x20 %{tag}_qhh16 = load i16, ptr addrspace(1) %{tag}_qhhptr, align 2\n\
+                         \x20 %{tag}_qhh32 = zext i16 %{tag}_qhh16 to i32\n\
+                         \x20 %{tag}_qhr0 = extractelement <2 x i32> %{tag}_qhv, i32 0\n\
+                         \x20 %{tag}_qhr1 = extractelement <2 x i32> %{tag}_qhv, i32 1\n\
+                         \x20 %{tag}_qho0 = call i32 @llvm.fshl.i32(i32 %{tag}_qhr1, i32 %{tag}_qhr0, i32 16)\n\
+                         \x20 %{tag}_qho1 = call i32 @llvm.fshl.i32(i32 %{tag}_qhh32, i32 %{tag}_qhr1, i32 16)\n\
+                         \x20 %{tag}_qhw0 = select i1 %{rtag}_is_odd, i32 %{tag}_qho0, i32 %{tag}_qhr0\n\
+                         \x20 %{tag}_qhw1 = select i1 %{rtag}_is_odd, i32 %{tag}_qho1, i32 %{tag}_qhr1\n"
                     );
                     let mut d_prev = "0".to_owned();
                     for wi in 0..2 {
@@ -3865,7 +3879,9 @@ fn emit_mmvq_qkv3_kernel(
 /// Emits standalone `amdgcn-amd-amdhsa` LLVM IR for [`Q4_GEMV_KERNEL_NAME`] and all 16 native
 /// Wave64/Wave32 `ggml` `mmvq` + `qkv3` kernels on `target`.
 pub fn emit_q4_gemv_module_llvm_ir(target: IsaTarget) -> String {
-    let wave_feat = if target.native_wave_size() == 32 {
+    let wave_feat = if target == IsaTarget::Gfx1030 {
+        "+wavefrontsize32,-wavefrontsize64,-unaligned-access-mode"
+    } else if target.native_wave_size() == 32 {
         "+wavefrontsize32,-wavefrontsize64"
     } else {
         "-wavefrontsize32,+wavefrontsize64"
@@ -5459,6 +5475,15 @@ mod tests {
                 "amda_q4_gemv_f32 must not emit unaligned align-2 i32 load on {target}"
             );
             assert!(ir.contains("q_load_odd:") && ir.contains("q_load_even:"));
+            assert!(
+                !ir.contains("_qlv16 = load <4 x i16>") && !ir.contains("_qhv16 = load <4 x i16>"),
+                "q6_k must not emit unaligned <4 x i16> align-2 loads on {target}"
+            );
+            assert_eq!(
+                ir.contains("-unaligned-access-mode"),
+                target == IsaTarget::Gfx1030,
+                "expected -unaligned-access-mode only on gfx1030, got mismatch for {target}"
+            );
             for width in MmvqWaveWidth::ALL {
                 for qtype in GgmlMmQuantType::ALL {
                     let s_name = ggml_mmvq_kernel_name(width, qtype);

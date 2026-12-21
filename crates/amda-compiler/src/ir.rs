@@ -7474,7 +7474,9 @@ pub(crate) fn emit_llvm_ir_with_bf16(
         }
     }
 
-    let wave_feat = if target.native_wave_size() == 32 {
+    let wave_feat = if target == IsaTarget::Gfx1030 {
+        "+wavefrontsize32,-wavefrontsize64,-unaligned-access-mode"
+    } else if target.native_wave_size() == 32 {
         "+wavefrontsize32,-wavefrontsize64"
     } else {
         "-wavefrontsize32,+wavefrontsize64"

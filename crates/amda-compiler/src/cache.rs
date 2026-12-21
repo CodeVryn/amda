@@ -158,10 +158,12 @@ impl ArtifactCache {
             buf.push(u8::from(tier1_has_external_llvm()));
             buf.push(0);
         }
-        if target == IsaTarget::Gfx1030
-            && (tier == CompileTier::Tier0Fast || !tier1_has_external_llvm())
-        {
-            buf.extend_from_slice(b"gfx1030-isa-v2\0");
+        if target == IsaTarget::Gfx1030 {
+            if tier == CompileTier::Tier0Fast || !tier1_has_external_llvm() {
+                buf.extend_from_slice(b"gfx1030-isa-v2\0");
+            } else {
+                buf.extend_from_slice(b"gfx1030-llvm-v2\0");
+            }
         }
         buf.extend_from_slice(source);
         sha256(&buf)
