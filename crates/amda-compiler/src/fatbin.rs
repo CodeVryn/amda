@@ -54,11 +54,21 @@ pub fn inspect_module_bytes_for_target(
     if data.len() >= 4 {
         let magic = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
         if magic == FATBIN_MAGIC {
-            return extract_module_from_fatbin(data, target, prefer_native_hsaco);
+            return extract_module_from_fatbin(
+                data,
+                target,
+                prefer_native_hsaco,
+                cuda_arch_override(),
+            );
         }
         if magic == FATBIN_WRAPPER_MAGIC {
             if let Some(pos) = find_fatbin_magic(data) {
-                return extract_module_from_fatbin(&data[pos..], target, prefer_native_hsaco);
+                return extract_module_from_fatbin(
+                    &data[pos..],
+                    target,
+                    prefer_native_hsaco,
+                    cuda_arch_override(),
+                );
             }
             return Err(CompileError::InvalidFatbin(
                 "fatbin wrapper does not contain an inline fatbin container".to_owned(),
@@ -324,10 +334,25 @@ const fn ptx_arch_rank(arch: u32) -> u8 {
     }
 }
 
+/// Returns the PTX architecture of an explicit `AMDA_CUDA_ARCH` override.
+///
+/// The host code of a CUDA application selects its launch parameters for the reported
+/// architecture, so the device code must not come from a newer PTX entry.
+fn cuda_arch_override() -> Option<u32> {
+    match std::env::var("AMDA_CUDA_ARCH").ok()?.trim().trim_start_matches("sm_") {
+        "61" | "6.1" => Some(61),
+        "80" | "8.0" | "8" => Some(80),
+        "89" | "8.9" => Some(89),
+        "90" | "9.0" | "90a" | "9" => Some(90),
+        _ => None,
+    }
+}
+
 fn extract_module_from_fatbin<'a>(
     data: &'a [u8],
     target: Option<IsaTarget>,
     prefer_native_hsaco: bool,
+    max_ptx_arch: Option<u32>,
 ) -> Result<ExtractedInput<'a>, CompileError> {
     if data.len() < 16 {
         return Err(CompileError::InvalidFatbin("truncated fatbin header".to_owned()));
@@ -352,7 +377,7 @@ fn extract_module_from_fatbin<'a>(
 
     let mut matched_hsaco: Option<Vec<u8>> = None;
     let mut first_hsaco: Option<Vec<u8>> = None;
-    let mut best_ptx: Option<(u8, String)> = None;
+    let mut best_ptx: Option<((bool, u8), String)> = None;
 
     let mut pos = header_size;
     while pos + 48 <= end {
@@ -408,7 +433,9 @@ fn extract_module_from_fatbin<'a>(
                 first_hsaco = Some(bytes);
             }
         } else if kind == FATBIN_KIND_PTX {
-            let rank = ptx_arch_rank(arch_code);
+            // Entries newer than `max_ptx_arch` are only a fallback.
+            let supported = max_ptx_arch.is_none_or(|max| arch_code <= max);
+            let rank = (supported, ptx_arch_rank(arch_code));
             let is_better = match &best_ptx {
                 None => true,
                 Some((best_rank, _)) => rank > *best_rank,
@@ -449,7 +476,7 @@ fn extract_module_from_fatbin<'a>(
 
 /// Extracts uncompressed or compressed (Zstd, Zlib, Gzip, LZ4) PTX entries from an NVIDIA fatbin (`0xBA55ED50`).
 pub fn extract_ptx_from_fatbin(data: &[u8]) -> Result<String, CompileError> {
-    match extract_module_from_fatbin(data, None, false)? {
+    match extract_module_from_fatbin(data, None, false, cuda_arch_override())? {
         ExtractedInput::FatbinPtx(ptx) => Ok(ptx),
         _ => Err(CompileError::MissingPtxInFatbin),
     }
@@ -690,6 +717,23 @@ mod tests {
         assert!(extract_ptx_from_fatbin(&only_75)
             .expect("only_75 extract")
             .contains(".target sm_75"));
+
+        // With an `AMDA_CUDA_ARCH` override, do not select a newer entry than the reported arch.
+        let select = |data: &[u8], max| match extract_module_from_fatbin(data, None, false, max) {
+            Ok(ExtractedInput::FatbinPtx(ptx)) => ptx,
+            other => panic!("expected PTX, got {other:?}"),
+        };
+        assert!(select(&cu128, Some(61)).contains(".target sm_61"));
+        assert!(select(&cu128, Some(80)).contains(".target sm_80"));
+        assert!(select(&cu128, Some(90)).contains(".target sm_80"));
+        let no_80 = make_multi_ptx(&[
+            (75, ".version 9.5\n.target sm_75\n"),
+            (90, ".version 9.5\n.target sm_90\n"),
+        ]);
+        assert!(select(&no_80, Some(89)).contains(".target sm_75"));
+        assert!(select(&no_80, None).contains(".target sm_90"));
+        // No entry is old enough: keep the default preference.
+        assert!(select(&cu135, Some(61)).contains(".target sm_80"));
     }
 
     #[test]
