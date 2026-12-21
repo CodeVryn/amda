@@ -705,6 +705,8 @@ fn tile_gemm_module_compiles_to_mfma_hsaco_with_ptx_compatible_metadata() {
     assert_eq!(image.isa, IsaTarget::Gfx942);
     let names: Vec<&str> = image.kernels.iter().map(|k| k.name.as_str()).collect();
     assert!(names.contains(&amda_compiler::TILE_GEMM_F16), "kernels: {names:?}");
+    assert!(names.contains(&amda_compiler::TILE_GEMM_F16_BATCHED_INDIRECT), "kernels: {names:?}");
+    assert!(names.contains(&amda_compiler::TILE_GEMM_BF16_BATCHED_INDIRECT), "kernels: {names:?}");
     assert!(names.contains(&amda_compiler::TILE128_GEMM_F16), "kernels: {names:?}");
     assert!(names.contains(&amda_compiler::TILE_GEMV_TN_F16), "kernels: {names:?}");
     assert!(names.contains(&"amda_tile_gemm_lt_e4m3_e4m3"), "kernels: {names:?}");
@@ -812,6 +814,12 @@ fn tile_gemm_module_compiles_to_mfma_hsaco_with_ptx_compatible_metadata() {
                     0, 8, 16, 24, 28, 32, 36, 40, 44, 48, 56, 64, 72, 76, 80, 84, 88, 96, 104,
                     112, 120
                 ]
+            );
+        } else if meta.name.ends_with("_batched_indirect") {
+            assert!(meta.kernarg_segment_size >= 68);
+            assert_eq!(
+                offsets,
+                vec![0, 8, 16, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64]
             );
         } else {
             assert!(meta.kernarg_segment_size >= 92);
@@ -1029,9 +1037,9 @@ fn m4_rdna3_strix_halo_and_rdna4_wmma_tile_and_flash_attn_compile_zero_spill() {
         let tile_img = amda_elf::parse_hsaco(&tile_art.hsaco).expect("parse tile hsaco");
         assert_eq!(tile_img.isa, target);
         let expected_tile_kernels = if target == IsaTarget::Gfx950 && tc.has_asm_tools() {
-            89
+            91
         } else if amda_compiler::tile_pingpong_supported(target) {
-            65
+            67
         } else {
             18
         };

@@ -713,6 +713,8 @@ struct FastKernels {
     lt_sets: [LtKernelSet; 7],
     tile_gemv_tn_f16: usize,
     tile_gemv_tn_bf16: usize,
+    tile_f16_batched_indirect: usize,
+    tile_bf16_batched_indirect: usize,
     q4_0_f32_mfma: usize,
     q4_0_tile128_mfma: usize,
     q4_0_tile256_mfma: usize,
@@ -1527,6 +1529,8 @@ struct LoadedTileKernels {
     asm_handles: [[usize; 6]; NUM_ASM_SHAPES],
     gemv_f16: usize,
     gemv_bf16: usize,
+    f16_batched_indirect: usize,
+    bf16_batched_indirect: usize,
     q4_0_f32_mfma: usize,
     q4_0_tile128_mfma: usize,
     q4_0_tile256_mfma: usize,
@@ -1651,6 +1655,8 @@ impl FastKernels {
                     lt_sets,
                     tile_gemv_tn_f16: tk.gemv_f16,
                     tile_gemv_tn_bf16: tk.gemv_bf16,
+                    tile_f16_batched_indirect: tk.f16_batched_indirect,
+                    tile_bf16_batched_indirect: tk.bf16_batched_indirect,
                     q4_0_f32_mfma: tk.q4_0_f32_mfma,
                     q4_0_tile128_mfma: tk.q4_0_tile128_mfma,
                     q4_0_tile256_mfma: tk.q4_0_tile256_mfma,
@@ -1747,6 +1753,8 @@ impl FastKernels {
             asm_handles,
             gemv_f16: get(c"amda_tile_gemv_tn_f16"),
             gemv_bf16: get(c"amda_tile_gemv_tn_bf16"),
+            f16_batched_indirect: get(c"amda_tile_gemm_f16_batched_indirect"),
+            bf16_batched_indirect: get(c"amda_tile_gemm_bf16_batched_indirect"),
             q4_0_f32_mfma: get(c"amda_q4_0_f32_mfma_gemm"),
             q4_0_tile128_mfma: get(c"amda_q4_0_tile128_mfma_gemm"),
             q4_0_tile256_mfma: get(c"amda_q4_0_tile256_mfma_gemm"),
@@ -4410,6 +4418,37 @@ fn resolve_gemm_ex_precision_and_scalars(
     Ok((alpha_f32, beta_f32, prec))
 }
 
+/// Minimum `(m, n, k)` routed to the 64x64 MFMA batched-indirect GEMM kernel; smaller or
+/// degenerate shapes fall back to the 16x16 PTX kernel.
+const MFMA_BATCHED_INDIRECT_MIN_DIM: u32 = 16;
+
+fn select_mfma_batched_indirect_kernel(
+    prec: GemmPrecision,
+    m: u32,
+    n: u32,
+    k: u32,
+    tile_f16_fn: usize,
+    tile_bf16_fn: usize,
+    disabled: bool,
+) -> Option<(usize, u32, u32)> {
+    if disabled
+        || m < MFMA_BATCHED_INDIRECT_MIN_DIM
+        || n < MFMA_BATCHED_INDIRECT_MIN_DIM
+        || k < MFMA_BATCHED_INDIRECT_MIN_DIM
+    {
+        return None;
+    }
+    let fn_addr = match prec {
+        GemmPrecision::F16 { .. } => tile_f16_fn,
+        GemmPrecision::Bf16 { .. } => tile_bf16_fn,
+        GemmPrecision::F32 => 0,
+    };
+    if fn_addr == 0 {
+        return None;
+    }
+    Some((fn_addr, m.div_ceil(64), n.div_ceil(64)))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dispatch_indirect_batched_gemm(
     handle: CublasHandleT,
@@ -4451,10 +4490,33 @@ fn dispatch_indirect_batched_gemm(
         GemmPrecision::F32 => 1,
     };
 
-    let (func, use_out_flag) = match prec {
-        GemmPrecision::F32 => (kernels.fn_f32_batched_indirect as CUfunction, false),
-        GemmPrecision::F16 { .. } => (kernels.fn_f16_batched_indirect as CUfunction, true),
-        GemmPrecision::Bf16 { .. } => (kernels.fn_bf16_batched_indirect as CUfunction, true),
+    let disable_mfma_bi =
+        std::env::var("AMDA_DISABLE_MFMA_BATCHED_INDIRECT").as_deref() == Ok("1");
+    let (func, use_out_flag, gx, gy, bx, by) = if let Some((mfma_fn, mgx, mgy)) =
+        select_mfma_batched_indirect_kernel(
+            prec,
+            arg_m,
+            arg_n,
+            arg_k,
+            kernels.fast.tile_f16_batched_indirect,
+            kernels.fast.tile_bf16_batched_indirect,
+            disable_mfma_bi,
+        ) {
+        (mfma_fn as CUfunction, true, mgx, mgy, 256u32, 1u32)
+    } else {
+        let (ptx_fn, out_flag) = match prec {
+            GemmPrecision::F32 => (kernels.fn_f32_batched_indirect as CUfunction, false),
+            GemmPrecision::F16 { .. } => (kernels.fn_f16_batched_indirect as CUfunction, true),
+            GemmPrecision::Bf16 { .. } => (kernels.fn_bf16_batched_indirect as CUfunction, true),
+        };
+        (
+            ptx_fn,
+            out_flag,
+            (m as u32).div_ceil(16),
+            (n as u32).div_ceil(16),
+            16u32,
+            16u32,
+        )
     };
 
     let mut params_13: [*mut c_void; 13] = [
@@ -4495,16 +4557,14 @@ fn dispatch_indirect_batched_gemm(
     };
 
     let api = resolve_cuda_api()?;
-    let gx = (m as u32).div_ceil(16);
-    let gy = (n as u32).div_ceil(16);
     let gz = batch_count as u32;
     let rc = (api.cu_launch_kernel)(
         func,
         gx,
         gy,
         gz,
-        16,
-        16,
+        bx,
+        by,
         1,
         0,
         stream as CUstream,
@@ -10627,6 +10687,116 @@ mod tests {
         assert_eq!(
             select_gemm_strategy(3200, 3200, 4096, 1, 256, caps),
             GemmStrategy::Asm256x224
+        );
+    }
+
+    #[test]
+    fn batched_indirect_mfma_dispatch_selection_and_fallbacks() {
+        let f16_fn = 0x1111usize;
+        let bf16_fn = 0x2222usize;
+
+        // Exact MI300X pp512 shapes: 256x512 -> 4x8 tiles (512 WGs @ batch=16), 512x512 -> 8x8 (1024 WGs).
+        assert_eq!(
+            select_mfma_batched_indirect_kernel(
+                GemmPrecision::F16 { out_is_f32: 0 },
+                256,
+                512,
+                128,
+                f16_fn,
+                bf16_fn,
+                false,
+            ),
+            Some((f16_fn, 4, 8))
+        );
+        assert_eq!(
+            select_mfma_batched_indirect_kernel(
+                GemmPrecision::F16 { out_is_f32: 1 },
+                256,
+                512,
+                128,
+                f16_fn,
+                bf16_fn,
+                false,
+            ),
+            Some((f16_fn, 4, 8))
+        );
+        assert_eq!(
+            select_mfma_batched_indirect_kernel(
+                GemmPrecision::Bf16 { out_is_f32: 0 },
+                512,
+                512,
+                256,
+                f16_fn,
+                bf16_fn,
+                false,
+            ),
+            Some((bf16_fn, 8, 8))
+        );
+        assert_eq!(
+            select_mfma_batched_indirect_kernel(
+                GemmPrecision::Bf16 { out_is_f32: 1 },
+                500,
+                500,
+                65,
+                f16_fn,
+                bf16_fn,
+                false,
+            ),
+            Some((bf16_fn, 8, 8))
+        );
+
+        // Fallbacks: F32, disabled env flag, unavailable kernel handle, tiny/zero shapes.
+        assert_eq!(
+            select_mfma_batched_indirect_kernel(GemmPrecision::F32, 512, 512, 256, f16_fn, bf16_fn, false),
+            None
+        );
+        assert_eq!(
+            select_mfma_batched_indirect_kernel(
+                GemmPrecision::F16 { out_is_f32: 0 },
+                256,
+                512,
+                128,
+                f16_fn,
+                bf16_fn,
+                true,
+            ),
+            None
+        );
+        assert_eq!(
+            select_mfma_batched_indirect_kernel(
+                GemmPrecision::Bf16 { out_is_f32: 0 },
+                512,
+                512,
+                256,
+                f16_fn,
+                0,
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            select_mfma_batched_indirect_kernel(
+                GemmPrecision::F16 { out_is_f32: 0 },
+                8,
+                512,
+                128,
+                f16_fn,
+                bf16_fn,
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            select_mfma_batched_indirect_kernel(
+                GemmPrecision::F16 { out_is_f32: 0 },
+                256,
+                512,
+                0,
+                f16_fn,
+                bf16_fn,
+                false,
+            ),
+            None
         );
     }
 }

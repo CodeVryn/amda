@@ -159,15 +159,17 @@ pub use tier::{promote_threshold_from_env, select_tier, CompileTier, TierPolicy}
 pub use tile::{
     emit_tile_gemm_module_llvm_ir, emit_tile_spec_llvm_ir, is_tile_gemm_module_request,
     tile128_gemm_kernel_metadata, tile128_lt_gemm_kernel_metadata, tile128_lt_kernel_name,
+    tile_batched_indirect_gemm_kernel_args, tile_batched_indirect_gemm_kernel_metadata,
     tile_bf16_mfma_supported, tile_bf16_supported, tile_gemm_kernel_args,
     tile_gemm_kernel_metadata, tile_gemv_kernel_metadata, tile_lt_gemm_kernel_args,
     tile_lt_gemm_kernel_metadata, tile_lt_kernel_name, tile_matrix_core_supported,
     tile_mfma_supported, tile_module_kernel_metadata_list,
     tile_module_kernel_metadata_list_for_target, tile_spec_kernel_metadata, tile_wmma_supported,
     Bf16OperandAbi, TileElemType, TileShape, TileSpec, TILE128_GEMM_BF16, TILE128_GEMM_F16,
-    TILE128_GEMM_LDS_BYTES, TILE_GEMM_AOT_TAG, TILE_GEMM_BF16, TILE_GEMM_F16, TILE_GEMM_LDS_BYTES,
-    TILE_GEMM_MODULE_SENTINEL, TILE_GEMV_LDS_BYTES, TILE_GEMV_ROWS_PER_BLOCK, TILE_GEMV_TN_BF16,
-    TILE_GEMV_TN_F16,
+    TILE128_GEMM_LDS_BYTES, TILE_BATCHED_INDIRECT_KERNARG_BYTES, TILE_GEMM_AOT_TAG,
+    TILE_GEMM_BF16, TILE_GEMM_BF16_BATCHED_INDIRECT, TILE_GEMM_F16,
+    TILE_GEMM_F16_BATCHED_INDIRECT, TILE_GEMM_LDS_BYTES, TILE_GEMM_MODULE_SENTINEL,
+    TILE_GEMV_LDS_BYTES, TILE_GEMV_ROWS_PER_BLOCK, TILE_GEMV_TN_BF16, TILE_GEMV_TN_F16,
 };
 pub use tile_m8::{
     tile256_lt_kernel_name, tile_fp8_mfma_supported, tile_fp8_native_supported,
