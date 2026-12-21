@@ -15,7 +15,7 @@ use std::fmt::Write as _;
 /// Sentinel string passed to `cuModuleLoadData` to request the native quantized GEMV module.
 pub const Q4_GEMV_MODULE_SENTINEL: &str = "; AMDA_Q4_GEMV_MODULE";
 /// Versioned AOT / artifact-cache key tag for the multi-kernel quantized GEMV module.
-pub const Q4_GEMV_AOT_TAG: &[u8] = b"; AMDA_Q4_GEMV_MODULE v21";
+pub const Q4_GEMV_AOT_TAG: &[u8] = b"; AMDA_Q4_GEMV_MODULE v22";
 /// Maximum contraction width `K` (`ncols_x`) supported by native `mmvq` (`909 * 32 = 29,088`).
 pub const GGML_MMVQ_MAX_LDS_NCOLS: u32 = 29_088;
 /// Exported kernel symbol name for native `Q4_0 × F32 -> F32` GEMV.
@@ -3966,7 +3966,13 @@ pub fn emit_q4_gemv_module_llvm_ir(target: IsaTarget) -> String {
             "declare i32 @llvm.amdgcn.sudot4(i1 immarg, i32, i1 immarg, i32, i32, i1 immarg) #1\n\n",
         );
     } else {
-        out.push_str("declare i32 @llvm.amdgcn.sdot4(i32, i32, i32, i1 immarg) #1\n\n");
+        out.push_str("declare i32 @llvm.amdgcn.sdot4(i32, i32, i32, i1 immarg) #1\n");
+        if target.is_cdna() {
+            out.push_str(
+                "declare <4 x float> @llvm.amdgcn.mfma.f32.16x16x16bf16.1k(<4 x i16>, <4 x i16>, <4 x float>, i32 immarg, i32 immarg, i32 immarg) #3\n",
+            );
+        }
+        out.push('\n');
     }
 
     let _ = writeln!(

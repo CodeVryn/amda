@@ -28,8 +28,8 @@ use amda_compiler::{
     decode_ggml_bf16_gemv_launch, decode_ggml_concat_non_cont_u32_launch, decode_ggml_cvt_v4_launch,
     decode_ggml_dequant_f16_launch, decode_ggml_fattn_combine_ptrs,
     decode_ggml_fattn_stream_k_fixup_ptrs, decode_ggml_fattn_tile_launch,
-    decode_ggml_gdn_launch, decode_ggml_mmq_fixup_ptrs, decode_ggml_mmq_launch_for_target,
-    decode_ggml_mmvq_launch, decode_ggml_topk_moe_launch, mmq_matrix_supported,
+    decode_ggml_gdn_launch, decode_ggml_gdn_mma_launch, decode_ggml_mmq_fixup_ptrs,
+    decode_ggml_mmq_launch_for_target, decode_ggml_mmvq_launch, decode_ggml_topk_moe_launch, mmq_matrix_supported,
     patch_ggml_fattn_dst_ptr, promote_threshold_from_env, tile_mfma_supported, CompileTier,
     Compiler, DecodedGgmlFattnLaunch, IrModule, WARP_PACK64_SUFFIX,
 };
@@ -2139,6 +2139,7 @@ impl Context {
             && (func.bf16_gemv_symbol.is_some()
                 || func.topk_moe_symbol.is_some()
                 || func.gdn_symbol.is_some()
+                || func.gdn_mma_symbol.is_some()
                 || func.is_concat_non_cont_u32
                 || func.is_dequant_q4_k_f16
                 || func.is_dequant_q5_k_f16
@@ -2152,6 +2153,7 @@ impl Context {
         };
         let disable_bf16_gemv = std::env::var("AMDA_DISABLE_BF16_GEMV").as_deref() == Ok("1");
         let disable_topk_moe = std::env::var("AMDA_DISABLE_TOPK_MOE").as_deref() == Ok("1");
+        let disable_gdn_mma = std::env::var("AMDA_DISABLE_GDN_MMA").as_deref() == Ok("1");
         let simple_override = hybrid_table.as_deref().and_then(|table| {
             if let Some(parsed) = (!disable_bf16_gemv).then_some(func.bf16_gemv_symbol).flatten() {
                 let dec = decode_ggml_bf16_gemv_launch(
@@ -2178,6 +2180,14 @@ impl Context {
                 let dec = decode_ggml_gdn_launch(parsed, active_meta, raw_kernarg_bytes)?;
                 Some((
                     &table.gdn_f32_d128,
+                    dec.grid_dim,
+                    dec.block_dim,
+                    dec.kernarg.to_vec(),
+                ))
+            } else if let Some(parsed) = (!disable_gdn_mma).then_some(func.gdn_mma_symbol).flatten() {
+                let dec = decode_ggml_gdn_mma_launch(parsed, active_meta, raw_kernarg_bytes)?;
+                Some((
+                    &table.gdn_mma_d128,
                     dec.grid_dim,
                     dec.block_dim,
                     dec.kernarg.to_vec(),

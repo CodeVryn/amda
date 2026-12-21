@@ -12,19 +12,20 @@ use crate::stream::Stream;
 use amda_compiler::{
     analyze_kernel_fusion, decode_ggml_bf16_gemv_launch, decode_ggml_concat_non_cont_u32_launch,
     decode_ggml_cvt_v4_launch, decode_ggml_dequant_f16_launch, decode_ggml_fattn_combine_ptrs,
-    decode_ggml_fattn_tile_launch, decode_ggml_gdn_launch, decode_ggml_mmq_fixup_ptrs,
-    decode_ggml_mmq_launch, decode_ggml_mmq_launch_for_target, decode_ggml_mmvq_launch,
-    decode_ggml_topk_moe_launch, detect_readonly_global_ptr_params, emit_portable_gemm_lt_ptx,
-    find_fusible_buffer_params, fuse_elementwise_kernels, is_ggml_fattn_stream_k_symbol,
-    match_gemm_epilogue_consumer,
-    pack_fused_kernargs, pack_ggml_fattn_combine_q8_1_kernargs, pack_ggml_mmq_kernargs,
+    decode_ggml_fattn_tile_launch, decode_ggml_gdn_launch, decode_ggml_gdn_mma_launch,
+    decode_ggml_mmq_fixup_ptrs, decode_ggml_mmq_launch, decode_ggml_mmq_launch_for_target,
+    decode_ggml_mmvq_launch, decode_ggml_topk_moe_launch, detect_readonly_global_ptr_params,
+    emit_portable_gemm_lt_ptx, find_fusible_buffer_params, fuse_elementwise_kernels,
+    is_ggml_fattn_stream_k_symbol, match_gemm_epilogue_consumer, pack_fused_kernargs,
+    pack_ggml_fattn_combine_q8_1_kernargs, pack_ggml_mmq_kernargs,
     pack_ggml_mmvq_glu_q8_1_kernargs, pack_ggml_mmvq_qkv3_kernargs,
     pack_ggml_rms_norm_q8_1_kernargs, pack_ggml_rope_qk_set_rows_v_kernargs,
     pack_ggml_unary_gated_q8_1_kernargs, patch_ggml_fattn_dst_ptr, CompileTier, Compiler,
     DecodedGgmlBf16GemvLaunch, DecodedGgmlCvtV4Launch, DecodedGgmlDequantF16Launch,
-    DecodedGgmlMmqLaunch, DecodedGgmlMmvqLaunch, FusionCandidate, IrKernel, IrModule, IrType,
-    MmqTileVariant, MmvqWaveWidth, ParsedGgmlBf16GemvSymbol, ParsedGgmlFattnTileSymbol,
-    ParsedGgmlGdnSymbol, ParsedGgmlMmqSymbol, ParsedGgmlMmvqSymbol, ParsedGgmlTopkMoeSymbol,
+    DecodedGgmlGdnMmaLaunch, DecodedGgmlMmqLaunch, DecodedGgmlMmvqLaunch, FusionCandidate,
+    IrKernel, IrModule, IrType, MmqTileVariant, MmvqWaveWidth, ParsedGgmlBf16GemvSymbol,
+    ParsedGgmlFattnTileSymbol, ParsedGgmlGdnMmaSymbol, ParsedGgmlGdnSymbol, ParsedGgmlMmqSymbol,
+    ParsedGgmlMmvqSymbol, ParsedGgmlTopkMoeSymbol,
 };
 use amda_elf::{IsaTarget, KernelMetadata};
 use amda_hal::{
@@ -135,6 +136,7 @@ pub enum GraphNode {
         bf16_gemv_symbol: Option<ParsedGgmlBf16GemvSymbol>,
         topk_moe_symbol: Option<ParsedGgmlTopkMoeSymbol>,
         gdn_symbol: Option<ParsedGgmlGdnSymbol>,
+        gdn_mma_symbol: Option<ParsedGgmlGdnMmaSymbol>,
         is_concat_non_cont_u32: bool,
         is_dequant_q4_k_f16: bool,
         is_dequant_q5_k_f16: bool,
@@ -391,6 +393,7 @@ impl ExecutionGraph {
                 bf16_gemv_symbol: None,
                 topk_moe_symbol: None,
                 gdn_symbol: None,
+                gdn_mma_symbol: None,
                 is_concat_non_cont_u32: false,
                 is_dequant_q4_k_f16: false,
                 is_dequant_q5_k_f16: false,
@@ -476,6 +479,7 @@ impl ExecutionGraph {
                 bf16_gemv_symbol: func.bf16_gemv_symbol,
                 topk_moe_symbol: func.topk_moe_symbol,
                 gdn_symbol: func.gdn_symbol,
+                gdn_mma_symbol: func.gdn_mma_symbol,
                 is_concat_non_cont_u32: func.is_concat_non_cont_u32,
                 is_dequant_q4_k_f16: func.is_dequant_q4_k_f16,
                 is_dequant_q5_k_f16: func.is_dequant_q5_k_f16,
@@ -5312,12 +5316,60 @@ enum NativeSimpleOpKind {
     Bf16Gemv(ParsedGgmlBf16GemvSymbol),
     TopkMoe(ParsedGgmlTopkMoeSymbol),
     GdnD128(ParsedGgmlGdnSymbol),
+    GdnMmaD128(ParsedGgmlGdnMmaSymbol),
     ConcatNonContU32,
     DequantQ4KF16,
     DequantQ5KF16,
     DequantIq4XsF16,
     CvtF32ToF16V4,
     CvtF16ToF32V4,
+}
+
+fn gdn_mma_access_profile(dec: &DecodedGgmlGdnMmaLaunch) -> StepAccessProfile {
+    if dec.sq2 < 0 || dec.sq3 < 0 || dec.sv2 < 0 || dec.sv3 < 0 || dec.sb2 < 0 || dec.sb3 < 0 {
+        return StepAccessProfile::unknown();
+    }
+    let state_bytes = dec
+        .n_seqs
+        .saturating_mul(dec.h)
+        .saturating_mul(128 * 128 * 4);
+    let dst_bytes = dec
+        .n_seqs
+        .saturating_mul(dec.n_tokens)
+        .saturating_mul(dec.h)
+        .saturating_mul(128 * 4);
+    let q_seqs = dec.n_seqs.div_ceil(dec.rq3);
+    let qk_bytes = q_seqs
+        .saturating_mul(dec.n_tokens)
+        .saturating_mul(dec.h_k)
+        .saturating_mul(128 * 4)
+        .max(
+            q_seqs
+                .saturating_sub(1)
+                .saturating_mul(dec.sq3 as u64)
+                .saturating_add(dec.n_tokens.saturating_sub(1).saturating_mul(dec.sq2 as u64))
+                .saturating_add(dec.h_k.saturating_mul(128))
+                .saturating_mul(4),
+        );
+    let gb_bytes = dec
+        .n_seqs
+        .saturating_mul(dec.n_tokens)
+        .saturating_mul(dec.h)
+        .saturating_mul(4);
+    StepAccessProfile::exact(
+        vec![
+            ByteInterval::from_base_len(dec.q_ptr, qk_bytes),
+            ByteInterval::from_base_len(dec.k_ptr, qk_bytes),
+            ByteInterval::from_base_len(dec.v_ptr, dst_bytes),
+            ByteInterval::from_base_len(dec.g_ptr, gb_bytes),
+            ByteInterval::from_base_len(dec.beta_ptr, gb_bytes),
+            ByteInterval::from_base_len(dec.state_ptr, state_bytes),
+        ],
+        vec![
+            ByteInterval::from_base_len(dec.dst_ptr, dst_bytes),
+            ByteInterval::from_base_len(dec.state_out_ptr, state_bytes),
+        ],
+    )
 }
 
 fn bf16_gemv_access_profile(dec: &DecodedGgmlBf16GemvLaunch) -> StepAccessProfile {
@@ -7046,6 +7098,7 @@ fn try_decode_simple_native_override(
         bf16_gemv_symbol,
         topk_moe_symbol,
         gdn_symbol,
+        gdn_mma_symbol,
         is_concat_non_cont_u32,
         is_dequant_q4_k_f16,
         is_dequant_q5_k_f16,
@@ -7137,6 +7190,22 @@ fn try_decode_simple_native_override(
             dec.kernarg.to_vec(),
             NativeSimpleOpKind::GdnD128(parsed),
             access,
+        ));
+    }
+    if let Some(parsed) = *gdn_mma_symbol {
+        if std::env::var("AMDA_DISABLE_GDN_MMA").as_deref() == Ok("1") {
+            return None;
+        }
+        let dec = decode_ggml_gdn_mma_launch(parsed, metadata, kernarg_bytes)?;
+        let entry = &table.gdn_mma_d128;
+        return Some((
+            entry.handle,
+            entry.metadata.clone(),
+            dec.grid_dim,
+            dec.block_dim,
+            dec.kernarg.to_vec(),
+            NativeSimpleOpKind::GdnMmaD128(parsed),
+            gdn_mma_access_profile(&dec),
         ));
     }
     if *is_concat_non_cont_u32 {
@@ -10597,6 +10666,7 @@ impl ExecutableGraph {
                                     bf16_gemv_symbol,
                                     topk_moe_symbol,
                                     gdn_symbol,
+                                    gdn_mma_symbol,
                                     is_concat_non_cont_u32,
                                     is_dequant_q4_k_f16,
                                     is_dequant_q5_k_f16,
@@ -10671,6 +10741,24 @@ impl ExecutableGraph {
                                                     ),
                                                 ],
                                             ),
+                                        )
+                                    }
+                                    NativeSimpleOpKind::GdnMmaD128(exp) => {
+                                        if *gdn_mma_symbol != Some(exp) {
+                                            return Ok(Some(false));
+                                        }
+                                        let Some(dec) = decode_ggml_gdn_mma_launch(
+                                            exp,
+                                            metadata,
+                                            kernarg_bytes,
+                                        ) else {
+                                            return Ok(Some(false));
+                                        };
+                                        (
+                                            dec.grid_dim,
+                                            dec.block_dim,
+                                            dec.kernarg.to_vec(),
+                                            gdn_mma_access_profile(&dec),
                                         )
                                     }
                                     NativeSimpleOpKind::GdnD128(exp) => {

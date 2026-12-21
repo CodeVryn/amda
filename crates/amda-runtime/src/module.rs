@@ -9,16 +9,17 @@ use amda_compiler::{
     is_ggml_dequant_iq4_xs_f16_symbol, is_ggml_dequant_q4_k_f16_symbol,
     is_ggml_dequant_q5_k_f16_symbol, is_ggml_fattn_combine_symbol,
     is_ggml_fattn_stream_k_fixup_symbol, is_ggml_fattn_stream_k_symbol, is_ggml_mmq_fixup_symbol,
-    parse_ggml_bf16_gemv_symbol, parse_ggml_gdn_symbol, parse_ggml_topk_moe_symbol,
-    scan_ptx_entries_fast, sha256, CompileTier, Compiler, ExtractedInput, GgmlMmQuantType,
-    IrKernel, IrModule, MmqTileVariant, MmvqWaveWidth, ParsedGgmlBf16GemvSymbol,
-    ParsedGgmlFattnTileSymbol, ParsedGgmlGdnSymbol, ParsedGgmlMmqSymbol, ParsedGgmlMmvqSymbol,
-    ParsedGgmlTopkMoeSymbol, PtxModule, RegAllocSummary, TierPolicy,
-    GGML_BF16_GEMV_W64_KERNEL_NAME, GGML_CONCAT_NON_CONT_U32_KERNEL_NAME,
-    GGML_CVT_F16_TO_F32_V4_KERNEL_NAME, GGML_CVT_F32_TO_F16_V4_KERNEL_NAME,
-    GGML_DEQUANT_IQ4_XS_F16_KERNEL_NAME, GGML_DEQUANT_Q4_K_F16_KERNEL_NAME,
-    GGML_DEQUANT_Q5_K_F16_KERNEL_NAME, GGML_FATTN_COMBINE_Q8_1_KERNEL_NAME, GGML_FATTN_MFMA_F16,
-    GGML_FATTN_MFMA_F16_D256, GGML_GDN_F32_D128_KERNEL_NAME, GGML_RMS_NORM_Q8_1_KERNEL_NAME,
+    parse_ggml_bf16_gemv_symbol, parse_ggml_gdn_mma_symbol, parse_ggml_gdn_symbol,
+    parse_ggml_topk_moe_symbol, scan_ptx_entries_fast, sha256, CompileTier, Compiler,
+    ExtractedInput, GgmlMmQuantType, IrKernel, IrModule, MmqTileVariant, MmvqWaveWidth,
+    ParsedGgmlBf16GemvSymbol, ParsedGgmlFattnTileSymbol, ParsedGgmlGdnMmaSymbol,
+    ParsedGgmlGdnSymbol, ParsedGgmlMmqSymbol, ParsedGgmlMmvqSymbol, ParsedGgmlTopkMoeSymbol,
+    PtxModule, RegAllocSummary, TierPolicy, GGML_BF16_GEMV_W64_KERNEL_NAME,
+    GGML_CONCAT_NON_CONT_U32_KERNEL_NAME, GGML_CVT_F16_TO_F32_V4_KERNEL_NAME,
+    GGML_CVT_F32_TO_F16_V4_KERNEL_NAME, GGML_DEQUANT_IQ4_XS_F16_KERNEL_NAME,
+    GGML_DEQUANT_Q4_K_F16_KERNEL_NAME, GGML_DEQUANT_Q5_K_F16_KERNEL_NAME,
+    GGML_FATTN_COMBINE_Q8_1_KERNEL_NAME, GGML_FATTN_MFMA_F16, GGML_FATTN_MFMA_F16_D256,
+    GGML_GDN_F32_D128_KERNEL_NAME, GGML_GDN_MMA_D128_KERNEL_NAME, GGML_RMS_NORM_Q8_1_KERNEL_NAME,
     GGML_ROPE_QK_SET_ROWS_V_KERNEL_NAME, GGML_TOPK_MOE_W64_KERNEL_NAME,
     GGML_UNARY_GATED_Q8_1_KERNEL_NAME, WARP_PACK64_SUFFIX,
 };
@@ -49,6 +50,7 @@ pub struct MmvqNativeTable {
     pub bf16_gemv_w64: MmvqNativeEntry,
     pub topk_moe_w64: MmvqNativeEntry,
     pub gdn_f32_d128: MmvqNativeEntry,
+    pub gdn_mma_d128: MmvqNativeEntry,
     pub concat_non_cont_u32: MmvqNativeEntry,
     pub unary_gated_q8_1: MmvqNativeEntry,
     pub dequant_q4_k_f16: MmvqNativeEntry,
@@ -114,6 +116,7 @@ impl MmvqNativeTable {
         let bf16_gemv_w64 = load_extra(GGML_BF16_GEMV_W64_KERNEL_NAME)?;
         let topk_moe_w64 = load_extra(GGML_TOPK_MOE_W64_KERNEL_NAME)?;
         let gdn_f32_d128 = load_extra(GGML_GDN_F32_D128_KERNEL_NAME)?;
+        let gdn_mma_d128 = load_extra(GGML_GDN_MMA_D128_KERNEL_NAME)?;
         let concat_non_cont_u32 = load_extra(GGML_CONCAT_NON_CONT_U32_KERNEL_NAME)?;
         let unary_gated_q8_1 = load_extra(GGML_UNARY_GATED_Q8_1_KERNEL_NAME)?;
         let dequant_q4_k_f16 = load_extra(GGML_DEQUANT_Q4_K_F16_KERNEL_NAME)?;
@@ -132,6 +135,7 @@ impl MmvqNativeTable {
             bf16_gemv_w64,
             topk_moe_w64,
             gdn_f32_d128,
+            gdn_mma_d128,
             concat_non_cont_u32,
             unary_gated_q8_1,
             dequant_q4_k_f16,
@@ -240,6 +244,7 @@ pub struct KernelFunction {
     pub bf16_gemv_symbol: Option<ParsedGgmlBf16GemvSymbol>,
     pub topk_moe_symbol: Option<ParsedGgmlTopkMoeSymbol>,
     pub gdn_symbol: Option<ParsedGgmlGdnSymbol>,
+    pub gdn_mma_symbol: Option<ParsedGgmlGdnMmaSymbol>,
     pub is_concat_non_cont_u32: bool,
     pub is_dequant_q4_k_f16: bool,
     pub is_dequant_q5_k_f16: bool,
@@ -427,6 +432,7 @@ impl LoadedModule {
             let bf16_gemv_symbol = parse_ggml_bf16_gemv_symbol(&resolved_meta.name, &resolved_meta);
             let topk_moe_symbol = parse_ggml_topk_moe_symbol(&resolved_meta.name, &resolved_meta);
             let gdn_symbol = parse_ggml_gdn_symbol(&resolved_meta.name, &resolved_meta);
+            let gdn_mma_symbol = parse_ggml_gdn_mma_symbol(&resolved_meta.name, &resolved_meta);
             let is_concat_non_cont_u32 =
                 is_ggml_concat_non_cont_u32_symbol(&resolved_meta.name, &resolved_meta);
             let is_dequant_q4_k_f16 =
@@ -456,6 +462,7 @@ impl LoadedModule {
                     bf16_gemv_symbol,
                     topk_moe_symbol,
                     gdn_symbol,
+                    gdn_mma_symbol,
                     is_concat_non_cont_u32,
                     is_dequant_q4_k_f16,
                     is_dequant_q5_k_f16,
@@ -585,6 +592,7 @@ impl LoadedModule {
         let bf16_gemv_symbol = parse_ggml_bf16_gemv_symbol(&resolved_meta.name, &resolved_meta);
         let topk_moe_symbol = parse_ggml_topk_moe_symbol(&resolved_meta.name, &resolved_meta);
         let gdn_symbol = parse_ggml_gdn_symbol(&resolved_meta.name, &resolved_meta);
+        let gdn_mma_symbol = parse_ggml_gdn_mma_symbol(&resolved_meta.name, &resolved_meta);
         let is_concat_non_cont_u32 =
             is_ggml_concat_non_cont_u32_symbol(&resolved_meta.name, &resolved_meta);
         let is_dequant_q4_k_f16 =
@@ -612,6 +620,7 @@ impl LoadedModule {
             bf16_gemv_symbol,
             topk_moe_symbol,
             gdn_symbol,
+            gdn_mma_symbol,
             is_concat_non_cont_u32,
             is_dequant_q4_k_f16,
             is_dequant_q5_k_f16,

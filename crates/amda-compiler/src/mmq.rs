@@ -1,9 +1,10 @@
 //! Native AMDGPU Matrix-Core (`v_mfma_i32_16x16x32_i8` / `v_wmma_i32_16x16x16_iu8`) Quantized
 //! Prefill `MMQ` (`mul_mat_q`) LLVM IR emitter and `llama.cpp` ABI interceptor.
 //!
-//! Emits a single multi-entry `amdgcn-amd-amdhsa` HSACO module containing 20 matrix-core MMQ
-//! kernels across all 5 supported quantized formats (`Q4_0`, `Q4_1`, `Q8_0`, `Q4_K`, `Q6_K`) and 4
-//! tile geometries (`t64x32`, `t64x64`, `t128x64`, `glu_t64x64` fused Gate+Up+GLU).
+//! Emits a single multi-entry `amdgcn-amd-amdhsa` HSACO module containing 49 matrix-core MMQ
+//! kernels across all 7 supported quantized formats (`Q4_0`, `Q4_1`, `Q8_0`, `Q4_K`, `Q5_K`,
+//! `Q6_K`, `IQ4_XS`) and 7 tile geometries (`t64x32`, `t64x64`, `t128x64`, `glu_t64x64`,
+//! `id_t64x32`, `id_t64x64`, `id_glu_t64x32`).
 
 use crate::error::CompileError;
 use crate::q4_gemv::GgmlMmQuantType;
@@ -13,13 +14,13 @@ use std::fmt::Write as _;
 /// Sentinel string passed to `cuModuleLoadData` to request the native matrix-core MMQ module.
 pub const MMQ_MODULE_SENTINEL: &str = "; AMDA_MMQ_MODULE";
 /// Versioned AOT / artifact-cache key tag for the multi-kernel matrix-core MMQ module.
-pub const MMQ_AOT_TAG: &[u8] = b"; AMDA_MMQ_MODULE v7";
+pub const MMQ_AOT_TAG: &[u8] = b"; AMDA_MMQ_MODULE v8";
 /// Workgroup thread count shared across all native `amda_ggml_mmq_*` kernels (`256` threads).
 pub const GGML_MMQ_THREADS: u32 = 256;
 /// Kernarg segment byte size for `amda_ggml_mmq_*` (`6` pointers + `20` scalars = `128` B).
 pub const GGML_MMQ_KERNARG_BYTES: u32 = 128;
-/// Number of kernels exported by [`emit_mmq_module_llvm_ir`] (`6` tile variants × `7` quant types).
-pub const MMQ_KERNEL_COUNT: usize = 42;
+/// Number of kernels exported by [`emit_mmq_module_llvm_ir`] (`7` tile variants × `7` quant types).
+pub const MMQ_KERNEL_COUNT: usize = 49;
 
 const LDS_ROW_STRIDE_I32: u32 = 36;
 
@@ -91,17 +92,20 @@ pub enum MmqTileVariant {
     IdT64x32,
     /// `64×64×128` MoE-indexed tile (`ids_dst` + `tile_spec`) for grouped expert GEMM (`J > 32`).
     IdT64x64,
+    /// `64×32×128` MoE-indexed fused `Up + Gate + GLU` tile (`ids_dst` + `tile_spec`).
+    IdGluT64x32,
 }
 
 impl MmqTileVariant {
-    /// All tile variants emitted per quantization format (`6 * 7 = 42` kernels total).
-    pub const ALL: [Self; 6] = [
+    /// All tile variants emitted per quantization format (`7 * 7 = 49` kernels total).
+    pub const ALL: [Self; 7] = [
         Self::T64x32,
         Self::T64x64,
         Self::T128x64,
         Self::GluT64x64,
         Self::IdT64x32,
         Self::IdT64x64,
+        Self::IdGluT64x32,
     ];
 
     /// Short symbol suffix used in exported kernel names.
@@ -113,13 +117,19 @@ impl MmqTileVariant {
             Self::GluT64x64 => "glu_t64x64",
             Self::IdT64x32 => "id_t64x32",
             Self::IdT64x64 => "id_t64x64",
+            Self::IdGluT64x32 => "id_glu_t64x32",
         }
     }
 
     /// Output row tile height `BM`.
     pub const fn bm(self) -> u32 {
         match self {
-            Self::T64x32 | Self::T64x64 | Self::GluT64x64 | Self::IdT64x32 | Self::IdT64x64 => 64,
+            Self::T64x32
+            | Self::T64x64
+            | Self::GluT64x64
+            | Self::IdT64x32
+            | Self::IdT64x64
+            | Self::IdGluT64x32 => 64,
             Self::T128x64 => 128,
         }
     }
@@ -127,25 +137,28 @@ impl MmqTileVariant {
     /// Output column tile width `BN`.
     pub const fn bn(self) -> u32 {
         match self {
-            Self::T64x32 | Self::IdT64x32 => 32,
+            Self::T64x32 | Self::IdT64x32 | Self::IdGluT64x32 => 32,
             Self::T64x64 | Self::T128x64 | Self::GluT64x64 | Self::IdT64x64 => 64,
         }
     }
 
     /// Whether this variant fuses `x` (`up`) + `x_gate` (`gate`) + `glu_op`.
     pub const fn has_glu(self) -> bool {
-        matches!(self, Self::GluT64x64)
+        matches!(self, Self::GluT64x64 | Self::IdGluT64x32)
     }
 
     /// Whether this variant routes columns via MoE `ids_dst` + `tile_spec`.
     pub const fn is_moe(self) -> bool {
-        matches!(self, Self::IdT64x32 | Self::IdT64x64)
+        matches!(self, Self::IdT64x32 | Self::IdT64x64 | Self::IdGluT64x32)
     }
 
     const fn sub_mn(self, arch: MmqArch) -> (u32, u32) {
         match (self, arch) {
-            (Self::T64x32 | Self::IdT64x32, MmqArch::CdnaMfma) => (2, 1),
-            (Self::T64x32 | Self::IdT64x32, MmqArch::Gfx11Wmma | MmqArch::Gfx12Wmma) => (1, 1),
+            (Self::T64x32 | Self::IdT64x32 | Self::IdGluT64x32, MmqArch::CdnaMfma) => (2, 1),
+            (
+                Self::T64x32 | Self::IdT64x32 | Self::IdGluT64x32,
+                MmqArch::Gfx11Wmma | MmqArch::Gfx12Wmma,
+            ) => (1, 1),
             (Self::T64x64 | Self::GluT64x64 | Self::IdT64x64, MmqArch::CdnaMfma) => (2, 2),
             (
                 Self::T64x64 | Self::GluT64x64 | Self::IdT64x64,
@@ -384,7 +397,7 @@ pub fn decode_ggml_mmq_launch_for_target(
         || y_scale_ptr != 0
         || x_scale_ptr != 0
         || gate_scale_ptr != 0
-        || (parsed.has_fusion && (x_gate_ptr == 0 || is_moe))
+        || (parsed.has_fusion && x_gate_ptr == 0)
     {
         return None;
     }
@@ -421,7 +434,12 @@ pub fn decode_ggml_mmq_launch_for_target(
 
     let use_glu = parsed.has_fusion && x_gate_ptr != 0;
     let variant = if is_moe {
-        if parsed.upstream_j <= 32 {
+        if use_glu {
+            if std::env::var("AMDA_MMQ_MOE_GLU").as_deref() == Ok("0") {
+                return None;
+            }
+            MmqTileVariant::IdGluT64x32
+        } else if parsed.upstream_j <= 32 {
             MmqTileVariant::IdT64x32
         } else {
             MmqTileVariant::IdT64x64
@@ -853,7 +871,7 @@ fn emit_mmq_kernel(
     let acc_lanes = if arch == MmqArch::CdnaMfma { 4u32 } else { 8u32 };
     let supports_split_k = arch == MmqArch::CdnaMfma && !variant.has_glu() && !variant.is_moe();
     let unroll_ksub = arch == MmqArch::CdnaMfma
-        && !(matches!(variant, MmqTileVariant::GluT64x64 | MmqTileVariant::T128x64)
+        && !((variant.has_glu() || matches!(variant, MmqTileVariant::T128x64))
             && qtype == GgmlMmQuantType::Q6K);
 
     // Entry: guard empty M/N so row-0/col-0 are valid for branchless loads, then WGM=8 swizzle or MoE tile_spec
@@ -3623,6 +3641,96 @@ mod tests {
         assert_eq!(
             u32::from_le_bytes(dec_moe.kernarg[120..124].try_into().unwrap()),
             1
+        );
+
+        // Fused MoE GLU `mul_mat_q` (`has_fusion=true`, `x_gate != 0`, `ids_dst != 0`, `tile_spec != 0`, `glu_op=2`).
+        let moe_glu_name = "_Z9mul_mat_qIL9ggml_type8ELi16ELb0EL9ggml_prec30ELb1ELb0EL14mmq_iter_order0EEvPKcS4_PKiS6_PK25ggml_cuda_mm_id_tile_specPfSA_PKf11ggml_glu_opfSC_SC_5uint3iiiiiSE_SE_iiiSE_SE_iiiSE_SE_";
+        let moe_glu_parsed = parse_ggml_mmq_symbol(moe_glu_name, &meta).expect("parse moe glu mmq");
+        assert!(moe_glu_parsed.has_fusion);
+        assert_eq!(moe_glu_parsed.qtype, GgmlMmQuantType::Q8_0);
+        assert_eq!(moe_glu_parsed.upstream_j, 16);
+        let mut moe_glu_ka = moe_ka.clone();
+        wr_u64(&mut moe_glu_ka, 1, 0x1111_0000); // x_gate_ptr
+        wr_u32(&mut moe_glu_ka, 8, 2); // GGML_GLU_OP_SWIGLU
+        wr_u32(&mut moe_glu_ka, 9, 0.0f32.to_bits());
+        let dec_moe_glu =
+            decode_ggml_mmq_launch_for_target(moe_glu_parsed, &meta, &moe_glu_ka, 304, true)
+                .expect("decode moe glu mmq");
+        assert!(dec_moe_glu.is_moe);
+        assert_eq!(dec_moe_glu.variant, MmqTileVariant::IdGluT64x32);
+        assert_eq!(dec_moe_glu.x_gate_ptr, 0x1111_0000);
+        assert_eq!(dec_moe_glu.grid_dim, [32, 12, 1]);
+        assert_eq!(dec_moe_glu.split_k, 1);
+        assert_eq!(
+            u64::from_le_bytes(dec_moe_glu.kernarg[8..16].try_into().unwrap()),
+            0x1111_0000
+        );
+        assert_eq!(
+            u32::from_le_bytes(dec_moe_glu.kernarg[96..100].try_into().unwrap()),
+            2
+        );
+        assert_eq!(
+            u64::from_le_bytes(dec_moe_glu.kernarg[104..112].try_into().unwrap()),
+            0xCAFE_0000
+        );
+        assert_eq!(
+            u64::from_le_bytes(dec_moe_glu.kernarg[112..120].try_into().unwrap()),
+            0xBEEF_0000
+        );
+        assert_eq!(
+            u32::from_le_bytes(dec_moe_glu.kernarg[120..124].try_into().unwrap()),
+            1
+        );
+
+        // J=64 fused MoE GLU uses `IdGluT64x32` with `moe_sub_j = 2`.
+        let mut moe_glu64_parsed = moe_glu_parsed;
+        moe_glu64_parsed.upstream_j = 64;
+        let dec_moe_glu64 =
+            decode_ggml_mmq_launch_for_target(moe_glu64_parsed, &meta, &moe_glu_ka, 304, true)
+                .expect("decode moe glu J=64");
+        assert_eq!(dec_moe_glu64.variant, MmqTileVariant::IdGluT64x32);
+        assert_eq!(dec_moe_glu64.grid_dim, [32, 24, 1]);
+        assert_eq!(
+            u32::from_le_bytes(dec_moe_glu64.kernarg[120..124].try_into().unwrap()),
+            2
+        );
+
+        // Missing x_gate_ptr or unsupported glu_op or non-zero bias/scale pointers reject cleanly.
+        let mut bad_ka = moe_glu_ka.clone();
+        wr_u64(&mut bad_ka, 1, 0);
+        assert!(decode_ggml_mmq_launch_for_target(moe_glu_parsed, &meta, &bad_ka, 304, true).is_none());
+        let mut bad_op = moe_glu_ka.clone();
+        wr_u32(&mut bad_op, 8, 99);
+        assert!(decode_ggml_mmq_launch_for_target(moe_glu_parsed, &meta, &bad_op, 304, true).is_none());
+        let mut bad_scale = moe_glu_ka.clone();
+        wr_u64(&mut bad_scale, 7, 0xDEAD_0000);
+        assert!(decode_ggml_mmq_launch_for_target(moe_glu_parsed, &meta, &bad_scale, 304, true).is_none());
+
+        // `AMDA_MMQ_MOE_GLU=0` override falls back cleanly.
+        std::env::set_var("AMDA_MMQ_MOE_GLU", "0");
+        let disabled = decode_ggml_mmq_launch_for_target(moe_glu_parsed, &meta, &moe_glu_ka, 304, true);
+        std::env::remove_var("AMDA_MMQ_MOE_GLU");
+        assert!(disabled.is_none());
+
+        // Verify LDS bounds for `IdGluT64x32` across all 7 quant types on CDNA3.
+        for qt in GgmlMmQuantType::MMQ_ALL {
+            let total = MmqTileVariant::IdGluT64x32.total_lds_bytes(MmqArch::CdnaMfma, qt);
+            assert!(
+                total <= 65536,
+                "IdGluT64x32 {qt:?} LDS {total} exceeds 64 KiB"
+            );
+            if qt == GgmlMmQuantType::Q6K {
+                assert!(!MmqTileVariant::IdGluT64x32.uses_double_buffer(MmqArch::CdnaMfma, qt));
+            } else {
+                assert!(
+                    MmqTileVariant::IdGluT64x32.uses_double_buffer(MmqArch::CdnaMfma, qt),
+                    "expected double buffer for IdGluT64x32 {qt:?}"
+                );
+            }
+        }
+        assert_eq!(
+            MmqTileVariant::IdGluT64x32.total_lds_bytes(MmqArch::CdnaMfma, GgmlMmQuantType::Q8_0),
+            51_328
         );
     }
 }
