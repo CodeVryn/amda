@@ -15,7 +15,7 @@ use std::fmt::Write as _;
 /// Sentinel string passed to `cuModuleLoadData` to request the native quantized GEMV module.
 pub const Q4_GEMV_MODULE_SENTINEL: &str = "; AMDA_Q4_GEMV_MODULE";
 /// Versioned AOT / artifact-cache key tag for the multi-kernel quantized GEMV module.
-pub const Q4_GEMV_AOT_TAG: &[u8] = b"; AMDA_Q4_GEMV_MODULE v19";
+pub const Q4_GEMV_AOT_TAG: &[u8] = b"; AMDA_Q4_GEMV_MODULE v20";
 /// Maximum contraction width `K` (`ncols_x`) supported by native `mmvq` (`909 * 32 = 29,088`).
 pub const GGML_MMVQ_MAX_LDS_NCOLS: u32 = 29_088;
 /// Exported kernel symbol name for native `Q4_0 × F32 -> F32` GEMV.
@@ -1861,7 +1861,9 @@ fn emit_quant_block_dot_multi(
                      \x20 %{pfx}_qh_off = zext i32 %{pfx}_qh_off32 to i64\n"
                 );
             }
-            let mut results = Vec::with_capacity(rows.len());
+            let mut row_items: Vec<(String, &str, Option<&str>)> = Vec::with_capacity(rows.len());
+            // Phase 1: compute offsets and issue all weight loads across rows (and gate)
+            // before unpacking/contracting so every LLVM version preserves multi-row HBM MLP.
             for row in rows {
                 let rtag = format!("{pfx}_{}", row.tag_suffix);
                 let _ = write!(
@@ -1870,12 +1872,39 @@ fn emit_quant_block_dot_multi(
                      \x20 %{rtag}_w_bbyte = mul i64 %{rtag}_gblk, {blk_stride}\n",
                     row.x_row_blk
                 );
-                let emit_one_w = |out: &mut String, tag: &str, base: &str, cur_acc: &str| -> String {
+                let emit_loads = |out: &mut String, tag: &str, base: &str| {
                     let _ = write!(
                         out,
                         "  %{tag}_bptr = getelementptr inbounds i8, ptr addrspace(1) {base}, i64 %{rtag}_w_bbyte\n\
                          \x20 %{tag}_hdr = load <4 x i32>, ptr addrspace(1) %{tag}_bptr, align 4\n\
-                         \x20 %{tag}_ddm = extractelement <4 x i32> %{tag}_hdr, i32 0\n\
+                         \x20 %{tag}_q0ptr = getelementptr inbounds i8, ptr addrspace(1) %{tag}_bptr, i64 %{pfx}_q0_off\n\
+                         \x20 %{tag}_qwv = load <4 x i32>, ptr addrspace(1) %{tag}_q0ptr, align 4\n"
+                    );
+                    if is_q5k {
+                        let _ = write!(
+                            out,
+                            "  %{tag}_qhptr = getelementptr inbounds i8, ptr addrspace(1) %{tag}_bptr, i64 %{pfx}_qh_off\n\
+                             \x20 %{tag}_qhv = load <4 x i32>, ptr addrspace(1) %{tag}_qhptr, align 4\n"
+                        );
+                    }
+                };
+                emit_loads(out, &format!("{rtag}_up"), row.w_ptr);
+                let gate_acc = match (row.gate_ptr, row.gate_acc_in) {
+                    (Some(gp), Some(ga)) => {
+                        emit_loads(out, &format!("{rtag}_gt"), gp);
+                        Some(ga)
+                    }
+                    _ => None,
+                };
+                row_items.push((rtag, row.acc_in, gate_acc));
+            }
+            // Phase 2: unpack and contract all loaded rows.
+            let mut results = Vec::with_capacity(row_items.len());
+            for (rtag, acc_in, gate_acc) in row_items {
+                let emit_compute = |out: &mut String, tag: &str, cur_acc: &str| -> String {
+                    let _ = write!(
+                        out,
+                        "  %{tag}_ddm = extractelement <4 x i32> %{tag}_hdr, i32 0\n\
                          \x20 %{tag}_w0 = extractelement <4 x i32> %{tag}_hdr, i32 1\n\
                          \x20 %{tag}_w1 = extractelement <4 x i32> %{tag}_hdr, i32 2\n\
                          \x20 %{tag}_w2 = extractelement <4 x i32> %{tag}_hdr, i32 3\n\
@@ -1906,8 +1935,6 @@ fn emit_quant_block_dot_multi(
                          \x20 %{tag}_mn_i = select i1 %{pfx}_lt4, i32 %{tag}_mn_lo, i32 %{tag}_mn_hi\n\
                          \x20 %{tag}_sc_f = uitofp i32 %{tag}_sc_i to float\n\
                          \x20 %{tag}_mn_f = uitofp i32 %{tag}_mn_i to float\n\
-                         \x20 %{tag}_q0ptr = getelementptr inbounds i8, ptr addrspace(1) %{tag}_bptr, i64 %{pfx}_q0_off\n\
-                         \x20 %{tag}_qwv = load <4 x i32>, ptr addrspace(1) %{tag}_q0ptr, align 4\n\
                          \x20 %{tag}_qw0 = extractelement <4 x i32> %{tag}_qwv, i32 0\n\
                          \x20 %{tag}_qw1 = extractelement <4 x i32> %{tag}_qwv, i32 1\n\
                          \x20 %{tag}_qw2 = extractelement <4 x i32> %{tag}_qwv, i32 2\n\
@@ -1924,9 +1951,7 @@ fn emit_quant_block_dot_multi(
                     let (q0_val, q1_val, q2_val, q3_val) = if is_q5k {
                         let _ = write!(
                             out,
-                            "  %{tag}_qhptr = getelementptr inbounds i8, ptr addrspace(1) %{tag}_bptr, i64 %{pfx}_qh_off\n\
-                             \x20 %{tag}_qhv = load <4 x i32>, ptr addrspace(1) %{tag}_qhptr, align 4\n\
-                             \x20 %{tag}_qh0 = extractelement <4 x i32> %{tag}_qhv, i32 0\n\
+                            "  %{tag}_qh0 = extractelement <4 x i32> %{tag}_qhv, i32 0\n\
                              \x20 %{tag}_qh1 = extractelement <4 x i32> %{tag}_qhv, i32 1\n\
                              \x20 %{tag}_qh2 = extractelement <4 x i32> %{tag}_qhv, i32 2\n\
                              \x20 %{tag}_qh3 = extractelement <4 x i32> %{tag}_qhv, i32 3\n\
@@ -1978,11 +2003,8 @@ fn emit_quant_block_dot_multi(
                     );
                     format!("%{tag}_nout")
                 };
-                let up_out = emit_one_w(out, &format!("{rtag}_up"), row.w_ptr, row.acc_in);
-                let gate_out = match (row.gate_ptr, row.gate_acc_in) {
-                    (Some(gp), Some(ga)) => Some(emit_one_w(out, &format!("{rtag}_gt"), gp, ga)),
-                    _ => None,
-                };
+                let up_out = emit_compute(out, &format!("{rtag}_up"), acc_in);
+                let gate_out = gate_acc.map(|ga| emit_compute(out, &format!("{rtag}_gt"), ga));
                 results.push((up_out, gate_out));
             }
             results
@@ -2195,7 +2217,8 @@ fn emit_quant_block_dot_multi(
                  \x20 %{pfx}_q_off32 = add i32 %{pfx}_q_off0, 8\n\
                  \x20 %{pfx}_q_off = zext i32 %{pfx}_q_off32 to i64\n"
             );
-            let mut results = Vec::with_capacity(rows.len());
+            let mut row_items: Vec<(String, &str, Option<&str>)> = Vec::with_capacity(rows.len());
+            // Phase 1: issue all IQ4_XS header + quant loads across rows (and gate) before LUT unpack.
             for row in rows {
                 let rtag = format!("{pfx}_{}", row.tag_suffix);
                 let _ = write!(
@@ -2204,17 +2227,37 @@ fn emit_quant_block_dot_multi(
                      \x20 %{rtag}_w_bbyte = mul i64 %{rtag}_gblk, 136\n",
                     row.x_row_blk
                 );
-                let emit_one_w = |out: &mut String, tag: &str, base: &str, cur_acc: &str| -> String {
+                let emit_loads = |out: &mut String, tag: &str, base: &str| {
                     let _ = write!(
                         out,
                         "  %{tag}_bptr = getelementptr inbounds i8, ptr addrspace(1) {base}, i64 %{rtag}_w_bbyte\n\
                          \x20 %{tag}_dsh = load i32, ptr addrspace(1) %{tag}_bptr, align 4\n\
-                         \x20 %{tag}_d16 = trunc i32 %{tag}_dsh to i16\n\
+                         \x20 %{tag}_slp = getelementptr inbounds i8, ptr addrspace(1) %{tag}_bptr, i64 4\n\
+                         \x20 %{tag}_slw = load i32, ptr addrspace(1) %{tag}_slp, align 4\n\
+                         \x20 %{tag}_qptr = getelementptr inbounds i8, ptr addrspace(1) %{tag}_bptr, i64 %{pfx}_q_off\n\
+                         \x20 %{tag}_qv2 = load <2 x i32>, ptr addrspace(1) %{tag}_qptr, align 4\n"
+                    );
+                };
+                emit_loads(out, &format!("{rtag}_up"), row.w_ptr);
+                let gate_acc = match (row.gate_ptr, row.gate_acc_in) {
+                    (Some(gp), Some(ga)) => {
+                        emit_loads(out, &format!("{rtag}_gt"), gp);
+                        Some(ga)
+                    }
+                    _ => None,
+                };
+                row_items.push((rtag, row.acc_in, gate_acc));
+            }
+            // Phase 2: unpack via v_perm LUT and contract all loaded rows.
+            let mut results = Vec::with_capacity(row_items.len());
+            for (rtag, acc_in, gate_acc) in row_items {
+                let emit_compute = |out: &mut String, tag: &str, cur_acc: &str| -> String {
+                    let _ = write!(
+                        out,
+                        "  %{tag}_d16 = trunc i32 %{tag}_dsh to i16\n\
                          \x20 %{tag}_dh = bitcast i16 %{tag}_d16 to half\n\
                          \x20 %{tag}_df = fpext half %{tag}_dh to float\n\
                          \x20 %{tag}_sch = lshr i32 %{tag}_dsh, 16\n\
-                         \x20 %{tag}_slp = getelementptr inbounds i8, ptr addrspace(1) %{tag}_bptr, i64 4\n\
-                         \x20 %{tag}_slw = load i32, ptr addrspace(1) %{tag}_slp, align 4\n\
                          \x20 %{tag}_sls = lshr i32 %{tag}_slw, %{pfx}_sblk4\n\
                          \x20 %{tag}_lslo = and i32 %{tag}_sls, 15\n\
                          \x20 %{tag}_shs = lshr i32 %{tag}_sch, %{pfx}_sh_sh\n\
@@ -2222,8 +2265,6 @@ fn emit_quant_block_dot_multi(
                          \x20 %{tag}_lshi = shl i32 %{tag}_shm, 4\n\
                          \x20 %{tag}_lsu = or i32 %{tag}_lslo, %{tag}_lshi\n\
                          \x20 %{tag}_lss = sub i32 %{tag}_lsu, 32\n\
-                         \x20 %{tag}_qptr = getelementptr inbounds i8, ptr addrspace(1) %{tag}_bptr, i64 %{pfx}_q_off\n\
-                         \x20 %{tag}_qv2 = load <2 x i32>, ptr addrspace(1) %{tag}_qptr, align 4\n\
                          \x20 %{tag}_qw0 = extractelement <2 x i32> %{tag}_qv2, i32 0\n\
                          \x20 %{tag}_qw1 = extractelement <2 x i32> %{tag}_qv2, i32 1\n\
                          \x20 %{tag}_qw0_hi = lshr i32 %{tag}_qw0, 4\n\
@@ -2259,11 +2300,8 @@ fn emit_quant_block_dot_multi(
                     );
                     format!("%{tag}_nout")
                 };
-                let up_out = emit_one_w(out, &format!("{rtag}_up"), row.w_ptr, row.acc_in);
-                let gate_out = match (row.gate_ptr, row.gate_acc_in) {
-                    (Some(gp), Some(ga)) => Some(emit_one_w(out, &format!("{rtag}_gt"), gp, ga)),
-                    _ => None,
-                };
+                let up_out = emit_compute(out, &format!("{rtag}_up"), acc_in);
+                let gate_out = gate_acc.map(|ga| emit_compute(out, &format!("{rtag}_gt"), ga));
                 results.push((up_out, gate_out));
             }
             results
@@ -4079,7 +4117,7 @@ pub fn emit_q4_gemv_module_llvm_ir(target: IsaTarget) -> String {
     for width in MmvqWaveWidth::ALL {
         let attr_idx = match width {
             MmvqWaveWidth::W64 => 4,
-            MmvqWaveWidth::W256 => 5,
+            MmvqWaveWidth::W256 => 8,
         };
         for qtype in GgmlMmQuantType::ALL {
             emit_mmvq_single_kernel(&mut out, target, width, qtype, attr_idx);
@@ -4088,7 +4126,7 @@ pub fn emit_q4_gemv_module_llvm_ir(target: IsaTarget) -> String {
     for width in MmvqWaveWidth::ALL {
         let attr_idx = match width {
             MmvqWaveWidth::W64 => 4,
-            MmvqWaveWidth::W256 => 5,
+            MmvqWaveWidth::W256 => 9,
         };
         for qtype in GgmlMmQuantType::ALL {
             emit_mmvq_qkv3_kernel(&mut out, target, width, qtype, attr_idx);
@@ -4133,6 +4171,26 @@ pub fn emit_q4_gemv_module_llvm_ir(target: IsaTarget) -> String {
     let _ = writeln!(
         out,
         "attributes #7 = {{ \"amdgpu-flat-work-group-size\"=\"512,512\" \"target-cpu\"=\"{}\" \"target-features\"=\"{}\" \"uniform-work-group-size\"=\"true\" }}",
+        target.as_str(),
+        wave_feat
+    );
+    let (w256_hint, qkv3_w256_hint) = if target.is_cdna() {
+        (
+            " \"amdgpu-waves-per-eu\"=\"4,4\"",
+            " \"amdgpu-waves-per-eu\"=\"6,8\"",
+        )
+    } else {
+        ("", "")
+    };
+    let _ = writeln!(
+        out,
+        "attributes #8 = {{ \"amdgpu-flat-work-group-size\"=\"128,128\"{w256_hint} \"target-cpu\"=\"{}\" \"target-features\"=\"{}\" \"uniform-work-group-size\"=\"true\" }}",
+        target.as_str(),
+        wave_feat
+    );
+    let _ = writeln!(
+        out,
+        "attributes #9 = {{ \"amdgpu-flat-work-group-size\"=\"128,128\"{qkv3_w256_hint} \"target-cpu\"=\"{}\" \"target-features\"=\"{}\" \"uniform-work-group-size\"=\"true\" }}",
         target.as_str(),
         wave_feat
     );
@@ -5483,6 +5541,16 @@ mod tests {
                 ir.contains("-unaligned-access-mode"),
                 target == IsaTarget::Gfx1030,
                 "expected -unaligned-access-mode only on gfx1030, got mismatch for {target}"
+            );
+            assert_eq!(
+                ir.contains("\"amdgpu-waves-per-eu\"=\"4,4\""),
+                target.is_cdna(),
+                "expected W256 waves-per-eu=4,4 only on CDNA, got mismatch for {target}"
+            );
+            assert_eq!(
+                ir.contains("\"amdgpu-waves-per-eu\"=\"6,8\""),
+                target.is_cdna(),
+                "expected QKV3 W256 waves-per-eu=6,8 only on CDNA, got mismatch for {target}"
             );
             for width in MmvqWaveWidth::ALL {
                 for qtype in GgmlMmQuantType::ALL {
