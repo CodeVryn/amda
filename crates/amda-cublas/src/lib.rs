@@ -673,6 +673,8 @@ struct CachedKernels {
     fn_sgemv_strided: usize,
     fn_strsm_f32: usize,
     cu_count: u32,
+    /// `true` on CDNA3 (`gfx942`, FNUZ FP8 requiring `alpha * 4.0`); `false` on CDNA4 (`gfx950`, OCP FP8).
+    is_fnuz_fp8: bool,
     /// Optional fast kernel module (`0` when unavailable; dispatch then uses baseline kernels).
     fast: FastKernels,
 }
@@ -1098,6 +1100,14 @@ fn asm_eligible_for_shape(
     k >= bk && k.is_multiple_of(bk)
 }
 
+fn asm_effective_alpha(dtype: AsmDtypeIdx, alpha: f32, is_fnuz_fp8: bool) -> f32 {
+    if is_fnuz_fp8 && dtype.is_fp8() {
+        alpha * 4.0
+    } else {
+        alpha
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn launch_asm_gemm_kernel(
     api: &CudaDispatchTable,
@@ -1106,6 +1116,7 @@ fn launch_asm_gemm_kernel(
     reduce_flat_fn: usize,
     shape: AsmShapeIdx,
     dtype: AsmDtypeIdx,
+    is_fnuz_fp8: bool,
     mut d_a: u64,
     mut d_b: u64,
     mut d_c: u64,
@@ -1135,7 +1146,7 @@ fn launch_asm_gemm_kernel(
     let mut ldb_bytes = ldb.saturating_mul(dtype.elem_bytes());
     let mut sa_bytes = sa.saturating_mul(eb);
     let mut sb_bytes = sb.saturating_mul(eb);
-    let mut alpha_eff = if dtype.is_fp8() { alpha * 4.0 } else { alpha };
+    let mut alpha_eff = asm_effective_alpha(dtype, alpha, is_fnuz_fp8);
     let (mut ws_p, mut ws_f, ws_bytes) = if let Some((wp, wf, nwgs)) = sk_ws {
         let bytes = (usize::try_from(nwgs).unwrap_or(0) * STREAMK_PARTIAL_ELEMS * 4)
             .max(ASM_SPLITK_WS_BYTES);
@@ -1316,6 +1327,15 @@ fn select_gemm_strategy(
             && m != n
             && n.is_multiple_of(256)
             && (m > 4096 || n > 4096)
+        {
+            return GemmStrategy::Asm256x256;
+        }
+        if caps.has_asm_256x256
+            && cu_count == 256
+            && m >= 3072
+            && n >= 3072
+            && m.is_multiple_of(256)
+            && n.is_multiple_of(256)
         {
             return GemmStrategy::Asm256x256;
         }
@@ -2090,6 +2110,28 @@ fn device_cu_count(ext: &ExtendedCudaApi) -> u32 {
     304
 }
 
+fn device_is_fnuz_fp8(ext: &ExtendedCudaApi) -> bool {
+    const CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR: c_int = 81;
+    let mut dev: c_int = 0;
+    if let Some(get_dev) = ext.cu_ctx_get_device {
+        let _ = get_dev(&mut dev);
+    }
+    if let Some(get_attr) = ext.cu_device_get_attribute {
+        let mut lds: c_int = 0;
+        if get_attr(
+            &mut lds,
+            CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR,
+            dev,
+        ) == CUDA_SUCCESS
+            && lds > 0
+        {
+            // CDNA3 (gfx942, FNUZ FP8) has 64 KiB LDS/CU; CDNA4 (gfx950, OCP FP8) has 160 KiB.
+            return lds <= 65_536;
+        }
+    }
+    true
+}
+
 fn is_stream_capturing(ext: &ExtendedCudaApi, stream: CUstream) -> bool {
     if let Some(is_cap) = ext.cu_stream_is_capturing {
         let mut status: c_int = 0;
@@ -2548,7 +2590,9 @@ fn load_gemm_kernels_for_stream(
     }
 
     let api = resolve_cuda_api()?;
-    let cu_count = device_cu_count(resolve_extended_cuda_api());
+    let ext_api = resolve_extended_cuda_api();
+    let cu_count = device_cu_count(ext_api);
+    let is_fnuz_fp8 = device_is_fnuz_fp8(ext_api);
     let mut module: CUmodule = core::ptr::null_mut();
     let rc = (api.cu_module_load_data)(&mut module, GEMM_KERNELS_PTX.as_ptr() as *const c_void);
     if rc != CUDA_SUCCESS {
@@ -2594,6 +2638,7 @@ fn load_gemm_kernels_for_stream(
             fn_sgemv_strided,
             fn_strsm_f32,
             cu_count,
+            is_fnuz_fp8,
             fast: FastKernels::load(api),
         },
         _ => {
@@ -3105,6 +3150,7 @@ fn dispatch_gemm_with_stream(
                 fast.splitk_reduce_flat,
                 shape,
                 dt,
+                kernels.is_fnuz_fp8,
                 d_a as u64,
                 d_b as u64,
                 d_c as u64,
@@ -6472,6 +6518,7 @@ fn dispatch_gemm_lt(
                 kernels.fast.splitk_reduce_flat,
                 shape,
                 dt,
+                kernels.is_fnuz_fp8,
                 d_a as u64,
                 d_b as u64,
                 d_c as u64,
@@ -10541,6 +10588,46 @@ mod tests {
         assert_eq!(cublasLtMatmulDescDestroy(mdesc), CublasStatusT::CUBLAS_STATUS_SUCCESS);
         assert_eq!(cublasLtDestroy(lt), CublasStatusT::CUBLAS_STATUS_SUCCESS);
         assert_eq!(cublasDestroy_v2(handle), CublasStatusT::CUBLAS_STATUS_SUCCESS);
+    }
+
+    #[test]
+    fn cdna4_asm_alpha_and_256cu_tile_selection() {
+        // FNUZ (gfx942) applies alpha * 4.0 for FP8 only; OCP (gfx950) must never scale alpha.
+        assert_eq!(asm_effective_alpha(AsmDtypeIdx::F16, 1.5, true), 1.5);
+        assert_eq!(asm_effective_alpha(AsmDtypeIdx::Bf16, 1.5, true), 1.5);
+        assert_eq!(asm_effective_alpha(AsmDtypeIdx::E4m3E4m3, 1.5, true), 6.0);
+        assert_eq!(asm_effective_alpha(AsmDtypeIdx::E4m3E5m2, 1.5, true), 6.0);
+        assert_eq!(asm_effective_alpha(AsmDtypeIdx::E5m2E4m3, 1.5, true), 6.0);
+        assert_eq!(asm_effective_alpha(AsmDtypeIdx::E5m2E5m2, 1.5, true), 6.0);
+        assert_eq!(asm_effective_alpha(AsmDtypeIdx::E4m3E4m3, 1.5, false), 1.5);
+        assert_eq!(asm_effective_alpha(AsmDtypeIdx::E4m3E5m2, 1.5, false), 1.5);
+        assert_eq!(asm_effective_alpha(AsmDtypeIdx::E5m2E4m3, 1.5, false), 1.5);
+        assert_eq!(asm_effective_alpha(AsmDtypeIdx::E5m2E5m2, 1.5, false), 1.5);
+
+        let caps = GemmKernelCaps {
+            has_asm_256x256: true,
+            has_asm_256: true,
+            has_asm_256x128: true,
+            has_asm_128: true,
+            has_asm_128x64: true,
+            has_asm_64x64: true,
+            ..Default::default()
+        };
+        // MI355X (256 CUs): 4096^3 -> 16x16 = 256 WGs = exact 1.0 wave with Asm256x256.
+        assert_eq!(
+            select_gemm_strategy(4096, 4096, 4096, 1, 256, caps),
+            GemmStrategy::Asm256x256
+        );
+        // MI300X (304 CUs): keep existing Asm256x224 selection untouched.
+        assert_eq!(
+            select_gemm_strategy(4096, 4096, 4096, 1, 304, caps),
+            GemmStrategy::Asm256x224
+        );
+        // Non-256-multiple on 256 CUs falls through to Asm256x224.
+        assert_eq!(
+            select_gemm_strategy(3200, 3200, 4096, 1, 256, caps),
+            GemmStrategy::Asm256x224
+        );
     }
 }
 

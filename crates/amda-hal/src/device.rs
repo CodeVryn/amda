@@ -45,7 +45,7 @@ impl HardwareFeatures {
                 max_waves_per_cu: 32,
                 compute_units,
             },
-            IsaTarget::Gfx942 | IsaTarget::Gfx950 => Self {
+            IsaTarget::Gfx942 => Self {
                 wave32: false,
                 wave64: true,
                 wmma: false,
@@ -54,6 +54,18 @@ impl HardwareFeatures {
                 bf16: true,
                 unified_memory,
                 lds_bytes_per_cu: 65_536,
+                max_waves_per_cu: 32,
+                compute_units,
+            },
+            IsaTarget::Gfx950 => Self {
+                wave32: false,
+                wave64: true,
+                wmma: false,
+                mfma: true,
+                fp8: true,
+                bf16: true,
+                unified_memory,
+                lds_bytes_per_cu: 163_840,
                 max_waves_per_cu: 32,
                 compute_units,
             },

@@ -7,6 +7,7 @@ pub mod attention;
 pub mod backend;
 pub mod cache;
 pub mod cdna3_asm_gemm;
+pub mod cdna4_asm_gemm;
 pub mod clang;
 pub mod deflate;
 pub mod error;
@@ -62,6 +63,10 @@ pub use cdna3_asm_gemm::{
     amda_asm_gemm_kernel_args, cdna3_asm_gemm_kernel_metadata_list, cdna3_asm_gemm_kernel_name,
     emit_cdna3_asm_gemm_module, AsmGemmDtype, AsmGemmShape, AMDA_ASM_GEMM_KERNARG_BYTES,
     CDNA3_ASM_GEMM_VARIANTS,
+};
+pub use cdna4_asm_gemm::{
+    cdna4_asm_gemm_kernel_metadata_list, cdna4_asm_gemm_kernel_name, emit_cdna4_asm_gemm_module,
+    CDNA4_ASM_GEMM_VARIANTS,
 };
 pub use error::CompileError;
 pub use fatbin::{
@@ -1317,7 +1322,9 @@ impl Compiler {
             &[None]
         };
         let mut last_err = None;
-        let use_cdna3_asm = target == IsaTarget::Gfx942 && LlvmToolchain::discover().has_asm_tools();
+        let has_asm_tools = LlvmToolchain::discover().has_asm_tools();
+        let use_cdna3_asm = target == IsaTarget::Gfx942 && has_asm_tools;
+        let use_cdna4_asm = target == IsaTarget::Gfx950 && has_asm_tools;
         for &bf16 in variants {
             let Some(llvm) = emit_tile_gemm_module_llvm_ir(target, bf16) else {
                 continue;
@@ -1325,6 +1332,9 @@ impl Compiler {
             let hsaco_res = if use_cdna3_asm {
                 let asm = emit_cdna3_asm_gemm_module();
                 compile_llvm_ir_and_asm_to_hsaco(&llvm, &[("cdna3_asm_gemm", &asm)], target)
+            } else if use_cdna4_asm {
+                let asm = emit_cdna4_asm_gemm_module();
+                compile_llvm_ir_and_asm_to_hsaco(&llvm, &[("cdna4_asm_gemm", &asm)], target)
             } else {
                 compile_llvm_ir_to_hsaco(&llvm, target)
             };
@@ -1338,6 +1348,8 @@ impl Compiler {
             let mut metas = tile_module_kernel_metadata_list_for_target(target, bf16);
             if use_cdna3_asm {
                 metas.extend(cdna3_asm_gemm_kernel_metadata_list());
+            } else if use_cdna4_asm {
+                metas.extend(cdna4_asm_gemm_kernel_metadata_list());
             }
             let descriptors = patch_metadata_from_linked_descriptors(&llvm_hsaco, &mut metas);
             let hsaco = amda_elf::append_amda_sections_to_hsaco(&llvm_hsaco, &metas, None)

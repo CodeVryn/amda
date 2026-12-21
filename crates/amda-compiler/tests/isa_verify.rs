@@ -1028,7 +1028,9 @@ fn m4_rdna3_strix_halo_and_rdna4_wmma_tile_and_flash_attn_compile_zero_spill() {
             .unwrap_or_else(|e| panic!("tile module failed on {target}: {e}"));
         let tile_img = amda_elf::parse_hsaco(&tile_art.hsaco).expect("parse tile hsaco");
         assert_eq!(tile_img.isa, target);
-        let expected_tile_kernels = if amda_compiler::tile_pingpong_supported(target) {
+        let expected_tile_kernels = if target == IsaTarget::Gfx950 && tc.has_asm_tools() {
+            89
+        } else if amda_compiler::tile_pingpong_supported(target) {
             65
         } else {
             18
@@ -1051,6 +1053,24 @@ fn m4_rdna3_strix_halo_and_rdna4_wmma_tile_and_flash_attn_compile_zero_spill() {
                     dis.contains("v_mfma_f32_16x16x32_fp8_fp8"),
                     "missing v_mfma_f32_16x16x32_fp8_fp8 on {target}"
                 );
+                if tc.has_asm_tools() {
+                    assert!(
+                        dis.contains("v_mfma_f32_16x16x32_f16"),
+                        "missing v_mfma_f32_16x16x32_f16 on {target}"
+                    );
+                    assert!(
+                        dis.contains("v_mfma_f32_32x32x16_f16"),
+                        "missing v_mfma_f32_32x32x16_f16 on {target}"
+                    );
+                    assert!(
+                        dis.contains("v_mfma_f32_16x16x128_f8f6f4"),
+                        "missing v_mfma_f32_16x16x128_f8f6f4 on {target}"
+                    );
+                    assert!(
+                        dis.contains("v_mfma_f32_32x32x64_f8f6f4"),
+                        "missing v_mfma_f32_32x32x64_f8f6f4 on {target}"
+                    );
+                }
             } else {
                 assert!(
                     dis.contains("v_wmma_f32_16x16x16_f16"),
