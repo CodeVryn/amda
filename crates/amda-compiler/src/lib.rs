@@ -2447,4 +2447,57 @@ mod tests {
             unsalted_gfx942
         );
     }
+
+    #[test]
+    fn bar_red_atomic_inc_dec_and_shfl_idx32_lower_valid_llvm_ir() {
+        const PTX: &str = r#"
+            .version 7.8
+            .target sm_80
+            .address_size 64
+            .visible .entry k_bar_atom_shfl(
+                .param .u64 out_ptr,
+                .param .u32 limit,
+                .param .u32 lane_in
+            ) {
+                .reg .pred %p<5>;
+                .reg .u32 %r<8>;
+                .reg .u64 %rd<2>;
+                ld.param.u64 %rd0, [out_ptr];
+                ld.param.u32 %r0, [limit];
+                ld.param.u32 %r1, [lane_in];
+                setp.eq.u32 %p0, %r0, 1;
+                bar.red.or.pred %p1, 0, %p0;
+                bar.red.and.pred %p2, 0, !%p0;
+                bar.red.popc.u32 %r2, 0, %p0;
+                atom.global.inc.u32 %r3, [%rd0], %r0;
+                atom.global.dec.u32 %r4, [%rd0+4], %r0;
+                shfl.sync.idx.b32 %r5|%p3, %r2, %r1, 0x1f, 0xffffffff;
+                selp.u32 %r6, 1, 0, %p1;
+                selp.u32 %r7, 2, 0, %p2;
+                add.u32 %r3, %r3, %r4;
+                add.u32 %r3, %r3, %r5;
+                add.u32 %r3, %r3, %r6;
+                add.u32 %r3, %r3, %r7;
+                st.global.u32 [%rd0+8], %r3;
+                ret;
+            }
+        "#;
+        let parsed = parse_ptx(PTX).expect("parse bar.red/atom.inc/shfl PTX");
+        let ir = lower_ptx_to_ir(&parsed, IsaTarget::Gfx942).expect("lower IR");
+        assert!(
+            ir.kernels[0].shared_bytes >= 16,
+            "bar.red must reserve shared-memory slot"
+        );
+        let llvm = emit_llvm_ir(&ir, IsaTarget::Gfx942);
+        assert!(llvm.contains("atomicrmw or ptr addrspace(3)"));
+        assert!(llvm.contains("atomicrmw and ptr addrspace(3)"));
+        assert!(llvm.contains("atomicrmw add ptr addrspace(3)"));
+        assert!(llvm.contains("atomicrmw uinc_wrap ptr addrspace(1)"));
+        assert!(llvm.contains("atomicrmw udec_wrap ptr addrspace(1)"));
+        assert!(
+            llvm.contains("and i32") && llvm.contains(", 31"),
+            "shfl.sync.idx.b32 width=32 must mask dynamic lane with 31 on gfx942"
+        );
+        validate_llvm_ir(&llvm).expect("generated LLVM IR must validate");
+    }
 }

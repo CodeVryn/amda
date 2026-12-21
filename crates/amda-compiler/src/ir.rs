@@ -474,6 +474,8 @@ pub enum AtomicOp {
     Xor = 5,
     Exch = 6,
     Cas = 7,
+    Inc = 8,
+    Dec = 9,
 }
 
 impl AtomicOp {
@@ -487,6 +489,8 @@ impl AtomicOp {
             5 => Ok(Self::Xor),
             6 => Ok(Self::Exch),
             7 => Ok(Self::Cas),
+            8 => Ok(Self::Inc),
+            9 => Ok(Self::Dec),
             _ => Err(CompileError::InvalidIrPayload(format!(
                 "unknown AtomicOp tag {tag}"
             ))),
@@ -1056,6 +1060,35 @@ fn lower_kernel(
         shared_offsets.insert(s.name.clone(), shared_bytes);
         shared_bytes += s.ty.byte_size() * s.count.max(1);
     }
+    let has_bar_red = {
+        let stmt_has_bar_red = |st: &PtxStatement| {
+            matches!(
+                st,
+                PtxStatement::Instruction(i)
+                    if matches!(i.opcode.as_str(), "bar" | "barrier")
+                        && i.modifiers.iter().any(|m| m == "red")
+            )
+        };
+        let has_call = ptx_k
+            .statements
+            .iter()
+            .any(|st| matches!(st, PtxStatement::Instruction(i) if i.opcode == "call"));
+        ptx_k.statements.iter().any(stmt_has_bar_red)
+            || (has_call
+                && module
+                    .funcs
+                    .iter()
+                    .flat_map(|f| f.statements.iter())
+                    .any(stmt_has_bar_red))
+    };
+    let bar_red_shared_offset = if has_bar_red {
+        shared_bytes = align_up_u32(shared_bytes, 4);
+        let off = shared_bytes;
+        shared_bytes += 4;
+        Some(off)
+    } else {
+        None
+    };
     shared_bytes = align_up_u32(shared_bytes, 16);
     for s in module
         .shared_decls
@@ -1269,6 +1302,7 @@ fn lower_kernel(
         private_bytes: &mut private_bytes,
         carry_reg: &mut carry_reg,
         llvm_spans: &mut llvm_spans,
+        bar_red_shared_offset,
         inline_counter: 0,
     };
 
@@ -1359,7 +1393,240 @@ struct LowerCtx<'a> {
     private_bytes: &'a mut u32,
     carry_reg: &'a mut Option<u32>,
     llvm_spans: &'a mut Vec<LlvmSpan>,
+    bar_red_shared_offset: Option<u32>,
     inline_counter: u32,
+}
+
+fn lower_bar_red(
+    inst: &PtxInstruction,
+    pred: Option<IrPredGuard>,
+    ctx: &mut LowerCtx<'_>,
+    out: &mut Vec<IrInst>,
+) -> Result<(), CompileError> {
+    let red_op = inst
+        .modifiers
+        .iter()
+        .find_map(|m| match m.as_str() {
+            "or" => Some("or"),
+            "and" => Some("and"),
+            "popc" => Some("popc"),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            CompileError::LoweringError(format!(
+                "unsupported bar.red modifiers: {:?}",
+                inst.modifiers
+            ))
+        })?;
+    let slot_off = ctx.bar_red_shared_offset.ok_or_else(|| {
+        CompileError::LoweringError("bar.red missing reserved shared-memory slot".to_owned())
+    })? as u64;
+
+    let dst_name = expect_reg_operand(&inst.operands, 0, "bar.red dst")?;
+    let dst_ty = if red_op == "popc" {
+        IrType::U32
+    } else {
+        IrType::Pred
+    };
+    let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dst_name, dst_ty);
+
+    let pred_op = inst
+        .operands
+        .last()
+        .ok_or_else(|| CompileError::LoweringError("bar.red missing predicate operand".to_owned()))?;
+    let pred_reg = match pred_op {
+        PtxOperand::Reg(name) => resolve_reg(ctx.reg_map, ctx.reg_types, name, IrType::Pred),
+        PtxOperand::NegatedReg(name) => {
+            let base_p = resolve_reg(ctx.reg_map, ctx.reg_types, name, IrType::Pred);
+            let inv_p = alloc_anon_reg(ctx, IrType::Pred);
+            out.push(IrInst {
+                pred,
+                op: IrOp::Bin {
+                    op: BinOp::Xor,
+                    dst: inv_p,
+                    ty: IrType::Pred,
+                    lhs: IrOperand::Reg(base_p),
+                    rhs: IrOperand::ImmU64(1),
+                },
+            });
+            inv_p
+        }
+        PtxOperand::ImmInt(v) => {
+            let c = alloc_anon_reg(ctx, IrType::Pred);
+            out.push(IrInst {
+                pred,
+                op: IrOp::Setp {
+                    cmp: CmpOp::Ne,
+                    dst: c,
+                    ty: IrType::U32,
+                    lhs: IrOperand::ImmU64(u64::from(*v != 0)),
+                    rhs: IrOperand::ImmU64(0),
+                },
+            });
+            c
+        }
+        _ => {
+            return Err(CompileError::LoweringError(
+                "bar.red expects a predicate register or immediate".to_owned(),
+            ));
+        }
+    };
+
+    // Convert predicate to 0/1 u32 for shared-memory reduction.
+    let contrib = alloc_anon_reg(ctx, IrType::U32);
+    out.push(IrInst {
+        pred,
+        op: IrOp::Selp {
+            dst: contrib,
+            ty: IrType::U32,
+            a: IrOperand::ImmU64(1),
+            b: IrOperand::ImmU64(0),
+            pred: pred_reg,
+        },
+    });
+
+    let init_val: u64 = u64::from(red_op == "and");
+    let tx = alloc_anon_reg(ctx, IrType::U32);
+    let ty = alloc_anon_reg(ctx, IrType::U32);
+    let tz = alloc_anon_reg(ctx, IrType::U32);
+    let txy = alloc_anon_reg(ctx, IrType::U32);
+    let txyz = alloc_anon_reg(ctx, IrType::U32);
+    let not_t0 = alloc_anon_reg(ctx, IrType::Pred);
+    let skip_lbl = format!("__amda_bar_red_skip_{}", ctx.inline_counter);
+    ctx.inline_counter = ctx.inline_counter.wrapping_add(1);
+
+    // 1. Barrier before resetting slot so prior bar.red reads finish.
+    out.push(IrInst {
+        pred: None,
+        op: IrOp::Barrier,
+    });
+    // 2. Thread (0, 0, 0) initializes the 4-byte shared reduction slot.
+    for (r, sr) in [
+        (tx, SpecialReg::TidX),
+        (ty, SpecialReg::TidY),
+        (tz, SpecialReg::TidZ),
+    ] {
+        out.push(IrInst {
+            pred: None,
+            op: IrOp::Mov {
+                dst: r,
+                ty: IrType::U32,
+                src: IrOperand::Special(sr),
+            },
+        });
+    }
+    out.push(IrInst {
+        pred: None,
+        op: IrOp::Bin {
+            op: BinOp::Or,
+            dst: txy,
+            ty: IrType::U32,
+            lhs: IrOperand::Reg(tx),
+            rhs: IrOperand::Reg(ty),
+        },
+    });
+    out.push(IrInst {
+        pred: None,
+        op: IrOp::Bin {
+            op: BinOp::Or,
+            dst: txyz,
+            ty: IrType::U32,
+            lhs: IrOperand::Reg(txy),
+            rhs: IrOperand::Reg(tz),
+        },
+    });
+    out.push(IrInst {
+        pred: None,
+        op: IrOp::Setp {
+            cmp: CmpOp::Ne,
+            dst: not_t0,
+            ty: IrType::U32,
+            lhs: IrOperand::Reg(txyz),
+            rhs: IrOperand::ImmU64(0),
+        },
+    });
+    out.push(IrInst {
+        pred: Some(IrPredGuard {
+            reg: not_t0,
+            negated: false,
+        }),
+        op: IrOp::Branch(skip_lbl.clone()),
+    });
+    out.push(IrInst {
+        pred: None,
+        op: IrOp::Store {
+            ty: IrType::U32,
+            space: AddressSpace::Shared,
+            base: IrOperand::ImmU64(slot_off),
+            offset: 0,
+            src: IrOperand::ImmU64(init_val),
+        },
+    });
+    out.push(IrInst {
+        pred: None,
+        op: IrOp::Label(skip_lbl),
+    });
+    // 3. Barrier before threads atomically combine into the slot.
+    out.push(IrInst {
+        pred: None,
+        op: IrOp::Barrier,
+    });
+    let atomic_op = match red_op {
+        "or" => AtomicOp::Or,
+        "and" => AtomicOp::And,
+        _ => AtomicOp::Add,
+    };
+    out.push(IrInst {
+        pred,
+        op: IrOp::Atomic {
+            op: atomic_op,
+            dst: None,
+            ty: IrType::U32,
+            space: AddressSpace::Shared,
+            base: IrOperand::ImmU64(slot_off),
+            offset: 0,
+            val: IrOperand::Reg(contrib),
+            cmp: None,
+        },
+    });
+    // 4. Barrier before every thread reads the reduced result.
+    out.push(IrInst {
+        pred: None,
+        op: IrOp::Barrier,
+    });
+    let raw_res = alloc_anon_reg(ctx, IrType::U32);
+    out.push(IrInst {
+        pred: None,
+        op: IrOp::Load {
+            dst: raw_res,
+            ty: IrType::U32,
+            space: AddressSpace::Shared,
+            base: IrOperand::ImmU64(slot_off),
+            offset: 0,
+        },
+    });
+    if red_op == "popc" {
+        out.push(IrInst {
+            pred,
+            op: IrOp::Mov {
+                dst,
+                ty: IrType::U32,
+                src: IrOperand::Reg(raw_res),
+            },
+        });
+    } else {
+        out.push(IrInst {
+            pred,
+            op: IrOp::Setp {
+                cmp: CmpOp::Ne,
+                dst,
+                ty: IrType::U32,
+                lhs: IrOperand::Reg(raw_res),
+                rhs: IrOperand::ImmU64(0),
+            },
+        });
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2251,7 +2518,9 @@ fn lower_instruction(
                 .modifiers
                 .iter()
                 .find_map(|m| match m.as_str() {
-                    "add" | "inc" => Some(AtomicOp::Add),
+                    "add" => Some(AtomicOp::Add),
+                    "inc" => Some(AtomicOp::Inc),
+                    "dec" => Some(AtomicOp::Dec),
                     "min" => Some(AtomicOp::Min),
                     "max" => Some(AtomicOp::Max),
                     "and" => Some(AtomicOp::And),
@@ -2381,7 +2650,9 @@ fn lower_instruction(
             IrOp::Branch(target)
         }
         "bar" | "barrier" => {
-            if inst.modifiers.iter().any(|m| m == "warp") {
+            if inst.modifiers.iter().any(|m| m == "red") {
+                return lower_bar_red(inst, pred, ctx, out);
+            } else if inst.modifiers.iter().any(|m| m == "warp") {
                 IrOp::MemBar
             } else {
                 IrOp::Barrier
@@ -2991,6 +3262,7 @@ fn inline_ptx_call(
         private_bytes: ctx.private_bytes,
         carry_reg: &mut callee_carry,
         llvm_spans: ctx.llvm_spans,
+        bar_red_shared_offset: ctx.bar_red_shared_offset,
         inline_counter: ctx.inline_counter,
     };
 
@@ -8845,6 +9117,8 @@ impl<'a> LlvmEmitter<'a> {
                     let rmw = match (op, ty.is_float_ty(), ty.is_signed_int_ty()) {
                         (AtomicOp::Add, true, _) => "fadd",
                         (AtomicOp::Add, false, _) => "add",
+                        (AtomicOp::Inc, false, _) => "uinc_wrap",
+                        (AtomicOp::Dec, false, _) => "udec_wrap",
                         (AtomicOp::Min, false, true) => "min",
                         (AtomicOp::Min, false, false) => "umin",
                         (AtomicOp::Max, false, true) => "max",
@@ -9015,7 +9289,7 @@ impl<'a> LlvmEmitter<'a> {
                             }
                         }
                         ShuffleMode::Idx => {
-                            if eff_w < 32 && eff_w.is_power_of_two() {
+                            if eff_w <= 32 && eff_w.is_power_of_two() {
                                 let m = em.next_tmp();
                                 let _ = writeln!(em.out, "  {m} = and i32 {delta}, {}", eff_w - 1);
                                 m

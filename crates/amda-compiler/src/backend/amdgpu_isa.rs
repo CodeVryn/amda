@@ -3431,6 +3431,11 @@ fn emit_ir_inst_body(
                     if has_dst { 0x30 } else { 0x10 },
                     if gfx11 { 0x34 } else if gfx10 { 0x31 } else { 0x41 },
                 ),
+                (AtomicOp::Inc | AtomicOp::Dec, _) => {
+                    return Err(CompileError::LoweringError(
+                        "atom.inc/dec requires Tier 1 LLVM lowering".to_owned(),
+                    ));
+                }
             };
             if *space == AddressSpace::Shared {
                 let vaddr = ensure_vgpr_with_scratch(

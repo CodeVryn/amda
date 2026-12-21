@@ -352,7 +352,7 @@ fn kernel_requires_tier1(kernel: &IrKernel, target: IsaTarget) -> bool {
                 a_signed, b_signed, ..
             } => !is_gfx11 && (*a_signed != *b_signed),
             IrOp::Atomic { op, ty, .. } => {
-                *op == AtomicOp::Cas
+                matches!(*op, AtomicOp::Cas | AtomicOp::Inc | AtomicOp::Dec)
                     || matches!(
                         ty,
                         IrType::U64

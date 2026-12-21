@@ -1736,6 +1736,12 @@ fn eval_atomic(op: AtomicOp, ty: IrType, old: u64, val: u64, cmp: u64) -> u64 {
             AtomicOp::Cas => {
                 if old == cmp { val } else { old }
             }
+            AtomicOp::Inc => {
+                if old >= val { 0 } else { old.wrapping_add(1) }
+            }
+            AtomicOp::Dec => {
+                if old == 0 || old > val { val } else { old.wrapping_sub(1) }
+            }
         };
     }
     let o = old as u32;
@@ -1763,6 +1769,12 @@ fn eval_atomic(op: AtomicOp, ty: IrType, old: u64, val: u64, cmp: u64) -> u64 {
         AtomicOp::Exch => v,
         AtomicOp::Cas => {
             if o == c { v } else { o }
+        }
+        AtomicOp::Inc => {
+            if o >= v { 0 } else { o.wrapping_add(1) }
+        }
+        AtomicOp::Dec => {
+            if o == 0 || o > v { v } else { o.wrapping_sub(1) }
         }
     };
     u64::from(r)
