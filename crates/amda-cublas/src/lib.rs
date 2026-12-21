@@ -1623,7 +1623,12 @@ impl FastKernels {
                 let mut lt_sets = [LtKernelSet::default(); 7];
                 for (idx, &(ae, be)) in fast_kernels::LT_TYPE_PAIRS.iter().enumerate() {
                     let base_lt = fast_kernels::lt_kernel_name(ae, be);
+                    let has_tile_lt =
+                        !matches!((ae, be), (fast_kernels::LtElem::F32, fast_kernels::LtElem::F32));
                     let tile_fn = |prefix: &str| -> usize {
+                        if !has_tile_lt {
+                            return 0;
+                        }
                         let kname = base_lt.replacen("amda_gemm_lt_", prefix, 1);
                         get_from(tk.module, &kname)
                     };
