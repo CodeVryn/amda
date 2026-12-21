@@ -3,8 +3,8 @@
 use crate::error::RuntimeError;
 use crate::graph::{CapturedAllocsGuard, ExecutableGraph, ExecutionGraph, PromotedKernelMap};
 use crate::launch::{
-    async_launch_enabled, compute_dtod_min_bytes, KernargRing, DTOD_BLOCK_THREADS,
-    DTOD_KERNEL_NAME, DTOD_KERNEL_PTX, DTOD_MAX_BLOCKS, KERNARG_RING_BYTES,
+    alloc_kernarg_ring, async_launch_enabled, compute_dtod_min_bytes, KernargRing,
+    DTOD_BLOCK_THREADS, DTOD_KERNEL_NAME, DTOD_KERNEL_PTX, DTOD_MAX_BLOCKS, KERNARG_RING_BYTES,
     MEMSET_D32_KERNEL_NAME,
 };
 use crate::memory::{MemoryPool, MemoryStats, VmmAccessProt, VmmRegistry, VMM_GRANULARITY};
@@ -194,9 +194,7 @@ impl Runtime {
         // signal event page) BEFORE creating the hardware AQL queue so host-side `MAP_FIXED` BO
         // mappings complete before any active queue is registered with `amdkfd`.
         let (initial_ring, initial_signals) = if info.backend_name == "kfd" {
-            let ring = self
-                .backend
-                .alloc_vram(device_index, KERNARG_RING_BYTES, 4096)
+            let ring = alloc_kernarg_ring(&*self.backend, device_index)
                 .ok()
                 .map(|base| KernargRing::new(base, KERNARG_RING_BYTES));
             let mut sigs = Vec::with_capacity(16);
@@ -2355,9 +2353,7 @@ impl Context {
         let mut ring_wrapped = false;
         if active_meta.kernarg_segment_size > 0 {
             if ring_guard.is_none() {
-                let base = self
-                    .backend
-                    .alloc_vram(self.device_index, KERNARG_RING_BYTES, 4096)?;
+                let base = alloc_kernarg_ring(&*self.backend, self.device_index)?;
                 *ring_guard = Some(KernargRing::new(base, KERNARG_RING_BYTES));
             }
             let Some(ring) = ring_guard.as_mut() else {

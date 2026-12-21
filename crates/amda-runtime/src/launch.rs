@@ -3,7 +3,7 @@
 //!
 //! Eager `cuLaunchKernel` calls used to block on a per-launch completion signal and allocate,
 //! upload, and free a kernarg buffer for every dispatch. The ring below hands out kernarg space
-//! from a single VRAM allocation instead, so launches can be submitted with
+//! from a single uncached host allocation instead, so launches can be submitted with
 //! `completion_signal = 0` (valid per HSA System Architecture spec: a null signal means no
 //! completion notification) and left in flight; the queue is then tracked in the context's
 //! `dirty_queues` set and synchronized lazily before any host-visible operation.
@@ -23,7 +23,7 @@ use amda_hal::{
 };
 use std::sync::Mutex;
 
-/// Total bytes of VRAM reserved per context for asynchronous kernarg blocks.
+/// Total bytes reserved per context for asynchronous kernarg blocks.
 pub(crate) const KERNARG_RING_BYTES: usize = 4 << 20;
 /// Number of independently fenced segments in the kernarg ring.
 pub(crate) const KERNARG_RING_SEGMENTS: usize = 8;
@@ -182,6 +182,21 @@ pub(crate) fn compute_dtod_min_bytes() -> usize {
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
         .unwrap_or(COMPUTE_DTOD_MIN_BYTES)
+}
+
+/// Allocates the kernarg ring in uncached host memory, like the ROCr kernarg pool.
+///
+/// The CPU rewrites each block while earlier dispatches run. In VRAM, the GPU L2 can keep stale
+/// lines of a block that a neighbor dispatch prefetched, and an agent-scope acquire does not
+/// invalidate them. Falls back to VRAM when the backend has no host staging memory.
+pub(crate) fn alloc_kernarg_ring(
+    backend: &dyn DeviceBackend,
+    device: usize,
+) -> Result<u64, RuntimeError> {
+    if let Some((gpu_va, _)) = backend.alloc_coherent_host_staging(device, KERNARG_RING_BYTES)? {
+        return Ok(gpu_va);
+    }
+    Ok(backend.alloc_vram(device, KERNARG_RING_BYTES, 4096)?)
 }
 
 /// Rounds `len` up to a whole number of kernarg blocks (minimum one block).
