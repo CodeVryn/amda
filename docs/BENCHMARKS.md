@@ -608,6 +608,23 @@ Measured on a Dell PowerEdge XE9785L (8× AMD Instinct MI355X OAM, `gfx950`, `29
 - `hardware_report.sh` passes (`cargo test --workspace` `186` passed / `0` failed, live `amda bench` PASS, `amda doctor` `HEALTHY`). Every accuracy gate in `c_m3a_bench`, `c_m3b_bench`, and `c_m8_bench` passes, including the OCP FP8 `-0.0`/subnormal test and FP8 PagedAttention.
 - The GEMM gap comes from `gfx950` reusing the CDNA3 MFMA instructions (`16x16x16`/`32x32x8` f16/bf16, FP8 `16x16x32`/`32x32x16`). The CDNA4 double-rate `16x16x32`/`32x32x16` f16/bf16 and `f8f6f4` instructions are not used, and LDS is modeled at `64 KiB` instead of `160 KiB`.
 
+### 21. `1× Radeon AI PRO R9700` (`gfx1201`) against Stock ROCm 10.1
+
+Measured on 1× AMD Radeon AI PRO R9700 (`gfx1201`, `32,624 MiB`, `64` CUs, `300 W` cap, default clocks) on a Dell PowerEdge R770, bare metal, with `Linux 7.0.0-44-generic`, `amdgpu-dkms 7.1.9`, AMDA `9780160`, `rustc 1.100.1`, and an LLVM `22.1.8` sidecar. AMDA values are medians of 5 runs. The baseline is Stock ROCm 10.1.0 (HIP `7.16.26385`, hipBLASLt heuristic top-1; ROCm 10.2 was not installed on this host) on the same card, back-to-back, medians of 2 runs. Full data is in [`gfx1201-20261221-9780160.md`](hardware_reports/gfx1201-20261221-9780160.md).
+
+| Workload | AMDA | Stock ROCm 10.1 | Ratio |
+| --- | ---: | ---: | ---: |
+| FP16 / BF16 GEMM `4096³` | `92.3` / `90.2 TF/s` | `151.7` / `150.0 TF/s` | `0.61×` / `0.60×` |
+| FP8 E4M3×E4M3 / E4M3×E5M2 → F16 `4096³` | `143.6` / `143.2 TF/s` | `317.1` / `316.6 TF/s` | `0.45×` / `0.45×` |
+| FP16 `3584×512×3584` / `18944×512×3584` / `4096×256×4096` | `66.3` / `40.3` / `51.1 TF/s` | `121.1` / `119.0` / `119.7 TF/s` | `0.55×` / `0.34×` / `0.43×` |
+| Eager launch async / launch+sync | `2.73` / `20.9 µs` | `6.25` / `25.8 µs` | `2.3×` / `1.2×` faster |
+| DtoD `256 MiB` | `259 GB/s` | `290 GB/s` | `0.89×` |
+| 100-node graph replay | `221.5 µs` | `223.1 µs` | `1.01×` |
+| GQA FA2 `28Q/4KV S=2048 D=128` causal (F16 Br=64) | `24.8 TF/s` | n/a | — |
+
+- `hardware_report.sh` passes (`cargo test --workspace` `220` passed / `0` failed, live `amda bench` PASS), and so does every `c_m3a_bench` / `c_m3b_bench` check.
+- `c_m8_bench` reports PagedAttention FP16/FP8 KV accuracy failures (`0.03125` / `0.0625`), and BF16 FA2 (Br=128) takes about `6.6 s` per call; both are tracked in #67.
+
 ## Notes on the `amda bench` sections
 
 ### [1] Tiered JIT compile latency
