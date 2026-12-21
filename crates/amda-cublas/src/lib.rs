@@ -3722,6 +3722,31 @@ pub extern "C" fn cublasGetVersion_v2(handle: CublasHandleT, version: *mut c_int
     })
 }
 
+/// `cublasGetProperty`: reports the library version through the
+/// `libraryPropertyType` selectors (0 = major, 1 = minor, 2 = patch level),
+/// using the same convention as `cudnnGetProperty` in `amda-compat`.
+/// The values are derived from `CUBLAS_VERSION` so they always agree with
+/// `cublasGetVersion_v2`. Applications such as CTranslate2 look this symbol
+/// up with `dlsym` when they load `libcublas` and abort if it is missing.
+#[no_mangle]
+pub extern "C" fn cublasGetProperty(type_: c_int, value: *mut c_int) -> CublasStatusT {
+    blas_try(|| {
+        if value.is_null() {
+            return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
+        }
+        let v = match type_ {
+            0 => CUBLAS_VERSION / 1000,
+            1 => (CUBLAS_VERSION % 1000) / 10,
+            2 => CUBLAS_VERSION % 10,
+            _ => return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE),
+        };
+        unsafe {
+            *value = v;
+        }
+        Ok(())
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn cublasSetWorkspace_v2(
     handle: CublasHandleT,
@@ -7615,6 +7640,37 @@ mod tests {
             assert!(fast_loaded, "fast GEMM module must load on the virtual GPU");
         }
         assert_eq!(cublasDestroy_v2(handle), CublasStatusT::CUBLAS_STATUS_SUCCESS);
+    }
+
+    #[test]
+    fn cublas_get_property_matches_get_version() {
+        let mut major = -1;
+        let mut minor = -1;
+        let mut patch = -1;
+        assert_eq!(
+            cublasGetProperty(0, &mut major),
+            CublasStatusT::CUBLAS_STATUS_SUCCESS
+        );
+        assert_eq!(
+            cublasGetProperty(1, &mut minor),
+            CublasStatusT::CUBLAS_STATUS_SUCCESS
+        );
+        assert_eq!(
+            cublasGetProperty(2, &mut patch),
+            CublasStatusT::CUBLAS_STATUS_SUCCESS
+        );
+        assert_eq!(major * 1000 + minor * 10 + patch, CUBLAS_VERSION);
+        assert_eq!((major, minor, patch), (13, 5, 0));
+
+        let mut v = 0;
+        assert_eq!(
+            cublasGetProperty(3, &mut v),
+            CublasStatusT::CUBLAS_STATUS_INVALID_VALUE
+        );
+        assert_eq!(
+            cublasGetProperty(0, core::ptr::null_mut()),
+            CublasStatusT::CUBLAS_STATUS_INVALID_VALUE
+        );
     }
 
     #[test]
