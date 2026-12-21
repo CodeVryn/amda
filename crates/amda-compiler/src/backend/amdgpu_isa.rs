@@ -5340,10 +5340,10 @@ mod tests {
             let k_ir = &ir.kernels[0];
             let alloc = allocate_registers(k_ir, target).expect("regalloc GEMM");
 
-            // Every predicate register must be isolated >= s16 and pair-allocated on Wave64.
-            for (vreg, &ty) in k_ir.reg_types.iter().enumerate() {
-                if ty == IrType::Pred {
-                    match (target.native_wave_size(), alloc.reg_map[vreg]) {
+            // Every predicate produced by a comparison must be isolated >= s16 and pair-allocated on Wave64.
+            for inst in &k_ir.insts {
+                if let IrOp::Setp { dst, .. } = inst.op {
+                    match (target.native_wave_size(), alloc.reg_map[dst as usize]) {
                         (64, PhysReg::SgprPair(s)) => {
                             assert!(s >= 16 && s.is_multiple_of(2), "bad Wave64 pred SGPR {s}");
                         }

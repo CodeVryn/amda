@@ -8061,6 +8061,16 @@ mod tests {
         let ptx_mod = parse_ptx(ptx_src).expect("fast PTX parse");
         assert_eq!(ptx_mod.kernels.len(), 15);
         let compiler = Compiler::with_cache_dir(None);
+        let native_f32 = compiler
+            .compile_ptx_single_kernel(
+                &ptx_mod,
+                &amda_compiler::sha256(ptx_src.as_bytes()),
+                crate::fast_kernels::TILED_F32,
+                IsaTarget::Gfx1150,
+                TierPolicy::ForceTier0,
+            )
+            .expect("FP32 tiled GEMM must compile natively on gfx1150");
+        assert!(native_f32.regalloc[0].code_bytes > 4);
         let toolchain = LlvmToolchain::discover();
         for target in [IsaTarget::Gfx942, IsaTarget::Gfx1100] {
             let art = compiler

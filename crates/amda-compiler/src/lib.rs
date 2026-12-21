@@ -2163,6 +2163,52 @@ mod tests {
     }
 
     #[test]
+    fn unused_ptx_registers_do_not_consume_physical_registers() {
+        let _guard = crate::llvm_toolchain::DisableExternalLlvmGuard::new();
+        const PTX: &str = r#"
+            .version 7.8
+            .target sm_80
+            .address_size 64
+            .visible .entry store_value(.param .u64 out) {
+                .reg .b64 %rd;
+                .reg .b32 %v;
+                ld.param.u64 %rd, [out];
+                mov.u32 %v, 42;
+                st.global.u32 [%rd], %v;
+                ret;
+            }
+        "#;
+        let with_unused = PTX.replace(
+            ".reg .b64 %rd;",
+            ".reg .b64 %rd;\n.reg .b64 %unused<128>;",
+        );
+        let compiler = Compiler::with_cache_dir(None);
+
+        for target in [IsaTarget::Gfx1150, IsaTarget::Gfx942] {
+            let baseline_ir = lower_ptx_to_ir(&parse_ptx(PTX).unwrap(), target).unwrap();
+            let unused_ir = lower_ptx_to_ir(&parse_ptx(&with_unused).unwrap(), target).unwrap();
+            let baseline = compile_tier0_native(&baseline_ir, target).unwrap();
+            let compiled = compile_tier0_native(&unused_ir, target).unwrap();
+            assert_eq!(baseline.combined_text, compiled.combined_text);
+            assert_eq!(
+                baseline.kernels[0].summary.sgpr_count,
+                compiled.kernels[0].summary.sgpr_count
+            );
+            assert_eq!(
+                baseline.kernels[0].summary.vgpr_count,
+                compiled.kernels[0].summary.vgpr_count
+            );
+
+            let fallback = compiler
+                .compile_ptx_with_policy(&with_unused, target, TierPolicy::ForceTier1)
+                .expect("Tier 1 without LLVM must compile using native codegen");
+            let parsed = parse_hsaco(&fallback.hsaco).unwrap();
+            let text = parsed.sections.iter().find(|s| s.name == ".text").unwrap();
+            assert_eq!(text.data, baseline.combined_text);
+        }
+    }
+
+    #[test]
     fn compile_tier0_and_tier1_with_isolated_cache_keys() {
         let _env_lock = crate::llvm_toolchain::read_external_llvm_env_lock();
         let compiler = Compiler::with_cache_dir(None);

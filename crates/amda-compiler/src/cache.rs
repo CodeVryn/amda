@@ -161,6 +161,10 @@ impl ArtifactCache {
         if tier == CompileTier::Tier1Optimizing {
             buf.push(u8::from(external));
             buf.push(0);
+            // Tier 1 without LLVM could cache a placeholder after native register allocation failed.
+            if !external {
+                buf.extend_from_slice(b"native-regalloc-v2\0");
+            }
         }
         if target == IsaTarget::Gfx1030 {
             if tier == CompileTier::Tier0Fast || !external {

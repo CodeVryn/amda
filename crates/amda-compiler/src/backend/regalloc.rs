@@ -380,12 +380,10 @@ pub fn allocate_registers(
 
     // Build sorted intervals (start, end, vreg_idx)
     let mut intervals: Vec<(usize, usize, usize)> = (0..n_regs)
+        // A declared register that never occurs in an instruction needs no physical register.
+        .filter(|&idx| first_use[idx] != usize::MAX)
         .map(|idx| {
-            let s = if first_use[idx] == usize::MAX {
-                0
-            } else {
-                first_use[idx]
-            };
+            let s = first_use[idx];
             let e = last_use[idx].max(s);
             (s, e, idx)
         })
