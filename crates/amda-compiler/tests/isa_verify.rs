@@ -1107,8 +1107,18 @@ fn m4_rdna3_strix_halo_and_rdna4_wmma_tile_and_flash_attn_compile_zero_spill() {
             .unwrap_or_else(|e| panic!("flash attn module failed on {target}: {e}"));
         let fa_img = amda_elf::parse_hsaco(&fa_art.hsaco).expect("parse flash attn hsaco");
         assert_eq!(fa_img.isa, target);
-        let expected_fa_kernels = if target == IsaTarget::Gfx950 { 10 } else { 2 };
-        assert_eq!(fa_img.kernels.len(), expected_fa_kernels);
+        // Embedded AOT for RDNA3/3.5/4 carries 2 kernels (f16 prefill + decode) until the
+        // next AOT rebuild; fresh compilation (e.g. AMDA_DISABLE_AOT=1) emits 3 (+bf16 prefill).
+        let expected_fa_kernels: &[usize] = if target == IsaTarget::Gfx950 {
+            &[10]
+        } else {
+            &[2, 3]
+        };
+        assert!(
+            expected_fa_kernels.contains(&fa_img.kernels.len()),
+            "unexpected FA kernel count {} for {target}",
+            fa_img.kernels.len()
+        );
         for meta in &fa_img.kernels {
             assert_eq!(
                 meta.private_segment_fixed_size, 0,

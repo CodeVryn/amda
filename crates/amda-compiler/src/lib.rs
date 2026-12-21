@@ -1548,11 +1548,12 @@ impl Compiler {
                     .to_owned(),
             ));
         }
-        let variants: &[Option<Bf16OperandAbi>] = if tile_m8::tile_pingpong_supported(target) {
-            &[Some(Bf16OperandAbi::I16), Some(Bf16OperandAbi::Bfloat)]
-        } else {
-            &[None]
-        };
+        let variants: &[Option<Bf16OperandAbi>] =
+            if tile_m8::tile_pingpong_supported(target) || tile_wmma_supported(target) {
+                &[Some(Bf16OperandAbi::I16), Some(Bf16OperandAbi::Bfloat)]
+            } else {
+                &[None]
+            };
         let mut last_err = None;
         let mut compiled = None;
         for &bf16 in variants {

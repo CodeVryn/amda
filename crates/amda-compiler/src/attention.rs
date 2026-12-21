@@ -553,6 +553,18 @@ pub fn flash_attn_module_kernel_metadata_list_for_target(target: IsaTarget) -> V
             args: flash_attn_kernel_args(),
         },
     ];
+    if crate::tile::tile_wmma_supported(target) {
+        out_metas.push(KernelMetadata {
+            name: FLASH_ATTN_MFMA_BF16.to_owned(),
+            symbol: format!("{FLASH_ATTN_MFMA_BF16}.kd"),
+            kernarg_segment_size: FLASH_ATTN_KERNARG_BYTES,
+            group_segment_fixed_size: FLASH_ATTN_WMMA_LDS_BYTES,
+            private_segment_fixed_size: 0,
+            wavefront_size: wf,
+            max_flat_workgroup_size: FLASH_ATTN_MFMA_THREADS,
+            args: flash_attn_kernel_args(),
+        });
+    }
     if crate::tile::tile_mfma_supported(target) {
         out_metas.push(KernelMetadata {
             name: GGML_FATTN_MFMA_F16.to_owned(),
@@ -708,15 +720,35 @@ pub fn emit_flash_attn_module_llvm_ir_for_abi(
         emit_ggml_fattn_mfma_kernel(&mut out);
         emit_ggml_fattn_mfma_d256_kernel(&mut out);
     } else if is_gfx12 {
-        out.push_str(
-            "declare <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16(<8 x half>, <8 x half>, <8 x float>) #4\n\n",
+        let bf16_abi = bf16.unwrap_or(crate::tile::Bf16OperandAbi::I16);
+        let bf16_elem = match bf16_abi {
+            crate::tile::Bf16OperandAbi::I16 => "i16",
+            crate::tile::Bf16OperandAbi::Bfloat => "bfloat",
+        };
+        let _ = writeln!(
+            out,
+            "declare <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16(<8 x half>, <8 x half>, <8 x float>) #4\n\
+             declare <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.bf16(<8 x {bf16_elem}>, <8 x {bf16_elem}>, <8 x float>) #4\n"
         );
-        emit_wmma_prefill_kernel(&mut out, true);
+        emit_fa_scalar_helpers(&mut out);
+        out.push('\n');
+        emit_wmma_prefill_kernel(&mut out, true, false, bf16_abi);
+        emit_wmma_prefill_kernel(&mut out, true, true, bf16_abi);
     } else {
-        out.push_str(
-            "declare <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16(<16 x half>, <16 x half>, <8 x float>) #4\n\n",
+        let bf16_abi = bf16.unwrap_or(crate::tile::Bf16OperandAbi::I16);
+        let bf16_elem = match bf16_abi {
+            crate::tile::Bf16OperandAbi::I16 => "i16",
+            crate::tile::Bf16OperandAbi::Bfloat => "bfloat",
+        };
+        let _ = writeln!(
+            out,
+            "declare <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16(<16 x half>, <16 x half>, <8 x float>) #4\n\
+             declare <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.bf16(<16 x {bf16_elem}>, <16 x {bf16_elem}>, <8 x float>) #4\n"
         );
-        emit_wmma_prefill_kernel(&mut out, false);
+        emit_fa_scalar_helpers(&mut out);
+        out.push('\n');
+        emit_wmma_prefill_kernel(&mut out, false, false, bf16_abi);
+        emit_wmma_prefill_kernel(&mut out, false, true, bf16_abi);
     }
     emit_split_decode_kernel(&mut out);
 
@@ -6040,16 +6072,41 @@ fn emit_ggml_fattn_mfma_d256_kernel(out: &mut String) {
 
 /// Emits RDNA3 / RDNA3.5 (`is_gfx12 = false`) and RDNA4 (`is_gfx12 = true`) Wave32 `WMMA`
 /// FlashAttention-2 prefill (`block = 128` = 4 Wave32s, `BR = 32` query rows, `BC = 16` KV rows).
-fn emit_wmma_prefill_kernel(out: &mut String, is_gfx12: bool) {
-    let name = FLASH_ATTN_MFMA_F16;
+fn emit_wmma_prefill_kernel(
+    out: &mut String,
+    is_gfx12: bool,
+    is_bf16: bool,
+    bf16_abi: crate::tile::Bf16OperandAbi,
+) {
+    let name = if is_bf16 {
+        FLASH_ATTN_MFMA_BF16
+    } else {
+        FLASH_ATTN_MFMA_F16
+    };
     let frag_lanes = if is_gfx12 { 8u32 } else { 16u32 };
+    let elem_ty = if is_bf16 { "i16" } else { "half" };
+    let elem_zero = if is_bf16 { "0" } else { "0xH0000" };
+    let use_bfloat = is_bf16 && bf16_abi == crate::tile::Bf16OperandAbi::Bfloat;
+    let wmma_intr = if is_bf16 {
+        "@llvm.amdgcn.wmma.f32.16x16x16.bf16"
+    } else {
+        "@llvm.amdgcn.wmma.f32.16x16x16.f16"
+    };
+    let wmma_elem_ty = if is_bf16 {
+        match bf16_abi {
+            crate::tile::Bf16OperandAbi::I16 => "i16",
+            crate::tile::Bf16OperandAbi::Bfloat => "bfloat",
+        }
+    } else {
+        "half"
+    };
     let barrier = "  fence syncscope(\"workgroup\") release\n  call void @llvm.amdgcn.s.barrier()\n  \
                    fence syncscope(\"workgroup\") acquire\n";
     let _ = writeln!(
         out,
-        "@{name}.lds_q = internal addrspace(3) global [4224 x half] undef, align 16\n\
-         @{name}.lds_k = internal addrspace(3) global [2112 x half] undef, align 16\n\
-         @{name}.lds_vt = internal addrspace(3) global [2560 x half] undef, align 16\n\n\
+        "@{name}.lds_q = internal addrspace(3) global [4224 x {elem_ty}] undef, align 16\n\
+         @{name}.lds_k = internal addrspace(3) global [2112 x {elem_ty}] undef, align 16\n\
+         @{name}.lds_vt = internal addrspace(3) global [2560 x {elem_ty}] undef, align 16\n\n\
          define amdgpu_kernel void @{name}(ptr addrspace(1) %Q, ptr addrspace(1) %K, ptr addrspace(1) %V, \
          ptr addrspace(1) %O, i32 %nh_q, i32 %nh_kv, i32 %seq_q, i32 %seq_kv, i32 %d, float %scale, \
          i32 %causal, i32 %q_offset) #0 {{"
@@ -6129,10 +6186,10 @@ fn emit_wmma_prefill_kernel(out: &mut String, is_gfx12: bool) {
              %{tag}_vok = and i1 %q_vec_cfg, %{tag}_rok\n  \
              br i1 %{tag}_vok, label %{tag}_vec, label %{tag}_scl\n\
              {tag}_vec:\n  %{tag}_vi = add i64 %{tag}_rbase, %dcol8_64\n  \
-             %{tag}_qp = getelementptr inbounds half, ptr addrspace(1) %Q, i64 %{tag}_vi\n  \
-             %{tag}_qv8 = load <8 x half>, ptr addrspace(1) %{tag}_qp, align 16\n  \
-             %{tag}_qvh0 = shufflevector <8 x half> %{tag}_qv8, <8 x half> poison, <4 x i32> <i32 0, i32 1, i32 2, i32 3>\n  \
-             %{tag}_qvh1 = shufflevector <8 x half> %{tag}_qv8, <8 x half> poison, <4 x i32> <i32 4, i32 5, i32 6, i32 7>\n  \
+             %{tag}_qp = getelementptr inbounds {elem_ty}, ptr addrspace(1) %Q, i64 %{tag}_vi\n  \
+             %{tag}_qv8 = load <8 x {elem_ty}>, ptr addrspace(1) %{tag}_qp, align 16\n  \
+             %{tag}_qvh0 = shufflevector <8 x {elem_ty}> %{tag}_qv8, <8 x {elem_ty}> poison, <4 x i32> <i32 0, i32 1, i32 2, i32 3>\n  \
+             %{tag}_qvh1 = shufflevector <8 x {elem_ty}> %{tag}_qv8, <8 x {elem_ty}> poison, <4 x i32> <i32 4, i32 5, i32 6, i32 7>\n  \
              br label %{tag}_mrg\n\
              {tag}_scl:\n"
         );
@@ -6146,15 +6203,15 @@ fn emit_wmma_prefill_kernel(out: &mut String, is_gfx12: bool) {
                  %{et}_d64 = zext i32 %{et}_d to i64\n  \
                  %{et}_i0 = add i64 %{tag}_rbase, %{et}_d64\n  \
                  %{et}_i = select i1 %{et}_ok, i64 %{et}_i0, i64 %q_bh_base\n  \
-                 %{et}_qp = getelementptr inbounds half, ptr addrspace(1) %Q, i64 %{et}_i\n  \
-                 %{et}_ql = load half, ptr addrspace(1) %{et}_qp, align 2\n  \
-                 %{et}_qv = select i1 %{et}_ok, half %{et}_ql, half 0xH0000\n"
+                 %{et}_qp = getelementptr inbounds {elem_ty}, ptr addrspace(1) %Q, i64 %{et}_i\n  \
+                 %{et}_ql = load {elem_ty}, ptr addrspace(1) %{et}_qp, align 2\n  \
+                 %{et}_qv = select i1 %{et}_ok, {elem_ty} %{et}_ql, {elem_ty} {elem_zero}\n"
             );
         }
         for half in 0..2u32 {
             let _ = writeln!(
                 out,
-                "  %{tag}_sq{half}_0 = insertelement <4 x half> poison, half %{tag}_e{}_qv, i32 0",
+                "  %{tag}_sq{half}_0 = insertelement <4 x {elem_ty}> poison, {elem_ty} %{tag}_e{}_qv, i32 0",
                 4 * half
             );
             for lane in 1..4u32 {
@@ -6166,7 +6223,7 @@ fn emit_wmma_prefill_kernel(out: &mut String, is_gfx12: bool) {
                 };
                 let _ = writeln!(
                     out,
-                    "  {dst} = insertelement <4 x half> %{tag}_sq{half}_{prev_l}, half %{tag}_e{}_qv, i32 {lane}",
+                    "  {dst} = insertelement <4 x {elem_ty}> %{tag}_sq{half}_{prev_l}, {elem_ty} %{tag}_e{}_qv, i32 {lane}",
                     4 * half + lane
                 );
             }
@@ -6174,15 +6231,15 @@ fn emit_wmma_prefill_kernel(out: &mut String, is_gfx12: bool) {
         let _ = write!(
             out,
             "  br label %{tag}_mrg\n\
-             {tag}_mrg:\n  %{tag}_qh0 = phi <4 x half> [ %{tag}_qvh0, %{tag}_vec ], [ %{tag}_qsh0, %{tag}_scl ]\n  \
-             %{tag}_qh1 = phi <4 x half> [ %{tag}_qvh1, %{tag}_vec ], [ %{tag}_qsh1, %{tag}_scl ]\n  \
+             {tag}_mrg:\n  %{tag}_qh0 = phi <4 x {elem_ty}> [ %{tag}_qvh0, %{tag}_vec ], [ %{tag}_qsh0, %{tag}_scl ]\n  \
+             %{tag}_qh1 = phi <4 x {elem_ty}> [ %{tag}_qvh1, %{tag}_vec ], [ %{tag}_qsh1, %{tag}_scl ]\n  \
              %{tag}_qsr = mul i32 %{tag}_lr, 132\n  \
              %{tag}_qsi0 = add i32 %{tag}_qsr, %dcol8\n  \
              %{tag}_qsi1 = add i32 %{tag}_qsi0, 4\n  \
-             %{tag}_qsp0 = getelementptr inbounds half, ptr addrspace(3) @{name}.lds_q, i32 %{tag}_qsi0\n  \
-             %{tag}_qsp1 = getelementptr inbounds half, ptr addrspace(3) @{name}.lds_q, i32 %{tag}_qsi1\n  \
-             store <4 x half> %{tag}_qh0, ptr addrspace(3) %{tag}_qsp0, align 8\n  \
-             store <4 x half> %{tag}_qh1, ptr addrspace(3) %{tag}_qsp1, align 8\n"
+             %{tag}_qsp0 = getelementptr inbounds {elem_ty}, ptr addrspace(3) @{name}.lds_q, i32 %{tag}_qsi0\n  \
+             %{tag}_qsp1 = getelementptr inbounds {elem_ty}, ptr addrspace(3) @{name}.lds_q, i32 %{tag}_qsi1\n  \
+             store <4 x {elem_ty}> %{tag}_qh0, ptr addrspace(3) %{tag}_qsp0, align 8\n  \
+             store <4 x {elem_ty}> %{tag}_qh1, ptr addrspace(3) %{tag}_qsp1, align 8\n"
         );
     }
     out.push_str(barrier);
@@ -6235,12 +6292,12 @@ fn emit_wmma_prefill_kernel(out: &mut String, is_gfx12: bool) {
              %{tag}_vok = and i1 %kv_vec_cfg, %{tag}_rok\n  \
              br i1 %{tag}_vok, label %{tag}_vec, label %{tag}_scl\n\
              {tag}_vec:\n  %{tag}_vi = add i64 %{tag}_rbase, %dcol8_64\n  \
-             %{tag}_kp = getelementptr inbounds half, ptr addrspace(1) %K, i64 %{tag}_vi\n  \
-             %{tag}_vp = getelementptr inbounds half, ptr addrspace(1) %V, i64 %{tag}_vi\n  \
-             %{tag}_kv8 = load <8 x half>, ptr addrspace(1) %{tag}_kp, align 16\n  \
-             %{tag}_vv8 = load <8 x half>, ptr addrspace(1) %{tag}_vp, align 16\n  \
-             %{tag}_kvh0 = shufflevector <8 x half> %{tag}_kv8, <8 x half> poison, <4 x i32> <i32 0, i32 1, i32 2, i32 3>\n  \
-             %{tag}_kvh1 = shufflevector <8 x half> %{tag}_kv8, <8 x half> poison, <4 x i32> <i32 4, i32 5, i32 6, i32 7>\n  \
+             %{tag}_kp = getelementptr inbounds {elem_ty}, ptr addrspace(1) %K, i64 %{tag}_vi\n  \
+             %{tag}_vp = getelementptr inbounds {elem_ty}, ptr addrspace(1) %V, i64 %{tag}_vi\n  \
+             %{tag}_kv8 = load <8 x {elem_ty}>, ptr addrspace(1) %{tag}_kp, align 16\n  \
+             %{tag}_vv8 = load <8 x {elem_ty}>, ptr addrspace(1) %{tag}_vp, align 16\n  \
+             %{tag}_kvh0 = shufflevector <8 x {elem_ty}> %{tag}_kv8, <8 x {elem_ty}> poison, <4 x i32> <i32 0, i32 1, i32 2, i32 3>\n  \
+             %{tag}_kvh1 = shufflevector <8 x {elem_ty}> %{tag}_kv8, <8 x {elem_ty}> poison, <4 x i32> <i32 4, i32 5, i32 6, i32 7>\n  \
              br label %{tag}_mrg\n\
              {tag}_scl:\n"
         );
@@ -6254,18 +6311,18 @@ fn emit_wmma_prefill_kernel(out: &mut String, is_gfx12: bool) {
                  %{et}_d64 = zext i32 %{et}_d to i64\n  \
                  %{et}_i0 = add i64 %{tag}_rbase, %{et}_d64\n  \
                  %{et}_i = select i1 %{et}_ok, i64 %{et}_i0, i64 %kv_bh_base\n  \
-                 %{et}_kp = getelementptr inbounds half, ptr addrspace(1) %K, i64 %{et}_i\n  \
-                 %{et}_vp = getelementptr inbounds half, ptr addrspace(1) %V, i64 %{et}_i\n  \
-                 %{et}_kl = load half, ptr addrspace(1) %{et}_kp, align 2\n  \
-                 %{et}_vl = load half, ptr addrspace(1) %{et}_vp, align 2\n  \
-                 %{et}_kv = select i1 %{et}_ok, half %{et}_kl, half 0xH0000\n  \
-                 %{et}_vv = select i1 %{et}_ok, half %{et}_vl, half 0xH0000\n"
+                 %{et}_kp = getelementptr inbounds {elem_ty}, ptr addrspace(1) %K, i64 %{et}_i\n  \
+                 %{et}_vp = getelementptr inbounds {elem_ty}, ptr addrspace(1) %V, i64 %{et}_i\n  \
+                 %{et}_kl = load {elem_ty}, ptr addrspace(1) %{et}_kp, align 2\n  \
+                 %{et}_vl = load {elem_ty}, ptr addrspace(1) %{et}_vp, align 2\n  \
+                 %{et}_kv = select i1 %{et}_ok, {elem_ty} %{et}_kl, {elem_ty} {elem_zero}\n  \
+                 %{et}_vv = select i1 %{et}_ok, {elem_ty} %{et}_vl, {elem_ty} {elem_zero}\n"
             );
         }
         for half in 0..2u32 {
             let _ = writeln!(
                 out,
-                "  %{tag}_sk{half}_0 = insertelement <4 x half> poison, half %{tag}_e{}_kv, i32 0",
+                "  %{tag}_sk{half}_0 = insertelement <4 x {elem_ty}> poison, {elem_ty} %{tag}_e{}_kv, i32 0",
                 4 * half
             );
             for lane in 1..4u32 {
@@ -6277,12 +6334,12 @@ fn emit_wmma_prefill_kernel(out: &mut String, is_gfx12: bool) {
                 };
                 let _ = writeln!(
                     out,
-                    "  {dst} = insertelement <4 x half> %{tag}_sk{half}_{prev_l}, half %{tag}_e{}_kv, i32 {lane}",
+                    "  {dst} = insertelement <4 x {elem_ty}> %{tag}_sk{half}_{prev_l}, {elem_ty} %{tag}_e{}_kv, i32 {lane}",
                     4 * half + lane
                 );
             }
         }
-        out.push_str(&format!("  %{tag}_sv0 = insertelement <8 x half> poison, half %{tag}_e0_vv, i32 0\n"));
+        out.push_str(&format!("  %{tag}_sv0 = insertelement <8 x {elem_ty}> poison, {elem_ty} %{tag}_e0_vv, i32 0\n"));
         for e in 1..8u32 {
             let prev_e = e - 1;
             let dst = if e == 7 {
@@ -6292,32 +6349,32 @@ fn emit_wmma_prefill_kernel(out: &mut String, is_gfx12: bool) {
             };
             let _ = writeln!(
                 out,
-                "  {dst} = insertelement <8 x half> %{tag}_sv{prev_e}, half %{tag}_e{e}_vv, i32 {e}"
+                "  {dst} = insertelement <8 x {elem_ty}> %{tag}_sv{prev_e}, {elem_ty} %{tag}_e{e}_vv, i32 {e}"
             );
         }
         let _ = write!(
             out,
             "  br label %{tag}_mrg\n\
-             {tag}_mrg:\n  %{tag}_kh0 = phi <4 x half> [ %{tag}_kvh0, %{tag}_vec ], [ %{tag}_ksh0, %{tag}_scl ]\n  \
-             %{tag}_kh1 = phi <4 x half> [ %{tag}_kvh1, %{tag}_vec ], [ %{tag}_ksh1, %{tag}_scl ]\n  \
-             %{tag}_v8 = phi <8 x half> [ %{tag}_vv8, %{tag}_vec ], [ %{tag}_sv8, %{tag}_scl ]\n  \
+             {tag}_mrg:\n  %{tag}_kh0 = phi <4 x {elem_ty}> [ %{tag}_kvh0, %{tag}_vec ], [ %{tag}_ksh0, %{tag}_scl ]\n  \
+             %{tag}_kh1 = phi <4 x {elem_ty}> [ %{tag}_kvh1, %{tag}_vec ], [ %{tag}_ksh1, %{tag}_scl ]\n  \
+             %{tag}_v8 = phi <8 x {elem_ty}> [ %{tag}_vv8, %{tag}_vec ], [ %{tag}_sv8, %{tag}_scl ]\n  \
              %{tag}_ksr = mul i32 %{tag}_lr, 132\n  \
              %{tag}_ksi0 = add i32 %{tag}_ksr, %dcol8\n  \
              %{tag}_ksi1 = add i32 %{tag}_ksi0, 4\n  \
-             %{tag}_ksp0 = getelementptr inbounds half, ptr addrspace(3) @{name}.lds_k, i32 %{tag}_ksi0\n  \
-             %{tag}_ksp1 = getelementptr inbounds half, ptr addrspace(3) @{name}.lds_k, i32 %{tag}_ksi1\n  \
-             store <4 x half> %{tag}_kh0, ptr addrspace(3) %{tag}_ksp0, align 8\n  \
-             store <4 x half> %{tag}_kh1, ptr addrspace(3) %{tag}_ksp1, align 8\n"
+             %{tag}_ksp0 = getelementptr inbounds {elem_ty}, ptr addrspace(3) @{name}.lds_k, i32 %{tag}_ksi0\n  \
+             %{tag}_ksp1 = getelementptr inbounds {elem_ty}, ptr addrspace(3) @{name}.lds_k, i32 %{tag}_ksi1\n  \
+             store <4 x {elem_ty}> %{tag}_kh0, ptr addrspace(3) %{tag}_ksp0, align 8\n  \
+             store <4 x {elem_ty}> %{tag}_kh1, ptr addrspace(3) %{tag}_ksp1, align 8\n"
         );
         for e in 0..8u32 {
             let _ = write!(
                 out,
-                "  %{tag}_ve{e} = extractelement <8 x half> %{tag}_v8, i32 {e}\n  \
+                "  %{tag}_ve{e} = extractelement <8 x {elem_ty}> %{tag}_v8, i32 {e}\n  \
                  %{tag}_vd{e} = add i32 %dcol8, {e}\n  \
                  %{tag}_vdr{e} = mul i32 %{tag}_vd{e}, 20\n  \
                  %{tag}_vti{e} = add i32 %{tag}_vdr{e}, %{tag}_lr\n  \
-                 %{tag}_vtp{e} = getelementptr inbounds half, ptr addrspace(3) @{name}.lds_vt, i32 %{tag}_vti{e}\n  \
-                 store half %{tag}_ve{e}, ptr addrspace(3) %{tag}_vtp{e}, align 2\n"
+                 %{tag}_vtp{e} = getelementptr inbounds {elem_ty}, ptr addrspace(3) @{name}.lds_vt, i32 %{tag}_vti{e}\n  \
+                 store {elem_ty} %{tag}_ve{e}, ptr addrspace(3) %{tag}_vtp{e}, align 2\n"
             );
         }
     }
@@ -6330,13 +6387,25 @@ fn emit_wmma_prefill_kernel(out: &mut String, is_gfx12: bool) {
         let _ = write!(
             out,
             "  %ki{dt} = add i32 %kr_idx0, {d_sub}\n  \
-             %kp{dt} = getelementptr inbounds half, ptr addrspace(3) @{name}.lds_k, i32 %ki{dt}\n  \
-             %kf{dt} = load <{frag_lanes} x half>, ptr addrspace(3) %kp{dt}, align 8\n  \
+             %kp{dt} = getelementptr inbounds {elem_ty}, ptr addrspace(3) @{name}.lds_k, i32 %ki{dt}\n  \
+             %kf{dt} = load <{frag_lanes} x {elem_ty}>, ptr addrspace(3) %kp{dt}, align 8\n  \
              %qi{dt} = add i32 %qr_idx0, {d_sub}\n  \
-             %qp{dt} = getelementptr inbounds half, ptr addrspace(3) @{name}.lds_q, i32 %qi{dt}\n  \
-             %qf{dt} = load <{frag_lanes} x half>, ptr addrspace(3) %qp{dt}, align 8\n  \
-             %st{dt} = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16(<{frag_lanes} x half> %kf{dt}, <{frag_lanes} x half> %qf{dt}, <8 x float> {st_cur})\n"
+             %qp{dt} = getelementptr inbounds {elem_ty}, ptr addrspace(3) @{name}.lds_q, i32 %qi{dt}\n  \
+             %qf{dt} = load <{frag_lanes} x {elem_ty}>, ptr addrspace(3) %qp{dt}, align 8\n"
         );
+        if use_bfloat {
+            let _ = write!(
+                out,
+                "  %kfb{dt} = bitcast <{frag_lanes} x i16> %kf{dt} to <{frag_lanes} x bfloat>\n  \
+                 %qfb{dt} = bitcast <{frag_lanes} x i16> %qf{dt} to <{frag_lanes} x bfloat>\n  \
+                 %st{dt} = call <8 x float> {wmma_intr}(<{frag_lanes} x {wmma_elem_ty}> %kfb{dt}, <{frag_lanes} x {wmma_elem_ty}> %qfb{dt}, <8 x float> {st_cur})\n"
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "  %st{dt} = call <8 x float> {wmma_intr}(<{frag_lanes} x {wmma_elem_ty}> %kf{dt}, <{frag_lanes} x {wmma_elem_ty}> %qf{dt}, <8 x float> {st_cur})"
+            );
+        }
         st_cur = format!("%st{dt}");
     }
 
@@ -6375,16 +6444,24 @@ fn emit_wmma_prefill_kernel(out: &mut String, is_gfx12: bool) {
          \x20 %alpha_row = call float @llvm.exp2.f32(float %mdiff2)\n",
     );
     for e in 0..8u32 {
+        let cvt = if is_bf16 {
+            format!("%ph{e} = call i16 @__amda_f32_to_bf16(float %p{e})")
+        } else {
+            format!("%ph{e} = fptrunc float %p{e} to half")
+        };
         let _ = write!(
             out,
             "  %sd{e} = fsub float %s{e}, %m_new\n  \
              %sd2_{e} = fmul float %sd{e}, 0x3FF7154760000000\n  \
              %pe_r{e} = call float @llvm.exp2.f32(float %sd2_{e})\n  \
              %p{e} = select i1 %val{e}, float %pe_r{e}, float 0.0\n  \
-             %ph{e} = fptrunc float %p{e} to half\n"
+             {cvt}\n"
         );
         if e == 0 {
-            out.push_str("  %pfv0 = insertelement <8 x half> poison, half %ph0, i32 0\n");
+            let _ = writeln!(
+                out,
+                "  %pfv0 = insertelement <8 x {elem_ty}> poison, {elem_ty} %ph0, i32 0"
+            );
         } else {
             let prev = e - 1;
             let dst = if e == 7 {
@@ -6394,15 +6471,17 @@ fn emit_wmma_prefill_kernel(out: &mut String, is_gfx12: bool) {
             };
             let _ = writeln!(
                 out,
-                "  {dst} = insertelement <8 x half> %pfv{prev}, half %ph{e}, i32 {e}"
+                "  {dst} = insertelement <8 x {elem_ty}> %pfv{prev}, {elem_ty} %ph{e}, i32 {e}"
             );
         }
     }
     if is_gfx12 {
-        let _ =
-            writeln!(out, "  %pfrag = bitcast <8 x half> %pself8 to <8 x half>");
+        let _ = writeln!(
+            out,
+            "  %pfrag = bitcast <8 x {elem_ty}> %pself8 to <8 x {elem_ty}>"
+        );
     } else {
-        out.push_str("  %psi4 = bitcast <8 x half> %pself8 to <4 x i32>\n");
+        let _ = writeln!(out, "  %psi4 = bitcast <8 x {elem_ty}> %pself8 to <4 x i32>");
         for w in 0..4u32 {
             let _ = write!(
                 out,
@@ -6424,11 +6503,12 @@ fn emit_wmma_prefill_kernel(out: &mut String, is_gfx12: bool) {
                 );
             }
         }
-        out.push_str(
-            "  %pswiz8 = bitcast <4 x i32> %pswiz4 to <8 x half>\n\
-             \x20 %peven8 = select i1 %lh_z, <8 x half> %pself8, <8 x half> %pswiz8\n\
-             \x20 %podd8 = select i1 %lh_z, <8 x half> %pswiz8, <8 x half> %pself8\n\
-             \x20 %pfrag = shufflevector <8 x half> %peven8, <8 x half> %podd8, <16 x i32> <i32 0, i32 8, i32 1, i32 9, i32 2, i32 10, i32 3, i32 11, i32 4, i32 12, i32 5, i32 13, i32 6, i32 14, i32 7, i32 15>\n",
+        let _ = write!(
+            out,
+            "  %pswiz8 = bitcast <4 x i32> %pswiz4 to <8 x {elem_ty}>\n\
+             \x20 %peven8 = select i1 %lh_z, <8 x {elem_ty}> %pself8, <8 x {elem_ty}> %pswiz8\n\
+             \x20 %podd8 = select i1 %lh_z, <8 x {elem_ty}> %pswiz8, <8 x {elem_ty}> %pself8\n\
+             \x20 %pfrag = shufflevector <8 x {elem_ty}> %peven8, <8 x {elem_ty}> %podd8, <16 x i32> <i32 0, i32 8, i32 1, i32 9, i32 2, i32 10, i32 3, i32 11, i32 4, i32 12, i32 5, i32 13, i32 6, i32 14, i32 7, i32 15>\n"
         );
     }
     out.push_str(
@@ -6460,6 +6540,12 @@ fn emit_wmma_prefill_kernel(out: &mut String, is_gfx12: bool) {
     }
 
     // Step C: O^T[d, q] = alpha_row * O^T[d, q] + V^T[d, kv] @ P^T[kv, q] for this wave's 4 `dt` slices.
+    if use_bfloat {
+        let _ = writeln!(
+            out,
+            "  %pfrag_b = bitcast <{frag_lanes} x i16> %pfrag to <{frag_lanes} x bfloat>"
+        );
+    }
     for dt in 0..4u32 {
         let d_sub = dt * 16;
         let _ = write!(
@@ -6469,10 +6555,21 @@ fn emit_wmma_prefill_kernel(out: &mut String, is_gfx12: bool) {
              %vd{dt} = add i32 %vd0_{dt}, %l16\n  \
              %vr{dt} = mul i32 %vd{dt}, 20\n  \
              %vi{dt} = add i32 %vr{dt}, %lk\n  \
-             %vp{dt} = getelementptr inbounds half, ptr addrspace(3) @{name}.lds_vt, i32 %vi{dt}\n  \
-             %vf{dt} = load <{frag_lanes} x half>, ptr addrspace(3) %vp{dt}, align 8\n  \
-             %on{dt} = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16(<{frag_lanes} x half> %vf{dt}, <{frag_lanes} x half> %pfrag, <8 x float> %os{dt})\n"
+             %vp{dt} = getelementptr inbounds {elem_ty}, ptr addrspace(3) @{name}.lds_vt, i32 %vi{dt}\n  \
+             %vf{dt} = load <{frag_lanes} x {elem_ty}>, ptr addrspace(3) %vp{dt}, align 8\n"
         );
+        if use_bfloat {
+            let _ = write!(
+                out,
+                "  %vfb{dt} = bitcast <{frag_lanes} x i16> %vf{dt} to <{frag_lanes} x bfloat>\n  \
+                 %on{dt} = call <8 x float> {wmma_intr}(<{frag_lanes} x {wmma_elem_ty}> %vfb{dt}, <{frag_lanes} x {wmma_elem_ty}> %pfrag_b, <8 x float> %os{dt})\n"
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "  %on{dt} = call <8 x float> {wmma_intr}(<{frag_lanes} x {wmma_elem_ty}> %vf{dt}, <{frag_lanes} x {wmma_elem_ty}> %pfrag, <8 x float> %os{dt})"
+            );
+        }
     }
     out.push_str(barrier);
     out.push_str("  %kv0n = add i32 %kv0, 16\n  br label %kv_end\nkv_end:\n  br label %kv_loop\n\nepi:\n");
@@ -6518,12 +6615,17 @@ fn emit_wmma_prefill_kernel(out: &mut String, is_gfx12: bool) {
                  %{t}_ok = and i1 %q_valid, %{t}_cok\n  \
                  br i1 %{t}_ok, label %ost{t}, label %{nxt}\n\
                  ost{t}:\n  %{t}_vf = extractelement <8 x float> %ofn{dt}, i32 {e}\n  \
-                 %{t}_vh = fptrunc float %{t}_vf to half\n  \
+                 {}  \
                  %{t}_c64 = zext i32 %{t}_c to i64\n  \
                  %{t}_i = add i64 %orow_base, %{t}_c64\n  \
-                 %{t}_p = getelementptr inbounds half, ptr addrspace(1) %O, i64 %{t}_i\n  \
-                 store half %{t}_vh, ptr addrspace(1) %{t}_p, align 2\n  \
-                 br label %{nxt}\n"
+                 %{t}_p = getelementptr inbounds {elem_ty}, ptr addrspace(1) %O, i64 %{t}_i\n  \
+                 store {elem_ty} %{t}_vh, ptr addrspace(1) %{t}_p, align 2\n  \
+                 br label %{nxt}\n",
+                if is_bf16 {
+                    format!("%{t}_vh = call i16 @__amda_f32_to_bf16(float %{t}_vf)\n")
+                } else {
+                    format!("%{t}_vh = fptrunc float %{t}_vf to half\n")
+                }
             );
             prev_lbl = nxt;
         }
@@ -6840,14 +6942,38 @@ mod tests {
         assert_eq!(metas[9].group_segment_fixed_size, 0);
 
         for target in [IsaTarget::Gfx1100, IsaTarget::Gfx1151, IsaTarget::Gfx1201] {
-            let w_ir = emit_flash_attn_module_llvm_ir(target).expect("rdna flash attn");
-            assert!(w_ir.contains("@llvm.amdgcn.wmma.f32.16x16x16.f16"));
-            assert!(w_ir.contains("+wavefrontsize32,-wavefrontsize64"));
-            validate_llvm_ir(&w_ir).expect("rdna flash attn LLVM IR validates");
+            for abi in [
+                crate::tile::Bf16OperandAbi::I16,
+                crate::tile::Bf16OperandAbi::Bfloat,
+            ] {
+                let w_ir = emit_flash_attn_module_llvm_ir_for_abi(target, Some(abi))
+                    .expect("rdna flash attn");
+                assert!(w_ir.contains(&format!("define amdgpu_kernel void @{FLASH_ATTN_MFMA_F16}(")));
+                assert!(w_ir.contains(&format!("define amdgpu_kernel void @{FLASH_ATTN_MFMA_BF16}(")));
+                assert!(w_ir.contains(&format!("define amdgpu_kernel void @{FLASH_ATTN_DECODE_F16}(")));
+                assert!(w_ir.contains("@llvm.amdgcn.wmma.f32.16x16x16.f16"));
+                assert!(w_ir.contains("@llvm.amdgcn.wmma.f32.16x16x16.bf16"));
+                let frag = if target.is_gfx12_family() { 8 } else { 16 };
+                let bf_elem = match abi {
+                    crate::tile::Bf16OperandAbi::I16 => "i16",
+                    crate::tile::Bf16OperandAbi::Bfloat => "bfloat",
+                };
+                assert!(w_ir.contains(&format!(
+                    "declare <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.bf16(<{frag} x {bf_elem}>, <{frag} x {bf_elem}>, <8 x float>)"
+                )));
+                assert!(w_ir.contains("+wavefrontsize32,-wavefrontsize64"));
+                validate_llvm_ir(&w_ir).expect("rdna flash attn LLVM IR validates");
+            }
             let w_metas = flash_attn_module_kernel_metadata_list_for_target(target);
-            assert_eq!(w_metas.len(), 2);
+            assert_eq!(w_metas.len(), 3);
+            assert_eq!(w_metas[0].name, FLASH_ATTN_MFMA_F16);
             assert_eq!(w_metas[0].wavefront_size, 32);
             assert_eq!(w_metas[0].group_segment_fixed_size, FLASH_ATTN_WMMA_LDS_BYTES);
+            assert_eq!(w_metas[1].name, FLASH_ATTN_DECODE_F16);
+            assert_eq!(w_metas[2].name, FLASH_ATTN_MFMA_BF16);
+            assert_eq!(w_metas[2].wavefront_size, 32);
+            assert_eq!(w_metas[2].group_segment_fixed_size, FLASH_ATTN_WMMA_LDS_BYTES);
+            assert_eq!(w_metas[2].max_flat_workgroup_size, FLASH_ATTN_MFMA_THREADS);
         }
     }
 

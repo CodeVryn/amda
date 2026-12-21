@@ -602,8 +602,18 @@ mod tests {
             assert!(fa_art.cache_hit);
             let parsed_fa = amda_elf::parse_hsaco(&fa_art.hsaco).expect("parse FA HSACO");
             assert_eq!(parsed_fa.isa, target);
-            let expected_fa_kernels = if target == IsaTarget::Gfx942 { 10 } else { 2 };
-            assert_eq!(parsed_fa.kernels.len(), expected_fa_kernels);
+            // Embedded AOT for RDNA3/3.5/4 carries 2 kernels (f16 prefill + decode) until the
+            // next AOT rebuild; fresh compilation emits 3 (+bf16 prefill).
+            let expected_fa_kernels: &[usize] = if target == IsaTarget::Gfx942 {
+                &[10]
+            } else {
+                &[2, 3]
+            };
+            assert!(
+                expected_fa_kernels.contains(&parsed_fa.kernels.len()),
+                "unexpected FA kernel count {} for {target}",
+                parsed_fa.kernels.len()
+            );
 
             let q4_art = compiler
                 .compile_q4_gemv_module(target)

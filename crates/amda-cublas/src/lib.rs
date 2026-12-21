@@ -2132,17 +2132,37 @@ fn f16_bits_to_f32(bits: u16) -> f32 {
 fn f32_to_f16_bits(v: f32) -> u16 {
     let bits = v.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xFF) as i32 - 127;
+    let exp_bits = (bits >> 23) & 0xFF;
     let mant = bits & 0x007F_FFFF;
+    if exp_bits == 0xFF {
+        return if mant == 0 {
+            sign | 0x7C00
+        } else {
+            sign | 0x7E00 | ((mant >> 13) as u16)
+        };
+    }
+    let exp = exp_bits as i32 - 127;
     if exp > 15 {
         return sign | 0x7C00;
     }
     if exp < -14 {
-        return sign;
+        if exp < -25 {
+            return sign;
+        }
+        let total_shift = (-14 - exp) as u32 + 13;
+        let full_mant = mant | 0x0080_0000;
+        let half_lsb = 1u32 << (total_shift - 1);
+        let trunc = full_mant >> total_shift;
+        let rem = full_mant & (half_lsb - 1);
+        let round_up = (full_mant & half_lsb) != 0 && (rem != 0 || (trunc & 1) != 0);
+        return sign | ((trunc + u32::from(round_up)) as u16);
     }
-    let e16 = ((exp + 15) as u16) << 10;
-    let m16 = ((mant + 0x1000) >> 13) as u16;
-    sign | e16 | (m16 & 0x03FF)
+    let rounded = mant + 0x0FFF + ((mant >> 13) & 1);
+    let combined = (((exp + 15) as u16) << 10) + (rounded >> 13) as u16;
+    if combined >= 0x7C00 {
+        return sign | 0x7C00;
+    }
+    sign | combined
 }
 
 fn f32_to_bf16_bits(v: f32) -> u16 {
@@ -7349,12 +7369,17 @@ pub extern "C" fn amdaFlashAttentionBf16(
                 (&mut caus as *mut u32).cast(),
                 (&mut q_off as *mut u32).cast(),
             ];
+            let (gx, bx) = if kernels.fast.flash_mfma_f16_br64 != 0 {
+                (sq.div_ceil(128), 512u32)
+            } else {
+                (sq.div_ceil(32), 128u32)
+            };
             let rc = (api.cu_launch_kernel)(
                 kernels.fast.flash_mfma_bf16 as CUfunction,
-                sq.div_ceil(128),
+                gx,
                 nh_q,
                 batch_size as u32,
-                512,
+                bx,
                 1,
                 1,
                 0,
@@ -10992,6 +11017,48 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn f32_to_f16_bits_propagates_carry_and_handles_specials() {
+        // Carry propagation just below powers of 2 (issue #67 regression).
+        assert_eq!(f32_to_f16_bits(0.06249504f32), 0x2C00); // rounds up to 0.0625, not 0.03125
+        assert_eq!(f32_to_f16_bits(0.12499998f32), 0x3000); // rounds up to 0.125, not 0.0625
+        assert_eq!(f32_to_f16_bits(-0.06249504f32), 0xAC00);
+        assert_eq!(f32_to_f16_bits(-0.12499998f32), 0xB000);
+
+        // Max finite normal and overflow to ±Inf (RNE halfway = 65520.0).
+        assert_eq!(f32_to_f16_bits(65504.0f32), 0x7BFF);
+        assert_eq!(f32_to_f16_bits(65519.0f32), 0x7BFF);
+        assert_eq!(f32_to_f16_bits(65520.0f32), 0x7C00);
+        assert_eq!(f32_to_f16_bits(-65520.0f32), 0xFC00);
+
+        // Signed zeros, Inf, and NaN.
+        assert_eq!(f32_to_f16_bits(0.0f32), 0x0000);
+        assert_eq!(f32_to_f16_bits(-0.0f32), 0x8000);
+        assert_eq!(f32_to_f16_bits(f32::INFINITY), 0x7C00);
+        assert_eq!(f32_to_f16_bits(f32::NEG_INFINITY), 0xFC00);
+        let nan_bits = f32_to_f16_bits(f32::NAN);
+        assert_eq!(nan_bits & 0x7C00, 0x7C00);
+        assert_ne!(nan_bits & 0x03FF, 0);
+        let snan_bits = f32_to_f16_bits(f32::from_bits(0x7F80_0001));
+        assert_eq!(snan_bits & 0x7C00, 0x7C00);
+        assert_ne!(snan_bits & 0x03FF, 0);
+
+        // Subnormals and underflow boundary.
+        let min_sub = f32::exp2(-24.0);
+        assert_eq!(f32_to_f16_bits(min_sub), 0x0001);
+        assert_eq!(f32_to_f16_bits(-min_sub), 0x8001);
+        // Halfway between 0 and min_sub ties-to-even (0).
+        assert_eq!(f32_to_f16_bits(f32::exp2(-25.0)), 0x0000);
+        assert_eq!(f32_to_f16_bits(-f32::exp2(-25.0)), 0x8000);
+        // Just above halfway rounds up to min_sub.
+        assert_eq!(f32_to_f16_bits(f32::exp2(-25.0) * 1.0001), 0x0001);
+        // Largest subnormal rounding up to smallest normal (2^-14).
+        let min_norm = f32::exp2(-14.0);
+        assert_eq!(f32_to_f16_bits(min_norm - min_sub * 0.5), 0x0400);
+        assert_eq!(f32_to_f16_bits(min_norm - min_sub), 0x03FF);
+        assert_eq!(f32_to_f16_bits(f32::exp2(-30.0)), 0x0000);
     }
 }
 

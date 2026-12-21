@@ -52,13 +52,27 @@ static uint16_t f32_to_f16(float v) {
     uint32_t b;
     memcpy(&b, &v, 4);
     uint32_t sign = (b >> 16) & 0x8000u;
-    int32_t exp = (int32_t)((b >> 23) & 0xFFu) - 127;
+    uint32_t exp_bits = (b >> 23) & 0xFFu;
     uint32_t mant = b & 0x7FFFFFu;
+    if (exp_bits == 0xFFu) {
+        return (uint16_t)(mant == 0u ? (sign | 0x7C00u) : (sign | 0x7E00u | (mant >> 13)));
+    }
+    int32_t exp = (int32_t)exp_bits - 127;
     if (exp > 15) return (uint16_t)(sign | 0x7C00u);
-    if (exp < -14) return (uint16_t)sign;
-    uint32_t e16 = (uint32_t)(exp + 15) << 10;
-    uint32_t m16 = (mant + 0x1000u) >> 13;
-    return (uint16_t)(sign | e16 | (m16 & 0x3FFu));
+    if (exp < -14) {
+        if (exp < -25) return (uint16_t)sign;
+        uint32_t total_shift = (uint32_t)(-14 - exp) + 13u;
+        uint32_t full_mant = mant | 0x00800000u;
+        uint32_t half_lsb = 1u << (total_shift - 1u);
+        uint32_t trunc = full_mant >> total_shift;
+        uint32_t rem = full_mant & (half_lsb - 1u);
+        uint32_t round_up = ((full_mant & half_lsb) != 0u) && (rem != 0u || (trunc & 1u) != 0u);
+        return (uint16_t)(sign | (trunc + round_up));
+    }
+    uint32_t rounded = mant + 0x0FFFu + ((mant >> 13) & 1u);
+    uint32_t combined = ((uint32_t)(exp + 15) << 10) + (rounded >> 13);
+    if (combined >= 0x7C00u) return (uint16_t)(sign | 0x7C00u);
+    return (uint16_t)(sign | combined);
 }
 
 static float f16_to_f32(uint16_t h) {
