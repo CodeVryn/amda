@@ -25,11 +25,13 @@ use crate::trace::{
     trace_log,
 };
 use amda_compiler::{
-    decode_ggml_bf16_gemv_launch, decode_ggml_concat_non_cont_u32_launch, decode_ggml_cvt_v4_launch,
-    decode_ggml_dequant_f16_launch, decode_ggml_fattn_combine_ptrs,
-    decode_ggml_fattn_stream_k_fixup_ptrs, decode_ggml_fattn_tile_launch,
-    decode_ggml_gdn_launch, decode_ggml_gdn_mma_launch, decode_ggml_mmq_fixup_ptrs,
-    decode_ggml_mmq_launch_for_target, decode_ggml_mmvq_launch, decode_ggml_topk_moe_launch, mmq_matrix_supported,
+    decode_ggml_bf16_gemv_launch, decode_ggml_concat_non_cont_u32_launch,
+    decode_ggml_concat_non_cont_u32_t0_launch, decode_ggml_cvt_v4_launch,
+    decode_ggml_dequant_f16_launch, decode_ggml_dsv4_hc_post_launch, decode_ggml_dsv4_hc_pre_launch,
+    decode_ggml_fattn_combine_ptrs, decode_ggml_fattn_stream_k_fixup_ptrs,
+    decode_ggml_fattn_tile_launch, decode_ggml_gdn_launch, decode_ggml_gdn_mma_launch,
+    decode_ggml_mmq_fixup_ptrs, decode_ggml_mmq_launch_for_target, decode_ggml_mmvq_launch,
+    decode_ggml_quantize_mmq_launch, decode_ggml_topk_moe_launch, mmq_matrix_supported,
     patch_ggml_fattn_dst_ptr, promote_threshold_from_env, tile_mfma_supported, CompileTier,
     Compiler, DecodedGgmlFattnLaunch, IrModule, WARP_PACK64_SUFFIX,
 };
@@ -568,7 +570,7 @@ impl Context {
         self.force_mmvq_fastpath.store(force, Ordering::Relaxed);
     }
 
-    fn mmvq_native_table(&self) -> Option<Arc<MmvqNativeTable>> {
+    pub(crate) fn mmvq_native_table(&self) -> Option<Arc<MmvqNativeTable>> {
         if disable_mmvq_fastpath_env() {
             return None;
         }
@@ -2145,7 +2147,10 @@ impl Context {
                 || func.is_dequant_q5_k_f16
                 || func.is_dequant_iq4_xs_f16
                 || func.is_cvt_f32_to_f16_v4
-                || func.is_cvt_f16_to_f32_v4)
+                || func.is_cvt_f16_to_f32_v4
+                || func.dsv4_hc_pre_symbol.is_some()
+                || func.dsv4_hc_post_symbol.is_some()
+                || func.quantize_mmq_symbol.is_some())
         {
             self.mmvq_native_table()
         } else {
@@ -2154,6 +2159,11 @@ impl Context {
         let disable_bf16_gemv = std::env::var("AMDA_DISABLE_BF16_GEMV").as_deref() == Ok("1");
         let disable_topk_moe = std::env::var("AMDA_DISABLE_TOPK_MOE").as_deref() == Ok("1");
         let disable_gdn_mma = std::env::var("AMDA_DISABLE_GDN_MMA").as_deref() == Ok("1");
+        let disable_dsv4_hc = std::env::var("AMDA_DISABLE_DSV4_HC").as_deref() == Ok("1");
+        let disable_concat_transpose =
+            std::env::var("AMDA_DISABLE_CONCAT_TRANSPOSE").as_deref() == Ok("1");
+        let disable_quantize_mmq =
+            std::env::var("AMDA_DISABLE_QUANTIZE_MMQ_Q8_1").as_deref() == Ok("1");
         let simple_override = hybrid_table.as_deref().and_then(|table| {
             if let Some(parsed) = (!disable_bf16_gemv).then_some(func.bf16_gemv_symbol).flatten() {
                 let dec = decode_ggml_bf16_gemv_launch(
@@ -2193,13 +2203,23 @@ impl Context {
                     dec.kernarg.to_vec(),
                 ))
             } else if func.is_concat_non_cont_u32 {
-                let dec = decode_ggml_concat_non_cont_u32_launch(active_meta, raw_kernarg_bytes)?;
-                Some((
-                    &table.concat_non_cont_u32,
-                    dec.grid_dim,
-                    dec.block_dim,
-                    dec.kernarg.to_vec(),
-                ))
+                if let Some(dec) =
+                    decode_ggml_concat_non_cont_u32_launch(active_meta, raw_kernarg_bytes)
+                {
+                    Some((
+                        &table.concat_non_cont_u32,
+                        dec.grid_dim,
+                        dec.block_dim,
+                        dec.kernarg.to_vec(),
+                    ))
+                } else if !disable_concat_transpose {
+                    let entry = table.concat_non_cont_u32_t0.as_ref()?;
+                    let dec =
+                        decode_ggml_concat_non_cont_u32_t0_launch(active_meta, raw_kernarg_bytes)?;
+                    Some((entry, dec.grid_dim, dec.block_dim, dec.kernarg.to_vec()))
+                } else {
+                    None
+                }
             } else if func.is_dequant_q4_k_f16 {
                 let dec = decode_ggml_dequant_f16_launch(
                     active_meta,
@@ -2258,6 +2278,40 @@ impl Context {
                     dec.block_dim,
                     dec.kernarg.to_vec(),
                 ))
+            } else if let Some(parsed) =
+                (!disable_dsv4_hc).then_some(func.dsv4_hc_pre_symbol).flatten()
+            {
+                let entry = table.dsv4_hc_pre_w64.as_ref()?;
+                let dec = decode_ggml_dsv4_hc_pre_launch(parsed, active_meta, raw_kernarg_bytes)?;
+                Some((
+                    entry,
+                    dec.grid_dim,
+                    dec.block_dim,
+                    dec.kernarg.to_vec(),
+                ))
+            } else if let Some(parsed) =
+                (!disable_dsv4_hc).then_some(func.dsv4_hc_post_symbol).flatten()
+            {
+                let entry = table.dsv4_hc_post_w64.as_ref()?;
+                let dec = decode_ggml_dsv4_hc_post_launch(parsed, active_meta, raw_kernarg_bytes)?;
+                Some((
+                    entry,
+                    dec.grid_dim,
+                    dec.block_dim,
+                    dec.kernarg.to_vec(),
+                ))
+            } else if let Some(parsed) =
+                (!disable_quantize_mmq).then_some(func.quantize_mmq_symbol).flatten()
+            {
+                let entry = table.quantize_mmq_q8_1_d4.as_ref()?;
+                let dec = decode_ggml_quantize_mmq_launch(
+                    parsed,
+                    active_meta,
+                    grid_dim,
+                    block_dim,
+                    raw_kernarg_bytes,
+                )?;
+                Some((entry, dec.grid_dim, dec.block_dim, dec.kernarg.to_vec()))
             } else {
                 None
             }

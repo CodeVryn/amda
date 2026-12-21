@@ -5889,4 +5889,178 @@ mod tests {
         ctx.free(c).unwrap();
         ctx.unload_module(module).unwrap();
     }
+
+    #[test]
+    fn quantize_mmq_q8_1_d4_parses_and_intercepts_from_v23_aot() {
+        use amda_hal::{
+            CodeObjectId, DeviceBackend, DeviceInfo, HalError, KernelHandle, QueueId, SignalId,
+        };
+        struct HsacoMetaBackend {
+            inner: MockBackend,
+            objs: std::sync::Mutex<std::collections::HashMap<CodeObjectId, amda_elf::HsacoImage>>,
+            launched_handles: std::sync::Mutex<Vec<u64>>,
+        }
+        impl DeviceBackend for HsacoMetaBackend {
+            fn devices(&self) -> &[DeviceInfo] {
+                self.inner.devices()
+            }
+            fn alloc_vram(&self, d: usize, s: usize, a: usize) -> Result<u64, HalError> {
+                self.inner.alloc_vram(d, s, a)
+            }
+            fn free_vram(&self, d: usize, p: u64) -> Result<(), HalError> {
+                self.inner.free_vram(d, p)
+            }
+            fn copy_htod(&self, d: usize, dst: u64, src: &[u8]) -> Result<(), HalError> {
+                self.inner.copy_htod(d, dst, src)
+            }
+            fn copy_dtoh(&self, d: usize, dst: &mut [u8], src: u64) -> Result<(), HalError> {
+                self.inner.copy_dtoh(d, dst, src)
+            }
+            fn copy_dtod(&self, d: usize, dst: u64, src: u64, len: usize) -> Result<(), HalError> {
+                self.inner.copy_dtod(d, dst, src, len)
+            }
+            fn create_queue(&self, d: usize, r: usize) -> Result<QueueId, HalError> {
+                self.inner.create_queue(d, r)
+            }
+            fn destroy_queue(&self, q: QueueId) -> Result<(), HalError> {
+                self.inner.destroy_queue(q)
+            }
+            fn create_signal(&self, v: i64) -> Result<SignalId, HalError> {
+                self.inner.create_signal(v)
+            }
+            fn destroy_signal(&self, s: SignalId) -> Result<(), HalError> {
+                self.inner.destroy_signal(s)
+            }
+            fn signal_store(&self, s: SignalId, v: i64) -> Result<(), HalError> {
+                self.inner.signal_store(s, v)
+            }
+            fn signal_load(&self, s: SignalId) -> Result<i64, HalError> {
+                self.inner.signal_load(s)
+            }
+            fn signal_wait(&self, s: SignalId, e: i64) -> Result<(), HalError> {
+                self.inner.signal_wait(s, e)
+            }
+            fn load_code_object(&self, d: usize, h: &[u8]) -> Result<CodeObjectId, HalError> {
+                if let Ok(img) = amda_elf::parse_hsaco(h) {
+                    if img.kernels.len() > 10 {
+                        let id = CodeObjectId(0xA000_0000 + self.objs.lock().unwrap().len() as u64);
+                        self.objs.lock().unwrap().insert(id, img);
+                        return Ok(id);
+                    }
+                }
+                self.inner.load_code_object(d, h)
+            }
+            fn unload_code_object(&self, o: CodeObjectId) -> Result<(), HalError> {
+                if self.objs.lock().unwrap().remove(&o).is_some() {
+                    return Ok(());
+                }
+                self.inner.unload_code_object(o)
+            }
+            fn get_kernel(
+                &self,
+                o: CodeObjectId,
+                n: &str,
+            ) -> Result<(KernelHandle, amda_elf::KernelMetadata), HalError> {
+                if let Some(img) = self.objs.lock().unwrap().get(&o) {
+                    if let Some((idx, k)) = img.kernels.iter().enumerate().find(|(_, k)| k.name == n)
+                    {
+                        return Ok((KernelHandle(0xB000_0000 + idx as u64), k.clone()));
+                    }
+                    return Err(HalError::KernelNotFound(n.to_owned()));
+                }
+                self.inner.get_kernel(o, n)
+            }
+            fn submit_aql_packet(&self, q: QueueId, p: &[u8; 64]) -> Result<(), HalError> {
+                let handle = u64::from_le_bytes(p[32..40].try_into().unwrap());
+                if (0xB000_0000..0xC000_0000).contains(&handle) {
+                    self.launched_handles.lock().unwrap().push(handle);
+                    let sig = u64::from_le_bytes(p[56..64].try_into().unwrap());
+                    if sig != 0 {
+                        let _ = self.inner.signal_store(SignalId(sig), 0);
+                    }
+                    return Ok(());
+                }
+                self.inner.submit_aql_packet(q, p)
+            }
+        }
+
+        let backend = Arc::new(HsacoMetaBackend {
+            inner: MockBackend::with_isa(IsaTarget::Gfx942),
+            objs: std::sync::Mutex::new(std::collections::HashMap::new()),
+            launched_handles: std::sync::Mutex::new(Vec::new()),
+        });
+        let rt = Runtime::with_backend(backend.clone());
+        let ctx = rt.create_context(0).unwrap();
+        ctx.set_force_mmvq_fastpath(true);
+
+        let sym_d4 = "_Z17quantize_mmq_q8_1IfL18mmq_q8_1_ds_layout0ELb0EEvPKT_PKiPvllllliii";
+        let sym_ds4 = "_Z17quantize_mmq_q8_1IfL18mmq_q8_1_ds_layout1ELb0EEvPKT_PKiPvllllliii";
+        let ptx = format!(
+            ".version 8.0\n.target sm_80\n.address_size 64\n\
+             .visible .entry {sym_d4}(\n\
+               .param .u64 q0, .param .u64 q1, .param .u64 q2, .param .u64 q3,\n\
+               .param .u64 q4, .param .u64 q5, .param .u64 q6, .param .u64 q7,\n\
+               .param .u32 q8, .param .u32 q9, .param .u32 q10\n\
+             ) {{ ret; }}\n\
+             .visible .entry {sym_ds4}(\n\
+               .param .u64 q0, .param .u64 q1, .param .u64 q2, .param .u64 q3,\n\
+               .param .u64 q4, .param .u64 q5, .param .u64 q6, .param .u64 q7,\n\
+               .param .u32 q8, .param .u32 q9, .param .u32 q10\n\
+             ) {{ ret; }}\n"
+        );
+        let module = ctx.load_module(ptx.as_bytes()).unwrap();
+        let f_d4 = module.get_function(sym_d4).unwrap();
+        let f_ds4 = module.get_function(sym_ds4).unwrap();
+        assert_eq!(
+            f_d4.quantize_mmq_symbol,
+            Some(amda_compiler::ParsedGgmlQuantizeMmqSymbol {
+                ds_layout: 0,
+                need_check: false,
+            })
+        );
+        assert_eq!(f_ds4.quantize_mmq_symbol, None);
+
+        // Embedded v23 AOT includes `amda_ggml_quantize_mmq_q8_1_d4`: verify the table entry
+        // loads and the launch dispatches cleanly (b13146 arg[10] == 0, ids == NULL).
+        let x = ctx.alloc(512 * 4 * 4).unwrap();
+        let vy = ctx.alloc(4 * 4 * 144).unwrap();
+        ctx.launch_kernel(
+            &f_d4,
+            [4, 1, 1],
+            [128, 1, 1],
+            0,
+            None,
+            &[
+                &x.to_le_bytes(),
+                &0u64.to_le_bytes(),
+                &vy.to_le_bytes(),
+                &512u64.to_le_bytes(),
+                &512u64.to_le_bytes(),
+                &2048u64.to_le_bytes(),
+                &0u64.to_le_bytes(),
+                &512u64.to_le_bytes(),
+                &4u32.to_le_bytes(),
+                &1u32.to_le_bytes(),
+                &0u32.to_le_bytes(),
+            ],
+        )
+        .unwrap();
+        ctx.synchronize().unwrap();
+        let table = ctx.mmvq_native_table().expect("v23 native table loads");
+        let qmmq_entry = table
+            .quantize_mmq_q8_1_d4
+            .as_ref()
+            .expect("v23 AOT must include quantize_mmq_q8_1_d4");
+        assert!(table.dsv4_hc_pre_w64.is_some());
+        assert!(table.dsv4_hc_post_w64.is_some());
+        assert!(table.concat_non_cont_u32_t0.is_some());
+        assert_eq!(
+            backend.launched_handles.lock().unwrap().as_slice(),
+            &[qmmq_entry.handle.0]
+        );
+
+        ctx.free(x).unwrap();
+        ctx.free(vy).unwrap();
+        ctx.unload_module(module).unwrap();
+    }
 }
