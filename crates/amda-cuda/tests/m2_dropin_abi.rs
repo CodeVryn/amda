@@ -553,6 +553,41 @@ fn malloc_async_memcpy2d_func_attr_symbol_and_peer() {
         ),
         CudaErrorT::CudaSuccess
     );
+    // Reject requests above `lds_limit - static_smem` (e.g. b13146 Q8_0 mmq-few requests 69,632 B on 64 KiB LDS).
+    let mut smem_prop = CudaDeviceProp::default();
+    assert_eq!(cudaGetDeviceProperties(&mut smem_prop, 0), CudaErrorT::CudaSuccess);
+    assert_eq!(smem_prop.reservedSharedMemPerBlock, 0);
+    let max_dyn = fattr.maxDynamicSharedSizeBytes;
+    assert_eq!(
+        max_dyn + fattr.sharedSizeBytes as c_int,
+        smem_prop.sharedMemPerBlockOptin as c_int
+    );
+    assert_eq!(
+        cudaFuncSetAttribute(
+            host_vec_add_attr_stub as *const c_void,
+            CudaFuncAttribute::cudaFuncAttributeMaxDynamicSharedMemorySize,
+            max_dyn
+        ),
+        CudaErrorT::CudaSuccess
+    );
+    assert_eq!(
+        cudaFuncSetAttribute(
+            host_vec_add_attr_stub as *const c_void,
+            CudaFuncAttribute::cudaFuncAttributeMaxDynamicSharedMemorySize,
+            max_dyn + 1
+        ),
+        CudaErrorT::CudaErrorInvalidValue
+    );
+    if smem_prop.sharedMemPerBlockOptin < 69_632 {
+        assert_eq!(
+            cudaFuncSetAttribute(
+                host_vec_add_attr_stub as *const c_void,
+                CudaFuncAttribute::cudaFuncAttributeMaxDynamicSharedMemorySize,
+                69_632
+            ),
+            CudaErrorT::CudaErrorInvalidValue
+        );
+    }
 
     // 3. Symbol APIs
     let sym_ptr = HOST_GLOBAL_SYMBOL.as_ptr() as *const c_void;

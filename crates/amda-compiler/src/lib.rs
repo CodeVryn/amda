@@ -35,12 +35,14 @@ pub use clang::{
     ClangBuildOptions, ClangBuildSummary, ClangDeviceMode, ClangOutputKind,
 };
 pub use attention::{
-    decode_ggml_fattn_combine_ptrs, decode_ggml_fattn_tile_launch, emit_flash_attn_module_llvm_ir,
+    decode_ggml_fattn_combine_ptrs, decode_ggml_fattn_stream_k_fixup_ptrs,
+    decode_ggml_fattn_tile_launch, emit_flash_attn_module_llvm_ir,
     emit_flash_attn_module_llvm_ir_for_abi, flash_attn_kernel_args,
     flash_attn_module_kernel_metadata_list, flash_attn_module_kernel_metadata_list_for_target,
     flash_attn_paged_kernel_args, flash_attn_splitkv_kernel_args,
     flash_attn_splitkv_reduce_kernel_args, ggml_fattn_kernel_args, is_flash_attn_module_request,
-    is_ggml_fattn_combine_symbol, parse_ggml_fattn_tile_symbol, patch_ggml_fattn_dst_ptr,
+    is_ggml_fattn_combine_symbol, is_ggml_fattn_stream_k_fixup_symbol,
+    is_ggml_fattn_stream_k_symbol, parse_ggml_fattn_tile_symbol, patch_ggml_fattn_dst_ptr,
     DecodedGgmlFattnLaunch, ParsedGgmlFattnTileSymbol, FLASH_ATTN_AOT_TAG, FLASH_ATTN_DECODE_F16,
     FLASH_ATTN_DECODE_LDS_BYTES, FLASH_ATTN_DECODE_THREADS, FLASH_ATTN_KERNARG_BYTES,
     FLASH_ATTN_M8_BR128_LDS_BYTES, FLASH_ATTN_M8_BR128_THREADS, FLASH_ATTN_M8_LDS_BYTES,

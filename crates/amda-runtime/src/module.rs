@@ -7,7 +7,8 @@ use amda_compiler::{
     ggml_mmvq_qkv3_kernel_name, inspect_module_bytes_for_target, is_ggml_concat_non_cont_u32_symbol,
     is_ggml_cvt_f16_to_f32_v4_symbol, is_ggml_cvt_f32_to_f16_v4_symbol,
     is_ggml_dequant_iq4_xs_f16_symbol, is_ggml_dequant_q4_k_f16_symbol,
-    is_ggml_dequant_q5_k_f16_symbol, is_ggml_fattn_combine_symbol, is_ggml_mmq_fixup_symbol,
+    is_ggml_dequant_q5_k_f16_symbol, is_ggml_fattn_combine_symbol,
+    is_ggml_fattn_stream_k_fixup_symbol, is_ggml_fattn_stream_k_symbol, is_ggml_mmq_fixup_symbol,
     parse_ggml_bf16_gemv_symbol, parse_ggml_gdn_symbol, parse_ggml_topk_moe_symbol,
     scan_ptx_entries_fast, sha256, CompileTier, Compiler, ExtractedInput, GgmlMmQuantType,
     IrKernel, IrModule, MmqTileVariant, MmvqWaveWidth, ParsedGgmlBf16GemvSymbol,
@@ -233,6 +234,8 @@ pub struct KernelFunction {
     pub mmq_symbol: Option<ParsedGgmlMmqSymbol>,
     pub is_mmq_fixup: bool,
     pub fattn_tile_symbol: Option<ParsedGgmlFattnTileSymbol>,
+    pub is_fattn_stream_k: bool,
+    pub is_fattn_stream_k_fixup: bool,
     pub is_fattn_combine: bool,
     pub bf16_gemv_symbol: Option<ParsedGgmlBf16GemvSymbol>,
     pub topk_moe_symbol: Option<ParsedGgmlTopkMoeSymbol>,
@@ -416,6 +419,10 @@ impl LoadedModule {
                 &resolved_meta,
                 ir_kernel.as_deref(),
             );
+            let is_fattn_stream_k =
+                is_ggml_fattn_stream_k_symbol(&resolved_meta.name, &resolved_meta);
+            let is_fattn_stream_k_fixup =
+                is_ggml_fattn_stream_k_fixup_symbol(&resolved_meta.name, &resolved_meta);
             let is_fattn_combine = is_ggml_fattn_combine_symbol(&resolved_meta.name, &resolved_meta);
             let bf16_gemv_symbol = parse_ggml_bf16_gemv_symbol(&resolved_meta.name, &resolved_meta);
             let topk_moe_symbol = parse_ggml_topk_moe_symbol(&resolved_meta.name, &resolved_meta);
@@ -443,6 +450,8 @@ impl LoadedModule {
                     mmq_symbol,
                     is_mmq_fixup,
                     fattn_tile_symbol,
+                    is_fattn_stream_k,
+                    is_fattn_stream_k_fixup,
                     is_fattn_combine,
                     bf16_gemv_symbol,
                     topk_moe_symbol,
@@ -568,6 +577,10 @@ impl LoadedModule {
             &resolved_meta,
             ir_kernel.as_deref(),
         );
+        let is_fattn_stream_k =
+            is_ggml_fattn_stream_k_symbol(&resolved_meta.name, &resolved_meta);
+        let is_fattn_stream_k_fixup =
+            is_ggml_fattn_stream_k_fixup_symbol(&resolved_meta.name, &resolved_meta);
         let is_fattn_combine = is_ggml_fattn_combine_symbol(&resolved_meta.name, &resolved_meta);
         let bf16_gemv_symbol = parse_ggml_bf16_gemv_symbol(&resolved_meta.name, &resolved_meta);
         let topk_moe_symbol = parse_ggml_topk_moe_symbol(&resolved_meta.name, &resolved_meta);
@@ -593,6 +606,8 @@ impl LoadedModule {
             mmq_symbol,
             is_mmq_fixup,
             fattn_tile_symbol,
+            is_fattn_stream_k,
+            is_fattn_stream_k_fixup,
             is_fattn_combine,
             bf16_gemv_symbol,
             topk_moe_symbol,

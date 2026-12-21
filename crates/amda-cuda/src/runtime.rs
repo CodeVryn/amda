@@ -17,7 +17,8 @@ use crate::driver::{
     cuModuleGetFunction, cuModuleUnload, cuStreamBeginCapture_v2, cuStreamCreate,
     cuStreamCreateWithPriority, cuStreamDestroy_v2, cuStreamEndCapture, cuStreamIsCapturing,
     cuStreamQuery, cuStreamSynchronize, cuStreamWaitEvent, cuda_warp_size,
-    device_get_mem_pool_internal, device_set_mem_pool_internal, ensure_initialized_and_context,
+    device_get_mem_pool_internal, device_set_mem_pool_internal, driver_func_smem_info,
+    ensure_initialized_and_context,
     format_pci_bus_id, get_device_cache_config_for, get_device_info, get_device_limit_for,
     get_or_init_runtime, graph_add_barrier_node_internal, graph_add_memcpy_node_internal,
     graph_add_memset_node_internal, graph_get_nodes_internal, graph_node_count_for_dot,
@@ -40,7 +41,7 @@ use crate::types::{
     CudaStreamT, Dim3, FatBinCWrapper,
 };
 use amda_compiler::fatbin::FATBIN_WRAPPER_MAGIC;
-use amda_runtime::{trace_log, Context};
+use amda_runtime::{trace_enabled, trace_log, Context};
 use core::ffi::{c_char, c_int, c_uint, c_void, CStr};
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::cell::{Cell, RefCell};
@@ -2779,13 +2780,28 @@ pub extern "C" fn cudaFuncSetAttribute(
             Ok(c) => c,
             Err(e) => return e,
         };
-        if let Err(e) = resolve_runtime_function(func, ctx.device_index()) {
-            return e;
-        }
-        let lds_limit = ctx.device_info().features.lds_bytes_per_cu as usize;
+        let hfunc = match resolve_runtime_function(func, ctx.device_index()) {
+            Ok(f) => f,
+            Err(e) => return e,
+        };
+        let (name, _max_thr, static_smem, _local_bytes, lds_limit) =
+            match driver_func_smem_info(hfunc) {
+                Ok(info) => info,
+                Err(rc) => return map_cu_result(rc),
+            };
+        let max_dyn = lds_limit.saturating_sub(static_smem as usize);
         match attr {
             CudaFuncAttribute::cudaFuncAttributeMaxDynamicSharedMemorySize => {
-                if value < 0 || (value as usize) > lds_limit {
+                if value < 0 || (value as usize) > max_dyn {
+                    if trace_enabled() {
+                        trace_log(
+                            "cuda",
+                            &format!(
+                                "cudaFuncSetAttribute rejected MaxDynamicSharedMemorySize={value} for {name} (static_smem={static_smem}, max_dyn={max_dyn}, lds_limit={lds_limit}, isa={})",
+                                ctx.device_info().isa
+                            ),
+                        );
+                    }
                     return CudaErrorT::CudaErrorInvalidValue;
                 }
             }
@@ -2825,16 +2841,23 @@ pub extern "C" fn cudaFuncGetAttributes(
             Ok(c) => c,
             Err(e) => return e,
         };
-        if let Err(e) = resolve_runtime_function(func, ctx.device_index()) {
-            return e;
-        }
-        let info = ctx.device_info();
+        let hfunc = match resolve_runtime_function(func, ctx.device_index()) {
+            Ok(f) => f,
+            Err(e) => return e,
+        };
+        let (_name, max_thr, static_smem, local_bytes, lds_limit) =
+            match driver_func_smem_info(hfunc) {
+                Ok(info) => info,
+                Err(rc) => return map_cu_result(rc),
+            };
         let out = CudaFuncAttributes {
-            maxThreadsPerBlock: 1024,
+            sharedSizeBytes: static_smem as usize,
+            localSizeBytes: local_bytes as usize,
+            maxThreadsPerBlock: max_thr as c_int,
             numRegs: 32,
             ptxVersion: 80,
             binaryVersion: 80,
-            maxDynamicSharedSizeBytes: info.features.lds_bytes_per_cu as c_int,
+            maxDynamicSharedSizeBytes: (lds_limit as c_int).saturating_sub(static_smem as c_int),
             ..Default::default()
         };
         unsafe {

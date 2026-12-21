@@ -622,7 +622,12 @@ fn check_mmq_30_arg_sizes(a: &[amda_elf::KernelArgMetadata]) -> bool {
         .all(|&idx| a[idx].size == 4)
 }
 
-/// Structural + generic Itanium fingerprinter for `flash_attn_tile`.
+/// Structural + generic Itanium fingerprinter for `flash_attn_tile` and `flash_attn_ext_f16`.
+///
+/// Both upstream `llama.cpp` kernels share the exact 39-argument parameter layout
+/// (`fattn-tile.cuh` and `fattn-mma-f16.cuh`). Callers must check
+/// `crate::attention::is_ggml_fattn_stream_k_symbol` to handle stream-K fixup elision for
+/// `flash_attn_ext_f16`.
 pub fn fingerprint_ggml_fattn_tile(
     name: &str,
     meta: &KernelMetadata,
@@ -659,6 +664,34 @@ pub fn fingerprint_ggml_fattn_tile(
                 || tv != 1
                 || kv_rows
                 || bias_idx
+            {
+                return None;
+            }
+            return Some(ParsedGgmlFattnTileSymbol {
+                dkq,
+                dv,
+                ncols1,
+                ncols2,
+            });
+        }
+        // `flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, use_sparse, type_K, type_V>`
+        if info.base_name == "flash_attn_ext_f16" && info.template_args.len() >= 9 {
+            let dkq = u32::try_from(info.template_args[0].as_i64()?).ok()?;
+            let dv = u32::try_from(info.template_args[1].as_i64()?).ok()?;
+            let ncols1 = u32::try_from(info.template_args[2].as_i64()?).ok()?;
+            let ncols2 = u32::try_from(info.template_args[3].as_i64()?).ok()?;
+            let softcap = info.template_args[4].as_bool()?;
+            let v_is_k_view = info.template_args[5].as_bool()?;
+            let sparse = info.template_args[6].as_bool()?;
+            let tk = info.template_args[7].as_i64()?;
+            let tv = info.template_args[8].as_i64()?;
+            if dkq != dv
+                || !matches!(dkq, 64 | 128 | 256)
+                || softcap
+                || v_is_k_view
+                || sparse
+                || tk != 1
+                || tv != 1
             {
                 return None;
             }
@@ -1013,5 +1046,55 @@ mod tests {
         assert_eq!(parsed_mmq.qtype, GgmlMmQuantType::Q4_0);
         assert_eq!(parsed_mmq.upstream_j, 1);
         assert!(parsed_mmq.has_fusion);
+    }
+
+    #[test]
+    fn fattn_ext_f16_b13146_matches_and_rejects_unsupported_variants() {
+        let mut sizes = [4u32; 39];
+        for item in sizes.iter_mut().take(9) {
+            *item = 8;
+        }
+        sizes[16] = 12;
+        sizes[28] = 8;
+        sizes[31] = 8;
+        sizes[36] = 8;
+        sizes[37] = 8;
+        sizes[38] = 40;
+        let meta = KernelMetadata {
+            name: String::new(),
+            symbol: "fa.kd".to_owned(),
+            kernarg_segment_size: 320,
+            group_segment_fixed_size: 0,
+            private_segment_fixed_size: 0,
+            wavefront_size: 64,
+            max_flat_workgroup_size: 256,
+            args: sizes.iter().map(|&sz| arg(sz, 0, sz == 8)).collect(),
+        };
+
+        // Exact b13146 sm_89 symbol (D=256, ncols1=8, ncols2=8, softcap=0, V_is_K_view=0, sparse=0, F16/F16)
+        let sym_ok = "_Z18flash_attn_ext_f16ILi256ELi256ELi8ELi8ELb0ELb0ELb0EL9ggml_type1ELS0_1EEvPK6float2PKcS5_PK6__halfPKfPKiSC_PfPS1_ffffjfi5uint3iiiiiiiiiiiliiliiiill18fattn_bias_indexed";
+        let parsed = fingerprint_ggml_fattn_tile(sym_ok, &meta, None).expect("b13146 ext_f16 match");
+        assert_eq!(
+            parsed,
+            ParsedGgmlFattnTileSymbol {
+                dkq: 256,
+                dv: 256,
+                ncols1: 8,
+                ncols2: 8,
+            }
+        );
+
+        // Reject V_is_K_view=true, use_sparse=true, softcap=true, non-F16 KV types.
+        for bad in [
+            "_Z18flash_attn_ext_f16ILi256ELi256ELi8ELi8ELb0ELb1ELb0EL9ggml_type1ELS0_1EEv",
+            "_Z18flash_attn_ext_f16ILi256ELi256ELi8ELi8ELb0ELb0ELb1EL9ggml_type1ELS0_1EEv",
+            "_Z18flash_attn_ext_f16ILi256ELi256ELi8ELi8ELb1ELb0ELb0EL9ggml_type1ELS0_1EEv",
+            "_Z18flash_attn_ext_f16ILi256ELi256ELi8ELi8ELb0ELb0ELb0EL9ggml_type8ELS0_8EEv",
+        ] {
+            assert!(
+                fingerprint_ggml_fattn_tile(bad, &meta, None).is_none(),
+                "must reject {bad}"
+            );
+        }
     }
 }

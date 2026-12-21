@@ -226,6 +226,52 @@ pub fn parse_ggml_fattn_tile_symbol(
     crate::ggml_fingerprint::fingerprint_ggml_fattn_tile(name, meta, None)
 }
 
+/// Returns `true` for upstream `flash_attn_ext_f16` (stream-K MMA kernel sharing the 39-arg
+/// `flash_attn_tile` layout).
+pub fn is_ggml_fattn_stream_k_symbol(name: &str, meta: &KernelMetadata) -> bool {
+    crate::ggml_fingerprint::parse_itanium_template(name)
+        .is_some_and(|info| info.base_name == "flash_attn_ext_f16")
+        && parse_ggml_fattn_tile_symbol(name, meta).is_some()
+}
+
+/// Returns `true` for upstream `flash_attn_stream_k_fixup_{uniform,general}`.
+pub fn is_ggml_fattn_stream_k_fixup_symbol(name: &str, meta: &KernelMetadata) -> bool {
+    let Some(info) = crate::ggml_fingerprint::parse_itanium_template(name) else {
+        return false;
+    };
+    let a = &meta.args;
+    match info.base_name.as_str() {
+        "flash_attn_stream_k_fixup_uniform" => {
+            a.len() == 11
+                && a[0].size == 8
+                && a[1].size == 8
+                && a[2..8].iter().all(|x| x.size == 4)
+                && a[8..11].iter().all(|x| x.size == 12)
+        }
+        "flash_attn_stream_k_fixup_general" => {
+            a.len() == 10
+                && a[0].size == 8
+                && a[1].size == 8
+                && a[2..6].iter().all(|x| x.size == 4)
+                && a[6..10].iter().all(|x| x.size == 12)
+        }
+        _ => false,
+    }
+}
+
+/// Extracts `(dst_ptr, dst_fixup_ptr)` from `flash_attn_stream_k_fixup_{uniform,general}`.
+pub fn decode_ggml_fattn_stream_k_fixup_ptrs(
+    meta: &KernelMetadata,
+    ptx_kernargs: &[u8],
+) -> Option<(u64, u64)> {
+    if meta.args.len() < 2 {
+        return None;
+    }
+    let dst = read_le_u64(ptx_kernargs, meta.args[0].offset as usize)?;
+    let fixup = read_le_u64(ptx_kernargs, meta.args[1].offset as usize)?;
+    Some((dst, fixup))
+}
+
 /// Returns `true` for upstream `flash_attn_combine_resultsILi{64,128,256}EE...` (`4` args).
 pub fn is_ggml_fattn_combine_symbol(name: &str, meta: &KernelMetadata) -> bool {
     (name.starts_with("_Z26flash_attn_combine_resultsILi64EE")
@@ -6919,5 +6965,70 @@ mod tests {
                 .collect(),
         };
         assert!(is_ggml_fattn_combine_symbol(&c_meta.name, &c_meta));
+
+        let mk_args = |sizes: &[u32]| {
+            let mut o = 0u32;
+            sizes
+                .iter()
+                .enumerate()
+                .map(|(i, &sz)| {
+                    let align = if sz >= 8 { 8 } else { 4 };
+                    o = o.div_ceil(align) * align;
+                    let a = KernelArgMetadata {
+                        name: format!("a{i}"),
+                        size: sz,
+                        offset: o,
+                        value_kind: if i < 2 {
+                            ValueKind::GlobalBuffer
+                        } else {
+                            ValueKind::ByValue
+                        },
+                    };
+                    o += sz;
+                    a
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let u_args = mk_args(&[8, 8, 4, 4, 4, 4, 4, 4, 12, 12, 12]);
+        let u_meta = KernelMetadata {
+            symbol: "u.kd".to_owned(),
+            name: "_Z33flash_attn_stream_k_fixup_uniformILi256ELi8ELi8EEvPfPK6float2iiiiii5uint3S4_S4_".to_owned(),
+            kernarg_segment_size: 80,
+            group_segment_fixed_size: 0,
+            private_segment_fixed_size: 0,
+            wavefront_size: 64,
+            max_flat_workgroup_size: 256,
+            args: u_args,
+        };
+        assert!(is_ggml_fattn_stream_k_fixup_symbol(&u_meta.name, &u_meta));
+        let mut u_ka = [0u8; 80];
+        u_ka[0..8].copy_from_slice(&0xDEAD_0000u64.to_le_bytes());
+        u_ka[8..16].copy_from_slice(&0xBEEF_0000u64.to_le_bytes());
+        assert_eq!(
+            decode_ggml_fattn_stream_k_fixup_ptrs(&u_meta, &u_ka),
+            Some((0xDEAD_0000, 0xBEEF_0000))
+        );
+
+        let g_args = mk_args(&[8, 8, 4, 4, 4, 4, 12, 12, 12, 12]);
+        let g_meta = KernelMetadata {
+            symbol: "g.kd".to_owned(),
+            name: "_Z33flash_attn_stream_k_fixup_generalILi256ELi8ELi8EEvPfPK6float2iiii5uint3S4_S4_S4_".to_owned(),
+            kernarg_segment_size: 80,
+            group_segment_fixed_size: 0,
+            private_segment_fixed_size: 0,
+            wavefront_size: 64,
+            max_flat_workgroup_size: 256,
+            args: g_args,
+        };
+        assert!(is_ggml_fattn_stream_k_fixup_symbol(&g_meta.name, &g_meta));
+        assert!(!is_ggml_fattn_stream_k_fixup_symbol(&c_meta.name, &c_meta));
+
+        let ext_meta = KernelMetadata {
+            name: "_Z18flash_attn_ext_f16ILi256ELi256ELi8ELi8ELb0ELb0ELb0EL9ggml_type1ELS0_1EEvPK6float2PKcS5_PK6__halfPKfPKiSC_PfPS1_ffffjfi5uint3iiiiiiiiiiiliiliiiill18fattn_bias_indexed".to_owned(),
+            ..meta
+        };
+        assert!(is_ggml_fattn_stream_k_symbol(&ext_meta.name, &ext_meta));
+        assert!(!is_ggml_fattn_stream_k_symbol(tile_name, &ext_meta));
     }
 }

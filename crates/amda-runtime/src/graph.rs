@@ -15,7 +15,8 @@ use amda_compiler::{
     decode_ggml_fattn_tile_launch, decode_ggml_gdn_launch, decode_ggml_mmq_fixup_ptrs,
     decode_ggml_mmq_launch, decode_ggml_mmq_launch_for_target, decode_ggml_mmvq_launch,
     decode_ggml_topk_moe_launch, detect_readonly_global_ptr_params, emit_portable_gemm_lt_ptx,
-    find_fusible_buffer_params, fuse_elementwise_kernels, match_gemm_epilogue_consumer,
+    find_fusible_buffer_params, fuse_elementwise_kernels, is_ggml_fattn_stream_k_symbol,
+    match_gemm_epilogue_consumer,
     pack_fused_kernargs, pack_ggml_fattn_combine_q8_1_kernargs, pack_ggml_mmq_kernargs,
     pack_ggml_mmvq_glu_q8_1_kernargs, pack_ggml_mmvq_qkv3_kernargs,
     pack_ggml_rms_norm_q8_1_kernargs, pack_ggml_rope_qk_set_rows_v_kernargs,
@@ -4180,8 +4181,11 @@ impl ExecutionGraph {
                         if let (Some(parsed_ft), Some(table)) =
                             (*fattn_tile_symbol, fattn_table.as_deref())
                         {
+                            let is_stream_k =
+                                is_ggml_fattn_stream_k_symbol(&metadata.name, metadata);
                             if let Some(mut dec) =
                                 decode_ggml_fattn_tile_launch(parsed_ft, metadata, kernarg_bytes)
+                                    .filter(|d| !(is_stream_k && d.dst_meta_ptr != 0))
                             {
                                 let entry_opt = if dec.head_dim == 256 {
                                     table.prefill_d256.as_ref()
@@ -4189,7 +4193,7 @@ impl ExecutionGraph {
                                     Some(&table.prefill)
                                 };
                                 if let Some(entry) = entry_opt {
-                                    if grid_dim[1] > 1 && dec.dst_meta_ptr != 0 {
+                                    if !is_stream_k && grid_dim[1] > 1 && dec.dst_meta_ptr != 0 {
                                         if let Some((comb_pos, comb_idx, comb_handle, real_dst_ptr)) =
                                             (pos + 1..topo.len()).find_map(|cpos| {
                                                 let cidx = topo[cpos];

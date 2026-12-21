@@ -3023,7 +3023,7 @@ mod tests {
         assert_eq!(d_tk.block_dim, [64, 1, 1]);
         assert_eq!(u32::from_le_bytes(d_tk.kernarg[44..48].try_into().unwrap()), 4);
 
-        let gdn_name = "_Z20gated_delta_net_cudaILi128ELb0ELb0ELb0ELi4ELb1EEvPKfS1_S1_S1_S1_S1_PfS2_llll";
+        let gdn_name = "_Z20gated_delta_net_cudaILi128ELb0ELb0ELb0ELi4ELb1EEvPKfS1_S1_S1_S1_S1_PfS2_llllllllllll5uint3S3_fli15gdn_replay_args";
         let mut gdn_args: Vec<KernelArgMetadata> = (0..20)
             .map(|i| KernelArgMetadata {
                 name: format!("a{i}"),

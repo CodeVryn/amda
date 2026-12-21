@@ -21,7 +21,8 @@ use crate::trace::{
 };
 use amda_compiler::{
     decode_ggml_bf16_gemv_launch, decode_ggml_concat_non_cont_u32_launch, decode_ggml_cvt_v4_launch,
-    decode_ggml_dequant_f16_launch, decode_ggml_fattn_combine_ptrs, decode_ggml_fattn_tile_launch,
+    decode_ggml_dequant_f16_launch, decode_ggml_fattn_combine_ptrs,
+    decode_ggml_fattn_stream_k_fixup_ptrs, decode_ggml_fattn_tile_launch,
     decode_ggml_gdn_launch, decode_ggml_mmq_fixup_ptrs, decode_ggml_mmq_launch_for_target,
     decode_ggml_mmvq_launch, decode_ggml_topk_moe_launch, mmq_matrix_supported,
     patch_ggml_fattn_dst_ptr, promote_threshold_from_env, tile_mfma_supported, CompileTier,
@@ -255,6 +256,7 @@ impl Runtime {
             mmq_table: Mutex::new(None),
             force_mmq_fastpath: AtomicBool::new(false),
             elided_mmq_fixups: Mutex::new(HashSet::new()),
+            elided_fattn_fixups: Mutex::new(HashSet::new()),
             fattn_table: Mutex::new(None),
             pending_fattn_combines: Mutex::new(HashMap::new()),
             userptr_mappings: Mutex::new(HashMap::new()),
@@ -384,6 +386,8 @@ pub struct Context {
     force_mmq_fastpath: AtomicBool,
     /// Pending Stream-K fixup kernels `(queue_id, dst_ptr, tmp_fixup_ptr)` already satisfied by native MMQ.
     elided_mmq_fixups: Mutex<HashSet<(QueueId, u64, u64)>>,
+    /// Pending Stream-K fixup kernels `(queue_id, dst_ptr, dst_meta_ptr)` already satisfied by native FA2.
+    elided_fattn_fixups: Mutex<HashSet<(QueueId, u64, u64)>>,
     /// Lazily loaded native CDNA `ggml` FlashAttention prefill table (`Some(None)` if unavailable).
     fattn_table: Mutex<Option<Option<Arc<FattnNativeTable>>>>,
     /// Deferred split-KV `flash_attn_tile` launches `(queue_id, parts_ptr, meta_ptr)` waiting for `flash_attn_combine_results`.
@@ -1815,6 +1819,20 @@ impl Context {
                 &heap_kernarg_buf
             }
         };
+        if func.is_fattn_stream_k_fixup {
+            if let Some((dst_ptr, fixup_ptr)) =
+                decode_ggml_fattn_stream_k_fixup_ptrs(active_meta, raw_kernarg_bytes)
+            {
+                if self
+                    .elided_fattn_fixups
+                    .lock()
+                    .expect("elided fattn fixups lock")
+                    .remove(&(target_stream.queue_id, dst_ptr, fixup_ptr))
+                {
+                    return Ok(());
+                }
+            }
+        }
         if func.is_mmq_fixup {
             if let Some((dst_ptr, tmp_ptr)) =
                 decode_ggml_mmq_fixup_ptrs(active_meta, raw_kernarg_bytes)
@@ -1928,12 +1946,18 @@ impl Context {
                         Some(&table.prefill)
                     };
                     if let Some(entry) = entry {
-                        if grid_dim[1] > 1 && dec.dst_meta_ptr != 0 {
+                        if !func.is_fattn_stream_k && grid_dim[1] > 1 && dec.dst_meta_ptr != 0 {
                             self.pending_fattn_combines
                                 .lock()
                                 .expect("pending fattn combines lock")
                                 .insert((target_stream.queue_id, dec.dst_ptr, dec.dst_meta_ptr), dec);
                             return Ok(());
+                        }
+                        if func.is_fattn_stream_k && dec.dst_meta_ptr != 0 {
+                            self.elided_fattn_fixups
+                                .lock()
+                                .expect("elided fattn fixups lock")
+                                .insert((target_stream.queue_id, dec.dst_ptr, dec.dst_meta_ptr));
                         }
                         fattn_override = Some((entry, dec));
                     }
