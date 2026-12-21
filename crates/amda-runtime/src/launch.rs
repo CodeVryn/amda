@@ -3,7 +3,8 @@
 //!
 //! Eager `cuLaunchKernel` calls used to block on a per-launch completion signal and allocate,
 //! upload, and free a kernarg buffer for every dispatch. The ring below hands out kernarg space
-//! from a single uncached host allocation instead, so launches can be submitted with
+//! from a single allocation (local VRAM on CDNA, uncached host memory on RDNA), so launches can
+//! be submitted with
 //! `completion_signal = 0` (valid per HSA System Architecture spec: a null signal means no
 //! completion notification) and left in flight; the queue is then tracked in the context's
 //! `dirty_queues` set and synchronized lazily before any host-visible operation.
@@ -184,17 +185,33 @@ pub(crate) fn compute_dtod_min_bytes() -> usize {
         .unwrap_or(COMPUTE_DTOD_MIN_BYTES)
 }
 
-/// Allocates the kernarg ring in uncached host memory, like the ROCr kernarg pool.
+/// Returns `true` when the async kernarg ring should be placed in uncached host memory.
 ///
-/// The CPU rewrites each block while earlier dispatches run. In VRAM, the GPU L2 can keep stale
-/// lines of a block that a neighbor dispatch prefetched, and an agent-scope acquire does not
-/// invalidate them. Falls back to VRAM when the backend has no host staging memory.
+/// On RDNA (confirmed on `gfx1201`, #34), the GPU L2 can keep stale lines of VRAM kernarg blocks
+/// rewritten over the BAR under `FenceScope::Agent`. On CDNA (`gfx908`–`gfx950`), uncached host
+/// kernarg fetches add ~9 µs/call (measured as −8% on MI355X FA2: `302.6` → `277.5 TF/s`), so CDNA
+/// keeps the ring in local VRAM unless `AMDA_ASYNC_KERNARG_HOST=1` is set.
+pub(crate) fn kernarg_ring_prefers_host(isa: Option<amda_elf::IsaTarget>) -> bool {
+    match std::env::var("AMDA_ASYNC_KERNARG_HOST").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => !isa.is_some_and(amda_elf::IsaTarget::is_cdna),
+    }
+}
+
+/// Allocates the kernarg ring in uncached host memory on RDNA (like the ROCr kernarg pool,
+/// avoiding stale L2 lines from #34) or local VRAM on CDNA (avoiding the ~9 µs/call host-fetch
+/// penalty on MI355X). Falls back to VRAM when the backend has no host staging memory.
 pub(crate) fn alloc_kernarg_ring(
     backend: &dyn DeviceBackend,
     device: usize,
 ) -> Result<u64, RuntimeError> {
-    if let Some((gpu_va, _)) = backend.alloc_coherent_host_staging(device, KERNARG_RING_BYTES)? {
-        return Ok(gpu_va);
+    let isa = backend.devices().get(device).map(|d| d.isa);
+    if kernarg_ring_prefers_host(isa) {
+        if let Some((gpu_va, _)) = backend.alloc_coherent_host_staging(device, KERNARG_RING_BYTES)?
+        {
+            return Ok(gpu_va);
+        }
     }
     Ok(backend.alloc_vram(device, KERNARG_RING_BYTES, 4096)?)
 }
@@ -400,5 +417,22 @@ mod tests {
         ring.drain(&backend, &pool);
         assert_eq!(ring.outstanding_fences(), 0);
         assert!(!pool.lock().expect("pool").is_empty());
+    }
+
+    #[test]
+    fn kernarg_ring_prefers_vram_on_cdna_and_host_on_rdna() {
+        // Test default policy only when no override env var is set.
+        if std::env::var_os("AMDA_ASYNC_KERNARG_HOST").is_none() {
+            assert!(!kernarg_ring_prefers_host(Some(IsaTarget::Gfx908)));
+            assert!(!kernarg_ring_prefers_host(Some(IsaTarget::Gfx90a)));
+            assert!(!kernarg_ring_prefers_host(Some(IsaTarget::Gfx942)));
+            assert!(!kernarg_ring_prefers_host(Some(IsaTarget::Gfx950)));
+            assert!(kernarg_ring_prefers_host(Some(IsaTarget::Gfx1030)));
+            assert!(kernarg_ring_prefers_host(Some(IsaTarget::Gfx1100)));
+            assert!(kernarg_ring_prefers_host(Some(IsaTarget::Gfx1151)));
+            assert!(kernarg_ring_prefers_host(Some(IsaTarget::Gfx1200)));
+            assert!(kernarg_ring_prefers_host(Some(IsaTarget::Gfx1201)));
+            assert!(kernarg_ring_prefers_host(None));
+        }
     }
 }
