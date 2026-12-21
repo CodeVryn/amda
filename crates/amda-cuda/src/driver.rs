@@ -83,18 +83,20 @@ const CUDA_CONTEXT_API_VERSION: c_uint = 12000;
 const VMM_RECOMMENDED_GRANULARITY: usize = 2 * 1024 * 1024;
 static WARNED_NO_PTX: AtomicBool = AtomicBool::new(false);
 
-/// Returns reported CUDA compute capability `(major, minor)`, defaulting to `(8, 9)` (`sm_89`)
-/// and honoring `AMDA_CUDA_ARCH=80|89|90` (or `8.0|8.9|9.0`).
-pub(crate) fn reported_cuda_compute_capability() -> (c_int, c_int) {
-    match std::env::var("AMDA_CUDA_ARCH")
-        .unwrap_or_else(|_| "89".to_owned())
-        .trim()
-        .trim_start_matches("sm_")
-    {
+/// Parses an `AMDA_CUDA_ARCH` override string (`61|80|89|90`, with optional `sm_` or `.`).
+fn parse_cuda_arch(raw: &str) -> (c_int, c_int) {
+    match raw.trim().trim_start_matches("sm_") {
+        "61" | "6.1" => (6, 1),
         "80" | "8.0" | "8" => (8, 0),
         "90" | "9.0" | "90a" | "9" => (9, 0),
         _ => (8, 9),
     }
+}
+
+/// Returns reported CUDA compute capability `(major, minor)`, defaulting to `(8, 9)` (`sm_89`)
+/// and honoring `AMDA_CUDA_ARCH=61|80|89|90` (or `6.1|8.0|8.9|9.0`).
+pub(crate) fn reported_cuda_compute_capability() -> (c_int, c_int) {
+    parse_cuda_arch(&std::env::var("AMDA_CUDA_ARCH").unwrap_or_else(|_| "89".to_owned()))
 }
 
 pub(crate) struct StoredMemPool {
@@ -6070,4 +6072,21 @@ pub(crate) fn mem_pool_get_attr_internal(pool: CUmemoryPool, attr: c_int) -> Res
         return Ok(sp.release_threshold);
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_cuda_arch;
+
+    #[test]
+    fn parse_cuda_arch_supports_61_80_89_90() {
+        assert_eq!(parse_cuda_arch("61"), (6, 1));
+        assert_eq!(parse_cuda_arch("sm_61"), (6, 1));
+        assert_eq!(parse_cuda_arch("6.1"), (6, 1));
+        assert_eq!(parse_cuda_arch("80"), (8, 0));
+        assert_eq!(parse_cuda_arch("sm_80"), (8, 0));
+        assert_eq!(parse_cuda_arch("90a"), (9, 0));
+        assert_eq!(parse_cuda_arch("89"), (8, 9));
+        assert_eq!(parse_cuda_arch("unknown"), (8, 9));
+    }
 }

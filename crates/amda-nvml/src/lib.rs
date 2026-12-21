@@ -67,18 +67,20 @@ const NVML_DEVICE_ARCH_AMPERE: c_uint = 7;
 const NVML_DEVICE_ARCH_ADA: c_uint = 8;
 const NVML_DEVICE_ARCH_HOPPER: c_uint = 9;
 
-/// Returns the reported CUDA compute capability `(major, minor)`, defaulting to `(8, 9)` (`sm_89`)
-/// and honoring `AMDA_CUDA_ARCH=80|89|90` (or `8.0|8.9|9.0`).
-pub fn reported_cuda_compute_capability() -> (c_int, c_int) {
-    match std::env::var("AMDA_CUDA_ARCH")
-        .unwrap_or_else(|_| "89".to_owned())
-        .trim()
-        .trim_start_matches("sm_")
-    {
+/// Parses an `AMDA_CUDA_ARCH` override string (`61|80|89|90`, with optional `sm_` or `.`).
+fn parse_cuda_arch(raw: &str) -> (c_int, c_int) {
+    match raw.trim().trim_start_matches("sm_") {
+        "61" | "6.1" => (6, 1),
         "80" | "8.0" | "8" => (8, 0),
         "90" | "9.0" | "90a" | "9" => (9, 0),
         _ => (8, 9),
     }
+}
+
+/// Returns the reported CUDA compute capability `(major, minor)`, defaulting to `(8, 9)` (`sm_89`)
+/// and honoring `AMDA_CUDA_ARCH=61|80|89|90` (or `6.1|8.0|8.9|9.0`).
+pub fn reported_cuda_compute_capability() -> (c_int, c_int) {
+    parse_cuda_arch(&std::env::var("AMDA_CUDA_ARCH").unwrap_or_else(|_| "89".to_owned()))
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -1563,5 +1565,15 @@ MODALIAS=pci:v00001002d000074A1
         assert_eq!(fb1.bus, 0x45);
 
         let _ = fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn parse_cuda_arch_supports_61_80_89_90() {
+        assert_eq!(parse_cuda_arch("61"), (6, 1));
+        assert_eq!(parse_cuda_arch("sm_61"), (6, 1));
+        assert_eq!(parse_cuda_arch("6.1"), (6, 1));
+        assert_eq!(parse_cuda_arch("80"), (8, 0));
+        assert_eq!(parse_cuda_arch("90a"), (9, 0));
+        assert_eq!(parse_cuda_arch("89"), (8, 9));
     }
 }
