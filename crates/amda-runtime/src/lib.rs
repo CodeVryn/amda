@@ -5094,8 +5094,8 @@ mod tests {
         ctx.unload_module(mod_128).unwrap();
     }
 
-    #[test]
-    fn tp_collective_fusion_4node_3node_and_system_fence() {
+    mod fence_capture {
+        use super::*;
         use amda_elf::KernelMetadata;
         use amda_hal::{
             AqlPacketType, CodeObjectId, DeviceBackend, DeviceInfo, FenceScope, HalError,
@@ -5103,9 +5103,9 @@ mod tests {
         };
         use std::sync::{Arc, Mutex};
 
-        struct FenceCaptureBackend {
+        pub(super) struct FenceCaptureBackend {
             inner: MockBackend,
-            headers: Mutex<Vec<(bool, FenceScope, FenceScope)>>,
+            pub(super) headers: Mutex<Vec<(bool, FenceScope, FenceScope)>>,
             native_objs: Mutex<std::collections::HashMap<u64, Vec<KernelMetadata>>>,
         }
 
@@ -5177,11 +5177,49 @@ mod tests {
             }
         }
 
-        let rec = Arc::new(FenceCaptureBackend {
-            inner: MockBackend::with_isa(IsaTarget::Gfx942),
-            headers: Mutex::new(Vec::new()),
-            native_objs: Mutex::new(std::collections::HashMap::new()),
-        });
+        pub(super) fn recorder() -> Arc<FenceCaptureBackend> {
+            Arc::new(FenceCaptureBackend {
+                inner: MockBackend::with_isa(IsaTarget::Gfx942),
+                headers: Mutex::new(Vec::new()),
+                native_objs: Mutex::new(std::collections::HashMap::new()),
+            })
+        }
+
+        #[test]
+        fn htod_then_event_requires_system_acquire() {
+            let rec = recorder();
+            let rt = Runtime::with_backend(rec.clone());
+            let ctx = rt.create_context(0).unwrap();
+            ctx.set_sync_launch(false);
+            let module = ctx.load_module(VEC_ADD_PTX.as_bytes()).unwrap();
+            let add = module.get_function("vector_add").unwrap();
+            let src = ctx.alloc(1028).unwrap();
+            let dst = ctx.alloc(1028).unwrap();
+            let event = ctx.create_event(0).unwrap();
+            let launch = || {
+                let input = src.to_le_bytes();
+                let args: &[&[u8]] = &[&input, &input, &dst.to_le_bytes(), &1u32.to_le_bytes()];
+                ctx.launch_kernel(&add, [1; 3], [64, 1, 1], 0, None, args).unwrap();
+            };
+            // Consume any pending module-load acquire before reusing src.
+            ctx.copy_htod(src, &[7; 1028]).unwrap();
+            launch();
+            ctx.copy_htod_on_stream(src, &[1; 1028], None).unwrap();
+            ctx.record_event(&event, None).unwrap();
+            launch();
+            ctx.synchronize().unwrap();
+            assert_eq!(rec.headers.lock().unwrap()[1].1, FenceScope::System);
+            ctx.destroy_event(event).unwrap();
+            ctx.free(src).unwrap();
+            ctx.free(dst).unwrap();
+            ctx.unload_module(module).unwrap();
+        }
+    }
+
+    #[test]
+    fn tp_collective_fusion_4node_3node_and_system_fence() {
+        use amda_hal::FenceScope;
+        let rec = fence_capture::recorder();
         let rt = Runtime::with_backend(rec.clone());
         let ctx = rt.create_context(0).unwrap();
 

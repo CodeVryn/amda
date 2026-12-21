@@ -409,7 +409,7 @@ pub struct Context {
     dtoh_staging: Mutex<Option<DtohStagingBuf>>,
     /// Forces the legacy blocking launch path (`AMDA_SYNC_LAUNCH=1` or [`Context::set_sync_launch`]).
     sync_launch: AtomicBool,
-    /// Tracks whether a newly loaded/promoted code object requires a System-scope AQL acquire fence.
+    /// Tracks whether host uploads or code changes require a System-scope AQL acquire fence.
     needs_sys_acquire: AtomicBool,
     /// Lazy ring of in-flight HSA completion signals for `AMDA_PROFILE=1` timestamp readout.
     profile_ring: Mutex<VecDeque<PendingProfileSample>>,
@@ -1171,6 +1171,12 @@ impl Context {
             self.flush_dirty_queues()?;
             self.backend.copy_htod(self.device_index, dst, src)?;
         }
+        if trace_enabled() {
+            trace_log("runtime", &format!("htod dst={dst} bytes={}", src.len()));
+        }
+        // Recording an event can mark a clean queue dirty without acquiring
+        // host writes. Preserve the upload dependency until kernel dispatch.
+        self.needs_sys_acquire.store(true, Ordering::Release);
         if let Some((start_us, t0)) = prof_ts {
             record_profile_event(
                 "memcpy",
@@ -1884,6 +1890,9 @@ impl Context {
     /// Records `event` on `stream`.
     pub fn record_event(&self, event: &Event, stream: Option<Stream>) -> Result<(), RuntimeError> {
         let target = stream.unwrap_or_else(|| self.default_stream());
+        if trace_enabled() {
+            trace_log("runtime", &format!("record_event queue={:?}", target.queue_id));
+        }
         event.record_with_pool(
             &*self.backend,
             target,
@@ -2788,13 +2797,14 @@ impl Context {
             trace_log(
                 "runtime",
                 &format!(
-                    "launch_kernel[async] name={} grid={:?} block={:?} lds={}B kernarg=[{}] submit_us={}",
+                    "launch_kernel[async] name={} grid={:?} block={:?} lds={}B kernarg=[{}] submit_us={} queue={:?} dirty={already_dirty} wrapped={ring_wrapped} pending={need_sys_acquire} acquire={acquire_scope:?}",
                     func.name,
                     grid_dim,
                     block_dim,
                     pkt.group_segment_size,
                     format_hex_preview(kernarg_bytes, 24),
-                    start.elapsed().as_micros()
+                    start.elapsed().as_micros(),
+                    target_stream.queue_id
                 ),
             );
         }
