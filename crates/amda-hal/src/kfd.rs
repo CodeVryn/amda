@@ -87,6 +87,8 @@ pub const AMD_QUEUE_PROPERTIES_ENABLE_PROFILING: u32 = 1 << 3;
 
 // Default hardware scratch wave slots per XCC (`32` covers two full 1024-thread workgroups per XCC)
 pub const KFD_DEFAULT_SCRATCH_WAVES_PER_XCC: usize = 32;
+// Wave32 waves in one maximal (1024-thread) workgroup.
+pub const KFD_MAX_WAVE32_WAVES_PER_WORKGROUP: usize = 32;
 pub const KFD_SCRATCH_ALIGNMENT: usize = 65_536;
 // 2 MiB GPUVM L0 PDE size so queue control pointers occupy their own isolated page table.
 #[cfg(target_os = "linux")]
@@ -432,6 +434,31 @@ pub const fn build_kfd_sdma_create_queue_args(
         ctl_stack_size: 0,
         sdma_engine_id: 0,
         metadata_ring_size: 0,
+    }
+}
+
+/// Returns the scratch wave budget for one XCC (the `WAVES` value before encoding).
+///
+/// On gfx1030 the `WAVES` count is shared across shader engines: with the flat default of 32
+/// and 4 SEs, a 512-thread Wave32 workgroup (16 waves) that uses private memory never gets
+/// launched and the dispatch hangs (RX 6800 XT: `WAVES=60` hangs, `WAVES=64` runs). Reserve
+/// one full 1024-thread Wave32 workgroup per SE instead. Other targets keep the default.
+pub const fn kfd_scratch_waves_per_xcc(isa: IsaTarget, num_shader_engines: usize) -> usize {
+    match isa {
+        IsaTarget::Gfx1030 => {
+            let se = if num_shader_engines > 0 {
+                num_shader_engines
+            } else {
+                1
+            };
+            let waves = KFD_MAX_WAVE32_WAVES_PER_WORKGROUP.saturating_mul(se);
+            if waves > KFD_DEFAULT_SCRATCH_WAVES_PER_XCC {
+                waves
+            } else {
+                KFD_DEFAULT_SCRATCH_WAVES_PER_XCC
+            }
+        }
+        _ => KFD_DEFAULT_SCRATCH_WAVES_PER_XCC,
     }
 }
 
@@ -3647,7 +3674,7 @@ pub mod linux {
                 .unwrap_or(default_lane_bytes)
                 .div_ceil(16)
                 * 16;
-            let waves_per_xcc = KFD_DEFAULT_SCRATCH_WAVES_PER_XCC;
+            let waves_per_xcc = kfd_scratch_waves_per_xcc(rt.isa, rt.num_shader_engines);
             let per_wave64_bytes = per_lane_bytes * 64;
             let scratch_bytes = rt
                 .num_xcc
