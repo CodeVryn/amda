@@ -2281,6 +2281,81 @@ fn lower_instruction(
                 src,
             }
         }
+        "bmsk" => {
+            // bmsk.{clamp,wrap}.b32 d, a, b: d = ((1 << b) - 1) << a, truncated to 32 bits.
+            // .clamp limits a and b to 32, .wrap keeps their low 5 bits. The shifts are done
+            // in 64 bits, so no shift amount reaches the operand width.
+            let (limit_op, limit) = if inst.modifiers.iter().any(|m| m == "wrap") {
+                (BinOp::And, 31)
+            } else {
+                (BinOp::Min, 32)
+            };
+            let dst_name = expect_reg_operand(&inst.operands, 0, "bmsk dst")?;
+            let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dst_name, IrType::U32);
+            let (Some(a_op), Some(b_op)) = (inst.operands.get(1), inst.operands.get(2)) else {
+                return Err(CompileError::LoweringError(
+                    "bmsk missing operand".to_owned(),
+                ));
+            };
+            let a = lower_op_ctx(a_op, pred, ctx, out, IrType::U32)?;
+            let b = lower_op_ctx(b_op, pred, ctx, out, IrType::U32)?;
+            let mut widen = |src: IrOperand, ctx: &mut LowerCtx<'_>| -> u32 {
+                let limited = alloc_anon_reg(ctx, IrType::U32);
+                let wide = alloc_anon_reg(ctx, IrType::U64);
+                out.push(IrInst {
+                    pred,
+                    op: IrOp::Bin {
+                        op: limit_op,
+                        dst: limited,
+                        ty: IrType::U32,
+                        lhs: src,
+                        rhs: IrOperand::ImmU64(limit),
+                    },
+                });
+                out.push(IrInst {
+                    pred,
+                    op: IrOp::Cvt {
+                        dst: wide,
+                        dst_ty: IrType::U64,
+                        src_ty: IrType::U32,
+                        src: IrOperand::Reg(limited),
+                    },
+                });
+                wide
+            };
+            let pos = widen(a, ctx);
+            let width = widen(b, ctx);
+            let ones = alloc_anon_reg(ctx, IrType::U64);
+            let low = alloc_anon_reg(ctx, IrType::U64);
+            let mask = alloc_anon_reg(ctx, IrType::U64);
+            for (op, op_dst, lhs, rhs) in [
+                (
+                    BinOp::Shl,
+                    ones,
+                    IrOperand::ImmU64(1),
+                    IrOperand::Reg(width),
+                ),
+                (BinOp::Sub, low, IrOperand::Reg(ones), IrOperand::ImmU64(1)),
+                (BinOp::Shl, mask, IrOperand::Reg(low), IrOperand::Reg(pos)),
+            ] {
+                out.push(IrInst {
+                    pred,
+                    op: IrOp::Bin {
+                        op,
+                        dst: op_dst,
+                        ty: IrType::U64,
+                        lhs,
+                        rhs,
+                    },
+                });
+            }
+            IrOp::Cvt {
+                dst,
+                dst_ty: IrType::U32,
+                src_ty: IrType::U64,
+                src: IrOperand::Reg(mask),
+            }
+        }
         "rcp" | "sqrt" | "rsqrt" | "ex2" | "lg2" | "sin" | "cos" | "tanh" => {
             let dst_name = expect_reg_operand(&inst.operands, 0, "unary math dst")?;
             let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dst_name, inst_ty);
