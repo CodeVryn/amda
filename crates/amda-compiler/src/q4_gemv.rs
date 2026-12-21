@@ -15,7 +15,7 @@ use std::fmt::Write as _;
 /// Sentinel string passed to `cuModuleLoadData` to request the native quantized GEMV module.
 pub const Q4_GEMV_MODULE_SENTINEL: &str = "; AMDA_Q4_GEMV_MODULE";
 /// Versioned AOT / artifact-cache key tag for the multi-kernel quantized GEMV module.
-pub const Q4_GEMV_AOT_TAG: &[u8] = b"; AMDA_Q4_GEMV_MODULE v20";
+pub const Q4_GEMV_AOT_TAG: &[u8] = b"; AMDA_Q4_GEMV_MODULE v21";
 /// Maximum contraction width `K` (`ncols_x`) supported by native `mmvq` (`909 * 32 = 29,088`).
 pub const GGML_MMVQ_MAX_LDS_NCOLS: u32 = 29_088;
 /// Exported kernel symbol name for native `Q4_0 × F32 -> F32` GEMV.
@@ -4115,11 +4115,12 @@ pub fn emit_q4_gemv_module_llvm_ir(target: IsaTarget) -> String {
     );
 
     for width in MmvqWaveWidth::ALL {
-        let attr_idx = match width {
-            MmvqWaveWidth::W64 => 4,
-            MmvqWaveWidth::W256 => 8,
-        };
         for qtype in GgmlMmQuantType::ALL {
+            let attr_idx = match width {
+                MmvqWaveWidth::W64 => 4,
+                MmvqWaveWidth::W256 if qtype.qk() == 256 => 8,
+                MmvqWaveWidth::W256 => 5,
+            };
             emit_mmvq_single_kernel(&mut out, target, width, qtype, attr_idx);
         }
     }
@@ -5560,6 +5561,15 @@ mod tests {
                         ir.contains(&format!("define amdgpu_kernel void @{s_name}(")),
                         "missing {s_name} in {target} IR"
                     );
+                    if width == MmvqWaveWidth::W256 {
+                        let expected_attr = if qtype.qk() == 256 { ") #8 {" } else { ") #5 {" };
+                        let def_start = ir.find(&format!("define amdgpu_kernel void @{s_name}(")).unwrap();
+                        let def_line_end = ir[def_start..].find('\n').unwrap() + def_start;
+                        assert!(
+                            ir[def_start..def_line_end].contains(expected_attr),
+                            "expected {s_name} to use {expected_attr} on {target}"
+                        );
+                    }
                     assert!(
                         ir.contains(&format!("define amdgpu_kernel void @{q_name}(")),
                         "missing {q_name} in {target} IR"
