@@ -12,7 +12,7 @@ Cold kernel compilation goes through a pure-Rust Tier 0 native ISA JIT in `54–
 
 ## Performance summary
 
-Numbers below come from back-to-back runs on the same hardware against Stock ROCm 10.2 (`ggml-hip`, `hipBLASLt`, and `RCCL`). In every row, AMDA is running an unmodified `sm_61` CUDA binary with no `/opt/rocm` userspace libraries loaded.
+Numbers below come from back-to-back runs on the same hardware against Stock ROCm 10.2 (`ggml-hip`, `hipBLASLt`, and `RCCL`). In every row, AMDA is running an unmodified `sm_61` CUDA binary with no `/opt/rocm` userspace libraries loaded. New LLM benchmarks standardize on `Qwen4-35B-A3B` variants via [`scripts/bench_qwen4.sh`](scripts/bench_qwen4.sh) (historical `Qwen2.5`/`Qwen3.8` rows are retained for their recorded reports).
 
 | Workload | Hardware | AMDA | Stock ROCm 10.2 | Speedup / parity | Report |
 | --- | --- | ---: | ---: | ---: | --- |
@@ -99,7 +99,7 @@ Check your GPUs with `amda doctor`, then run any unmodified CUDA binary through 
 amda doctor
 
 # Run an unmodified CUDA binary (e.g., llama.cpp built for sm_61 / CUDA 12 / 13.5)
-amda-run ./llama-bench -m Qwen3.8-27B-Q4_0.gguf -p 1024 -n 64 -ngl 99
+amda-run ./llama-bench -m Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf -p 512 -n 128 -ngl 99
 
 # Overlay a PyTorch / Triton / vLLM virtualenv onto AMDA shims (zero /opt/rocm or NVIDIA libs loaded)
 amda python-setup --venv /path/to/venv

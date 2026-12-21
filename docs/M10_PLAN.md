@@ -142,7 +142,7 @@ M10c gate:
 ### Sprint M10d: 8× MI300X serving benchmarks, burn-in soak, and release
 
 1. Serving benchmarks against Stock ROCm 10.2 (`vLLM` V1 and `PyTorch`):
-   - Test identical weights (`Qwen3.8-27B` BF16/FP8, `Qwen4-35B-A3B`, `Llama-3.3-70B` FP8/BF16 TP=8) on `1×` and `8× MI300X OAM`:
+   - Test identical weights (`Qwen4-35B-A3B` `Q8_0`, `UD-Q4_K_M`, `UD-IQ4_XS`, `BF16`, `MTP`, and `nvidia/Qwen4-35B-A3B-NVFP4` on CDNA4) on `1×` and `8× MI300X OAM`:
      - Low-concurrency TP=8 ITL (`batch = 1..8`): record median and p99 ITL in `ms/tok` (and decode `tok/s`) against Stock ROCm 10.2 `vLLM` with its default `CustomAllReduce` / `QuickReduce` enabled, plus an explicit RCCL-only (`--disable-custom-all-reduce`) run to isolate AMDA's sub-20 µs xGMI4 AllReduce and `< 5 µs` AQL graph replay.
      - High-batch prefill and continuous batching: run `vllm bench serve` under Poisson arrivals at batch sizes `1, 8, 32, 128`.
      - Cold-start timing: measure environment pull/setup through `import torch` and first generated token (`< 25 MiB` AMDA Core + wheels vs. `15–25 GB` ROCm container).
