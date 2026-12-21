@@ -1,0 +1,64 @@
+.version 8.0
+.target sm_80
+.address_size 64
+
+.visible .entry block_sum(.param .u64 output, .param .u32 valid)
+{
+    .reg .b64 %rd;
+    .reg .b32 %tid, %base, %c, %addr, %n, %lane, %size;
+    .reg .f32 %x, %y;
+    .reg .pred %p;
+    .shared .align 4 .b8 sums[128];
+
+    ld.param.u64 %rd, [output];
+    ld.param.u32 %n, [valid];
+    mov.u32 %tid, %tid.x;
+    mov.u32 %size, %ntid.x;
+    mov.u32 %lane, %laneid;
+    and.b32 %base, %tid, -32;
+    sub.u32 %c, %n, %base;
+    sub.u32 %c, %c, 1;
+    min.u32 %c, %c, 31;
+    // Zero padding makes an incorrect read beyond the clamp observable on mock.
+    setp.lt.u32 %p, %tid, %n;
+    selp.f32 %x, 0f3f800000, 0f00000000, %p;
+    shfl.sync.down.b32 %y|%p, %x, 1, %c, 0xffffffff;
+    @%p add.f32 %y, %y, %x;
+    mov.f32 %x, %y;
+    shfl.sync.down.b32 %y|%p, %x, 2, %c, 0xffffffff;
+    @%p add.f32 %y, %y, %x;
+    mov.f32 %x, %y;
+    shfl.sync.down.b32 %y|%p, %x, 4, %c, 0xffffffff;
+    @%p add.f32 %y, %y, %x;
+    mov.f32 %x, %y;
+    shfl.sync.down.b32 %y|%p, %x, 8, %c, 0xffffffff;
+    @%p add.f32 %y, %y, %x;
+    mov.f32 %x, %y;
+    shfl.sync.down.b32 %y|%p, %x, 16, %c, 0xffffffff;
+    @%p add.f32 %y, %y, %x;
+    mov.f32 %x, %y;
+
+    mov.u32 %addr, sums;
+    setp.ne.u32 %p, %lane, 0;
+    @%p bra WAIT;
+    shr.u32 %base, %base, 3;
+    add.u32 %addr, %addr, %base;
+    st.shared.f32 [%addr], %x;
+WAIT:
+    bar.sync 0;
+    setp.ne.u32 %p, %tid, 0;
+    @%p bra DONE;
+    mov.u32 %base, 32;
+LOOP:
+    setp.ge.u32 %p, %base, %size;
+    @%p bra STORE;
+    add.u32 %addr, %addr, 4;
+    ld.shared.f32 %y, [%addr];
+    add.f32 %x, %x, %y;
+    add.u32 %base, %base, 32;
+    bra LOOP;
+STORE:
+    st.global.f32 [%rd], %x;
+DONE:
+    ret;
+}

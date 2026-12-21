@@ -2724,8 +2724,31 @@ fn lower_instruction(
                 }
                 _ => 32,
             };
-            if let Some(pname) = opt_pred_dst {
-                let p_dst = resolve_reg(ctx.reg_map, ctx.reg_types, pname, IrType::Pred);
+            // A register clamp cannot be represented by the static shuffle width.
+            // PTX returns the caller's value on a failed bounds check, even
+            // when the instruction omits the optional predicate destination.
+            let dynamic_down = mode == ShuffleMode::Down
+                && matches!(inst.operands.get(3), Some(PtxOperand::Reg(_)));
+            let mut lane_delta = lane_delta;
+            if opt_pred_dst.is_some() || dynamic_down {
+                let p_dst = match opt_pred_dst {
+                    Some(name) => resolve_reg(ctx.reg_map, ctx.reg_types, name, IrType::Pred),
+                    None => alloc_anon_reg(ctx, IrType::Pred),
+                };
+                if dynamic_down {
+                    let delta = alloc_anon_reg(ctx, IrType::U32);
+                    out.push(IrInst {
+                        pred,
+                        op: IrOp::Bin {
+                            op: BinOp::And,
+                            dst: delta,
+                            ty: IrType::U32,
+                            lhs: lane_delta,
+                            rhs: IrOperand::ImmU64(31),
+                        },
+                    });
+                    lane_delta = IrOperand::Reg(delta);
+                }
                 let c_op = match inst.operands.get(3) {
                     Some(op3) => lower_op_ctx(op3, pred, ctx, out, IrType::U32)?,
                     None => IrOperand::ImmU64(0x1f),
@@ -2933,6 +2956,21 @@ fn lower_instruction(
                             },
                         });
                     }
+                }
+                if dynamic_down {
+                    // A zero offset reads self without disabling any source lanes.
+                    let offset = alloc_anon_reg(ctx, IrType::U32);
+                    out.push(IrInst {
+                        pred,
+                        op: IrOp::Selp {
+                            dst: offset,
+                            ty: IrType::U32,
+                            a: lane_delta,
+                            b: IrOperand::ImmU64(0),
+                            pred: p_dst,
+                        },
+                    });
+                    lane_delta = IrOperand::Reg(offset);
                 }
             }
             IrOp::WarpShuffle {

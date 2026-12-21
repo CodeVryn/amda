@@ -1111,3 +1111,39 @@ fn driver_and_runtime_api_sprint2_surface() {
     assert_eq!(cudaFreeHost(h_pinned2), CudaErrorT::CudaSuccess);
     assert_eq!(cudaDeviceReset(), CudaErrorT::CudaSuccess);
 }
+
+#[test]
+fn block_sum_with_register_shuffle_clamp() {
+    let _guard = TEST_LOCK.lock().expect("test lock");
+    assert_eq!(cudaSetDevice(0), CudaErrorT::CudaSuccess);
+    let mut out = core::ptr::null_mut();
+    assert_eq!(cudaMalloc(&mut out, 4), CudaErrorT::CudaSuccess);
+    // Keep the padding lanes active too: mock returns self for missing lanes,
+    // which would otherwise mask reads past a dynamic clamp.
+    for (x, mut valid) in [(896, 896u32), (1024, 1024), (128, 128), (112, 112), (128, 112), (128, 109)] {
+        let mut params = [
+            (&mut out as *mut *mut c_void).cast(),
+            (&mut valid as *mut u32).cast(),
+        ];
+        launch_ptx_kernel(
+            include_str!("block_sum.ptx"),
+            "block_sum",
+            Dim3 { x: 1, y: 1, z: 1 },
+            Dim3 { x, y: 1, z: 1 },
+            0,
+            &mut params,
+        );
+        let mut sum = 0.0f32;
+        assert_eq!(
+            cudaMemcpy(
+                (&mut sum as *mut f32).cast(),
+                out,
+                4,
+                CudaMemcpyKind::DeviceToHost,
+            ),
+            CudaErrorT::CudaSuccess
+        );
+        assert_eq!(sum, valid as f32, "block size {x}");
+    }
+    assert_eq!(cudaFree(out), CudaErrorT::CudaSuccess);
+}
