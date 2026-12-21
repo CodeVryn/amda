@@ -12,6 +12,11 @@ use crate::module::{
     pack_kernargs, pack_kernargs_into, FattnNativeTable, KernelFunction, LoadedModule,
     MmqNativeTable, MmvqNativeTable,
 };
+use crate::profile::{
+    gpu_profile_enabled, record_kernel_profile_sample, ProfileKey, PROFILE_RING_CAP,
+};
+#[cfg(test)]
+use crate::profile::GpuProfilerState;
 use crate::stream::{
     acquire_pooled_signal, release_pooled_signal, Event, RetiredSignal, Stream,
 };
@@ -35,7 +40,7 @@ use amda_hal::{
     SignalId,
 };
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -263,6 +268,9 @@ impl Runtime {
             dtoh_staging: Mutex::new(None),
             sync_launch: AtomicBool::new(!async_launch_enabled()),
             needs_sys_acquire: AtomicBool::new(false),
+            profile_ring: Mutex::new(VecDeque::new()),
+            #[cfg(test)]
+            test_profiler: Mutex::new(None),
         }))
     }
 }
@@ -400,6 +408,17 @@ pub struct Context {
     sync_launch: AtomicBool,
     /// Tracks whether a newly loaded/promoted code object requires a System-scope AQL acquire fence.
     needs_sys_acquire: AtomicBool,
+    /// Lazy ring of in-flight HSA completion signals for `AMDA_PROFILE=1` timestamp readout.
+    profile_ring: Mutex<VecDeque<PendingProfileSample>>,
+    /// Per-context profiler sink used in unit tests without mutating process env vars.
+    #[cfg(test)]
+    test_profiler: Mutex<Option<Arc<Mutex<GpuProfilerState>>>>,
+}
+
+struct PendingProfileSample {
+    sig: SignalId,
+    queue_id: QueueId,
+    key: ProfileKey,
 }
 
 fn disable_warp_pack_env() -> bool {
@@ -471,6 +490,10 @@ impl Context {
         let pending: Vec<QueueId> = {
             let mut dq = self.dirty_queues.lock().expect("dirty queues lock");
             if dq.is_empty() {
+                drop(dq);
+                if self.is_gpu_profiling_active() {
+                    self.drain_profile_ring_wait_all();
+                }
                 return Ok(());
             }
             dq.drain().collect()
@@ -488,6 +511,9 @@ impl Context {
                 }
                 return Err(e);
             }
+        }
+        if self.is_gpu_profiling_active() {
+            self.drain_profile_ring_wait_all();
         }
         Ok(())
     }
@@ -524,6 +550,9 @@ impl Context {
                     dq.insert(rem);
                 }
                 return Err(e);
+            }
+            if self.is_gpu_profiling_active() {
+                self.drain_profile_ring_for_queue(qid);
             }
         }
         Ok(keep_dirty)
@@ -1665,6 +1694,9 @@ impl Context {
             .lock()
             .expect("dirty queues lock")
             .remove(&stream.queue_id);
+        if self.is_gpu_profiling_active() {
+            self.drain_profile_ring_for_queue(stream.queue_id);
+        }
         Ok(())
     }
 
@@ -1677,6 +1709,140 @@ impl Context {
             .expect("dirty queues lock")
             .remove(&self.default_queue);
         self.flush_dirty_queues()
+    }
+
+    #[inline]
+    fn is_gpu_profiling_active(&self) -> bool {
+        #[cfg(test)]
+        {
+            gpu_profile_enabled() || self.test_profiler.lock().is_ok_and(|g| g.is_some())
+        }
+        #[cfg(not(test))]
+        {
+            gpu_profile_enabled()
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_profiler(&self, profiler: Option<Arc<Mutex<GpuProfilerState>>>) {
+        *self.test_profiler.lock().expect("test profiler lock") = profiler;
+    }
+
+    fn make_profile_key(
+        func: &KernelFunction,
+        active_meta: &KernelMetadata,
+        grid_dim: [u32; 3],
+        block_dim: [u32; 3],
+        lds_bytes: u32,
+    ) -> ProfileKey {
+        let effective_name = if !active_meta.name.is_empty() && active_meta.name != func.name {
+            active_meta.name.as_str()
+        } else {
+            func.name.as_str()
+        };
+        let orig_name = (effective_name != func.name).then_some(func.name.as_str());
+        ProfileKey::new(effective_name, orig_name, grid_dim, block_dim, lds_bytes)
+    }
+
+    fn record_profile_sample(&self, key: ProfileKey, dur_ns: u64, hw_timed: bool) {
+        #[cfg(test)]
+        if let Some(sink) = self
+            .test_profiler
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(Arc::clone))
+        {
+            if let Ok(mut st) = sink.lock() {
+                st.record(key, dur_ns, hw_timed);
+            }
+            return;
+        }
+        record_kernel_profile_sample(key, dur_ns, hw_timed);
+    }
+
+    fn retire_profile_sample(&self, sample: PendingProfileSample) {
+        let (dur_ns, hw_timed) = match self.backend.signal_timestamps_ns(sample.sig) {
+            Ok(Some((start_ns, end_ns))) => (end_ns.saturating_sub(start_ns), true),
+            Ok(None) | Err(_) => (0, false),
+        };
+        release_pooled_signal(&*self.backend, Some(&self.signal_pool), sample.sig);
+        self.record_profile_sample(sample.key, dur_ns, hw_timed);
+    }
+
+    fn drain_profile_ring_before_acquire(&self) {
+        let mut ready = Vec::new();
+        let mut overflow = None;
+        {
+            let Ok(mut ring) = self.profile_ring.lock() else {
+                return;
+            };
+            let mut i = 0;
+            while i < ring.len() {
+                if self.backend.signal_load(ring[i].sig).is_ok_and(|v| v <= 0) {
+                    if let Some(s) = ring.remove(i) {
+                        ready.push(s);
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            if ring.len() >= PROFILE_RING_CAP {
+                overflow = ring.pop_front();
+            }
+        }
+        for sample in ready {
+            self.retire_profile_sample(sample);
+        }
+        if let Some(oldest) = overflow {
+            if self.backend.signal_wait(oldest.sig, 0).is_ok() {
+                self.retire_profile_sample(oldest);
+            }
+        }
+    }
+
+    fn drain_profile_ring_for_queue(&self, queue_id: QueueId) {
+        let matching: Vec<PendingProfileSample> = {
+            let Ok(mut ring) = self.profile_ring.lock() else {
+                return;
+            };
+            if ring.is_empty() {
+                return;
+            }
+            let mut drained = Vec::new();
+            let mut i = 0;
+            while i < ring.len() {
+                if ring[i].queue_id == queue_id {
+                    if let Some(s) = ring.remove(i) {
+                        drained.push(s);
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            drained
+        };
+        for sample in matching {
+            if self.backend.signal_wait(sample.sig, 0).is_ok() {
+                self.retire_profile_sample(sample);
+            }
+        }
+    }
+
+    fn drain_profile_ring_wait_all(&self) {
+        let pending: Vec<PendingProfileSample> = {
+            let Ok(mut ring) = self.profile_ring.lock() else {
+                return;
+            };
+            if ring.is_empty() {
+                return;
+            }
+            ring.drain(..).collect()
+        };
+        for sample in pending {
+            if self.backend.signal_wait(sample.sig, 0).is_ok() {
+                self.retire_profile_sample(sample);
+            }
+        }
     }
 
     /// Creates an HSA signal-backed event lazily (no signal allocated until `record_event`).
@@ -2174,6 +2340,7 @@ impl Context {
         } else {
             1
         };
+        let gpu_prof = self.is_gpu_profiling_active();
         if !profile_enabled()
             && !self.sync_launch.load(Ordering::Relaxed)
             && self.launch_kernel_async(
@@ -2186,6 +2353,7 @@ impl Context {
                 shared_mem,
                 target_stream,
                 kernarg_bytes,
+                gpu_prof,
             )?
         {
             self.record_launch_and_maybe_promote(func)?;
@@ -2272,11 +2440,13 @@ impl Context {
         }
 
         if let Some((start_us, host_t0)) = prof_ts {
-            let (dur_us, hw_timed) = match self.backend.signal_timestamps_ns(sig) {
+            let ts = self.backend.signal_timestamps_ns(sig);
+            let (dur_ns, dur_us, hw_timed) = match ts {
                 Ok(Some((s_ns, e_ns))) if e_ns >= s_ns => {
-                    ((e_ns - s_ns) as f64 / 1_000.0, true)
+                    let ns = e_ns - s_ns;
+                    (ns, ns as f64 / 1_000.0, true)
                 }
-                _ => (host_t0.elapsed().as_nanos() as f64 / 1_000.0, false),
+                _ => (0, host_t0.elapsed().as_nanos() as f64 / 1_000.0, false),
             };
             record_profile_event(
                 "kernel",
@@ -2290,6 +2460,29 @@ impl Context {
                     grid_dim, block_dim, pkt.group_segment_size, was_warp_packed
                 ),
             );
+            if gpu_prof {
+                let key = Self::make_profile_key(
+                    func,
+                    active_meta,
+                    grid_dim,
+                    block_dim,
+                    pkt.group_segment_size,
+                );
+                self.record_profile_sample(key, dur_ns, hw_timed);
+            }
+        } else if gpu_prof {
+            let (dur_ns, hw_timed) = match self.backend.signal_timestamps_ns(sig) {
+                Ok(Some((s_ns, e_ns))) => (e_ns.saturating_sub(s_ns), true),
+                Ok(None) | Err(_) => (0, false),
+            };
+            let key = Self::make_profile_key(
+                func,
+                active_meta,
+                grid_dim,
+                block_dim,
+                pkt.group_segment_size,
+            );
+            self.record_profile_sample(key, dur_ns, hw_timed);
         }
 
         release_pooled_signal(&*self.backend, Some(&self.signal_pool), sig);
@@ -2331,6 +2524,7 @@ impl Context {
         shared_mem: u32,
         target_stream: Stream,
         kernarg_bytes: &[u8],
+        gpu_prof: bool,
     ) -> Result<bool, RuntimeError> {
         let workgroup_size = |v: u32, axis: &str| {
             u16::try_from(v).map_err(|_| {
@@ -2372,32 +2566,83 @@ impl Context {
         // on another queue was always complete before a launch on this queue started.
         let already_dirty = self.flush_dirty_queues_except(target_stream.queue_id)?;
 
+        // When `AMDA_PROFILE=1`, drain retired entries and acquire a pooled signal *before*
+        // locking `kernarg_ring` so lock ordering stays flat (`profile_ring` and `kernarg_ring`
+        // are never nested).
+        let prof_sig = if gpu_prof {
+            self.drain_profile_ring_before_acquire();
+            let sig = acquire_pooled_signal(
+                &*self.backend,
+                Some(&self.signal_pool),
+                Some(&self.retired_signals),
+                1,
+            )?;
+            pkt.completion_signal = sig.0;
+            Some(sig)
+        } else {
+            None
+        };
+
         let t0 = trace_enabled().then(Instant::now);
         let mut ring_guard = self.kernarg_ring.lock().expect("kernarg ring lock");
         let mut ring_wrapped = false;
         if active_meta.kernarg_segment_size > 0 {
             if ring_guard.is_none() {
-                let base = alloc_kernarg_ring(&*self.backend, self.device_index)?;
-                *ring_guard = Some(KernargRing::new(base, KERNARG_RING_BYTES));
+                match alloc_kernarg_ring(&*self.backend, self.device_index) {
+                    Ok(base) => {
+                        *ring_guard = Some(KernargRing::new(base, KERNARG_RING_BYTES));
+                    }
+                    Err(e) => {
+                        if let Some(sig) = prof_sig {
+                            release_pooled_signal(&*self.backend, Some(&self.signal_pool), sig);
+                        }
+                        return Err(e);
+                    }
+                }
             }
             let Some(ring) = ring_guard.as_mut() else {
+                if let Some(sig) = prof_sig {
+                    release_pooled_signal(&*self.backend, Some(&self.signal_pool), sig);
+                }
                 return Ok(false);
             };
             if kernarg_bytes.len() > ring.max_block() {
+                if let Some(sig) = prof_sig {
+                    release_pooled_signal(&*self.backend, Some(&self.signal_pool), sig);
+                }
                 return Ok(false);
             }
-            let Some((ptr, wrapped)) = ring.reserve(
+            let reserved = match ring.reserve(
                 &*self.backend,
                 &self.signal_pool,
                 kernarg_bytes.len(),
                 target_stream.queue_id,
-            )?
-            else {
-                return Ok(false);
+            ) {
+                Ok(Some(r)) => r,
+                Ok(None) => {
+                    if let Some(sig) = prof_sig {
+                        release_pooled_signal(&*self.backend, Some(&self.signal_pool), sig);
+                    }
+                    return Ok(false);
+                }
+                Err(e) => {
+                    if let Some(sig) = prof_sig {
+                        release_pooled_signal(&*self.backend, Some(&self.signal_pool), sig);
+                    }
+                    return Err(e);
+                }
             };
+            let (ptr, wrapped) = reserved;
             ring_wrapped = wrapped;
-            self.backend
-                .copy_htod(self.device_index, ptr, kernarg_bytes)?;
+            if let Err(e) = self
+                .backend
+                .copy_htod(self.device_index, ptr, kernarg_bytes)
+            {
+                if let Some(sig) = prof_sig {
+                    release_pooled_signal(&*self.backend, Some(&self.signal_pool), sig);
+                }
+                return Err(e.into());
+            }
             pkt.kernarg_address = ptr;
         }
 
@@ -2420,8 +2665,15 @@ impl Context {
             release_scope,
         );
 
-        self.backend
-            .submit_aql_packet(target_stream.queue_id, &pkt.to_bytes())?;
+        if let Err(e) = self
+            .backend
+            .submit_aql_packet(target_stream.queue_id, &pkt.to_bytes())
+        {
+            if let Some(sig) = prof_sig {
+                release_pooled_signal(&*self.backend, Some(&self.signal_pool), sig);
+            }
+            return Err(e.into());
+        }
         if !already_dirty {
             self.dirty_queues
                 .lock()
@@ -2429,6 +2681,25 @@ impl Context {
                 .insert(target_stream.queue_id);
         }
         drop(ring_guard);
+
+        if let Some(sig) = prof_sig {
+            let key = Self::make_profile_key(
+                func,
+                active_meta,
+                grid_dim,
+                block_dim,
+                pkt.group_segment_size,
+            );
+            if let Ok(mut ring) = self.profile_ring.lock() {
+                ring.push_back(PendingProfileSample {
+                    sig,
+                    queue_id: target_stream.queue_id,
+                    key,
+                });
+            } else {
+                release_pooled_signal(&*self.backend, Some(&self.signal_pool), sig);
+            }
+        }
 
         if let Some(start) = t0 {
             trace_log(
@@ -2727,6 +2998,7 @@ impl Context {
 impl Drop for Context {
     fn drop(&mut self) {
         let _ = self.synchronize();
+        self.drain_profile_ring_wait_all();
         if let Ok(mut ring) = self.kernarg_ring.lock() {
             if let Some(mut r) = ring.take() {
                 r.drain(&*self.backend, &self.signal_pool);

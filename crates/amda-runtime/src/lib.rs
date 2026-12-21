@@ -8,6 +8,7 @@ pub mod ipc;
 pub(crate) mod launch;
 pub mod memory;
 pub mod module;
+pub mod profile;
 pub mod stream;
 pub mod trace;
 
@@ -29,6 +30,11 @@ pub use memory::{
     VMM_GRANULARITY,
 };
 pub use module::{pack_kernargs, KernelFunction, LoadedModule};
+pub use profile::{
+    gpu_profile_enabled, gpu_profile_snapshot, parse_profile_every, parse_profile_flag,
+    record_kernel_profile_sample, GpuProfilerState, KernelProfileStats, ProfileKey, ProfileRow,
+    PROFILE_RING_CAP, PROFILE_TOP_N,
+};
 pub use stream::{
     Event, Stream, CU_EVENT_BLOCKING_SYNC, CU_EVENT_DEFAULT, CU_EVENT_DISABLE_TIMING,
     CU_EVENT_INTERPROCESS,
@@ -5586,6 +5592,301 @@ mod tests {
         assert_eq!(&host[7..], &[0xAAu8; 9]);
 
         ctx.free(d_out).unwrap();
+        ctx.unload_module(module).unwrap();
+    }
+
+    #[test]
+    fn gpu_profiler_disabled_leaves_async_completion_signal_zero() {
+        use amda_hal::{
+            AqlPacketType, CodeObjectId, DeviceBackend, DeviceInfo, HalError,
+            KernelDispatchPacket, KernelHandle, QueueId, SignalId,
+        };
+        use std::sync::Mutex;
+
+        struct CapturingBackend {
+            inner: MockBackend,
+            seen_signals: Mutex<Vec<u64>>,
+        }
+
+        impl DeviceBackend for CapturingBackend {
+            fn devices(&self) -> &[DeviceInfo] {
+                self.inner.devices()
+            }
+            fn alloc_vram(&self, d: usize, s: usize, a: usize) -> Result<u64, HalError> {
+                self.inner.alloc_vram(d, s, a)
+            }
+            fn free_vram(&self, d: usize, p: u64) -> Result<(), HalError> {
+                self.inner.free_vram(d, p)
+            }
+            fn copy_htod(&self, d: usize, dst: u64, src: &[u8]) -> Result<(), HalError> {
+                self.inner.copy_htod(d, dst, src)
+            }
+            fn copy_dtoh(&self, d: usize, dst: &mut [u8], src: u64) -> Result<(), HalError> {
+                self.inner.copy_dtoh(d, dst, src)
+            }
+            fn copy_dtod(&self, d: usize, dst: u64, src: u64, len: usize) -> Result<(), HalError> {
+                self.inner.copy_dtod(d, dst, src, len)
+            }
+            fn create_queue(&self, d: usize, r: usize) -> Result<QueueId, HalError> {
+                self.inner.create_queue(d, r)
+            }
+            fn destroy_queue(&self, q: QueueId) -> Result<(), HalError> {
+                self.inner.destroy_queue(q)
+            }
+            fn create_signal(&self, v: i64) -> Result<SignalId, HalError> {
+                self.inner.create_signal(v)
+            }
+            fn destroy_signal(&self, s: SignalId) -> Result<(), HalError> {
+                self.inner.destroy_signal(s)
+            }
+            fn signal_store(&self, s: SignalId, v: i64) -> Result<(), HalError> {
+                self.inner.signal_store(s, v)
+            }
+            fn signal_load(&self, s: SignalId) -> Result<i64, HalError> {
+                self.inner.signal_load(s)
+            }
+            fn signal_wait(&self, s: SignalId, e: i64) -> Result<(), HalError> {
+                self.inner.signal_wait(s, e)
+            }
+            fn signal_timestamps_ns(&self, s: SignalId) -> Result<Option<(u64, u64)>, HalError> {
+                self.inner.signal_timestamps_ns(s)
+            }
+            fn load_code_object(&self, d: usize, h: &[u8]) -> Result<CodeObjectId, HalError> {
+                self.inner.load_code_object(d, h)
+            }
+            fn unload_code_object(&self, o: CodeObjectId) -> Result<(), HalError> {
+                self.inner.unload_code_object(o)
+            }
+            fn get_kernel(
+                &self,
+                o: CodeObjectId,
+                n: &str,
+            ) -> Result<(KernelHandle, amda_elf::KernelMetadata), HalError> {
+                self.inner.get_kernel(o, n)
+            }
+            fn submit_aql_packet(&self, q: QueueId, p: &[u8; 64]) -> Result<(), HalError> {
+                let pkt = KernelDispatchPacket::from_bytes(p);
+                let pkt_type = pkt.header & 0xFF;
+                if pkt_type == AqlPacketType::KernelDispatch as u16 {
+                    self.seen_signals
+                        .lock()
+                        .unwrap()
+                        .push(pkt.completion_signal);
+                }
+                self.inner.submit_aql_packet(q, p)
+            }
+        }
+
+        // Skip only if the test runner itself exported AMDA_PROFILE=1.
+        if gpu_profile_enabled() {
+            return;
+        }
+        let backend = Arc::new(CapturingBackend {
+            inner: MockBackend::with_isa(IsaTarget::Gfx942),
+            seen_signals: Mutex::new(Vec::new()),
+        });
+        let rt = Runtime::with_backend(backend.clone());
+        let ctx = rt.create_context(0).unwrap();
+        let n = 4usize;
+        let a = ctx.alloc(n * 4).unwrap();
+        let b = ctx.alloc(n * 4).unwrap();
+        let c = ctx.alloc(n * 4).unwrap();
+        let module = ctx.load_module(VEC_ADD_PTX.as_bytes()).unwrap();
+        let func = module.get_function("vector_add").unwrap();
+
+        let n_arg = (n as u32).to_le_bytes();
+        ctx.launch_kernel(
+            &func,
+            [1, 1, 1],
+            [32, 1, 1],
+            0,
+            None,
+            &[
+                &a.to_le_bytes(),
+                &b.to_le_bytes(),
+                &c.to_le_bytes(),
+                &n_arg,
+            ],
+        )
+        .unwrap();
+        ctx.synchronize().unwrap();
+
+        let seen = backend.seen_signals.lock().unwrap().clone();
+        assert_eq!(seen, vec![0]);
+
+        ctx.free(a).unwrap();
+        ctx.free(b).unwrap();
+        ctx.free(c).unwrap();
+        ctx.unload_module(module).unwrap();
+    }
+
+    #[test]
+    fn gpu_profiler_records_mock_backend_dispatches_via_lazy_ring() {
+        let backend = Arc::new(MockBackend::with_isa(IsaTarget::Gfx942));
+        let rt = Runtime::with_backend(backend);
+        let ctx = rt.create_context(0).unwrap();
+        let sink = Arc::new(std::sync::Mutex::new(GpuProfilerState::new()));
+        ctx.set_test_profiler(Some(Arc::clone(&sink)));
+
+        let n = 64usize;
+        let bytes = n * 4;
+        let a = ctx.alloc(bytes).unwrap();
+        let b = ctx.alloc(bytes).unwrap();
+        let c = ctx.alloc(bytes).unwrap();
+        let module = ctx.load_module(VEC_ADD_PTX.as_bytes()).unwrap();
+        let func = module.get_function("vector_add").unwrap();
+        let n_arg = (n as u32).to_le_bytes();
+
+        // Dispatch more than PROFILE_RING_CAP launches to exercise ring eviction & signal reuse.
+        let launches = PROFILE_RING_CAP + 8;
+        for _ in 0..launches {
+            ctx.launch_kernel(
+                &func,
+                [2, 1, 1],
+                [32, 1, 1],
+                256,
+                None,
+                &[
+                    &a.to_le_bytes(),
+                    &b.to_le_bytes(),
+                    &c.to_le_bytes(),
+                    &n_arg,
+                ],
+            )
+            .unwrap();
+        }
+        ctx.synchronize().unwrap();
+
+        let st = sink.lock().unwrap();
+        assert_eq!(st.total_launches(), launches as u64);
+        let rows = st.sorted_rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].key.name, "vector_add");
+        assert_eq!(rows[0].key.orig_name, None);
+        assert_eq!(rows[0].key.grid, [2, 1, 1]);
+        assert_eq!(rows[0].key.block, [32, 1, 1]);
+        assert_eq!(rows[0].key.lds_bytes, 256);
+        assert_eq!(rows[0].stats.launches, launches as u64);
+        let table = st.format_table(PROFILE_TOP_N);
+        assert!(table.contains("vector_add"));
+        assert!(table.contains("256B"));
+        drop(st);
+
+        ctx.set_test_profiler(None);
+        ctx.free(a).unwrap();
+        ctx.free(b).unwrap();
+        ctx.free(c).unwrap();
+        ctx.unload_module(module).unwrap();
+    }
+
+    #[test]
+    fn gpu_profiler_handles_backend_without_timestamps_safely() {
+        use amda_hal::{
+            CodeObjectId, DeviceBackend, DeviceInfo, HalError, KernelHandle, QueueId, SignalId,
+        };
+
+        struct NoTimestampBackend(MockBackend);
+        impl DeviceBackend for NoTimestampBackend {
+            fn devices(&self) -> &[DeviceInfo] {
+                self.0.devices()
+            }
+            fn alloc_vram(&self, d: usize, s: usize, a: usize) -> Result<u64, HalError> {
+                self.0.alloc_vram(d, s, a)
+            }
+            fn free_vram(&self, d: usize, p: u64) -> Result<(), HalError> {
+                self.0.free_vram(d, p)
+            }
+            fn copy_htod(&self, d: usize, dst: u64, src: &[u8]) -> Result<(), HalError> {
+                self.0.copy_htod(d, dst, src)
+            }
+            fn copy_dtoh(&self, d: usize, dst: &mut [u8], src: u64) -> Result<(), HalError> {
+                self.0.copy_dtoh(d, dst, src)
+            }
+            fn copy_dtod(&self, d: usize, dst: u64, src: u64, len: usize) -> Result<(), HalError> {
+                self.0.copy_dtod(d, dst, src, len)
+            }
+            fn create_queue(&self, d: usize, r: usize) -> Result<QueueId, HalError> {
+                self.0.create_queue(d, r)
+            }
+            fn destroy_queue(&self, q: QueueId) -> Result<(), HalError> {
+                self.0.destroy_queue(q)
+            }
+            fn create_signal(&self, v: i64) -> Result<SignalId, HalError> {
+                self.0.create_signal(v)
+            }
+            fn destroy_signal(&self, s: SignalId) -> Result<(), HalError> {
+                self.0.destroy_signal(s)
+            }
+            fn signal_store(&self, s: SignalId, v: i64) -> Result<(), HalError> {
+                self.0.signal_store(s, v)
+            }
+            fn signal_load(&self, s: SignalId) -> Result<i64, HalError> {
+                self.0.signal_load(s)
+            }
+            fn signal_wait(&self, s: SignalId, e: i64) -> Result<(), HalError> {
+                self.0.signal_wait(s, e)
+            }
+            fn signal_timestamps_ns(&self, _s: SignalId) -> Result<Option<(u64, u64)>, HalError> {
+                Ok(None)
+            }
+            fn load_code_object(&self, d: usize, h: &[u8]) -> Result<CodeObjectId, HalError> {
+                self.0.load_code_object(d, h)
+            }
+            fn unload_code_object(&self, o: CodeObjectId) -> Result<(), HalError> {
+                self.0.unload_code_object(o)
+            }
+            fn get_kernel(
+                &self,
+                o: CodeObjectId,
+                n: &str,
+            ) -> Result<(KernelHandle, amda_elf::KernelMetadata), HalError> {
+                self.0.get_kernel(o, n)
+            }
+            fn submit_aql_packet(&self, q: QueueId, p: &[u8; 64]) -> Result<(), HalError> {
+                self.0.submit_aql_packet(q, p)
+            }
+        }
+
+        let rt = Runtime::with_backend(Arc::new(NoTimestampBackend(MockBackend::with_isa(
+            IsaTarget::Gfx942,
+        ))));
+        let ctx = rt.create_context(0).unwrap();
+        let sink = Arc::new(std::sync::Mutex::new(GpuProfilerState::new()));
+        ctx.set_test_profiler(Some(Arc::clone(&sink)));
+
+        let a = ctx.alloc(16).unwrap();
+        let b = ctx.alloc(16).unwrap();
+        let c = ctx.alloc(16).unwrap();
+        let module = ctx.load_module(VEC_ADD_PTX.as_bytes()).unwrap();
+        let func = module.get_function("vector_add").unwrap();
+        let n_arg = 4u32.to_le_bytes();
+        ctx.launch_kernel(
+            &func,
+            [1, 1, 1],
+            [32, 1, 1],
+            0,
+            None,
+            &[
+                &a.to_le_bytes(),
+                &b.to_le_bytes(),
+                &c.to_le_bytes(),
+                &n_arg,
+            ],
+        )
+        .unwrap();
+        ctx.synchronize().unwrap();
+
+        let st = sink.lock().unwrap();
+        assert_eq!(st.total_launches(), 1);
+        let rows = st.sorted_rows();
+        assert_eq!(rows[0].stats.total_ns, 0);
+        assert_eq!(rows[0].stats.hw_timed_launches, 0);
+        drop(st);
+
+        ctx.set_test_profiler(None);
+        ctx.free(a).unwrap();
+        ctx.free(b).unwrap();
+        ctx.free(c).unwrap();
         ctx.unload_module(module).unwrap();
     }
 }

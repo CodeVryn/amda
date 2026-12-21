@@ -64,7 +64,7 @@ pub fn profile_now_us() -> f64 {
     base.elapsed().as_nanos() as f64 / 1_000.0
 }
 
-fn json_escape(s: &str) -> String {
+pub(crate) fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 4);
     for ch in s.chars() {
         match ch {
