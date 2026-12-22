@@ -1763,7 +1763,12 @@ fn lower_instruction(
             if vec_len > 1 {
                 let dst_names = extract_reg_list(&inst.operands[0], vec_len, "ld vector dst")?;
                 let stride = i64::from(inst_ty.byte_size());
-                if is_volatile {
+                // CUB publishes and polls (status, prefix) with st.cg/ld.cg.
+                // Scalarization lets LLVM sink the payload read past the polling loop.
+                let cg_pair = vec_len == 2
+                    && inst_ty.byte_size() == 4
+                    && inst.modifiers.iter().any(|m| m == "cg");
+                if is_volatile || cg_pair {
                     let start_pc = out.len() as u32;
                     let mut load_dsts = Vec::with_capacity(dst_names.len());
                     let mut widen_cvts = Vec::new();
@@ -1963,7 +1968,12 @@ fn lower_instruction(
                         },
                     });
                 }
-                if is_volatile {
+                // CUB publishes and polls (status, prefix) with st.cg/ld.cg.
+                // Scalarization lets LLVM sink the payload read past the polling loop.
+                let cg_pair = vec_len == 2
+                    && inst_ty.byte_size() == 4
+                    && inst.modifiers.iter().any(|m| m == "cg");
+                if is_volatile || cg_pair {
                     let end_pc = (out.len() as u32).saturating_sub(1);
                     ctx.llvm_spans.push(LlvmSpan {
                         start_pc,

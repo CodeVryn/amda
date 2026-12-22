@@ -2411,6 +2411,29 @@ mod tests {
     }
 
     #[test]
+    fn cg_tile_state_stays_paired() {
+        let target = IsaTarget::Gfx1030;
+        let ptx = parse_ptx(r#"
+.version 7.0
+.target sm_61
+.address_size 64
+.visible .entry tile(.param .u64 addr) {
+    .reg .b64 %rd;
+    .reg .b32 %r<3>;
+    ld.param.u64 %rd, [addr];
+    ld.cg.v2.u32 {%r1, %r2}, [%rd];
+    st.cg.v2.u32 [%rd+8], {%r1, %r2};
+    ret;
+}
+"#).unwrap();
+        let llvm = emit_llvm_ir(&lower_ptx_to_ir(&ptx, target).unwrap(), target);
+        validate_llvm_ir(&llvm).unwrap();
+        for op in ["load", "store"] {
+            assert_eq!(llvm.matches(&format!("{op} volatile <2 x i32>")).count(), 1);
+        }
+    }
+
+    #[test]
     fn bounds64_preserves_sign_and_high_word() {
         let target = IsaTarget::Gfx1030;
         let ptx = parse_ptx(include_str!("../tests/bounds64.ptx")).unwrap();
