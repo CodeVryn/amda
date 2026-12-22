@@ -17,7 +17,7 @@ use crate::driver::{
     cuModuleGetFunction, cuModuleUnload, cuStreamBeginCapture_v2, cuStreamCreate,
     cuStreamCreateWithPriority, cuStreamDestroy_v2, cuStreamEndCapture, cuStreamIsCapturing,
     cuStreamQuery, cuStreamSynchronize, cuStreamWaitEvent, cuda_warp_size,
-    device_get_mem_pool_internal, device_set_mem_pool_internal, driver_func_smem_info,
+    device_get_mem_pool_internal, device_set_mem_pool_internal, driver_func_info, FunctionInfo,
     ensure_initialized_and_context,
     format_pci_bus_id, get_device_cache_config_for, get_device_info, get_device_limit_for,
     get_or_init_runtime, graph_add_barrier_node_internal, graph_add_memcpy_node_internal,
@@ -2784,8 +2784,8 @@ pub extern "C" fn cudaFuncSetAttribute(
             Ok(f) => f,
             Err(e) => return e,
         };
-        let (name, _max_thr, static_smem, _local_bytes, lds_limit) =
-            match driver_func_smem_info(hfunc) {
+        let FunctionInfo { name, static_smem, lds_limit, .. } =
+            match driver_func_info(hfunc) {
                 Ok(info) => info,
                 Err(rc) => return map_cu_result(rc),
             };
@@ -2845,8 +2845,10 @@ pub extern "C" fn cudaFuncGetAttributes(
             Ok(f) => f,
             Err(e) => return e,
         };
-        let (_name, max_thr, static_smem, local_bytes, lds_limit) =
-            match driver_func_smem_info(hfunc) {
+        let FunctionInfo {
+            max_thr, static_smem, local_bytes, lds_limit, ptx_arch, ..
+        } =
+            match driver_func_info(hfunc) {
                 Ok(info) => info,
                 Err(rc) => return map_cu_result(rc),
             };
@@ -2855,7 +2857,7 @@ pub extern "C" fn cudaFuncGetAttributes(
             localSizeBytes: local_bytes as usize,
             maxThreadsPerBlock: max_thr as c_int,
             numRegs: 32,
-            ptxVersion: 80,
+            ptxVersion: ptx_arch.unwrap_or(80),
             binaryVersion: 80,
             maxDynamicSharedSizeBytes: (lds_limit as c_int).saturating_sub(static_smem as c_int),
             ..Default::default()

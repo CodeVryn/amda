@@ -13,7 +13,7 @@ use std::ffi::CString;
 
 const VEC_ADD_PTX: &str = r#"
     .version 7.8
-    .target sm_80
+    .target sm_61
     .address_size 64
 
     .visible .entry vector_add(
@@ -114,6 +114,14 @@ fn nvcc_lz4_fatbin_registration_and_launch_end_to_end() {
         0,
     );
     __cudaRegisterFatBinaryEnd(handle);
+
+    // CUB asks for the compiled virtual architecture before sizing scratch space.
+    let mut attrs = amda_cuda::CudaFuncAttributes::default();
+    assert_eq!(
+        amda_cuda::cudaFuncGetAttributes(&mut attrs, host_vector_add_stub as *const c_void),
+        CudaErrorT::CudaSuccess
+    );
+    assert_eq!(attrs.ptxVersion, 61);
 
     // 3. Runtime allocation, memset, async memcpy, and memory info
     const N: usize = 2048;

@@ -355,8 +355,23 @@ struct LazyPtxModule {
     code_objects: Mutex<Vec<CodeObjectId>>,
 }
 
+// CUDA ptxVersion is the virtual architecture, not the PTX ISA .version.
+// CUB dispatches only to architectures present in the translation unit.
+fn ptx_arch(src: &str) -> Option<i32> {
+    for line in src.lines() {
+        let mut words = line.split_ascii_whitespace();
+        if words.next() == Some(".target") {
+            let sm = words.next()?.strip_prefix("sm_")?;
+            return sm.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok();
+        }
+    }
+    None
+}
+
 /// Loaded module managing its HSACO code object and resolved kernel entry points.
 pub struct LoadedModule {
+    /// Virtual SM selected from the input PTX, if present.
+    pub ptx_arch: Option<i32>,
     pub code_object: CodeObjectId,
     pub tier: CompileTier,
     pub kernels: HashMap<String, KernelFunction>,
@@ -413,6 +428,7 @@ impl LoadedModule {
                             TierPolicy::ForceTier1 | TierPolicy::Auto => CompileTier::Tier1Optimizing,
                         };
                         return Ok(Self {
+                            ptx_arch: ptx_arch(ptx_src),
                             code_object: CodeObjectId(0),
                             tier,
                             kernels: HashMap::new(),
@@ -432,6 +448,8 @@ impl LoadedModule {
                         });
                     }
                 }
+                // Reuse the selected PTX instead of unpacking the fatbin again.
+                return Self::load_eager(&**backend, compiler, device, isa, ptx_src.as_bytes());
             }
         }
         Self::load_eager(&**backend, compiler, device, isa, data)
@@ -450,6 +468,11 @@ impl LoadedModule {
             .is_none_or(|d| d.backend_name != "mock-virtual-gpu");
         let artifact =
             compiler.compile_module_artifact_with_mode(data, isa, prefer_native_hsaco)?;
+        let ptx_arch = match inspect_module_bytes_for_target(data, Some(isa), prefer_native_hsaco) {
+            Ok(ExtractedInput::RawPtx(src)) => ptx_arch(src),
+            Ok(ExtractedInput::FatbinPtx(src)) => ptx_arch(&src),
+            _ => None,
+        };
         let image = parse_hsaco(&artifact.hsaco)?;
         let ir_mod = image
             .amda_ir_payload
@@ -578,6 +601,7 @@ impl LoadedModule {
             code_object,
             tier: artifact.tier,
             kernels,
+            ptx_arch,
             lazy: None,
         })
     }

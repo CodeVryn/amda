@@ -554,7 +554,7 @@ mod tests {
             cuFuncGetAttribute(&mut ptx_ver, CU_FUNC_ATTRIBUTE_PTX_VERSION, func),
             CUresult::CUDA_SUCCESS
         );
-        assert_eq!(ptx_ver, 90);
+        assert_eq!(ptx_ver, 120);
 
         let mut lmod: CUmodule = core::ptr::null_mut();
         assert_eq!(cuLibraryGetModule(&mut lmod, lib), CUresult::CUDA_SUCCESS);

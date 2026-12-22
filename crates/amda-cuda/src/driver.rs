@@ -106,6 +106,7 @@ pub(crate) struct StoredMemPool {
 }
 
 struct StoredFunction {
+    ptx_arch: Option<c_int>,
     ctx_id: usize,
     func: Arc<KernelFunction>,
 }
@@ -3474,6 +3475,7 @@ pub extern "C" fn cuModuleGetFunction(
         g.functions.insert(
             fid,
             StoredFunction {
+                ptx_arch: mod_arc.ptx_arch,
                 ctx_id,
                 func: Arc::new(func),
             },
@@ -4739,9 +4741,16 @@ pub extern "C" fn cuStreamQuery(hStream: CUstream) -> CUresult {
     })
 }
 
-pub(crate) fn driver_func_smem_info(
-    hfunc: CUfunction,
-) -> Result<(String, u32, u32, u32, usize), CUresult> {
+pub(crate) struct FunctionInfo {
+    pub name: String,
+    pub max_thr: u32,
+    pub static_smem: u32,
+    pub local_bytes: u32,
+    pub lds_limit: usize,
+    pub ptx_arch: Option<c_int>,
+}
+
+pub(crate) fn driver_func_info(hfunc: CUfunction) -> Result<FunctionInfo, CUresult> {
     if hfunc.is_null() {
         return Err(CUresult::CUDA_ERROR_INVALID_HANDLE);
     }
@@ -4755,13 +4764,14 @@ pub(crate) fn driver_func_smem_info(
         .get(&sf.ctx_id)
         .map_or(65_536usize, |c| c.device_info().features.lds_bytes_per_cu as usize);
     let meta = &sf.func.metadata;
-    Ok((
-        meta.name.clone(),
-        meta.max_flat_workgroup_size,
-        meta.group_segment_fixed_size,
-        meta.private_segment_fixed_size,
-        lds,
-    ))
+    Ok(FunctionInfo {
+        name: meta.name.clone(),
+        max_thr: meta.max_flat_workgroup_size,
+        static_smem: meta.group_segment_fixed_size,
+        local_bytes: meta.private_segment_fixed_size,
+        lds_limit: lds,
+        ptx_arch: sf.ptx_arch,
+    })
 }
 
 #[no_mangle]
@@ -4774,14 +4784,16 @@ pub extern "C" fn cuFuncGetAttribute(
         if pi.is_null() {
             return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
         }
-        let (_name, max_thr, static_smem, local_bytes, lds_limit) = driver_func_smem_info(hfunc)?;
+        let FunctionInfo {
+            max_thr, static_smem, local_bytes, lds_limit, ptx_arch, ..
+        } = driver_func_info(hfunc)?;
         let val = match attrib {
             CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK => max_thr as c_int,
             CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES => static_smem as c_int,
             CU_FUNC_ATTRIBUTE_CONST_SIZE_BYTES => 0,
             CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES => local_bytes as c_int,
             CU_FUNC_ATTRIBUTE_NUM_REGS => 32,
-            CU_FUNC_ATTRIBUTE_PTX_VERSION => 90,
+            CU_FUNC_ATTRIBUTE_PTX_VERSION => ptx_arch.unwrap_or(90),
             CU_FUNC_ATTRIBUTE_BINARY_VERSION => 90,
             CU_FUNC_ATTRIBUTE_CACHE_MODE_CA => 0,
             CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES => {
@@ -4804,7 +4816,7 @@ pub extern "C" fn cuFuncSetAttribute(
     value: c_int,
 ) -> CUresult {
     ffi_try(|| {
-        let (name, _max_thr, static_smem, _local_bytes, lds_limit) = driver_func_smem_info(hfunc)?;
+        let FunctionInfo { name, static_smem, lds_limit, .. } = driver_func_info(hfunc)?;
         let max_dyn = lds_limit.saturating_sub(static_smem as usize);
         match attrib {
             CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES => {
