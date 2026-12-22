@@ -215,6 +215,52 @@ pub struct ExecutionGraph {
     force_gpu_memops: bool,
 }
 
+// TP fusion has two overlapping patterns. When GEMV stays separate, the
+// following AllReduce must also stay separate for the same measured chain.
+struct TpFusionPolicy {
+    override_enabled: Option<bool>,
+    skip_suffix: Option<usize>,
+}
+
+impl TpFusionPolicy {
+    fn new(disable: Option<&str>) -> Self {
+        Self {
+            override_enabled: match disable {
+                Some("1") => Some(false),
+                Some("0") => Some(true),
+                _ => None,
+            },
+            skip_suffix: None,
+        }
+    }
+
+    fn enabled_at(&self, pos: usize) -> bool {
+        self.override_enabled != Some(false) && self.skip_suffix != Some(pos)
+    }
+
+    // Only called after matching the full FP16/BF16 GEMV + AllReduce +
+    // residual + RMSNorm sequence. Keep other shapes and standalone tails
+    // on the existing path until there are measurements for them.
+    fn prefer_separate(
+        &mut self,
+        pos: usize,
+        isa: IsaTarget,
+        nranks: u32,
+        m: u32,
+        k: u32,
+    ) -> bool {
+        if self.override_enabled.is_none()
+            && isa == IsaTarget::Gfx1201
+            && nranks == 2
+            && matches!((m, k), (4096, 512) | (8192, 1024))
+        {
+            self.skip_suffix = Some(pos + 1);
+            return true;
+        }
+        false
+    }
+}
+
 #[derive(Clone, Copy)]
 struct GraphFusionFlags {
     dup_quant_elision: bool,
@@ -226,7 +272,6 @@ struct GraphFusionFlags {
     max_fused_quantize_rows: u32,
     max_fused_quantize_ncols: u32,
     rope_qk_set_rows_fusion: bool,
-    tp_collective_fusion: bool,
 }
 
 impl GraphFusionFlags {
@@ -261,7 +306,6 @@ impl GraphFusionFlags {
             rope_qk_set_rows_fusion: std::env::var("AMDA_DISABLE_ROPE_QK_SET_ROWS_FUSION")
                 .as_deref()
                 != Ok("1"),
-            tp_collective_fusion: std::env::var("AMDA_DISABLE_TP_FUSION").as_deref() != Ok("1"),
         }
     }
 }
@@ -1121,11 +1165,11 @@ impl ExecutionGraph {
         compiler: &Compiler,
         isa: IsaTarget,
         device: usize,
-        flags: &GraphFusionFlags,
+        policy: &mut TpFusionPolicy,
         xgmi_cache: &mut Option<HashMap<String, (KernelHandle, KernelMetadata)>>,
         fused_code_objects: &mut Vec<CodeObjectId>,
     ) -> Result<Option<(StagedStep, usize)>, RuntimeError> {
-        if !flags.tp_collective_fusion || pos + 2 >= topo.len() {
+        if !policy.enabled_at(pos) || pos + 2 >= topo.len() {
             return Ok(None);
         }
 
@@ -1359,6 +1403,10 @@ impl ExecutionGraph {
                                 && rn_cnt == u64::from(m_val)
                                 && !is_interval_read_after(pos + 4, c_ptr, partial_bytes);
                             if chain_ok {
+                                if policy.prefer_separate(pos, isa, os.nranks, m_val, k_val) {
+                                    crate::trace::trace_log("graph", "TP GEMV chain: separate");
+                                    return Ok(None);
+                                }
                                 let kname = format!("amda_nccl_xgmi_gemv_ar_res_rmsnorm_{gsuf}");
                                 if let Some((handle, meta)) =
                                     ensure_kernel(&kname, xgmi_cache, fused_code_objects)?
@@ -1403,6 +1451,7 @@ impl ExecutionGraph {
                                         };
                                         snapshots.push(snap);
                                     }
+                                    crate::trace::trace_log("graph", "TP GEMV chain: fused");
                                     return Ok(Some((
                                         StagedStep::Kernel {
                                             kernel_handle: handle,
@@ -1485,6 +1534,7 @@ impl ExecutionGraph {
                                 };
                                 snapshots.push(snap);
                             }
+                            crate::trace::trace_log("graph", "TP AllReduce tail: fused");
                             return Ok(Some((
                                 StagedStep::Kernel {
                                     kernel_handle: handle,
@@ -4069,6 +4119,9 @@ impl ExecutionGraph {
         let mut pending_mmq_fixups: HashMap<(u64, u64), usize> = HashMap::new();
         let mut elided_fattn_combines: Vec<ElidedFattnCombineRule> = Vec::new();
         let mut elided_fattn_combine_nodes: HashSet<usize> = HashSet::new();
+        let mut tp_policy = TpFusionPolicy::new(
+            std::env::var("AMDA_DISABLE_TP_FUSION").ok().as_deref(),
+        );
         let mut xgmi_tp_cache: Option<HashMap<String, (KernelHandle, KernelMetadata)>> = None;
 
         let build_res = (|| -> Result<(), RuntimeError> {
@@ -4314,7 +4367,7 @@ impl ExecutionGraph {
                             comp,
                             isa,
                             device,
-                            &fusion_flags,
+                            &mut tp_policy,
                             &mut xgmi_tp_cache,
                             &mut fused_code_objects,
                         )? {
@@ -13115,6 +13168,47 @@ impl Drop for ExecutableGraph {
 }
 
 #[cfg(test)]
+mod tp_fusion_tests {
+    use super::*;
+
+    #[test]
+    fn skip_only_the_measured_chain_and_its_suffix() {
+        for (m, k) in [(4096, 512), (8192, 1024)] {
+            let mut policy = TpFusionPolicy::new(None);
+            assert!(policy.enabled_at(5));
+            assert!(policy.prefer_separate(5, IsaTarget::Gfx1201, 2, m, k));
+            assert!(!policy.enabled_at(6));
+            assert!(policy.enabled_at(7));
+            assert!(policy.enabled_at(9));
+        }
+    }
+
+    #[test]
+    fn preserve_other_shapes_ranks_architectures_and_explicit_overrides() {
+        let mut auto = TpFusionPolicy::new(None);
+        for (isa, ranks, m, k) in [
+            (IsaTarget::Gfx942, 2, 4096, 512),
+            (IsaTarget::Gfx1200, 2, 4096, 512),
+            (IsaTarget::Gfx1201, 4, 4096, 512),
+            (IsaTarget::Gfx1201, 8, 8192, 1024),
+            (IsaTarget::Gfx1201, 2, 4096, 1024),
+            (IsaTarget::Gfx1201, 2, 8192, 512),
+            (IsaTarget::Gfx1201, 2, 3584, 512),
+        ] {
+            assert!(!auto.prefer_separate(0, isa, ranks, m, k));
+            assert!(auto.enabled_at(1));
+        }
+        let mut enabled = TpFusionPolicy::new(Some("0"));
+        assert!(enabled.enabled_at(0));
+        assert!(!enabled.prefer_separate(0, IsaTarget::Gfx1201, 2, 4096, 512));
+        assert!(enabled.enabled_at(1));
+        let disabled = TpFusionPolicy::new(Some("1"));
+        assert!(!disabled.enabled_at(0));
+        assert!(!disabled.enabled_at(1));
+    }
+}
+
+#[cfg(test)]
 mod tg128_q8_1_fusion_tests {
     use super::*;
     use amda_compiler::GgmlMmQuantType;
@@ -13208,7 +13302,6 @@ mod tg128_q8_1_fusion_tests {
             max_fused_quantize_rows: MAX_FUSED_QUANTIZE_ROWS,
             max_fused_quantize_ncols: MAX_FUSED_QUANTIZE_NCOLS,
             rope_qk_set_rows_fusion: true,
-            tp_collective_fusion: true,
         };
         let make_dec = |qtype: GgmlMmQuantType,
                         ncols: u32,

@@ -35,6 +35,19 @@ RUSTFLAGS="-D warnings" cargo run --release -p amda-cli -- bench --iters 50
 
 Set `AMDA_TRACE=1` to log Tier 0 to Tier 1 code-object swaps, fusion passes, and dispatch packets. Set `AMDA_DISABLE_FUSION=1` to run unfused graph replay for an A/B check.
 
+### Tensor-parallel decode graph fusion
+
+On two gfx1201 GPUs the default graph policy keeps the FP16 and BF16
+GEMV → one-shot AllReduce → residual add → RMSNorm chain separate for
+`(M, local K) = (4096, 512)` and `(8192, 1024)`. The matching three-node
+suffix also stays separate. Standalone AllReduce chains, other shapes
+and other devices retain the existing fusion rules.
+
+To compare the paths in a fresh process, leave `AMDA_DISABLE_TP_FUSION` unset
+for automatic selection, set it to `0` to enable eligible fusions or set it to
+`1` to disable both TP fusions. Use `AMDA_TRACE=1` in a separate diagnostic
+run to inspect graph construction. Disable tracing for latency measurements.
+
 ## Measured results (`--iters 50`)
 
 ### 1. Physical AMD Instinct MI325X (`gfx942`, Wave64, live `/dev/kfd`)
