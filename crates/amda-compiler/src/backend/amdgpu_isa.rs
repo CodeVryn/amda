@@ -936,23 +936,39 @@ impl Emitter {
     }
 
     fn emit_v_add_co_u32(&mut self, vdst: u8, src0_enc: u32, src1_enc: u32, desc: &str) {
+        self.emit_v_co_u32(false, vdst, src0_enc, src1_enc, desc);
+    }
+
+    /// `sub` selects `v_sub_co_u32`, whose opcode follows `v_add_co_u32` on every target.
+    fn emit_v_co_u32(&mut self, sub: bool, vdst: u8, src0_enc: u32, src1_enc: u32, desc: &str) {
         let op = if is_gfx11_plus(self.isa) {
             0x300
         } else if self.isa == IsaTarget::Gfx1030 {
             0x30F
         } else {
             0x119
-        };
-        self.emit_vop3b(op, "v_add_co_u32", vdst, 0x6A, src0_enc, src1_enc, 0, desc);
+        } + u32::from(sub);
+        let mnem = if sub { "v_sub_co_u32" } else { "v_add_co_u32" };
+        self.emit_vop3b(op, mnem, vdst, 0x6A, src0_enc, src1_enc, 0, desc);
     }
 
     fn emit_v_add_co_ci_u32(&mut self, vdst: u8, src0_enc: u32, src1_enc: u32, desc: &str) {
+        self.emit_v_co_ci_u32(false, vdst, src0_enc, src1_enc, desc);
+    }
+
+    /// `sub` selects `v_sub_co_ci_u32`, whose opcode follows `v_add_co_ci_u32` on every target.
+    fn emit_v_co_ci_u32(&mut self, sub: bool, vdst: u8, src0_enc: u32, src1_enc: u32, desc: &str) {
         let op = if is_gfx11_plus(self.isa) {
             0x120
         } else if self.isa == IsaTarget::Gfx1030 {
             0x128
         } else {
             0x11C
+        } + u32::from(sub);
+        let mnem = if sub {
+            "v_sub_co_ci_u32"
+        } else {
+            "v_add_co_ci_u32"
         };
         let s0 = if !is_gfx11_plus(self.isa) && is_scalar_or_lit(src0_enc) {
             self.emit_v_mov_b32(SCRATCH_V0, src0_enc, None, "gfx9_cbus_ci_s0");
@@ -960,16 +976,7 @@ impl Emitter {
         } else {
             src0_enc
         };
-        self.emit_vop3b(
-            op,
-            "v_add_co_ci_u32",
-            vdst,
-            0x6A,
-            s0,
-            src1_enc,
-            0x6A,
-            desc,
-        );
+        self.emit_vop3b(op, mnem, vdst, 0x6A, s0, src1_enc, 0x6A, desc);
     }
 
     fn emit_exec_save_and_mask(&mut self, target_label: &str, negated: bool) {
@@ -2261,15 +2268,22 @@ fn emit_ir_inst_body(
                             SCRATCH_S1
                         }
                     };
-                    if matches!(dst_reg, PhysReg::SgprPair(_)) && *op == BinOp::Add {
+                    if matches!(dst_reg, PhysReg::SgprPair(_))
+                        && matches!(op, BinOp::Add | BinOp::Sub)
+                    {
+                        let ((lo_op, lo_mnem), (hi_op, hi_mnem)) = if *op == BinOp::Sub {
+                            ((0x01, "s_sub_u32"), (0x05, "s_subb_u32"))
+                        } else {
+                            ((0x00, "s_add_u32"), (0x04, "s_addc_u32"))
+                        };
                         let l_hi = resolve_src0_hi(alloc, lhs);
                         let r_hi = resolve_src0_hi(alloc, rhs);
                         let s0_hi = materialize_hi_in_sgpr(e, l_hi, SCRATCH_S2);
                         let s1_hi = materialize_hi_in_sgpr(e, r_hi, SCRATCH_S3);
-                        e.emit_sop2(0x00, "s_add_u32", sdst, s0, s1, &format!("s{s0}, s{s1}"));
+                        e.emit_sop2(lo_op, lo_mnem, sdst, s0, s1, &format!("s{s0}, s{s1}"));
                         e.emit_sop2(
-                            0x04,
-                            "s_addc_u32",
+                            hi_op,
+                            hi_mnem,
                             sdst + 1,
                             s0_hi,
                             s1_hi,
@@ -2549,11 +2563,13 @@ fn emit_ir_inst_body(
                                 &format!("v{SCRATCH_V3} ; hi32"),
                             );
                         }
-                        BinOp::Add => {
+                        BinOp::Add | BinOp::Sub => {
+                            let sub = *op == BinOp::Sub;
                             let l_hi = resolve_src0_hi(alloc, lhs);
                             let r_hi = resolve_src0_hi(alloc, rhs);
-                            // True 64-bit VOP3B carry chain: v_add_co_u32 -> v_add_co_ci_u32
-                            e.emit_v_add_co_u32(
+                            // True 64-bit VOP3B carry chain: v_{add,sub}_co_u32 -> v_{add,sub}_co_ci_u32
+                            e.emit_v_co_u32(
+                                sub,
                                 vdst,
                                 src0,
                                 256 + u32::from(vsrc1),
@@ -2566,7 +2582,8 @@ fn emit_ir_inst_body(
                                 l_hi.0
                             };
                             e.emit_v_mov_b32(SCRATCH_V1, r_hi.0, r_hi.1, &r_hi.2);
-                            e.emit_v_add_co_ci_u32(
+                            e.emit_v_co_ci_u32(
+                                sub,
                                 vdst + 1,
                                 l_hi_enc,
                                 256 + u32::from(SCRATCH_V1),
@@ -6273,5 +6290,33 @@ mod tests {
         verify_encoded_machine_code(&code12, IsaTarget::Gfx1200).expect("verify gfx1200");
         assert!(dis12.contains("global_load_b128 v[0:3], v[2:3], off offset:16"));
         assert!(dis12.contains("global_store_b128 v[2:3], v[0:3], off offset:16"));
+    }
+
+    #[test]
+    fn sub64_carry_chain_exact_encodings_all_gens() {
+        // `v_sub_co_u32 v1, vcc, v2, v3` and `v_sub_co_ci_u32 v1, vcc, v2, v3, vcc` (llvm-mc).
+        for (isa, expected) in [
+            (
+                IsaTarget::Gfx942,
+                [0xD11A_6A01, 0x0002_0702, 0xD11D_6A01, 0x01AA_0702],
+            ),
+            (
+                IsaTarget::Gfx1030,
+                [0xD710_6A01, 0x0002_0702, 0xD529_6A01, 0x01AA_0702],
+            ),
+            (
+                IsaTarget::Gfx1100,
+                [0xD701_6A01, 0x0002_0702, 0xD521_6A01, 0x01AA_0702],
+            ),
+            (
+                IsaTarget::Gfx1200,
+                [0xD701_6A01, 0x0002_0702, 0xD521_6A01, 0x01AA_0702],
+            ),
+        ] {
+            let mut e = Emitter::new(isa);
+            e.emit_v_co_u32(true, 1, 258, 259, "v2, v3");
+            e.emit_v_co_ci_u32(true, 1, 258, 259, "v2, v3, vcc");
+            assert_eq!(e.dwords, expected, "{isa}");
+        }
     }
 }
