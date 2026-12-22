@@ -15,7 +15,7 @@ use std::fmt::Write as _;
 /// Sentinel string passed to `cuModuleLoadData` to request the native quantized GEMV module.
 pub const Q4_GEMV_MODULE_SENTINEL: &str = "; AMDA_Q4_GEMV_MODULE";
 /// Versioned AOT / artifact-cache key tag for the multi-kernel quantized GEMV module.
-pub const Q4_GEMV_AOT_TAG: &[u8] = b"; AMDA_Q4_GEMV_MODULE v34";
+pub const Q4_GEMV_AOT_TAG: &[u8] = b"; AMDA_Q4_GEMV_MODULE v35";
 /// Maximum contraction width `K` (`ncols_x`) supported by native `mmvq` (`909 * 32 = 29,088`).
 pub const GGML_MMVQ_MAX_LDS_NCOLS: u32 = 29_088;
 /// Exported kernel symbol name for native `Q4_0 × F32 -> F32` GEMV.
@@ -375,6 +375,13 @@ pub enum GgmlMmvqAbi {
         /// Whether template parameter `small_k` is `true` (`Lb1E`, `rows_per_block = nwarps`).
         small_k: bool,
     },
+    /// `llama.cpp` `b13603+` 21-parameter ABI adding `uint32_t nrows_dst` (`a[7]`) after `ncols_x` (`a[6]`).
+    V4Master {
+        /// Whether template parameter `has_fusion` is `true` (`Lb1E`).
+        has_fusion: bool,
+        /// Whether template parameter `small_k` is `true` (`Lb1E`, `rows_per_block = nwarps`).
+        small_k: bool,
+    },
 }
 
 /// Parsed and ABI-verified `mul_mat_vec_q` PTX symbol descriptor.
@@ -642,9 +649,14 @@ pub fn decode_ggml_mmvq_launch(
         | GgmlMmvqAbi::V3Master {
             has_fusion,
             small_k,
+        }
+        | GgmlMmvqAbi::V4Master {
+            has_fusion,
+            small_k,
         } => {
             let is_v3 = matches!(parsed.abi, GgmlMmvqAbi::V3Master { .. });
-            let s = usize::from(is_v3);
+            let is_v4 = matches!(parsed.abi, GgmlMmvqAbi::V4Master { .. });
+            let s = if is_v4 { 2usize } else { usize::from(is_v3) };
             let a = &meta.args;
             let vx_ptr = read_le_u64(ptx_kernargs, a[0].offset as usize)?;
             let vy_ptr = read_le_u64(ptx_kernargs, a[1].offset as usize)?;
@@ -708,14 +720,15 @@ pub fn decode_ggml_mmvq_launch(
             let is_moe = ids_ptr != 0 || shared_up_ptr != 0;
 
             let dst_ptr = read_le_u64(ptx_kernargs, a[4].offset as usize)?;
-            if is_v3 {
-                // `V3Master`: only intercept `GGML_TYPE_F32` (`type_dst == 0`) outputs.
+            if is_v3 || is_v4 {
+                // `V3Master`/`V4Master`: only intercept `GGML_TYPE_F32` (`type_dst == 0`) outputs.
                 let type_dst = read_le_u32(ptx_kernargs, a[5].offset as usize)?;
                 if type_dst != 0 {
                     return None;
                 }
             }
-            let ncols_x = read_le_u32(ptx_kernargs, a[5 + s].offset as usize)?;
+            let ncols_x_idx = if is_v4 { 6 } else { 5 + s };
+            let ncols_x = read_le_u32(ptx_kernargs, a[ncols_x_idx].offset as usize)?;
             if dst_ptr == 0
                 || ncols_x == 0
                 || ncols_x > GGML_MMVQ_MAX_LDS_NCOLS
@@ -736,7 +749,9 @@ pub fn decode_ggml_mmvq_launch(
             let stride_sample_y = read_le_u32(ptx_kernargs, a[16 + s].offset as usize)?;
             let stride_sample_dst = read_le_u32(ptx_kernargs, a[17 + s].offset as usize)?;
 
-            let nrows_dst = if small_k {
+            let nrows_dst = if is_v4 {
+                read_le_u32(ptx_kernargs, a[7].offset as usize)?
+            } else if small_k {
                 let max_launched = orig_grid[0].checked_mul(orig_block[1].max(1))?;
                 if stride_col_dst > 0 && stride_col_dst <= max_launched {
                     stride_col_dst
@@ -5090,11 +5105,14 @@ fn emit_vec4_q8_1_quantize_and_store_8lane(
         );
         mcur = format!("%{pfx}_mx_{step}");
     }
+    // `1.0 / 127.0` exact f32 bit pattern (`0x3C010204`) as hex f64 literal; avoids software `fdiv`.
+    const INV_127_F64: &str = "0x3F80204080000000";
     let _ = write!(
         out,
-        "  %{pfx}_qd = fdiv float {mcur}, 127.0\n\
+        "  %{pfx}_qd = fmul float {mcur}, {INV_127_F64}\n\
          \x20 %{pfx}_qnz = fcmp one float {mcur}, 0.0\n\
-         \x20 %{pfx}_invd = fdiv float 127.0, {mcur}\n\
+         \x20 %{pfx}_rcp = call float @llvm.amdgcn.rcp.f32(float {mcur})\n\
+         \x20 %{pfx}_invd = fmul float %{pfx}_rcp, 127.0\n\
          \x20 %{pfx}_qinv = select i1 %{pfx}_qnz, float %{pfx}_invd, float 0.0\n"
     );
     for (vi, vv) in [(0, v0), (1, v1), (2, v2), (3, v3)] {
@@ -5315,10 +5333,11 @@ fn emit_rms_norm_q8_1_kernel(out: &mut String, attr_idx: u32) {
          \x20 %rv23 = fadd float %rv2, %rv3\n\
          \x20 %tot_sq = fadd float %rv01, %rv23\n\
          \x20 %nc_f = uitofp i32 %ncols to float\n\
-         \x20 %mean_sq = fdiv float %tot_sq, %nc_f\n\
+         \x20 %inv_nc = call float @llvm.amdgcn.rcp.f32(float %nc_f)\n\
+         \x20 %mean_sq = fmul float %tot_sq, %inv_nc\n\
          \x20 %var_eps = fadd float %mean_sq, %eps\n\
-         \x20 %rms = call float @llvm.sqrt.f32(float %var_eps)\n\
-         \x20 %rscale = fdiv float %scale_out, %rms\n\
+         \x20 %rsq = call float @llvm.amdgcn.rsq.f32(float %var_eps)\n\
+         \x20 %rscale = fmul float %scale_out, %rsq\n\
          \x20 br i1 %fast_vgpr, label %fq0_chk, label %slow_q_init\n\n"
     );
     let emit_scale_mul_add_vec4 =
@@ -6817,6 +6836,12 @@ mod tests {
             assert!(fn_ir.contains(
                 "%add_ptr = select i1 %has_add, ptr addrspace(1) %add_row_gep, ptr addrspace(1) null"
             ));
+            assert!(
+                fn_ir.contains("@llvm.amdgcn.rsq.f32(")
+                    && fn_ir.contains("@llvm.amdgcn.rcp.f32(")
+                    && !fn_ir.contains("fdiv float"),
+                "rms_norm_q8_1 must use rsq.f32 + rcp.f32 with zero software fdiv on {target}"
+            );
             validate_llvm_ir(&ir).unwrap_or_else(|e| panic!("{target} IR invalid: {e}"));
         }
     }

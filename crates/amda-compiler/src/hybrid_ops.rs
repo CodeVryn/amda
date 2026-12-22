@@ -2364,37 +2364,64 @@ pub fn parse_ggml_dsv4_hc_pre_symbol(
     meta: &KernelMetadata,
 ) -> Option<ParsedGgmlDsv4HcPreSymbol> {
     let info = parse_itanium_template(name)?;
-    if info.base_name != "dsv4_hc_pre" || info.template_args.len() != 2 {
+    if info.base_name != "dsv4_hc_pre" {
         return None;
     }
-    let gated = info.template_args[0].as_bool()?;
-    let is_f32 = matches!(
-        &info.template_args[1],
-        crate::ggml_fingerprint::ItaniumTemplateArg::TypeName(t) if t == "f"
-    );
     let a = &meta.args;
-    if !gated
-        || !is_f32
-        || a.len() != 15
-        || a[0..14].iter().any(|x| x.size != 8)
-        || a[14].size != 4
-    {
+    let (gated, is_f32) = match info.template_args.len() {
+        // `b13146`: `dsv4_hc_pre<gated, T>` (15 args).
+        2 => {
+            let gated = info.template_args[0].as_bool()?;
+            let is_f32 = matches!(
+                &info.template_args[1],
+                crate::ggml_fingerprint::ItaniumTemplateArg::TypeName(t) if t == "f"
+            );
+            if a.len() != 15 || a[0..14].iter().any(|x| x.size != 8) || a[14].size != 4 {
+                return None;
+            }
+            (gated, is_f32)
+        }
+        // `b13603+`: `dsv4_hc_pre<gated, affine, T>` (19 args; only `affine == false` supported).
+        3 => {
+            let gated = info.template_args[0].as_bool()?;
+            let affine = info.template_args[1].as_bool()?;
+            let is_f32 = matches!(
+                &info.template_args[2],
+                crate::ggml_fingerprint::ItaniumTemplateArg::TypeName(t) if t == "f"
+            );
+            if affine
+                || a.len() != 19
+                || a[0..14].iter().any(|x| x.size != 8)
+                || a[14].size != 4
+                || a[15..17].iter().any(|x| x.size != 8)
+                || a[17..19].iter().any(|x| x.size != 4)
+            {
+                return None;
+            }
+            (gated, is_f32)
+        }
+        _ => return None,
+    };
+    if !gated || !is_f32 {
         return None;
     }
     Some(ParsedGgmlDsv4HcPreSymbol { gated })
 }
 
-/// Decodes an intercepted `dsv4_hc_pre<true, float>` launch into [`DecodedGgmlDsv4HcPreLaunch`].
+/// Decodes an intercepted `dsv4_hc_pre<true, [false,] float>` launch into [`DecodedGgmlDsv4HcPreLaunch`].
 pub fn decode_ggml_dsv4_hc_pre_launch(
     parsed: ParsedGgmlDsv4HcPreSymbol,
     meta: &KernelMetadata,
     ptx_kernargs: &[u8],
 ) -> Option<DecodedGgmlDsv4HcPreLaunch> {
-    if !parsed.gated || meta.args.len() != 15 {
-        return None;
-    }
     let a = &meta.args;
-    if a[0..14].iter().any(|x| x.size != 8) || a[14].size != 4 {
+    let args_ok = (a.len() == 15 && a[0..14].iter().all(|x| x.size == 8) && a[14].size == 4)
+        || (a.len() == 19
+            && a[0..14].iter().all(|x| x.size == 8)
+            && a[14].size == 4
+            && a[15..17].iter().all(|x| x.size == 8)
+            && a[17..19].iter().all(|x| x.size == 4));
+    if !parsed.gated || !args_ok {
         return None;
     }
     let x_ptr = read_le_u64(ptx_kernargs, a[0].offset as usize)?;
@@ -9025,9 +9052,22 @@ mod tests {
         let p_pre = parse_ggml_dsv4_hc_pre_symbol(pre_sym, &pre_meta).expect("parse pre");
         assert!(p_pre.gated);
 
-        // Reject master's 3-template-arg variant, ungated, non-float, and wrong arity/sizes.
+        // Reject master's affine/ungated 3-template-arg variants, non-float, and wrong arity/sizes.
         let pre_master_sym = "_Z11dsv4_hc_preILb0ELb1EfEvPKT0_S2_PS0_lllllllllllf";
         assert!(parse_ggml_dsv4_hc_pre_symbol(pre_master_sym, &pre_meta).is_none());
+        let pre_b13603_sym = "_Z11dsv4_hc_preILb1ELb0EfEvPKT1_S2_PS1_lllllllllllfPKfS4_ff";
+        let mut pre_b13603_meta = pre_meta.clone();
+        pre_b13603_meta.name = pre_b13603_sym.to_owned();
+        pre_b13603_meta.args.push(ptr_arg("w_scale_in", 120));
+        pre_b13603_meta.args.push(ptr_arg("w_base", 128));
+        pre_b13603_meta.args.push(val32_arg("w_scale_out", 136));
+        pre_b13603_meta.args.push(val32_arg("w_bias_out", 140));
+        let p_b13603 =
+            parse_ggml_dsv4_hc_pre_symbol(pre_b13603_sym, &pre_b13603_meta).expect("b13603 pre");
+        assert!(p_b13603.gated);
+        assert!(parse_ggml_dsv4_hc_pre_symbol(pre_b13603_sym, &pre_meta).is_none());
+        let pre_affine_sym = "_Z11dsv4_hc_preILb1ELb1EfEvPKT1_S2_PS1_lllllllllllfPKfS4_ff";
+        assert!(parse_ggml_dsv4_hc_pre_symbol(pre_affine_sym, &pre_b13603_meta).is_none());
         let pre_ungated_sym = "_Z11dsv4_hc_preILb0EfEvPKT0_S2_PS0_lllllllllllf";
         assert!(parse_ggml_dsv4_hc_pre_symbol(pre_ungated_sym, &pre_meta).is_none());
         let pre_half_sym = "_Z11dsv4_hc_preILb1E6__halfEvPKT0_S2_PS0_lllllllllllf";
@@ -10811,7 +10851,7 @@ mod tests {
 
     #[test]
     fn quantize_mmq_q8_1_d4_llvm_ir_validates_all_targets() {
-        assert_eq!(crate::q4_gemv::Q4_GEMV_AOT_TAG, b"; AMDA_Q4_GEMV_MODULE v34");
+        assert_eq!(crate::q4_gemv::Q4_GEMV_AOT_TAG, b"; AMDA_Q4_GEMV_MODULE v35");
         assert_eq!(HYBRID_OPS_KERNEL_COUNT, 23);
 
         for target in [

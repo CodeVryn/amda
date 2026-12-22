@@ -524,31 +524,37 @@ fn classify_mmvq_master_abi(
     if !common_head_ok {
         return None;
     }
-    let check_tail = |base: usize| -> bool {
-        a.len() >= base + 14
-            && a[base].size == 4
-            && a[base + 1].size == 12
-            && a[base + 2].size == 4
-            && a[base + 3].size == 4
-            && a[base + 4].size == 4
-            && a[base + 5].size == 12
-            && a[base + 6].size == 4
-            && a[base + 7].size == 4
-            && a[base + 8].size == 4
-            && a[base + 9].size == 12
-            && a[base + 10].size == 4
-            && a[base + 11].size == 4
-            && a[base + 12].size == 4
-            && a[base + 13].size == 4
+    let check_nch_tail = |nch_base: usize| -> bool {
+        a.len() >= nch_base + 13
+            && a[nch_base].size == 12
+            && a[nch_base + 1].size == 4
+            && a[nch_base + 2].size == 4
+            && a[nch_base + 3].size == 4
+            && a[nch_base + 4].size == 12
+            && a[nch_base + 5].size == 4
+            && a[nch_base + 6].size == 4
+            && a[nch_base + 7].size == 4
+            && a[nch_base + 8].size == 12
+            && a[nch_base + 9].size == 4
+            && a[nch_base + 10].size == 4
+            && a[nch_base + 11].size == 4
+            && a[nch_base + 12].size == 4
     };
-    if a.len() == 19 && check_tail(5) {
+    if a.len() == 19 && a[5].size == 4 && check_nch_tail(6) {
         return Some(GgmlMmvqAbi::V2Master {
             has_fusion,
             small_k,
         });
     }
-    if a.len() >= 20 && a[5].size == 4 && check_tail(6) {
+    if a.len() >= 20 && a[5].size == 4 && a[6].size == 4 && check_nch_tail(7) {
         return Some(GgmlMmvqAbi::V3Master {
+            has_fusion,
+            small_k,
+        });
+    }
+    // `b13603+`: `type_dst` (a[5]), `ncols_x` (a[6]), `nrows_dst` (a[7]), `nchannels_y..` (a[8..]).
+    if a.len() >= 21 && a[5].size == 4 && a[6].size == 4 && a[7].size == 4 && check_nch_tail(8) {
+        return Some(GgmlMmvqAbi::V4Master {
             has_fusion,
             small_k,
         });
@@ -1042,6 +1048,25 @@ mod tests {
             parsed.abi,
             GgmlMmvqAbi::V3Master {
                 has_fusion: true,
+                small_k: false
+            }
+        );
+
+        // `b13603+` `V4Master`: 21 args adding `nrows_dst` (`a[7]`).
+        let mmvq_v4_meta = KernelMetadata {
+            args: [8, 8, 8, 80, 8, 4, 4, 4, 12, 4, 4, 4, 12, 4, 4, 4, 12, 4, 4, 4, 4]
+                .into_iter()
+                .map(|sz| arg(sz, 0, false))
+                .collect(),
+            ..mmvq_meta.clone()
+        };
+        let sym_v4 = "_Z13mul_mat_vec_qIL9ggml_type8ELi1ELb0ELb0ELb0EEvPKv";
+        let parsed_v4 = fingerprint_ggml_mmvq(sym_v4, &mmvq_v4_meta, None).expect("v4 mmvq");
+        assert_eq!(parsed_v4.qtype, GgmlMmQuantType::Q8_0);
+        assert_eq!(
+            parsed_v4.abi,
+            GgmlMmvqAbi::V4Master {
+                has_fusion: false,
                 small_k: false
             }
         );
