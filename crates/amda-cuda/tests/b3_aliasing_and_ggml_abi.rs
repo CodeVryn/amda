@@ -570,7 +570,17 @@ fn ggml_cuda_dropin_abi_occupancy_pointer_host_pci_limits_and_attributes() {
         CudaErrorT::CudaSuccess
     );
     let pci_str = unsafe { CStr::from_ptr(pci_buf.as_ptr()) }.to_str().unwrap();
-    assert_eq!(pci_str, "0000:00:00.0");
+    // KFD reports the physical address, so only the format is portable.
+    let fields: Vec<&str> = pci_str.split([':', '.']).collect();
+    assert!(
+        fields.len() == 4
+            && fields.iter().zip([4, 2, 2, 1]).all(|(f, w)| {
+                f.len() == w
+                    && f.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            }),
+        "malformed PCI bus id {pci_str:?}"
+    );
 
     let mut resolved_rt_dev: c_int = -1;
     assert_eq!(
@@ -583,6 +593,10 @@ fn ggml_cuda_dropin_abi_occupancy_pointer_host_pci_limits_and_attributes() {
     assert_eq!(
         cuDeviceGetPCIBusId(cu_pci_buf.as_mut_ptr(), 32, 0),
         CUresult::CUDA_SUCCESS
+    );
+    assert_eq!(
+        unsafe { CStr::from_ptr(cu_pci_buf.as_ptr()) }.to_str().unwrap(),
+        pci_str
     );
     let mut resolved_cu_dev: CUdevice = -1;
     assert_eq!(
