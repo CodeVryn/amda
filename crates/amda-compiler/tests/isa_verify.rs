@@ -1300,7 +1300,14 @@ fn m6_native_mmvq_and_qkv3_module_compiles_zero_spill_on_gfx942_and_gfx1100() {
             .unwrap_or_else(|e| panic!("compile_q4_gemv_module failed for {target}: {e}"));
         let parsed = amda_elf::parse_hsaco(&art.hsaco).expect("parse mmvq HSACO");
         assert_eq!(parsed.isa, target);
-        assert_eq!(parsed.kernels.len(), amda_compiler::Q4_GEMV_KERNEL_COUNT);
+        assert!(
+            matches!(
+                parsed.kernels.len(),
+                amda_compiler::Q4_GEMV_KERNEL_COUNT | amda_compiler::Q4_GEMV_V29_KERNEL_COUNT
+            ),
+            "unexpected Q4 GEMV kernel count {} for {target}",
+            parsed.kernels.len()
+        );
         for k in &parsed.kernels {
             assert_eq!(
                 k.private_segment_fixed_size, 0,
@@ -1348,6 +1355,7 @@ fn m7_native_mmq_module_compiles_zero_spill_on_gfx942_gfx1100_and_gfx1200() {
             matches!(
                 parsed.kernels.len(),
                 amda_compiler::MMQ_KERNEL_COUNT
+                    | amda_compiler::MMQ_V11_KERNEL_COUNT
                     | amda_compiler::MMQ_V10_KERNEL_COUNT
                     | amda_compiler::MMQ_V9_KERNEL_COUNT
                     | amda_compiler::MMQ_LEGACY_KERNEL_COUNT

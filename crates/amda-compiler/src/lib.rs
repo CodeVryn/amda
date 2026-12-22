@@ -105,8 +105,9 @@ pub use hybrid_ops::{
     is_ggml_concat_non_cont_u32_symbol, is_ggml_cvt_f16_to_f32_v4_symbol,
     is_ggml_cvt_f32_to_f16_v4_symbol, is_ggml_dequant_iq4_xs_f16_symbol,
     is_ggml_dequant_q4_k_f16_symbol, is_ggml_dequant_q5_k_f16_symbol,
-    pack_ggml_rms_norm_f32_w64_kernargs, pack_ggml_unary_gated_mmq_d4_kernargs,
-    pack_ggml_unary_gated_q8_1_kernargs, pack_ggml_unary_silu_q8_1_kernargs,
+    pack_ggml_quantize_q8_1_f32_kernargs, pack_ggml_rms_norm_f32_w64_kernargs,
+    pack_ggml_unary_gated_mmq_d4_kernargs, pack_ggml_unary_gated_q8_1_kernargs,
+    pack_ggml_unary_silu_add_f32_kernargs, pack_ggml_unary_silu_q8_1_kernargs,
     parse_ggml_bf16_gemv_symbol,
     parse_ggml_dsv4_hc_post_symbol, parse_ggml_dsv4_hc_pre_symbol, parse_ggml_gdn_mma_symbol,
     parse_ggml_gdn_symbol, parse_ggml_mm_ids_helper_symbol, parse_ggml_quantize_mmq_symbol,
@@ -137,12 +138,16 @@ pub use hybrid_ops::{
     GGML_MM_IDS_HELPER_8_STORE_CAP, GGML_QUANTIZE_MMQ_Q8_1_D4_FANOUT_KERNARG_BYTES,
     GGML_QUANTIZE_MMQ_Q8_1_D4_FANOUT_KERNEL_NAME, GGML_QUANTIZE_MMQ_Q8_1_D4_FANOUT_THREADS,
     GGML_QUANTIZE_MMQ_Q8_1_D4_KERNARG_BYTES, GGML_QUANTIZE_MMQ_Q8_1_D4_KERNEL_NAME,
-    GGML_QUANTIZE_MMQ_Q8_1_D4_THREADS, GGML_RMS_NORM_F32_W64_KERNARG_BYTES,
+    GGML_QUANTIZE_MMQ_Q8_1_D4_THREADS, GGML_QUANTIZE_Q8_1_F32_KERNARG_BYTES,
+    GGML_QUANTIZE_Q8_1_F32_KERNEL_NAME, GGML_QUANTIZE_Q8_1_F32_THREADS,
+    GGML_RMS_NORM_F32_W64_KERNARG_BYTES,
     GGML_RMS_NORM_F32_W64_KERNEL_NAME, GGML_TOPK_MOE_W64_KERNARG_BYTES,
     GGML_TOPK_MOE_W64_KERNEL_NAME, GGML_TOPK_MOE_W64_THREADS,
     GGML_UNARY_GATED_MMQ_D4_KERNARG_BYTES, GGML_UNARY_GATED_MMQ_D4_KERNEL_NAME,
     GGML_UNARY_GATED_MMQ_D4_THREADS, GGML_UNARY_GATED_Q8_1_KERNARG_BYTES,
     GGML_UNARY_GATED_Q8_1_KERNEL_NAME, GGML_UNARY_GATED_Q8_1_THREADS,
+    GGML_UNARY_SILU_ADD_F32_KERNARG_BYTES, GGML_UNARY_SILU_ADD_F32_KERNEL_NAME,
+    GGML_UNARY_SILU_ADD_F32_THREADS,
     GGML_UNARY_SILU_Q8_1_KERNARG_BYTES, GGML_UNARY_SILU_Q8_1_KERNEL_NAME,
     GGML_UNARY_SILU_Q8_1_THREADS, HYBRID_OPS_KERNEL_COUNT,
 };
@@ -170,7 +175,8 @@ pub use q4_gemv::{
     GGML_RMS_NORM_Q8_1_KERNEL_NAME, GGML_RMS_NORM_Q8_1_LDS_BYTES,
     GGML_ROPE_QK_SET_ROWS_V_KERNARG_BYTES, GGML_ROPE_QK_SET_ROWS_V_KERNEL_NAME,
     GGML_ROPE_QK_SET_ROWS_V_THREADS, Q4_GEMV_AOT_TAG, Q4_GEMV_KERNARG_BYTES, Q4_GEMV_KERNEL_COUNT,
-    Q4_GEMV_LEGACY_KERNEL_COUNT, Q4_GEMV_V27_KERNEL_COUNT,
+    Q4_GEMV_LEGACY_KERNEL_COUNT, Q4_GEMV_V27_KERNEL_COUNT, Q4_GEMV_V28_KERNEL_COUNT,
+    Q4_GEMV_V29_KERNEL_COUNT,
     Q4_GEMV_KERNEL_NAME, Q4_GEMV_LDS_BYTES, Q4_GEMV_MODULE_SENTINEL, Q4_GEMV_ROWS_PER_BLOCK,
 };
 pub use llvm_toolchain::{
@@ -184,7 +190,7 @@ pub use mmq::{
     pack_ggml_mmq_kernargs, parse_ggml_mmq_symbol, DecodedGgmlMmqLaunch, MmqTileVariant,
     ParsedGgmlMmqSymbol, GGML_MMQ_KERNARG_BYTES, GGML_MMQ_THREADS, MMQ_AOT_TAG,
     MMQ_KERNEL_COUNT, MMQ_LEGACY_KERNEL_COUNT, MMQ_MODULE_SENTINEL, MMQ_V10_KERNEL_COUNT,
-    MMQ_V9_KERNEL_COUNT,
+    MMQ_V11_KERNEL_COUNT, MMQ_V9_KERNEL_COUNT,
 };
 pub use nccl_xgmi::{
     emit_nccl_xgmi_llvm_ir, is_nccl_xgmi_module_request, nccl_xgmi_kernel_metadata,
@@ -1155,6 +1161,7 @@ impl Compiler {
                     && matches!(
                         img.kernels.len(),
                         MMQ_KERNEL_COUNT
+                            | MMQ_V11_KERNEL_COUNT
                             | MMQ_V10_KERNEL_COUNT
                             | MMQ_V9_KERNEL_COUNT
                             | MMQ_LEGACY_KERNEL_COUNT
@@ -1179,6 +1186,7 @@ impl Compiler {
                     && matches!(
                         img.kernels.len(),
                         MMQ_KERNEL_COUNT
+                            | MMQ_V11_KERNEL_COUNT
                             | MMQ_V10_KERNEL_COUNT
                             | MMQ_V9_KERNEL_COUNT
                             | MMQ_LEGACY_KERNEL_COUNT

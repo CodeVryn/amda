@@ -1,7 +1,10 @@
 //! Core AMDA Runtime and Context managing devices, memory, modules, streams, and graphs.
 
 use crate::error::RuntimeError;
-use crate::graph::{CapturedAllocsGuard, ExecutableGraph, ExecutionGraph, PromotedKernelMap};
+use crate::graph::{
+    decode_ggml_rms_norm_f32_w64_eager, rms_norm_2d_trace_enabled, CapturedAllocsGuard,
+    ExecutableGraph, ExecutionGraph, PromotedKernelMap,
+};
 use crate::launch::{
     alloc_kernarg_ring, async_launch_enabled, compute_dtod_min_bytes, KernargRing,
     DTOD_BLOCK_THREADS, DTOD_KERNEL_NAME, DTOD_KERNEL_PTX, DTOD_MAX_BLOCKS, KERNARG_RING_BYTES,
@@ -2161,6 +2164,24 @@ impl Context {
         }
 
         let disable_hybrid = std::env::var("AMDA_DISABLE_HYBRID_NATIVE").as_deref() == Ok("1");
+        let is_rms_norm_2d =
+            grid_dim[1] > 1 && active_meta.name.starts_with("_Z12rms_norm_f32I");
+        let disable_rms_norm_2d = is_rms_norm_2d
+            && std::env::var("AMDA_DISABLE_RMS_NORM_2D").as_deref() == Ok("1");
+        let rms_norm_2d_cand = is_rms_norm_2d && !disable_rms_norm_2d;
+        if is_rms_norm_2d && rms_norm_2d_trace_enabled() {
+            if disable_hybrid {
+                eprintln!(
+                    "[amda:rms_norm_2d] reject reason=eager:hybrid_disabled sym={} grid={grid_dim:?} block={block_dim:?}",
+                    active_meta.name
+                );
+            } else if disable_rms_norm_2d {
+                eprintln!(
+                    "[amda:rms_norm_2d] reject reason=eager:rms_norm_2d_disabled sym={} grid={grid_dim:?} block={block_dim:?}",
+                    active_meta.name
+                );
+            }
+        }
         let hybrid_table = if !disable_hybrid
             && mmq_override.is_none()
             && mmvq_override.is_none()
@@ -2178,7 +2199,8 @@ impl Context {
                 || func.dsv4_hc_pre_symbol.is_some()
                 || func.dsv4_hc_post_symbol.is_some()
                 || func.quantize_mmq_symbol.is_some()
-                || func.mm_ids_helper_symbol.is_some())
+                || func.mm_ids_helper_symbol.is_some()
+                || rms_norm_2d_cand)
         {
             self.mmvq_native_table()
         } else {
@@ -2359,6 +2381,25 @@ impl Context {
                     entry.metadata.max_flat_workgroup_size,
                 )?;
                 Some((entry, dec.grid_dim, dec.block_dim, dec.kernarg.to_vec()))
+            } else if rms_norm_2d_cand {
+                let entry = table.rms_norm_f32_w64.as_ref().or_else(|| {
+                    if rms_norm_2d_trace_enabled() {
+                        eprintln!(
+                            "[amda:rms_norm_2d] reject reason=eager:table_missing sym={} grid={grid_dim:?} block={block_dim:?}",
+                            active_meta.name
+                        );
+                    }
+                    None
+                })?;
+                let wave64 = entry.metadata.wavefront_size == 64;
+                let (ng, nb, nka) = decode_ggml_rms_norm_f32_w64_eager(
+                    active_meta,
+                    func.ir_kernel.as_deref(),
+                    grid_dim,
+                    raw_kernarg_bytes,
+                    wave64,
+                )?;
+                Some((entry, ng, nb, nka))
             } else {
                 None
             }

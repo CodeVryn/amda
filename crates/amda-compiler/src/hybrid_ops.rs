@@ -146,8 +146,22 @@ pub const GGML_UNARY_SILU_Q8_1_THREADS: u32 = 256;
 /// Kernarg byte size for [`GGML_UNARY_SILU_Q8_1_KERNEL_NAME`] (`3` ptrs + `6` u32 = `48` B).
 pub const GGML_UNARY_SILU_Q8_1_KERNARG_BYTES: u32 = 48;
 
+/// Exported kernel symbol for standalone zero-barrier Wave64/Wave32 `quantize_q8_1<float>`.
+pub const GGML_QUANTIZE_Q8_1_F32_KERNEL_NAME: &str = "amda_ggml_quantize_q8_1_f32";
+/// Workgroup thread count for [`GGML_QUANTIZE_Q8_1_F32_KERNEL_NAME`] (`64` threads = `8` Q8_1 blocks).
+pub const GGML_QUANTIZE_Q8_1_F32_THREADS: u32 = 64;
+/// Kernarg byte size for [`GGML_QUANTIZE_Q8_1_F32_KERNEL_NAME`] (`2` ptrs + `1` u64 + `4` u32 = `40` B).
+pub const GGML_QUANTIZE_Q8_1_F32_KERNARG_BYTES: u32 = 40;
+
+/// Exported kernel symbol for fused 1-input `unary_op_kernel<op_silu, float>` + `k_bin_bcast<op_add>`.
+pub const GGML_UNARY_SILU_ADD_F32_KERNEL_NAME: &str = "amda_ggml_unary_silu_add_f32";
+/// Workgroup thread count for [`GGML_UNARY_SILU_ADD_F32_KERNEL_NAME`].
+pub const GGML_UNARY_SILU_ADD_F32_THREADS: u32 = 256;
+/// Kernarg byte size for [`GGML_UNARY_SILU_ADD_F32_KERNEL_NAME`] (`5` ptrs + `2` u32 = `48` B).
+pub const GGML_UNARY_SILU_ADD_F32_KERNARG_BYTES: u32 = 48;
+
 /// Number of kernels appended by `hybrid_ops` into `Q4_GEMV_MODULE`.
-pub const HYBRID_OPS_KERNEL_COUNT: usize = 20;
+pub const HYBRID_OPS_KERNEL_COUNT: usize = 22;
 
 /// Parsed upstream BF16 GEMV symbol (`mul_mat_vec_f_bf16_warp_rows` or `mul_mat_vec_f<__nv_bfloat16, ...>`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1017,6 +1031,48 @@ pub(crate) fn unary_silu_q8_1_kernel_metadata(target: IsaTarget) -> KernelMetada
     }
 }
 
+pub(crate) fn quantize_q8_1_f32_kernel_metadata(target: IsaTarget) -> KernelMetadata {
+    KernelMetadata {
+        symbol: format!("{GGML_QUANTIZE_Q8_1_F32_KERNEL_NAME}.kd"),
+        name: GGML_QUANTIZE_Q8_1_F32_KERNEL_NAME.to_owned(),
+        kernarg_segment_size: GGML_QUANTIZE_Q8_1_F32_KERNARG_BYTES,
+        group_segment_fixed_size: 0,
+        private_segment_fixed_size: 0,
+        wavefront_size: target.native_wave_size(),
+        max_flat_workgroup_size: GGML_QUANTIZE_Q8_1_F32_THREADS,
+        args: vec![
+            ptr_arg("x_ptr", 0),
+            ptr_arg("vy_ptr", 8),
+            val64_arg("s01_elems", 16),
+            val32_arg("n_cols", 24),
+            val32_arg("nrows", 28),
+            val32_arg("n_blks_row", 32),
+            val32_arg("_pad", 36),
+        ],
+    }
+}
+
+pub(crate) fn unary_silu_add_f32_kernel_metadata(target: IsaTarget) -> KernelMetadata {
+    KernelMetadata {
+        symbol: format!("{GGML_UNARY_SILU_ADD_F32_KERNEL_NAME}.kd"),
+        name: GGML_UNARY_SILU_ADD_F32_KERNEL_NAME.to_owned(),
+        kernarg_segment_size: GGML_UNARY_SILU_ADD_F32_KERNARG_BYTES,
+        group_segment_fixed_size: 0,
+        private_segment_fixed_size: 0,
+        wavefront_size: target.native_wave_size(),
+        max_flat_workgroup_size: GGML_UNARY_SILU_ADD_F32_THREADS,
+        args: vec![
+            ptr_arg("x_ptr", 0),
+            ptr_arg("other_ptr", 8),
+            ptr_arg("src2_ptr", 16),
+            ptr_arg("dst_f32_ptr", 24),
+            ptr_arg("dst_ptr", 32),
+            val32_arg("k", 40),
+            val32_arg("flags", 44),
+        ],
+    }
+}
+
 /// Matches upstream `gated_delta_net_cuda<float?, 128, false, false, false, cpw, prologue>`.
 pub fn parse_ggml_gdn_symbol(name: &str, meta: &KernelMetadata) -> Option<ParsedGgmlGdnSymbol> {
     let info = parse_itanium_template(name)?;
@@ -1771,6 +1827,47 @@ pub fn pack_ggml_unary_silu_q8_1_kernargs(
     ka[28..32].copy_from_slice(&nrows.to_le_bytes());
     ka[32..36].copy_from_slice(&kx_padded.to_le_bytes());
     ka[36..40].copy_from_slice(&stride_row_q8_blocks.to_le_bytes());
+    ka
+}
+
+/// Packs a `40`-byte kernarg buffer for [`GGML_QUANTIZE_Q8_1_F32_KERNEL_NAME`].
+pub fn pack_ggml_quantize_q8_1_f32_kernargs(
+    x_ptr: u64,
+    vy_ptr: u64,
+    s01_elems: u64,
+    n_cols: u32,
+    nrows: u32,
+    n_blks_row: u32,
+) -> [u8; GGML_QUANTIZE_Q8_1_F32_KERNARG_BYTES as usize] {
+    let mut ka = [0u8; GGML_QUANTIZE_Q8_1_F32_KERNARG_BYTES as usize];
+    ka[0..8].copy_from_slice(&x_ptr.to_le_bytes());
+    ka[8..16].copy_from_slice(&vy_ptr.to_le_bytes());
+    ka[16..24].copy_from_slice(&s01_elems.to_le_bytes());
+    ka[24..28].copy_from_slice(&n_cols.to_le_bytes());
+    ka[28..32].copy_from_slice(&nrows.to_le_bytes());
+    ka[32..36].copy_from_slice(&n_blks_row.to_le_bytes());
+    ka
+}
+
+/// Packs a `48`-byte kernarg buffer for [`GGML_UNARY_SILU_ADD_F32_KERNEL_NAME`].
+/// `flags`: bit 0 = `has_src2`, bit 1 = `write_silu_dst`, bit 2 = `vec4_fast` (`k % 4 == 0` and 16B aligned).
+pub fn pack_ggml_unary_silu_add_f32_kernargs(
+    x_ptr: u64,
+    other_ptr: u64,
+    src2_ptr: u64,
+    dst_f32_ptr: u64,
+    dst_ptr: u64,
+    k: u32,
+    flags: u32,
+) -> [u8; GGML_UNARY_SILU_ADD_F32_KERNARG_BYTES as usize] {
+    let mut ka = [0u8; GGML_UNARY_SILU_ADD_F32_KERNARG_BYTES as usize];
+    ka[0..8].copy_from_slice(&x_ptr.to_le_bytes());
+    ka[8..16].copy_from_slice(&other_ptr.to_le_bytes());
+    ka[16..24].copy_from_slice(&src2_ptr.to_le_bytes());
+    ka[24..32].copy_from_slice(&dst_f32_ptr.to_le_bytes());
+    ka[32..40].copy_from_slice(&dst_ptr.to_le_bytes());
+    ka[40..44].copy_from_slice(&k.to_le_bytes());
+    ka[44..48].copy_from_slice(&flags.to_le_bytes());
     ka
 }
 
@@ -2829,6 +2926,8 @@ pub(crate) fn append_hybrid_ops_metadata(target: IsaTarget, metas: &mut Vec<Kern
     metas.push(unary_gated_mmq_d4_kernel_metadata(target));
     metas.push(rms_norm_f32_w64_kernel_metadata(target));
     metas.push(unary_silu_q8_1_kernel_metadata(target));
+    metas.push(quantize_q8_1_f32_kernel_metadata(target));
+    metas.push(unary_silu_add_f32_kernel_metadata(target));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7546,6 +7645,136 @@ fn emit_unary_silu_q8_1_kernel(out: &mut String, attr_idx: u32) {
     );
 }
 
+/// Emits zero-barrier, zero-LDS, `rcp.f32` Wave64/Wave32 `quantize_q8_1<float>` using 8 lanes
+/// per Q8_1 block (`<4 x float>` coalesced load + 3-step `ds_swizzle` + single `i32` `qs` store).
+fn emit_quantize_q8_1_f32_kernel(out: &mut String, attr_idx: u32) {
+    const INV_127_F64: &str = "0x3F80204080000000";
+    const SW8: [(u32, u32); 3] = [(4, 4127), (2, 2079), (1, 1055)];
+    let kname = GGML_QUANTIZE_Q8_1_F32_KERNEL_NAME;
+    let _ = writeln!(
+        out,
+        "define amdgpu_kernel void @{kname}(\
+         ptr addrspace(1) noalias readonly %x_ptr, \
+         ptr addrspace(1) noalias writeonly %vy_ptr, \
+         i64 %s01_elems, i32 %n_cols, i32 %nrows, i32 %n_blks_row, i32 %_pad) #{attr_idx} {{"
+    );
+    out.push_str(
+        "entry:\n\
+         \x20 %tid = call i32 @llvm.amdgcn.workitem.id.x()\n\
+         \x20 %wg_x = call i32 @llvm.amdgcn.workgroup.id.x()\n\
+         \x20 %wg_y = call i32 @llvm.amdgcn.workgroup.id.y()\n\
+         \x20 %row_ok = icmp ult i32 %wg_y, %nrows\n\
+         \x20 %grp = lshr i32 %tid, 3\n\
+         \x20 %lane8 = and i32 %tid, 7\n\
+         \x20 %blk_wg = shl i32 %wg_x, 3\n\
+         \x20 %blk = add i32 %blk_wg, %grp\n\
+         \x20 %blk_ok = icmp ult i32 %blk, %n_blks_row\n\
+         \x20 %active = and i1 %row_ok, %blk_ok\n\
+         \x20 br i1 %active, label %calc, label %exit\n\n\
+         calc:\n\
+         \x20 %col0 = shl i32 %blk, 5\n\
+         \x20 %lane4 = shl i32 %lane8, 2\n\
+         \x20 %col = add i32 %col0, %lane4\n\
+         \x20 %col_ok = icmp ult i32 %col, %n_cols\n\
+         \x20 %row64 = zext i32 %wg_y to i64\n\
+         \x20 %col64 = zext i32 %col to i64\n\
+         \x20 br i1 %col_ok, label %do_load, label %quant\n\n\
+         do_load:\n\
+         \x20 %xb = mul i64 %row64, %s01_elems\n\
+         \x20 %xi = add i64 %xb, %col64\n\
+         \x20 %xp = getelementptr inbounds float, ptr addrspace(1) %x_ptr, i64 %xi\n\
+         \x20 %xv = load <4 x float>, ptr addrspace(1) %xp, align 4\n\
+         \x20 br label %quant\n\n\
+         quant:\n\
+         \x20 %vec = phi <4 x float> [ zeroinitializer, %calc ], [ %xv, %do_load ]\n\
+         \x20 %x0 = extractelement <4 x float> %vec, i32 0\n\
+         \x20 %x1 = extractelement <4 x float> %vec, i32 1\n\
+         \x20 %x2 = extractelement <4 x float> %vec, i32 2\n\
+         \x20 %x3 = extractelement <4 x float> %vec, i32 3\n\
+         \x20 %a0 = call float @llvm.fabs.f32(float %x0)\n\
+         \x20 %a1 = call float @llvm.fabs.f32(float %x1)\n\
+         \x20 %a2 = call float @llvm.fabs.f32(float %x2)\n\
+         \x20 %a3 = call float @llvm.fabs.f32(float %x3)\n\
+         \x20 %m01 = call float @llvm.maxnum.f32(float %a0, float %a1)\n\
+         \x20 %m23 = call float @llvm.maxnum.f32(float %a2, float %a3)\n\
+         \x20 %mloc = call float @llvm.maxnum.f32(float %m01, float %m23)\n",
+    );
+    let amax = emit_swizzle_reduce_f32(out, "qq_mx", "%mloc", &SW8, true);
+    let _ = write!(
+        out,
+        "  %qd = fmul float {amax}, {INV_127_F64}\n\
+         \x20 %qnz = fcmp one float {amax}, 0.0\n\
+         \x20 %q_rcp = call float @llvm.amdgcn.rcp.f32(float {amax})\n\
+         \x20 %invd_r = fmul float %q_rcp, 127.0\n\
+         \x20 %qinv = select i1 %qnz, float %invd_r, float 0.0\n\
+         \x20 %sc0 = fmul float %x0, %qinv\n\
+         \x20 %sc1 = fmul float %x1, %qinv\n\
+         \x20 %sc2 = fmul float %x2, %qinv\n\
+         \x20 %sc3 = fmul float %x3, %qinv\n\
+         \x20 %rd0 = call float @llvm.round.f32(float %sc0)\n\
+         \x20 %rd1 = call float @llvm.round.f32(float %sc1)\n\
+         \x20 %rd2 = call float @llvm.round.f32(float %sc2)\n\
+         \x20 %rd3 = call float @llvm.round.f32(float %sc3)\n\
+         \x20 %q0 = fptosi float %rd0 to i32\n\
+         \x20 %q1 = fptosi float %rd1 to i32\n\
+         \x20 %q2 = fptosi float %rd2 to i32\n\
+         \x20 %q3 = fptosi float %rd3 to i32\n\
+         \x20 %sum01 = add i32 %q0, %q1\n\
+         \x20 %sum23 = add i32 %q2, %q3\n\
+         \x20 %sloc = add i32 %sum01, %sum23\n\
+         \x20 %b0 = and i32 %q0, 255\n\
+         \x20 %b1r = and i32 %q1, 255\n\
+         \x20 %b1 = shl i32 %b1r, 8\n\
+         \x20 %b2r = and i32 %q2, 255\n\
+         \x20 %b2 = shl i32 %b2r, 16\n\
+         \x20 %b3 = shl i32 %q3, 24\n\
+         \x20 %p01 = or i32 %b0, %b1\n\
+         \x20 %p23 = or i32 %b2, %b3\n\
+         \x20 %qs_word = or i32 %p01, %p23\n\
+         \x20 %srq64 = zext i32 %n_blks_row to i64\n\
+         \x20 %blk64 = zext i32 %blk to i64\n\
+         \x20 %qblk0 = mul i64 %row64, %srq64\n\
+         \x20 %qblk = add i64 %qblk0, %blk64\n\
+         \x20 %qbyte = mul i64 %qblk, 36\n\
+         \x20 %lane_off = add i32 %lane4, 4\n\
+         \x20 %lane_off64 = zext i32 %lane_off to i64\n\
+         \x20 %qoff = add i64 %qbyte, %lane_off64\n\
+         \x20 %qp = getelementptr inbounds i8, ptr addrspace(1) %vy_ptr, i64 %qoff\n\
+         \x20 store i32 %qs_word, ptr addrspace(1) %qp, align 4\n"
+    );
+    let mut scur = "%sloc".to_owned();
+    for (step, mask) in SW8 {
+        let _ = write!(
+            out,
+            "  %qq_ssw_{step} = call i32 @llvm.amdgcn.ds.swizzle(i32 {scur}, i32 {mask})\n\
+             \x20 %qq_ss_{step} = add i32 {scur}, %qq_ssw_{step}\n"
+        );
+        scur = format!("%qq_ss_{step}");
+    }
+    let _ = write!(
+        out,
+        "  %is_l0 = icmp eq i32 %lane8, 0\n\
+         \x20 br i1 %is_l0, label %wr_ds, label %exit\n\n\
+         wr_ds:\n\
+         \x20 %dh = fptrunc float %qd to half\n\
+         \x20 %sumf = sitofp i32 {scur} to float\n\
+         \x20 %dsf = fmul float %qd, %sumf\n\
+         \x20 %sh = fptrunc float %dsf to half\n\
+         \x20 %d16 = bitcast half %dh to i16\n\
+         \x20 %s16 = bitcast half %sh to i16\n\
+         \x20 %d32 = zext i16 %d16 to i32\n\
+         \x20 %s32 = zext i16 %s16 to i32\n\
+         \x20 %s32hi = shl i32 %s32, 16\n\
+         \x20 %ds32 = or i32 %d32, %s32hi\n\
+         \x20 %dsp = getelementptr inbounds i8, ptr addrspace(1) %vy_ptr, i64 %qbyte\n\
+         \x20 store i32 %ds32, ptr addrspace(1) %dsp, align 4\n\
+         \x20 br label %exit\n\n\
+         exit:\n\
+         \x20 ret void\n\
+         }}\n\n"
+    );
+}
+
 pub(crate) fn append_hybrid_ops_llvm_ir(out: &mut String, target: IsaTarget) {
     emit_bf16_gemv_w64_kernel(out, target, 4);
     emit_topk_moe_w64_kernel(out, target, 4);
@@ -7568,6 +7797,125 @@ pub(crate) fn append_hybrid_ops_llvm_ir(out: &mut String, target: IsaTarget) {
     emit_unary_gated_mmq_q8_1_d4_kernel(out, 5);
     emit_rms_norm_f32_w64_kernel(out, target, mm_ids_attr);
     emit_unary_silu_q8_1_kernel(out, 6);
+    emit_quantize_q8_1_f32_kernel(out, 4);
+    emit_unary_silu_add_f32_kernel(out, 6);
+}
+
+fn emit_unary_silu_add_f32_kernel(out: &mut String, attr_idx: u32) {
+    const LOG2E_F64: &str = "0x3FF7154760000000";
+    let kname = GGML_UNARY_SILU_ADD_F32_KERNEL_NAME;
+    // Pointer args omit `noalias` because callers may legally alias in-place
+    // (`dst_f32_ptr == x_ptr`, `dst_ptr == other_ptr`, `dst_ptr == dst_f32_ptr`, etc.).
+    let _ = writeln!(
+        out,
+        "define amdgpu_kernel void @{kname}(\
+         ptr addrspace(1) readonly %x_ptr, \
+         ptr addrspace(1) readonly %other_ptr, \
+         ptr addrspace(1) readonly %src2_ptr, \
+         ptr addrspace(1) writeonly %dst_f32_ptr, \
+         ptr addrspace(1) writeonly %dst_ptr, \
+         i32 %k, i32 %flags) #{attr_idx} {{"
+    );
+    let _ = write!(
+        out,
+        "entry:\n\
+         \x20 %tid = call i32 @llvm.amdgcn.workitem.id.x()\n\
+         \x20 %wg = call i32 @llvm.amdgcn.workgroup.id.x()\n\
+         \x20 %base = shl i32 %wg, 8\n\
+         \x20 %idx32 = add i32 %base, %tid\n\
+         \x20 %has_s2_b = and i32 %flags, 1\n\
+         \x20 %has_s2 = icmp ne i32 %has_s2_b, 0\n\
+         \x20 %wr_f32_b = and i32 %flags, 2\n\
+         \x20 %wr_f32 = icmp ne i32 %wr_f32_b, 0\n\
+         \x20 %vec4_b = and i32 %flags, 4\n\
+         \x20 %is_vec4 = icmp ne i32 %vec4_b, 0\n\
+         \x20 br i1 %is_vec4, label %v4_chk, label %sc_chk\n\n\
+         v4_chk:\n\
+         \x20 %k4 = lshr i32 %k, 2\n\
+         \x20 %v4_ok = icmp ult i32 %idx32, %k4\n\
+         \x20 br i1 %v4_ok, label %v4_body, label %exit\n\n\
+         v4_body:\n\
+         \x20 %v4_i64 = zext i32 %idx32 to i64\n\
+         \x20 %v4_xp = getelementptr inbounds <4 x float>, ptr addrspace(1) %x_ptr, i64 %v4_i64\n\
+         \x20 %v4_op = getelementptr inbounds <4 x float>, ptr addrspace(1) %other_ptr, i64 %v4_i64\n\
+         \x20 %v4_x = load <4 x float>, ptr addrspace(1) %v4_xp, align 16\n\
+         \x20 %v4_o = load <4 x float>, ptr addrspace(1) %v4_op, align 16\n"
+    );
+    for c in 0..4 {
+        let _ = write!(
+            out,
+            "  %v4_x{c} = extractelement <4 x float> %v4_x, i32 {c}\n\
+             \x20 %v4_nx{c} = fsub float 0.0, %v4_x{c}\n\
+             \x20 %v4_nl{c} = fmul float %v4_nx{c}, {LOG2E_F64}\n\
+             \x20 %v4_ex{c} = call float @llvm.exp2.f32(float %v4_nl{c})\n\
+             \x20 %v4_dn{c} = fadd float 1.0, %v4_ex{c}\n\
+             \x20 %v4_rc{c} = call float @llvm.amdgcn.rcp.f32(float %v4_dn{c})\n\
+             \x20 %v4_sv{c} = fmul float %v4_x{c}, %v4_rc{c}\n"
+        );
+    }
+    out.push_str(
+        "  %v4_sva = insertelement <4 x float> poison, float %v4_sv0, i32 0\n\
+         \x20 %v4_svb = insertelement <4 x float> %v4_sva, float %v4_sv1, i32 1\n\
+         \x20 %v4_svc = insertelement <4 x float> %v4_svb, float %v4_sv2, i32 2\n\
+         \x20 %v4_sv = insertelement <4 x float> %v4_svc, float %v4_sv3, i32 3\n\
+         \x20 br i1 %wr_f32, label %v4_wr_f32, label %v4_add\n\n\
+         v4_wr_f32:\n\
+         \x20 %v4_fp = getelementptr inbounds <4 x float>, ptr addrspace(1) %dst_f32_ptr, i64 %v4_i64\n\
+         \x20 store <4 x float> %v4_sv, ptr addrspace(1) %v4_fp, align 16\n\
+         \x20 br label %v4_add\n\n\
+         v4_add:\n\
+         \x20 %v4_sum0 = fadd <4 x float> %v4_sv, %v4_o\n\
+         \x20 br i1 %has_s2, label %v4_s2, label %v4_st\n\n\
+         v4_s2:\n\
+         \x20 %v4_s2p = getelementptr inbounds <4 x float>, ptr addrspace(1) %src2_ptr, i64 %v4_i64\n\
+         \x20 %v4_s2v = load <4 x float>, ptr addrspace(1) %v4_s2p, align 16\n\
+         \x20 %v4_sum1 = fadd <4 x float> %v4_sum0, %v4_s2v\n\
+         \x20 br label %v4_st\n\n\
+         v4_st:\n\
+         \x20 %v4_res = phi <4 x float> [ %v4_sum0, %v4_add ], [ %v4_sum1, %v4_s2 ]\n\
+         \x20 %v4_dp = getelementptr inbounds <4 x float>, ptr addrspace(1) %dst_ptr, i64 %v4_i64\n\
+         \x20 store <4 x float> %v4_res, ptr addrspace(1) %v4_dp, align 16\n\
+         \x20 br label %exit\n\n\
+         sc_chk:\n\
+         \x20 %sc_ok = icmp ult i32 %idx32, %k\n\
+         \x20 br i1 %sc_ok, label %sc_body, label %exit\n\n\
+         sc_body:\n\
+         \x20 %sc_i64 = zext i32 %idx32 to i64\n\
+         \x20 %sc_xp = getelementptr inbounds float, ptr addrspace(1) %x_ptr, i64 %sc_i64\n\
+         \x20 %sc_op = getelementptr inbounds float, ptr addrspace(1) %other_ptr, i64 %sc_i64\n\
+         \x20 %sc_x = load float, ptr addrspace(1) %sc_xp, align 4\n\
+         \x20 %sc_o = load float, ptr addrspace(1) %sc_op, align 4\n\
+         \x20 %sc_nx = fsub float 0.0, %sc_x\n",
+    );
+    let _ = write!(
+        out,
+        "  %sc_nl = fmul float %sc_nx, {LOG2E_F64}\n\
+         \x20 %sc_ex = call float @llvm.exp2.f32(float %sc_nl)\n\
+         \x20 %sc_dn = fadd float 1.0, %sc_ex\n\
+         \x20 %sc_rc = call float @llvm.amdgcn.rcp.f32(float %sc_dn)\n\
+         \x20 %sc_sv = fmul float %sc_x, %sc_rc\n\
+         \x20 br i1 %wr_f32, label %sc_wr_f32, label %sc_add\n\n\
+         sc_wr_f32:\n\
+         \x20 %sc_fp = getelementptr inbounds float, ptr addrspace(1) %dst_f32_ptr, i64 %sc_i64\n\
+         \x20 store float %sc_sv, ptr addrspace(1) %sc_fp, align 4\n\
+         \x20 br label %sc_add\n\n\
+         sc_add:\n\
+         \x20 %sc_sum0 = fadd float %sc_sv, %sc_o\n\
+         \x20 br i1 %has_s2, label %sc_s2, label %sc_st\n\n\
+         sc_s2:\n\
+         \x20 %sc_s2p = getelementptr inbounds float, ptr addrspace(1) %src2_ptr, i64 %sc_i64\n\
+         \x20 %sc_s2v = load float, ptr addrspace(1) %sc_s2p, align 4\n\
+         \x20 %sc_sum1 = fadd float %sc_sum0, %sc_s2v\n\
+         \x20 br label %sc_st\n\n\
+         sc_st:\n\
+         \x20 %sc_res = phi float [ %sc_sum0, %sc_add ], [ %sc_sum1, %sc_s2 ]\n\
+         \x20 %sc_dp = getelementptr inbounds float, ptr addrspace(1) %dst_ptr, i64 %sc_i64\n\
+         \x20 store float %sc_res, ptr addrspace(1) %sc_dp, align 4\n\
+         \x20 br label %exit\n\n\
+         exit:\n\
+         \x20 ret void\n\
+         }}\n\n"
+    );
 }
 
 #[cfg(test)]
@@ -9916,8 +10264,8 @@ mod tests {
 
     #[test]
     fn quantize_mmq_q8_1_d4_llvm_ir_validates_all_targets() {
-        assert_eq!(crate::q4_gemv::Q4_GEMV_AOT_TAG, b"; AMDA_Q4_GEMV_MODULE v28");
-        assert_eq!(HYBRID_OPS_KERNEL_COUNT, 20);
+        assert_eq!(crate::q4_gemv::Q4_GEMV_AOT_TAG, b"; AMDA_Q4_GEMV_MODULE v30");
+        assert_eq!(HYBRID_OPS_KERNEL_COUNT, 22);
 
         for target in [
             IsaTarget::Gfx942,
@@ -10844,6 +11192,49 @@ mod tests {
     }
 
     #[test]
+    fn unary_silu_add_f32_metadata_pack_ir_and_validate() {
+        let ka = pack_ggml_unary_silu_add_f32_kernargs(
+            0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 8192, 7,
+        );
+        assert_eq!(ka.len(), GGML_UNARY_SILU_ADD_F32_KERNARG_BYTES as usize);
+        assert_eq!(u64::from_le_bytes(ka[0..8].try_into().unwrap()), 0x1000);
+        assert_eq!(u64::from_le_bytes(ka[8..16].try_into().unwrap()), 0x2000);
+        assert_eq!(u64::from_le_bytes(ka[16..24].try_into().unwrap()), 0x3000);
+        assert_eq!(u64::from_le_bytes(ka[24..32].try_into().unwrap()), 0x4000);
+        assert_eq!(u64::from_le_bytes(ka[32..40].try_into().unwrap()), 0x5000);
+        assert_eq!(u32::from_le_bytes(ka[40..44].try_into().unwrap()), 8192);
+        assert_eq!(u32::from_le_bytes(ka[44..48].try_into().unwrap()), 7);
+
+        for target in [
+            IsaTarget::Gfx942,
+            IsaTarget::Gfx950,
+            IsaTarget::Gfx1100,
+            IsaTarget::Gfx1200,
+        ] {
+            let meta = unary_silu_add_f32_kernel_metadata(target);
+            assert_eq!(meta.name, GGML_UNARY_SILU_ADD_F32_KERNEL_NAME);
+            assert_eq!(meta.kernarg_segment_size, 48);
+            assert_eq!(meta.group_segment_fixed_size, 0);
+            assert_eq!(meta.max_flat_workgroup_size, 256);
+
+            let ir = crate::q4_gemv::emit_q4_gemv_module_llvm_ir(target);
+            let marker = format!("define amdgpu_kernel void @{GGML_UNARY_SILU_ADD_F32_KERNEL_NAME}(");
+            let start = ir.find(&marker).expect("missing unary_silu_add_f32 def");
+            let rest = &ir[start..];
+            let end = rest.find("\n}\n").expect("closing brace");
+            let fn_ir = &rest[..end + 2];
+            assert!(fn_ir.contains("@llvm.amdgcn.rcp.f32("));
+            assert!(fn_ir.contains("@llvm.exp2.f32("));
+            assert!(fn_ir.contains("load <4 x float>, ptr addrspace(1) %v4_xp, align 16"));
+            assert!(!fn_ir.contains("fdiv float"));
+            assert!(!fn_ir.contains("s.barrier"));
+            assert!(!fn_ir.contains("noalias"));
+            crate::ir::validate_llvm_ir(&ir)
+                .unwrap_or_else(|e| panic!("{target} IR invalid: {e}"));
+        }
+    }
+
+    #[test]
     fn unary_silu_q8_1_metadata_pack_and_ir_validate() {
         let ka = pack_ggml_unary_silu_q8_1_kernargs(0x1000, 0x2000, 0x3000, 512, 4, 512, 16);
         assert_eq!(ka.len(), GGML_UNARY_SILU_Q8_1_KERNARG_BYTES as usize);
@@ -10885,6 +11276,156 @@ mod tests {
             );
             crate::ir::validate_llvm_ir(&ir)
                 .unwrap_or_else(|e| panic!("{target} IR invalid: {e}"));
+        }
+    }
+
+    #[test]
+    fn quantize_q8_1_f32_metadata_pack_ir_and_cpu_reference() {
+        let ka = pack_ggml_quantize_q8_1_f32_kernargs(0x1000, 0x2000, 640, 512, 8, 16);
+        assert_eq!(ka.len(), GGML_QUANTIZE_Q8_1_F32_KERNARG_BYTES as usize);
+        assert_eq!(u64::from_le_bytes(ka[0..8].try_into().unwrap()), 0x1000);
+        assert_eq!(u64::from_le_bytes(ka[8..16].try_into().unwrap()), 0x2000);
+        assert_eq!(u64::from_le_bytes(ka[16..24].try_into().unwrap()), 640);
+        assert_eq!(u32::from_le_bytes(ka[24..28].try_into().unwrap()), 512);
+        assert_eq!(u32::from_le_bytes(ka[28..32].try_into().unwrap()), 8);
+        assert_eq!(u32::from_le_bytes(ka[32..36].try_into().unwrap()), 16);
+
+        for target in [
+            IsaTarget::Gfx942,
+            IsaTarget::Gfx950,
+            IsaTarget::Gfx1100,
+            IsaTarget::Gfx1200,
+        ] {
+            let meta = quantize_q8_1_f32_kernel_metadata(target);
+            assert_eq!(meta.name, GGML_QUANTIZE_Q8_1_F32_KERNEL_NAME);
+            assert_eq!(meta.kernarg_segment_size, 40);
+            assert_eq!(meta.group_segment_fixed_size, 0);
+            assert_eq!(meta.max_flat_workgroup_size, 64);
+
+            let ir = crate::q4_gemv::emit_q4_gemv_module_llvm_ir(target);
+            let marker = format!("define amdgpu_kernel void @{GGML_QUANTIZE_Q8_1_F32_KERNEL_NAME}(");
+            let start = ir.find(&marker).expect("missing quantize_q8_1_f32 def");
+            let rest = &ir[start..];
+            let end = rest.find("\n}\n").expect("closing brace");
+            let fn_ir = &rest[..end + 2];
+            assert!(fn_ir.contains(") #4 {"), "expected 64-thread attr #4 on {target}");
+            assert!(fn_ir.contains("load <4 x float>"));
+            assert!(fn_ir.contains("store i32 %qs_word"));
+            assert!(fn_ir.contains("@llvm.amdgcn.rcp.f32("));
+            assert!(fn_ir.contains("@llvm.amdgcn.ds.swizzle("));
+            assert!(!fn_ir.contains("fdiv float"), "quantize_q8_1_f32 must not use fdiv on {target}");
+            assert!(!fn_ir.contains("s.barrier"), "quantize_q8_1_f32 must be barrier-free on {target}");
+            assert!(!fn_ir.contains("addrspace(3)"), "quantize_q8_1_f32 must use zero LDS on {target}");
+            assert_eq!(fn_ir.matches("@llvm.amdgcn.ds.swizzle(").count(), 6);
+            crate::ir::validate_llvm_ir(&ir)
+                .unwrap_or_else(|e| panic!("{target} IR invalid: {e}"));
+        }
+
+        // Numerical CPU reference check: `rcp.f32` + 8-lane vec4 packing vs ggml `quantize_q8_1`.
+        let f32_to_f16_bits = |val: f32| -> u16 {
+            let bits = val.to_bits();
+            let sign = ((bits >> 16) & 0x8000) as u16;
+            let exp = ((bits >> 23) & 0xff) as i32;
+            let mant = bits & 0x007f_ffff;
+            if exp == 255 {
+                return sign | 0x7c00 | if mant != 0 { 0x0200 } else { 0 };
+            }
+            let h_exp = exp - 127 + 15;
+            if h_exp >= 31 {
+                return sign | 0x7c00;
+            }
+            if h_exp <= 0 {
+                if h_exp < -10 {
+                    return sign;
+                }
+                let m = (mant | 0x0080_0000) >> (1 - h_exp);
+                let rounded = (m + 0x0000_1000) >> 13;
+                return sign | (rounded as u16);
+            }
+            let h_mant = (mant + 0x0000_1000) >> 13;
+            if h_mant == 0x0400 {
+                sign | (((h_exp + 1) as u16) << 10)
+            } else {
+                sign | ((h_exp as u16) << 10) | (h_mant as u16)
+            }
+        };
+        let n_cols = 64usize;
+        let nrows = 3usize;
+        let s01 = 96usize;
+        let n_blks_row = 3usize; // includes 1 zero-padded trailing block per row
+        let mut x = vec![0.0f32; nrows * s01];
+        for r in 0..nrows {
+            for c in 0..n_cols {
+                // Row 1 is all zeros to exercise the amax == 0 branch.
+                x[r * s01 + c] = if r == 1 {
+                    0.0
+                } else {
+                    ((r * 13 + c * 7) as f32 * 0.137).sin() * (r as f32 + 0.5)
+                };
+            }
+        }
+        let mut sim = vec![0u8; nrows * n_blks_row * 36];
+        let mut ref_out = vec![0u8; nrows * n_blks_row * 36];
+        let inv_127 = 1.0f32 / 127.0f32;
+        for r in 0..nrows {
+            for blk in 0..n_blks_row {
+                let mut lane_vals = [[0.0f32; 4]; 8];
+                for (lane, lv) in lane_vals.iter_mut().enumerate() {
+                    let col = blk * 32 + lane * 4;
+                    if col < n_cols {
+                        for (j, slot) in lv.iter_mut().enumerate() {
+                            *slot = x[r * s01 + col + j];
+                        }
+                    }
+                }
+                let amax = lane_vals
+                    .iter()
+                    .flatten()
+                    .fold(0.0f32, |m, &v| m.max(v.abs()));
+                let qd = amax * inv_127;
+                let qinv = if amax != 0.0 { (1.0f32 / amax) * 127.0 } else { 0.0 };
+                let base = (r * n_blks_row + blk) * 36;
+                let mut sum_sim = 0i32;
+                for (lane, lv) in lane_vals.iter().enumerate() {
+                    let mut word = 0u32;
+                    for (j, &v) in lv.iter().enumerate() {
+                        let q = (v * qinv).round() as i32;
+                        sum_sim += q;
+                        word |= ((q & 0xff) as u32) << (j * 8);
+                    }
+                    sim[base + 4 + lane * 4..base + 8 + lane * 4]
+                        .copy_from_slice(&word.to_le_bytes());
+                }
+                let ds_sim = u32::from(f32_to_f16_bits(qd))
+                    | (u32::from(f32_to_f16_bits(qd * sum_sim as f32)) << 16);
+                sim[base..base + 4].copy_from_slice(&ds_sim.to_le_bytes());
+
+                // ggml reference using exact fdiv.
+                let d_ref = amax / 127.0f32;
+                let mut sum_ref = 0i32;
+                for (lane, lv) in lane_vals.iter().enumerate() {
+                    for (j, &v) in lv.iter().enumerate() {
+                        let q = if amax == 0.0 { 0 } else { (v / d_ref).round() as i32 };
+                        sum_ref += q;
+                        ref_out[base + 4 + lane * 4 + j] = (q as i8) as u8;
+                    }
+                }
+                let ds_ref = u32::from(f32_to_f16_bits(d_ref))
+                    | (u32::from(f32_to_f16_bits(d_ref * sum_ref as f32)) << 16);
+                ref_out[base..base + 4].copy_from_slice(&ds_ref.to_le_bytes());
+
+                assert_eq!(&sim[base + 4..base + 36], &ref_out[base + 4..base + 36]);
+                assert_eq!(&sim[base..base + 4], &ref_out[base..base + 4]);
+            }
+        }
+        // Zero row and padded trailing block must emit all zeros.
+        for blk in 0..n_blks_row {
+            let b = (n_blks_row + blk) * 36;
+            assert!(sim[b..b + 36].iter().all(|&v| v == 0));
+        }
+        for r in 0..nrows {
+            let b = (r * n_blks_row + 2) * 36;
+            assert!(sim[b..b + 36].iter().all(|&v| v == 0));
         }
     }
 }

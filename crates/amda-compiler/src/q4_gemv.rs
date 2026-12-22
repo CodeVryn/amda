@@ -15,7 +15,7 @@ use std::fmt::Write as _;
 /// Sentinel string passed to `cuModuleLoadData` to request the native quantized GEMV module.
 pub const Q4_GEMV_MODULE_SENTINEL: &str = "; AMDA_Q4_GEMV_MODULE";
 /// Versioned AOT / artifact-cache key tag for the multi-kernel quantized GEMV module.
-pub const Q4_GEMV_AOT_TAG: &[u8] = b"; AMDA_Q4_GEMV_MODULE v28";
+pub const Q4_GEMV_AOT_TAG: &[u8] = b"; AMDA_Q4_GEMV_MODULE v30";
 /// Maximum contraction width `K` (`ncols_x`) supported by native `mmvq` (`909 * 32 = 29,088`).
 pub const GGML_MMVQ_MAX_LDS_NCOLS: u32 = 29_088;
 /// Exported kernel symbol name for native `Q4_0 × F32 -> F32` GEMV.
@@ -89,6 +89,10 @@ pub const GGML_MMVQ_W256_F32_Q8_0_KERNEL_NAME: &str = "amda_ggml_mmvq_w256_f32_q
 
 /// `AMDA_Q4_GEMV_MODULE` kernel count (`1` + `16` mmvq + `16` qkv3 + `1` rms + `1` fattn_combine + `8` glu_q8_1 + `1` rope + `1` w256_f32_q8_0 + hybrid_ops).
 pub const Q4_GEMV_KERNEL_COUNT: usize = 45 + crate::hybrid_ops::HYBRID_OPS_KERNEL_COUNT;
+/// Legacy `v29` embedded AOT kernel count (prior to optional `unary_silu_add_f32`).
+pub const Q4_GEMV_V29_KERNEL_COUNT: usize = 45 + 21;
+/// Legacy `v28` embedded AOT kernel count (prior to optional `quantize_q8_1_f32`).
+pub const Q4_GEMV_V28_KERNEL_COUNT: usize = 45 + 20;
 /// Legacy `v27` embedded AOT kernel count (prior to optional `unary_silu_q8_1` and `mmvq_w256_f32_q8_0`).
 pub const Q4_GEMV_V27_KERNEL_COUNT: usize = 44 + 19;
 /// Legacy `v26` embedded AOT kernel count (prior to optional `unary_gated_mmq_q8_1_d4` and `rms_norm_f32_w64`).

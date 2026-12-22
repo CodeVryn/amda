@@ -1,10 +1,11 @@
 //! Native AMDGPU Matrix-Core (`v_mfma_i32_16x16x32_i8` / `v_wmma_i32_16x16x16_iu8`) Quantized
 //! Prefill `MMQ` (`mul_mat_q`) LLVM IR emitter and `llama.cpp` ABI interceptor.
 //!
-//! Emits a single multi-entry `amdgcn-amd-amdhsa` HSACO module containing 70 matrix-core MMQ
+//! Emits a single multi-entry `amdgcn-amd-amdhsa` HSACO module containing 84 matrix-core MMQ
 //! kernels across all 7 supported quantized formats (`Q4_0`, `Q4_1`, `Q8_0`, `Q4_K`, `Q5_K`,
-//! `Q6_K`, `IQ4_XS`) and 10 tile geometries (`t64x32`, `t64x64`, `t128x64`, `t128x64_sb`,
-//! `glu_t64x64`, `id_t64x32`, `id_t64x32_sb`, `id_t64x64`, `id_glu_t64x32`, `id_glu_t64x32_sb`).
+//! `Q6_K`, `IQ4_XS`) and 12 tile geometries (`t64x32`, `t64x32_sb`, `t64x64`, `t64x64_sb`,
+//! `t128x64`, `t128x64_sb`, `glu_t64x64`, `id_t64x32`, `id_t64x32_sb`, `id_t64x64`,
+//! `id_glu_t64x32`, `id_glu_t64x32_sb`).
 
 use crate::error::CompileError;
 use crate::q4_gemv::GgmlMmQuantType;
@@ -14,7 +15,7 @@ use std::fmt::Write as _;
 /// Sentinel string passed to `cuModuleLoadData` to request the native matrix-core MMQ module.
 pub const MMQ_MODULE_SENTINEL: &str = "; AMDA_MMQ_MODULE";
 /// Versioned AOT / artifact-cache key tag for the multi-kernel matrix-core MMQ module.
-pub const MMQ_AOT_TAG: &[u8] = b"; AMDA_MMQ_MODULE v11";
+pub const MMQ_AOT_TAG: &[u8] = b"; AMDA_MMQ_MODULE v12";
 /// Workgroup thread count shared across all native `amda_ggml_mmq_*` kernels (`256` threads).
 pub const GGML_MMQ_THREADS: u32 = 256;
 /// Kernarg segment byte size for `amda_ggml_mmq_*` (`6` pointers + `20` scalars = `128` B).
@@ -25,8 +26,10 @@ pub const MMQ_LEGACY_KERNEL_COUNT: usize = 49;
 pub const MMQ_V9_KERNEL_COUNT: usize = 56;
 /// Number of kernels exported by `v10` AOT bundles (`9` tile variants × `7` quant types).
 pub const MMQ_V10_KERNEL_COUNT: usize = 63;
-/// Number of kernels exported by [`emit_mmq_module_llvm_ir`] (`10` tile variants × `7` quant types).
-pub const MMQ_KERNEL_COUNT: usize = 70;
+/// Number of kernels exported by `v11` AOT bundles (`10` tile variants × `7` quant types).
+pub const MMQ_V11_KERNEL_COUNT: usize = 70;
+/// Number of kernels exported by [`emit_mmq_module_llvm_ir`] (`12` tile variants × `7` quant types).
+pub const MMQ_KERNEL_COUNT: usize = 84;
 
 const LDS_ROW_STRIDE_I32: u32 = 36;
 
@@ -88,8 +91,12 @@ impl MmqArch {
 pub enum MmqTileVariant {
     /// `64×32×128` unfused tile (`256` threads) for high CU occupancy on `pp128` and narrow K/V.
     T64x32,
+    /// Single-buffered `64×32×128` unfused tile (`15,360 B` LDS on `Q8_0`/`Q4_0`/`IQ4_XS`, 3–4 WGs/CU on CDNA3).
+    T64x32Sb,
     /// `64×64×128` unfused tile (`256` threads) with doubled `Y` reuse & zero spills on CDNA `pp512+`.
     T64x64,
+    /// Single-buffered `64×64×128` unfused tile (`20,480 B` LDS on `Q8_0`/`Q4_0`/`IQ4_XS`, 2–3 WGs/CU on CDNA3).
+    T64x64Sb,
     /// `128×64×128` unfused tile (`256` threads) for high arithmetic intensity on RDNA `pp512+`.
     T128x64,
     /// Single-buffered `128×64×128` unfused tile (`2` WGs/CU on CDNA3 when LDS `<= 32 KiB`).
@@ -109,10 +116,12 @@ pub enum MmqTileVariant {
 }
 
 impl MmqTileVariant {
-    /// All tile variants emitted per quantization format (`10 * 7 = 70` kernels total).
-    pub const ALL: [Self; 10] = [
+    /// All tile variants emitted per quantization format (`12 * 7 = 84` kernels total).
+    pub const ALL: [Self; 12] = [
         Self::T64x32,
+        Self::T64x32Sb,
         Self::T64x64,
+        Self::T64x64Sb,
         Self::T128x64,
         Self::T128x64Sb,
         Self::GluT64x64,
@@ -127,7 +136,9 @@ impl MmqTileVariant {
     pub const fn suffix(self) -> &'static str {
         match self {
             Self::T64x32 => "t64x32",
+            Self::T64x32Sb => "t64x32_sb",
             Self::T64x64 => "t64x64",
+            Self::T64x64Sb => "t64x64_sb",
             Self::T128x64 => "t128x64",
             Self::T128x64Sb => "t128x64_sb",
             Self::GluT64x64 => "glu_t64x64",
@@ -143,7 +154,9 @@ impl MmqTileVariant {
     pub const fn bm(self) -> u32 {
         match self {
             Self::T64x32
+            | Self::T64x32Sb
             | Self::T64x64
+            | Self::T64x64Sb
             | Self::GluT64x64
             | Self::IdT64x32
             | Self::IdT64x32Sb
@@ -158,11 +171,17 @@ impl MmqTileVariant {
     pub const fn bn(self) -> u32 {
         match self {
             Self::T64x32
+            | Self::T64x32Sb
             | Self::IdT64x32
             | Self::IdT64x32Sb
             | Self::IdGluT64x32
             | Self::IdGluT64x32Sb => 32,
-            Self::T64x64 | Self::T128x64 | Self::T128x64Sb | Self::GluT64x64 | Self::IdT64x64 => 64,
+            Self::T64x64
+            | Self::T64x64Sb
+            | Self::T128x64
+            | Self::T128x64Sb
+            | Self::GluT64x64
+            | Self::IdT64x64 => 64,
         }
     }
 
@@ -190,6 +209,7 @@ impl MmqTileVariant {
         match (self, arch) {
             (
                 Self::T64x32
+                | Self::T64x32Sb
                 | Self::IdT64x32
                 | Self::IdT64x32Sb
                 | Self::IdGluT64x32
@@ -198,15 +218,19 @@ impl MmqTileVariant {
             ) => (2, 1),
             (
                 Self::T64x32
+                | Self::T64x32Sb
                 | Self::IdT64x32
                 | Self::IdT64x32Sb
                 | Self::IdGluT64x32
                 | Self::IdGluT64x32Sb,
                 MmqArch::Gfx11Wmma | MmqArch::Gfx12Wmma,
             ) => (1, 1),
-            (Self::T64x64 | Self::GluT64x64 | Self::IdT64x64, MmqArch::CdnaMfma) => (2, 2),
             (
-                Self::T64x64 | Self::GluT64x64 | Self::IdT64x64,
+                Self::T64x64 | Self::T64x64Sb | Self::GluT64x64 | Self::IdT64x64,
+                MmqArch::CdnaMfma,
+            ) => (2, 2),
+            (
+                Self::T64x64 | Self::T64x64Sb | Self::GluT64x64 | Self::IdT64x64,
                 MmqArch::Gfx11Wmma | MmqArch::Gfx12Wmma,
             ) => (1, 2),
             (Self::T128x64 | Self::T128x64Sb, MmqArch::CdnaMfma) => (4, 2),
@@ -269,7 +293,14 @@ impl MmqTileVariant {
 
     const fn uses_double_buffer(self, arch: MmqArch, qtype: GgmlMmQuantType) -> bool {
         matches!(arch, MmqArch::CdnaMfma)
-            && !matches!(self, Self::IdT64x32Sb | Self::IdGluT64x32Sb | Self::T128x64Sb)
+            && !matches!(
+                self,
+                Self::T64x32Sb
+                    | Self::T64x64Sb
+                    | Self::IdT64x32Sb
+                    | Self::IdGluT64x32Sb
+                    | Self::T128x64Sb
+            )
             && !((self.has_glu() || matches!(self, Self::T128x64))
                 && matches!(qtype, GgmlMmQuantType::Q6K))
             && self.lds_bytes(qtype) * 2 + self.ids_lds_bytes() <= 65536
@@ -512,7 +543,13 @@ pub fn decode_ggml_mmq_launch_for_target(
                 MmqTileVariant::T128x64
             }
         } else if (ncols_dst >= 256 && nrows_x >= 512) || (ncols_dst >= 128 && nrows_x >= 1024) {
-            MmqTileVariant::T64x64
+            if std::env::var("AMDA_MMQ_T64_SB").as_deref() == Ok("1") {
+                MmqTileVariant::T64x64Sb
+            } else {
+                MmqTileVariant::T64x64
+            }
+        } else if std::env::var("AMDA_MMQ_T64_SB").as_deref() == Ok("1") {
+            MmqTileVariant::T64x32Sb
         } else {
             MmqTileVariant::T64x32
         }
@@ -944,7 +981,10 @@ fn emit_mmq_kernel(
         "#3"
     } else if (matches!(
         variant,
-        MmqTileVariant::IdT64x32Sb | MmqTileVariant::IdGluT64x32Sb
+        MmqTileVariant::T64x32Sb
+            | MmqTileVariant::T64x64Sb
+            | MmqTileVariant::IdT64x32Sb
+            | MmqTileVariant::IdGluT64x32Sb
     ) || (variant == MmqTileVariant::T128x64Sb
         && variant.total_lds_bytes(arch, qtype) <= 32_768))
         && arch == MmqArch::CdnaMfma
@@ -4070,9 +4110,12 @@ mod tests {
         assert_eq!(dec.split_k, 1);
         assert_eq!(dec.tmp_fixup_ptr, 0x4000_0000);
 
+        let prev_t64_sb = std::env::var("AMDA_MMQ_T64_SB").ok();
+        std::env::remove_var("AMDA_MMQ_T64_SB");
         let prev_sk_min = std::env::var("AMDA_MMQ_SPLITK_MIN_CHUNKS").ok();
         std::env::remove_var("AMDA_MMQ_SPLITK_MIN_CHUNKS");
         // With default `AMDA_MMQ_SPLITK_MIN_CHUNKS=16`, `n_chunks = 28` (`base_ctas = 112 < 228`) splits 3-way.
+        // Single-buffered `T64x32Sb`/`T64x64Sb` are opt-in (`AMDA_MMQ_T64_SB=1`) after MI300X A/B (`v30`).
         let dec_cdna =
             decode_ggml_mmq_launch_for_target(parsed, &meta, &ka, 304, true).expect("decode cdna pp128");
         assert_eq!(dec_cdna.variant, MmqTileVariant::T64x64);
@@ -4122,6 +4165,20 @@ mod tests {
         assert_eq!(dec_1x16_32.grid_dim, [1, 16, 4]);
         assert_eq!(dec_1x16_32.dst_clear_words, 512 * 64);
 
+        // `AMDA_MMQ_T64_SB=1` opts into single-buffered `T64x32Sb`/`T64x64Sb`.
+        std::env::set_var("AMDA_MMQ_T64_SB", "1");
+        let dec_1x16_sb =
+            decode_ggml_mmq_launch_for_target(parsed, &meta, &sk_ka, 304, true).expect("decode [1,16] sb");
+        assert_eq!(dec_1x16_sb.variant, MmqTileVariant::T64x32Sb);
+        wr_u32(&mut sk_ka, 13, 512);
+        wr_u32(&mut sk_ka, 17, 512);
+        let dec_8x8_sb =
+            decode_ggml_mmq_launch_for_target(parsed, &meta, &sk_ka, 304, true).expect("decode [8,8] sb");
+        assert_eq!(dec_8x8_sb.variant, MmqTileVariant::T64x64Sb);
+        std::env::remove_var("AMDA_MMQ_T64_SB");
+        wr_u32(&mut sk_ka, 13, 64);
+        wr_u32(&mut sk_ka, 17, 64);
+
         // Very small K (`n_chunks = 12`) stays `split_k = 1` even when override is lowered.
         wr_u3(&mut sk_ka, 12, 48); // n_chunks = 12 -> 12/8 = 1
         wr_u32(&mut sk_ka, 15, 48);
@@ -4166,6 +4223,10 @@ mod tests {
         assert_eq!(dec512_down.variant, MmqTileVariant::T64x64);
         assert_eq!(dec512_down.split_k, 1);
         assert_eq!(dec512_down.grid_dim, [56, 8, 1]);
+        match prev_t64_sb {
+            Some(v) => std::env::set_var("AMDA_MMQ_T64_SB", v),
+            None => std::env::remove_var("AMDA_MMQ_T64_SB"),
+        }
         wr_u3(&mut ka, 12, 112);
         wr_u32(&mut ka, 15, 112);
 
@@ -4464,6 +4525,88 @@ mod tests {
             MmqTileVariant::IdT64x32Sb.total_lds_bytes(MmqArch::CdnaMfma, GgmlMmQuantType::Iq4Xs),
             15_488
         );
+        // Verify single-buffered dense `T64x32Sb` and `T64x64Sb` stay strictly `<= 32,768 B` across all 7 quant types.
+        for qt in GgmlMmQuantType::MMQ_ALL {
+            for (v, expected_db) in [
+                (MmqTileVariant::T64x32Sb, MmqTileVariant::T64x32),
+                (MmqTileVariant::T64x64Sb, MmqTileVariant::T64x64),
+            ] {
+                let total = v.total_lds_bytes(MmqArch::CdnaMfma, qt);
+                assert!(
+                    !v.uses_double_buffer(MmqArch::CdnaMfma, qt),
+                    "expected single buffer for {v:?} {qt:?}"
+                );
+                assert!(
+                    expected_db.uses_double_buffer(MmqArch::CdnaMfma, qt),
+                    "expected double buffer for {expected_db:?} {qt:?}"
+                );
+                assert!(
+                    total <= 32_768,
+                    "{v:?} {qt:?} LDS {total} exceeds 32 KiB"
+                );
+                assert_eq!(
+                    total * 2,
+                    expected_db.total_lds_bytes(MmqArch::CdnaMfma, qt),
+                    "{v:?} {qt:?} LDS should be exactly half of {expected_db:?}"
+                );
+            }
+        }
+        assert_eq!(
+            MmqTileVariant::T64x32Sb.total_lds_bytes(MmqArch::CdnaMfma, GgmlMmQuantType::Q8_0),
+            15_360
+        );
+        assert_eq!(
+            MmqTileVariant::T64x32Sb.total_lds_bytes(MmqArch::CdnaMfma, GgmlMmQuantType::Q4_0),
+            15_360
+        );
+        assert_eq!(
+            MmqTileVariant::T64x32Sb.total_lds_bytes(MmqArch::CdnaMfma, GgmlMmQuantType::Q4_1),
+            16_896
+        );
+        assert_eq!(
+            MmqTileVariant::T64x32Sb.total_lds_bytes(MmqArch::CdnaMfma, GgmlMmQuantType::Q4K),
+            16_896
+        );
+        assert_eq!(
+            MmqTileVariant::T64x32Sb.total_lds_bytes(MmqArch::CdnaMfma, GgmlMmQuantType::Q5K),
+            16_896
+        );
+        assert_eq!(
+            MmqTileVariant::T64x32Sb.total_lds_bytes(MmqArch::CdnaMfma, GgmlMmQuantType::Q6K),
+            16_384
+        );
+        assert_eq!(
+            MmqTileVariant::T64x32Sb.total_lds_bytes(MmqArch::CdnaMfma, GgmlMmQuantType::Iq4Xs),
+            15_360
+        );
+        assert_eq!(
+            MmqTileVariant::T64x64Sb.total_lds_bytes(MmqArch::CdnaMfma, GgmlMmQuantType::Q8_0),
+            20_480
+        );
+        assert_eq!(
+            MmqTileVariant::T64x64Sb.total_lds_bytes(MmqArch::CdnaMfma, GgmlMmQuantType::Q4_0),
+            20_480
+        );
+        assert_eq!(
+            MmqTileVariant::T64x64Sb.total_lds_bytes(MmqArch::CdnaMfma, GgmlMmQuantType::Q4_1),
+            22_528
+        );
+        assert_eq!(
+            MmqTileVariant::T64x64Sb.total_lds_bytes(MmqArch::CdnaMfma, GgmlMmQuantType::Q4K),
+            22_528
+        );
+        assert_eq!(
+            MmqTileVariant::T64x64Sb.total_lds_bytes(MmqArch::CdnaMfma, GgmlMmQuantType::Q5K),
+            22_528
+        );
+        assert_eq!(
+            MmqTileVariant::T64x64Sb.total_lds_bytes(MmqArch::CdnaMfma, GgmlMmQuantType::Q6K),
+            21_504
+        );
+        assert_eq!(
+            MmqTileVariant::T64x64Sb.total_lds_bytes(MmqArch::CdnaMfma, GgmlMmQuantType::Iq4Xs),
+            20_480
+        );
     }
 
     #[test]
@@ -4511,6 +4654,18 @@ mod tests {
             .find(|l| l.starts_with("define amdgpu_kernel void @amda_ggml_mmq_t128x64_sb_q6_k("))
             .expect("dense sb q6k sig");
         assert!(d_sb_q6_sig.ends_with("#3 {"), "unexpected dense sb q6k attr: {d_sb_q6_sig}");
+        for kname in [
+            "amda_ggml_mmq_t64x32_sb_q8_0",
+            "amda_ggml_mmq_t64x64_sb_q8_0",
+            "amda_ggml_mmq_t64x32_sb_q6_k",
+            "amda_ggml_mmq_t64x64_sb_q6_k",
+        ] {
+            let sig = ir
+                .lines()
+                .find(|l| l.starts_with(&format!("define amdgpu_kernel void @{kname}(")))
+                .unwrap_or_else(|| panic!("missing sig for {kname}"));
+            assert!(sig.ends_with("#4 {"), "unexpected {kname} attr: {sig}");
+        }
 
         // Verify SB prefetch serialization fix: ALL global prefetches precede ALL LDS stores.
         let fn_body = |kname: &str| {
@@ -4597,6 +4752,47 @@ mod tests {
             last_id_pf < first_id_st,
             "IdT64x32Sb prefetches ({last_id_pf}) must all precede LDS stores ({first_id_st})"
         );
+
+        for (kname, yq_last) in [
+            ("amda_ggml_mmq_t64x32_sb_q8_0", "%sb_yq_lv_0 ="),
+            ("amda_ggml_mmq_t64x64_sb_q8_0", "%sb_yq_lv_1 ="),
+        ] {
+            let body = fn_body(kname);
+            let last_pf = [
+                "%sb_ys_lv =",
+                yq_last,
+                "%sb_u_0_wv0 =",
+                "%sb_u_0_w8 =",
+            ]
+            .iter()
+            .map(|s| body.find(s).unwrap_or_else(|| panic!("{kname} missing {s}")))
+            .max()
+            .unwrap();
+            let first_st = [
+                "%sb_ys_ys_dp =",
+                "%sb_ys_yqi_0 =",
+                "%sb_us_0_ast =",
+            ]
+            .iter()
+            .map(|s| body.find(s).unwrap_or_else(|| panic!("{kname} missing {s}")))
+            .min()
+            .unwrap();
+            assert!(
+                last_pf < first_st,
+                "{kname} prefetches ({last_pf}) must all precede LDS stores ({first_st})"
+            );
+        }
+
+        // Verify metadata integrity for all 84 emitted kernels (no invalid/overflowed fields).
+        let metas = mmq_module_kernel_metadata_list(IsaTarget::Gfx942);
+        assert_eq!(metas.len(), MMQ_KERNEL_COUNT);
+        for m in &metas {
+            assert_eq!(m.kernarg_segment_size, GGML_MMQ_KERNARG_BYTES);
+            assert_eq!(m.private_segment_fixed_size, 0);
+            assert_eq!(m.max_flat_workgroup_size, GGML_MMQ_THREADS);
+            assert!(m.group_segment_fixed_size > 0 && m.group_segment_fixed_size <= 65_536);
+            assert!(m.symbol == format!("{}.kd", m.name));
+        }
 
         // Verify Option B coalescing IR is emitted on `bn == 32` MoE kernels and omitted on `IdT64x64`.
         for kname in [

@@ -6969,4 +6969,311 @@ mod tests {
 
         ctx.unload_module(module).unwrap();
     }
+
+    #[test]
+    fn pp512_rms_norm_2d_edge_strides_eager_and_rejection_guards() {
+        let _env_lock = Q8_1_FUSION_ENV_LOCK.lock().unwrap();
+        let _g_en = EnvVarGuard::remove("AMDA_DISABLE_RMS_NORM_2D");
+        let _g_hyb = EnvVarGuard::remove("AMDA_DISABLE_HYBRID_NATIVE");
+        let _g_tr = EnvVarGuard::remove("AMDA_TRACE_RMSNORM");
+        let _g_tf = EnvVarGuard::remove("AMDA_TRACE_FUSION");
+
+        let mock = Arc::new(MockBackend::with_isa(IsaTarget::Gfx942));
+        let rec = Track2PacketRecorder::new(Arc::clone(&mock), 0xB500_0000);
+        let rt = Runtime::with_backend(Arc::clone(&rec) as Arc<dyn amda_hal::DeviceBackend>);
+        let ctx = rt.create_context(0).unwrap();
+        ctx.set_force_mmvq_fastpath(true);
+
+        let rms_mul = "_Z12rms_norm_f32IfLi512ELi1ELb1ELb1ELb0ELb0EfEvPKT_PS0_iiilllfPKflll5uint3S6_S6_S6_PKT6_lllS6_S6_S6_S6_f";
+        let rms_scale = "_Z12rms_norm_f32IfLi32ELi1ELb1ELb0ELb0ELb1EfEvPKT_PS0_iiilllfPKflll5uint3S6_S6_S6_PKT6_lllS6_S6_S6_S6_f";
+        let rms_add_scale = "_Z12rms_norm_f32IfLi32ELi1ELb1ELb0ELb1ELb1EfEvPKT_PS0_iiilllfPKflll5uint3S6_S6_S6_PKT6_lllS6_S6_S6_S6_f";
+        let rms_params = "(
+               .param .u64 p0, .param .u64 p1, .param .u32 p2, .param .u32 p3, .param .u32 p4,
+               .param .u64 p5, .param .u64 p6, .param .u64 p7, .param .f32 p8,
+               .param .u64 p9, .param .u64 p10, .param .u64 p11, .param .u64 p12,
+               .param .align 4 .b8 p13[12], .param .align 4 .b8 p14[12], .param .align 4 .b8 p15[12], .param .align 4 .b8 p16[12],
+               .param .u64 p17, .param .u64 p18, .param .u64 p19, .param .u64 p20,
+               .param .align 4 .b8 p21[12], .param .align 4 .b8 p22[12], .param .align 4 .b8 p23[12], .param .align 4 .b8 p24[12],
+               .param .f32 p25
+             ) { ret; }";
+        let ptx = format!(
+            ".version 8.0\n.target sm_80\n.address_size 64\n\
+             .visible .entry {rms_mul}{rms_params}\n\
+             .visible .entry {rms_scale}{rms_params}\n\
+             .visible .entry {rms_add_scale}{rms_params}\n"
+        );
+        let module = ctx.load_module(ptx.as_bytes()).unwrap();
+        let f_mul = module.get_function(rms_mul).unwrap();
+        let f_scale = module.get_function(rms_scale).unwrap();
+        let f_add_scale = module.get_function(rms_add_scale).unwrap();
+
+        let write_field = |buf: &mut [u8], meta: &amda_elf::KernelMetadata, idx: usize, bytes: &[u8]| {
+            let off = meta.args[idx].offset as usize;
+            buf[off..off + bytes.len()].copy_from_slice(bytes);
+        };
+        #[allow(clippy::too_many_arguments)]
+        let make_ka = |meta: &amda_elf::KernelMetadata,
+                       x: u64,
+                       dst: u64,
+                       ncols: u32,
+                       nch: u32,
+                       ns: u32,
+                       sr: i64,
+                       sc: i64,
+                       mul: u64,
+                       m_sr: i64,
+                       m_sc: i64,
+                       m_dims: [u32; 4],
+                       add: u64,
+                       a_sr: i64,
+                       a_sc: i64,
+                       a_dims: [u32; 4],
+                       scale_out: f32| {
+            let mut ka = vec![0u8; meta.kernarg_segment_size as usize];
+            write_field(&mut ka, meta, 0, &x.to_le_bytes());
+            write_field(&mut ka, meta, 1, &dst.to_le_bytes());
+            write_field(&mut ka, meta, 2, &ncols.to_le_bytes());
+            write_field(&mut ka, meta, 3, &nch.to_le_bytes());
+            write_field(&mut ka, meta, 4, &ns.to_le_bytes());
+            write_field(&mut ka, meta, 5, &(sr as u64).to_le_bytes());
+            write_field(&mut ka, meta, 6, &(sc as u64).to_le_bytes());
+            write_field(&mut ka, meta, 8, &1e-6_f32.to_le_bytes());
+            write_field(&mut ka, meta, 9, &mul.to_le_bytes());
+            write_field(&mut ka, meta, 10, &(m_sr as u64).to_le_bytes());
+            write_field(&mut ka, meta, 11, &(m_sc as u64).to_le_bytes());
+            for (i, d) in m_dims.iter().enumerate() {
+                let off = meta.args[13 + i].offset as usize + 8;
+                ka[off..off + 4].copy_from_slice(&d.to_le_bytes());
+            }
+            write_field(&mut ka, meta, 17, &add.to_le_bytes());
+            write_field(&mut ka, meta, 18, &(a_sr as u64).to_le_bytes());
+            write_field(&mut ka, meta, 19, &(a_sc as u64).to_le_bytes());
+            for (i, d) in a_dims.iter().enumerate() {
+                let off = meta.args[21 + i].offset as usize + 8;
+                ka[off..off + 4].copy_from_slice(&d.to_le_bytes());
+            }
+            write_field(&mut ka, meta, 25, &scale_out.to_le_bytes());
+            ka
+        };
+        let run_one = |func: &KernelFunction, grid: [u32; 3], block: [u32; 3], ka: Vec<u8>| {
+            rec.dispatched.lock().unwrap().clear();
+            let mut g = ExecutionGraph::new();
+            g.add_kernel_node(func, grid, block, 0, ka, &[]).unwrap();
+            let exec = ctx.instantiate_graph_with_fusion(&g, true).unwrap();
+            ctx.launch_graph(&exec, None).unwrap();
+            ctx.synchronize().unwrap();
+            rec.dispatched.lock().unwrap().clone()
+        };
+
+        let x = 0x1_0000_0000u64;
+        let dst = 0x2_0000_0000u64;
+        let mul = 0x3_0000_0000u64;
+        let add = 0x4_0000_0000u64;
+
+        // [4,512,1]/[512,1,1] do_mul=1, do_add=0, do_scale=0:
+        // a) non-trivial x strides + sliced/larger mul view (m_nc>ncols, m_nr>nrows, m_nch>nch, m_ns>1).
+        let d = run_one(
+            &f_mul,
+            [4, 512, 1],
+            [512, 1, 1],
+            make_ka(
+                &f_mul.metadata, x, dst, 2048, 512, 1, 2560, 16384,
+                mul, 4096, 32768, [4096, 8, 1024, 2],
+                0, 0, 0, [1, 1, 1, 1], 1.0,
+            ),
+        );
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].0, amda_compiler::GGML_RMS_NORM_F32_W64_KERNEL_NAME);
+        assert_eq!(d[0].1, [4 * 64, 512, 1]);
+        assert_eq!(i64::from_le_bytes(d[0].4[32..40].try_into().unwrap()), 2560);
+        assert_eq!(i64::from_le_bytes(d[0].4[40..48].try_into().unwrap()), 16384);
+        assert_eq!(i64::from_le_bytes(d[0].4[48..56].try_into().unwrap()), 4096);
+        assert_eq!(i64::from_le_bytes(d[0].4[56..64].try_into().unwrap()), 32768);
+        assert_eq!(u32::from_le_bytes(d[0].4[104..108].try_into().unwrap()), 0);
+
+        // b) broadcast x (stride_row == 0) accepted when dst != x.
+        let d = run_one(
+            &f_mul,
+            [4, 512, 1],
+            [512, 1, 1],
+            make_ka(
+                &f_mul.metadata, x, dst, 2048, 512, 1, 0, 4096,
+                mul, -1, -1, [2048, 1, 1, 1],
+                0, 0, 0, [1, 1, 1, 1], 1.0,
+            ),
+        );
+        assert_eq!(d.len(), 1);
+        assert_eq!(i64::from_le_bytes(d[0].4[32..40].try_into().unwrap()), 0);
+        assert_eq!(i64::from_le_bytes(d[0].4[48..56].try_into().unwrap()), 0);
+
+        // c) exact in-place accepted; non-contiguous in-place rejected.
+        let d = run_one(
+            &f_mul,
+            [4, 512, 1],
+            [512, 1, 1],
+            make_ka(
+                &f_mul.metadata, x, x, 2048, 512, 1, 2048, 8192,
+                mul, 0, 0, [2048, 1, 1, 1],
+                0, 0, 0, [1, 1, 1, 1], 1.0,
+            ),
+        );
+        assert_eq!(d.len(), 1);
+        let d = run_one(
+            &f_mul,
+            [4, 512, 1],
+            [512, 1, 1],
+            make_ka(
+                &f_mul.metadata, x, x, 2048, 512, 1, 2560, 16384,
+                mul, 0, 0, [2048, 1, 1, 1],
+                0, 0, 0, [1, 1, 1, 1], 1.0,
+            ),
+        );
+        assert!(d.is_empty(), "non-contiguous in-place must reject");
+
+        // d) wrapping mul modulo (m_nr=2 for nrows=4) and mul overlapping dst rejected.
+        let d = run_one(
+            &f_mul,
+            [4, 512, 1],
+            [512, 1, 1],
+            make_ka(
+                &f_mul.metadata, x, dst, 2048, 512, 1, 2048, 8192,
+                mul, 2048, 0, [2048, 2, 1, 1],
+                0, 0, 0, [1, 1, 1, 1], 1.0,
+            ),
+        );
+        assert!(d.is_empty(), "wrapping mul modulo must reject");
+        let d = run_one(
+            &f_mul,
+            [4, 512, 1],
+            [512, 1, 1],
+            make_ka(
+                &f_mul.metadata, x, dst, 2048, 512, 1, 2048, 8192,
+                dst + 4096, 0, 0, [2048, 1, 1, 1],
+                0, 0, 0, [1, 1, 1, 1], 1.0,
+            ),
+        );
+        assert!(d.is_empty(), "mul overlapping dst must reject");
+
+        // [8,512,1]/[64,1,1] do_mul=0, do_add=0, do_scale=1 (pair_mode halves 8 -> 4):
+        // a) non-trivial Q/K strided x view (sc=4096) with scale_out=0.25.
+        let d = run_one(
+            &f_scale,
+            [8, 512, 1],
+            [64, 1, 1],
+            make_ka(
+                &f_scale.metadata, x, dst, 128, 512, 1, 128, 4096,
+                0, 0, 0, [1, 1, 1, 1],
+                0, 0, 0, [1, 1, 1, 1], 0.25,
+            ),
+        );
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].0, amda_compiler::GGML_RMS_NORM_F32_W64_KERNEL_NAME);
+        assert_eq!(d[0].1, [4 * 64, 512, 1]);
+        assert_eq!(i64::from_le_bytes(d[0].4[40..48].try_into().unwrap()), 4096);
+        assert_eq!(f32::from_le_bytes(d[0].4[100..104].try_into().unwrap()), 0.25);
+        assert_eq!(u32::from_le_bytes(d[0].4[104..108].try_into().unwrap()), 1);
+
+        // b) exact in-place accepted; non-contiguous in-place and partial overlap rejected.
+        let d = run_one(
+            &f_scale,
+            [8, 512, 1],
+            [64, 1, 1],
+            make_ka(
+                &f_scale.metadata, x, x, 128, 512, 1, 128, 1024,
+                0, 0, 0, [1, 1, 1, 1],
+                0, 0, 0, [1, 1, 1, 1], 0.25,
+            ),
+        );
+        assert_eq!(d.len(), 1);
+        let d = run_one(
+            &f_scale,
+            [8, 512, 1],
+            [64, 1, 1],
+            make_ka(
+                &f_scale.metadata, x, x, 128, 512, 1, 128, 4096,
+                0, 0, 0, [1, 1, 1, 1],
+                0, 0, 0, [1, 1, 1, 1], 0.25,
+            ),
+        );
+        assert!(d.is_empty(), "non-contiguous in-place scale norm must reject");
+        let d = run_one(
+            &f_scale,
+            [8, 512, 1],
+            [64, 1, 1],
+            make_ka(
+                &f_scale.metadata, x, x + 4096, 128, 512, 1, 128, 1024,
+                0, 0, 0, [1, 1, 1, 1],
+                0, 0, 0, [1, 1, 1, 1], 0.25,
+            ),
+        );
+        assert!(d.is_empty(), "partial dst/x overlap must reject");
+
+        // do_add=1, do_scale=1 sets flags bit 1 (add_and_scale) with pair_mode bit 0.
+        let d = run_one(
+            &f_add_scale,
+            [8, 512, 1],
+            [64, 1, 1],
+            make_ka(
+                &f_add_scale.metadata, x, dst, 128, 512, 1, 128, 1024,
+                0, 0, 0, [1, 1, 1, 1],
+                add, 0, 0, [256, 1, 1, 1], 0.5,
+            ),
+        );
+        assert_eq!(d.len(), 1);
+        assert_eq!(u32::from_le_bytes(d[0].4[104..108].try_into().unwrap()), 3);
+        assert_eq!(f32::from_le_bytes(d[0].4[100..104].try_into().unwrap()), 0.5);
+
+        // Eager `ctx.launch_kernel` path intercepts both 2D shapes and excludes 1D `grid_dim[1]==1`.
+        fn pack_slices<'a>(ka: &'a [u8], meta: &amda_elf::KernelMetadata) -> Vec<&'a [u8]> {
+            meta.args
+                .iter()
+                .map(|arg| &ka[arg.offset as usize..arg.offset as usize + arg.size as usize])
+                .collect()
+        }
+        let ka_e1 = make_ka(
+            &f_mul.metadata, x, dst, 2048, 512, 1, 2048, 8192,
+            mul, 2048, 0, [2048, 1, 1, 1],
+            0, 0, 0, [1, 1, 1, 1], 1.0,
+        );
+        let ka_e2 = make_ka(
+            &f_scale.metadata, x, dst, 128, 512, 1, 128, 1024,
+            0, 0, 0, [1, 1, 1, 1],
+            0, 0, 0, [1, 1, 1, 1], 0.25,
+        );
+        let ka_1d = make_ka(
+            &f_mul.metadata, x, dst, 2048, 1, 1, 2048, 8192,
+            mul, 2048, 0, [2048, 1, 1, 1],
+            0, 0, 0, [1, 1, 1, 1], 1.0,
+        );
+        rec.dispatched.lock().unwrap().clear();
+        ctx.launch_kernel(&f_mul, [4, 512, 1], [512, 1, 1], 0, None, &pack_slices(&ka_e1, &f_mul.metadata))
+            .unwrap();
+        ctx.launch_kernel(&f_scale, [8, 512, 1], [64, 1, 1], 0, None, &pack_slices(&ka_e2, &f_scale.metadata))
+            .unwrap();
+        ctx.launch_kernel(&f_mul, [4, 1, 1], [512, 1, 1], 0, None, &pack_slices(&ka_1d, &f_mul.metadata))
+            .unwrap();
+        ctx.synchronize().unwrap();
+        {
+            let d = rec.dispatched.lock().unwrap();
+            assert_eq!(d.len(), 2, "eager path must intercept 2D only and exclude 1D");
+            assert_eq!(d[0].0, amda_compiler::GGML_RMS_NORM_F32_W64_KERNEL_NAME);
+            assert_eq!(d[0].1, [4 * 64, 512, 1]);
+            assert_eq!(d[1].0, amda_compiler::GGML_RMS_NORM_F32_W64_KERNEL_NAME);
+            assert_eq!(d[1].1, [4 * 64, 512, 1]);
+            assert_eq!(f32::from_le_bytes(d[1].4[100..104].try_into().unwrap()), 0.25);
+        }
+
+        // Eager path honors AMDA_DISABLE_RMS_NORM_2D=1.
+        {
+            let _g_off = EnvVarGuard::set("AMDA_DISABLE_RMS_NORM_2D", "1");
+            rec.dispatched.lock().unwrap().clear();
+            ctx.launch_kernel(&f_mul, [4, 512, 1], [512, 1, 1], 0, None, &pack_slices(&ka_e1, &f_mul.metadata))
+                .unwrap();
+            ctx.synchronize().unwrap();
+            let d = rec.dispatched.lock().unwrap();
+            assert!(d.is_empty(), "AMDA_DISABLE_RMS_NORM_2D=1 must disable eager interception");
+        }
+
+        ctx.unload_module(module).unwrap();
+    }
 }

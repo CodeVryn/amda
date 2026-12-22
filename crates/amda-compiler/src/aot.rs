@@ -626,6 +626,8 @@ mod tests {
                 matches!(
                     parsed_q4.kernels.len(),
                     crate::Q4_GEMV_KERNEL_COUNT
+                        | crate::Q4_GEMV_V29_KERNEL_COUNT
+                        | crate::Q4_GEMV_V28_KERNEL_COUNT
                         | crate::Q4_GEMV_V27_KERNEL_COUNT
                         | crate::Q4_GEMV_LEGACY_KERNEL_COUNT
                 ),
@@ -643,6 +645,7 @@ mod tests {
                 matches!(
                     parsed_mmq.kernels.len(),
                     crate::MMQ_KERNEL_COUNT
+                        | crate::MMQ_V11_KERNEL_COUNT
                         | crate::MMQ_V10_KERNEL_COUNT
                         | crate::MMQ_V9_KERNEL_COUNT
                         | crate::MMQ_LEGACY_KERNEL_COUNT
