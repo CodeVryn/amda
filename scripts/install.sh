@@ -3,7 +3,7 @@
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/cleett/amda/main/scripts/install.sh | bash
-#   curl -fsSL https://raw.githubusercontent.com/cleett/amda/main/scripts/install.sh | bash -s -- --version 261221.77
+#   curl -fsSL https://raw.githubusercontent.com/cleett/amda/main/scripts/install.sh | bash -s -- --version 261222.157
 #   bash install.sh [--version TAG] [--prefix DIR] [--uninstall]
 
 set -euo pipefail

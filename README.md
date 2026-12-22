@@ -6,21 +6,21 @@ Run unmodified NVIDIA CUDA binaries on AMD GPUs without ROCm, `nvcc`, or externa
 
 AMDA is a clean-room GPU runtime and compiler written in `std`-only Rust. Point `LD_LIBRARY_PATH` at it (or wrap a command with `amda-run`) and unmodified CUDA, cuBLAS, cuBLASLt, NCCL, and NVML binaries talk straight to the Linux kernel through `/dev/kfd`, 64-byte HSA AQL queues, and xGMI or PCIe peer mappings.
 
-You don't need a 10 to 25 GB `/opt/rocm` install. The standalone core runtime is `13.86 MiB` as a tarball (`amda-core-linux-x86_64.tar.gz`) or `7.21 MiB` as a Debian/Ubuntu `.deb`, with `42` pre-compiled multi-SKU AMDGPU HSACO modules embedded inside. Existing `sm_61` through `sm_90` CUDA binaries and upstream wheels (`PyTorch 2.16` `cu130`, `Triton 3.9`, `vLLM 0.35` V1, `llama.cpp`, and custom `.cu`/PTX apps) run without recompilation against drop-in `libcuda.so.1`, `libcudart.so.12`/`.13`, `libcublas.so.12`/`.13`, `libcublasLt.so.12`/`.13`, `libnccl.so.2`, `libnvrtc.so.12`/`.13`, `libcurand.so.10`, `libcudnn.so.9`, and `libnvidia-ml.so.1` shims. When you do want to build `.cu` files from source, `amda cc` and [`scripts/amda-nvcc`](scripts/amda-nvcc) compile directly to AMDGPU ELF64 with upstream Clang instead of `nvcc`.
+You don't need a 10 to 25 GB `/opt/rocm` install. The standalone core runtime is roughly `13.4 MiB` as a tarball (`amda-core-linux-x86_64.tar.gz`) or `7.1 MiB` as a Debian/Ubuntu `.deb`, with `42` pre-compiled multi-SKU AMDGPU HSACO modules (`7.0 MiB` LZ4) embedded inside. Existing `sm_61` through `sm_90` CUDA binaries and upstream wheels (`PyTorch 2.16` `cu130`, `Triton 3.9`, `vLLM 0.35` V1, `llama.cpp`, and custom `.cu`/PTX apps) run without recompilation against drop-in `libcuda.so.1`, `libcudart.so.12`/`.13`, `libcublas.so.12`/`.13`, `libcublasLt.so.12`/`.13`, `libnccl.so.2`, `libnvrtc.so.12`/`.13`, `libcurand.so.10`, `libcudnn.so.9`, and `libnvidia-ml.so.1` shims. When you do want to build `.cu` files from source, `amda cc` and [`scripts/amda-nvcc`](scripts/amda-nvcc) compile directly to AMDGPU ELF64 with upstream Clang instead of `nvcc`.
 
 Cold kernel compilation goes through a pure-Rust Tier 0 native ISA JIT in `54–134 µs`, and pre-baked single-doorbell AQL graphs dispatch in roughly `4.8 µs`. Heavy math paths use hand-scheduled CDNA3 `.s` (`SIA3`) GEMMs, INT8-MFMA `MMQ` kernels, whole-layer LLM graph fusion, and direct 8-rank xGMI4 collectives.
 
 ## Performance summary
 
-Numbers below come from back-to-back runs on the same hardware against Stock ROCm 10.2 (`ggml-hip`, `hipBLASLt`, and `RCCL`). In every row, AMDA is running an unmodified CUDA binary (`sm_61` or `b13146` `sm_89`) with no `/opt/rocm` userspace libraries loaded. New LLM benchmarks standardize on `Qwen4-35B-A3B` variants via [`scripts/bench_qwen4.sh`](scripts/bench_qwen4.sh); older `Qwen2.5`/`Qwen3.8` models and prior progression runs live in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
+Numbers below come from back-to-back runs on the same hardware against Stock ROCm 10.2 (`ggml-hip`, `hipBLASLt`, and `RCCL`). In every row, AMDA is running an unmodified CUDA binary (`sm_61`, or `llama.cpp` `b13146` / `b13603` `sm_89`) with no `/opt/rocm` userspace libraries loaded. New LLM benchmarks standardize on `Qwen4-35B-A3B` variants via [`scripts/bench_qwen4.sh`](scripts/bench_qwen4.sh); older `Qwen2.5`/`Qwen3.8` models and prior progression runs live in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
 | Workload | Hardware | AMDA | Stock ROCm 10.2 | Speedup / parity | Report |
 | --- | --- | ---: | ---: | ---: | --- |
 | 8× `AllReduce` `4 KiB` / `256 KiB` (`f16`) | 8× MI300X OAM | `18.97` / `26.11 µs` | `180.1` / `184.6 µs` | `7.1×–9.5×` faster | [`m9`](docs/hardware_reports/gfx942-20261216-m9-hotaisle.md) |
 | 8× Fused TP Decode (`4096×512` `f16`) | 8× MI300X OAM | `32.64 µs` (`fused-pipe`) | `196.20 µs` (`hip-graph`) | `6.0×` faster | [`m9`](docs/hardware_reports/gfx942-20261216-m9-hotaisle.md) |
 | 8× `AllReduce` `128 MiB` (`f32`) | 8× MI300X OAM | `275.95 GB/s` | `269.19 GB/s` | `1.03×` xGMI parity | [`m9`](docs/hardware_reports/gfx942-20261216-m9-hotaisle.md) |
-| `Qwen4-35B-A3B Q8_0` 1-GPU (`pp512` / `tg128`, `b13603` / `b13146`) | MI300X (DO) | **`7,641.4`** / **`138.7`** (`b13603`); **`7,846.8`** / **`137.4`** (`b13146`) | `6,860.8` / `136.2`; `6,666.3` / `137.4` (`ggml-hip`) | **`+11.4%` / `+1.9%`**; **`+17.7%` / `100.0%`**, `0` faults | `v36` |
-| `Qwen4-35B-A3B UD-Q4_K_M` 1-GPU (`pp512` / `tg128`, `b13603` / `b13146`) | MI300X (DO) | **`7,539.0`** / **`133.8`** (`b13603`); **`7,782.9`** / **`133.3`** (`b13146`) | `6,902.0` / `132.4`; `6,732.5` / `131.9` (`ggml-hip`) | **`+9.2%` / `+1.1%`**; **`+15.6%` / `+1.0%`**, `0` faults | `v36` |
+| `Qwen4-35B-A3B Q8_0` 1-GPU (`pp512` / `tg128`, `b13603` / `b13146`) | MI300X (DO) | **`7,641.4`** / **`138.7`** (`b13603`); **`7,846.8`** / **`137.4`** (`b13146`) | `6,860.8` / `136.2`; `6,666.3` / `137.4` (`ggml-hip`) | **`+11.4%` / `+1.9%`**; **`+17.7%` / `100.0%`**, `0` faults | [`v36`](https://github.com/cleett/amda/pull/138) |
+| `Qwen4-35B-A3B UD-Q4_K_M` 1-GPU (`pp512` / `tg128`, `b13603` / `b13146`) | MI300X (DO) | **`7,539.0`** / **`133.8`** (`b13603`); **`7,782.9`** / **`133.3`** (`b13146`) | `6,902.0` / `132.4`; `6,732.5` / `131.9` (`ggml-hip`) | **`+9.2%` / `+1.1%`**; **`+15.6%` / `+1.0%`**, `0` faults | [`v36`](https://github.com/cleett/amda/pull/138) |
 | `Qwen4-35B-A3B Q8_0` 8× DP (`444.2B` params) | 8× MI300X OAM | `770.9 tok/s` (`31,339` pp) | n/a (`129.5` 1-GPU) | `0` failures (`25/25` soak) | [`m9`](docs/hardware_reports/gfx942-20261216-m9-hotaisle.md) |
 | `4096³` BF16 / FP8 GEMM | MI325X | `834.1` / `1,488.5 TF/s` | `828.8` / `1,499.1 TF/s` | `1.01×` / `0.99×` | [`m87`](docs/hardware_reports/gfx942-20261215-m87.md) |
 | 8× Node FP8 GEMM (`200` iters) | 8× MI300X OAM | `10.133 PFLOP/s` | n/a | `1.27–1.31 PF/s` per GPU | [`m9`](docs/hardware_reports/gfx942-20261216-m9-hotaisle.md) |
@@ -29,7 +29,7 @@ Numbers below come from back-to-back runs on the same hardware against Stock ROC
 
 ## Tested hardware
 
-AMDA has no GPU allowlists and generates code for datacenter CDNA, consumer RDNA, and unified-memory APUs. Here is what has actually run on silicon: CDNA3 (`gfx942`: MI300X and MI325X) is verified by us on live `/dev/kfd` hardware, and community testers have verified RDNA3/3.5 (`gfx1102`, `gfx1103`, `gfx1151`) on their own machines.
+AMDA has no GPU allowlists and generates code for datacenter CDNA, consumer RDNA, and unified-memory APUs. Here is what has actually run on silicon: CDNA3 (`gfx942`: MI300X and MI325X) is verified by us on live `/dev/kfd` hardware, and community testers have verified CDNA4 (`gfx950`), RDNA2 (`gfx1030`, `gfx1032`), RDNA3/3.5 (`gfx1102`, `gfx1103`, `gfx1151`), and RDNA4 (`gfx1201`) on their own machines.
 
 | GPU family | Targets | Verification status | Results |
 | --- | --- | --- | --- |
@@ -39,7 +39,7 @@ AMDA has no GPU allowlists and generates code for datacenter CDNA, consumer RDNA
 | 1× AMD Instinct MI355X OAM (`gfx950`, `288 GiB` HBM3E, Dell PowerEdge XE9785L) | `gfx950` | Community-verified on live `/dev/kfd` bare metal | `hardware_report.sh` PASS, all `c_m3a`/`c_m3b`/`c_m8` accuracy gates pass (FP8 `err` `0.00037`/`0.00049`); `4096³` FP16 **`1,435.9 TF/s`** (`0.82×` ROCm 10.2), BF16 **`1,413.3 TF/s`** (`0.82×`), FP8 **`2,769.6 TF/s`** (`0.96×`), GQA FA2 `302.7 TF/s` ([`#46`](https://github.com/cleett/amda/pull/46), [`#42`](https://github.com/cleett/amda/pull/42), [`gfx950`](docs/hardware_reports/gfx950-20261219-735b3ad.md)) |
 | Ryzen AI Max "Strix Halo" APU (`gfx1151`) | `gfx1151` | Community-verified on live `/dev/kfd` ([#1](https://github.com/cleett/amda/issues/1)) | `cargo test --workspace` 164 passed / 0 failed, `amda demo` 3/3, no kernel faults |
 | RDNA3 dGPU and APU (`gfx1102`, `gfx1103`) | `gfx1102`, `gfx1103` | Community-verified on live `/dev/kfd` ([#2](https://github.com/cleett/amda/issues/2)) | Workspace tests and `amda bench` pass with no kernel faults on both |
-| RDNA4 (`gfx1201`: RX 9070 XT, Radeon AI PRO R9700) | `gfx1200`, `gfx1201` | In progress: fixes waiting on hardware testing ([#13](https://github.com/cleett/amda/pull/13)) | `amda demo` passes, but `llama.cpp` output is still wrong ([#7](https://github.com/cleett/amda/issues/7)). R9700 on a Dell PowerEdge R770 ([`gfx1201`](docs/hardware_reports/gfx1201-20261221-9780160.md)): `hardware_report.sh` PASS, `92.3 TF/s` `4096³` FP16 (`0.61×` ROCm 10.1), `c_m8_bench` PagedAttention accuracy and BF16 FA2 issues ([#67](https://github.com/cleett/amda/issues/67)) |
+| RDNA4 (`gfx1201`: RX 9070 XT, Radeon AI PRO R9700) | `gfx1200`, `gfx1201` | Community-verified on live `/dev/kfd` ([#13](https://github.com/cleett/amda/pull/13), [#27](https://github.com/cleett/amda/pull/27), [#104](https://github.com/cleett/amda/pull/104), [#105](https://github.com/cleett/amda/pull/105), [#126](https://github.com/cleett/amda/pull/126)) | RX 9070 XT passes `llama-b13146` CUDA 12.8 & 13.5 (`124/124`, closed [#7](https://github.com/cleett/amda/issues/7)); R9700 on a Dell PowerEdge R770 ([`gfx1201`](docs/hardware_reports/gfx1201-20261221-9780160.md)): `hardware_report.sh` PASS, `92.3 TF/s` `4096³` FP16 (`0.61×` ROCm 10.1), BF16 FA2 and PagedAttention fixes landed ([#71](https://github.com/cleett/amda/pull/71), [#104](https://github.com/cleett/amda/pull/104), [#107](https://github.com/cleett/amda/pull/107), closed [#67](https://github.com/cleett/amda/issues/67)) |
 | RDNA2 (`gfx1030`, `gfx1032`: RX 6800 XT, RX 6600, PRO V620) | `gfx1030` | Community-verified on live `/dev/kfd` ([#29](https://github.com/cleett/amda/pull/29), [#59](https://github.com/cleett/amda/pull/59), [#61](https://github.com/cleett/amda/pull/61), [report](docs/hardware_reports/gfx1030-20261221-cbd0f2e.md)) | `Q6_K` alignment, `-unaligned-access-mode`, TF32 MMA emulation, and partial-warp `shfl.down` clamps verified on RX 6600 / RX 6000; PRO V620 `sm_89` LDS limit tracked in [#44](https://github.com/cleett/amda/issues/44) |
 | CDNA1/2 and other RDNA3/3.5 (`MI100`, `MI250X`, `RX 7900 XTX`, `Radeon 890M`) | `gfx908`, `gfx90a`, `gfx1100`, `gfx1101`, `gfx1150` | Not verified on live hardware (offline only: embedded AOT, `MockBackend`, `isa_verify`) | Offline compilation and `0`-spill `v_wmma` / `v_mfma` ISA checks pass, but live `/dev/kfd` execution is untested (see [hardware guide](docs/HARDWARE_TESTING.md)) |
 
@@ -48,7 +48,7 @@ AMDA has no GPU allowlists and generates code for datacenter CDNA, consumer RDNA
 ## What runs end to end
 
 - Unmodified upstream CUDA Python stacks (`torch-2.16.0.dev20261102+cu130`, `triton-3.9.0`, `vllm-0.35.0` V1 `TRITON_ATTN`) run on `1× MI300X` after `amda python-setup`, passing ATen BF16/FP8 `_scaled_mm`, SDPA, `curand`, cross-process `cudaIpc*`, `expandable_segments`, Triton FP8 GEMM & causal FlashAttention-2, and `Qwen2.5-0.5B-Instruct` serving with `51` piecewise + `51` full CUDA graphs (`BAD_MAPS=0`, `DMESG_DELTA=0`; `8× MI300X` `TP=8` benchmarks pending multi-GPU availability).
-- Unmodified `llama.cpp` (`sm_61` and `b13146` `sm_89` CUDA builds) runs `Qwen4-35B-A3B` (`Q8_0` and `UD-Q4_K_M`, full 40-layer coherent GPU generation), historical `Qwen2.5`/`Qwen3.8` checkpoints (`BIT_EXACT_MATCH` on dense 27B), and 8-GPU layer-split `DeepSeek-V4.1-Flash-1214`, up to 32K context (`pp32768`) without OOMs.
+- Unmodified `llama.cpp` (`sm_61`, `b13146`, and `b13603` `sm_89` CUDA builds) runs `Qwen4-35B-A3B` (`Q8_0` and `UD-Q4_K_M`, full 40-layer coherent GPU generation), historical `Qwen2.5`/`Qwen3.8` checkpoints (`BIT_EXACT_MATCH` on dense 27B), and 8-GPU layer-split `DeepSeek-V4.1-Flash-1214`, up to 32K context (`pp32768`) without OOMs.
 - `c_m9_nccl_bench` passes 8-GPU `AllReduce`, `AllGather`, `ReduceScatter`, and fused tensor-parallel decode layer sweeps across `f16`, `bf16`, and `f32` (`SUMMARY: failures=0`).
 - `amda-nvcc` compiles multi-kernel C++17 `.cu` builds with relocatable object linking while making zero `/usr/bin/nvcc` calls under `strace`.
 - `c_m9_stress` runs 15 rounds of thread churn and 5,000 concurrent 8-GPU collective and graph replays alongside full-node 8× data-parallel LLM benchmarks with zero failures and zero new kernel or KFD faults in `dmesg`.
@@ -78,8 +78,8 @@ You can also install a standalone `.deb`, run the installer script on any `x86_6
 
 ```bash
 # Direct .deb on Debian / Ubuntu
-curl -LO https://github.com/cleett/amda/releases/download/261221.77/amda_261221.77_amd64.deb
-sudo apt install ./amda_261221.77_amd64.deb
+curl -LO https://github.com/cleett/amda/releases/download/261222.157/amda_261222.157_amd64.deb
+sudo apt install ./amda_261222.157_amd64.deb
 
 # Generic Linux x86_64 installer
 curl -fsSL https://raw.githubusercontent.com/cleett/amda/main/scripts/install.sh | bash
