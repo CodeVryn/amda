@@ -580,6 +580,24 @@ impl<'a> Builder<'a> {
         (lo, hi)
     }
 
+    fn pack_f16_accumulators(&mut self, d: &[String], acc: &[String]) {
+        for (pair_idx, dst) in d.iter().enumerate() {
+            let lo16 = self.tmp(PtxType::B16);
+            let hi16 = self.tmp(PtxType::B16);
+            self.emit("cvt", &["rn", "f16", "f32"], vec![reg(&lo16), reg(&acc[2 * pair_idx])]);
+            self.emit(
+                "cvt",
+                &["rn", "f16", "f32"],
+                vec![reg(&hi16), reg(&acc[2 * pair_idx + 1])],
+            );
+            self.emit(
+                "mov",
+                &["b32"],
+                vec![reg(dst), PtxOperand::Tuple(vec![reg(&lo16), reg(&hi16)])],
+            );
+        }
+    }
+
     fn expand_mma(&mut self, inst: &PtxInstruction) -> Result<(), CompileError> {
         let mods: Vec<&str> = inst.modifiers.iter().map(String::as_str).collect();
         let k32 = mods.contains(&"m16n8k32");
@@ -644,7 +662,6 @@ impl<'a> Builder<'a> {
         let b = regs_of(inst.operands.get(2), b_n, "B")?;
         let c = regs_of(inst.operands.get(3), cd_n, "C")?;
 
-        let (lane, _g, t) = self.lane_parts();
         // Accumulators start from C (copied/unpacked so D may alias C).
         let acc: Vec<String> = if f16_accum {
             let (c00, c01) = self.unpack_pair(&c[0], false);
@@ -657,6 +674,21 @@ impl<'a> Builder<'a> {
             }
             v
         };
+        // The scalar path accumulates in f32 and rounds once per PTX MMA.
+        // Preserve that boundary while reusing the existing hardware lowering.
+        if self.keep_hw_mma_sync && inst.pred.is_none() && mods == [
+            "sync", "aligned", "m16n8k16", "row", "col", "f16", "f16", "f16", "f16",
+        ] {
+            let tuple = PtxOperand::Tuple(acc.iter().map(|r| reg(r)).collect());
+            self.emit(
+                "mma",
+                &["sync", "aligned", "m16n8k16", "row", "col", "f32", "f16", "f16", "f32"],
+                vec![tuple.clone(), inst.operands[1].clone(), inst.operands[2].clone(), tuple],
+            );
+            self.pack_f16_accumulators(&d, &acc);
+            return Ok(());
+        }
+        let (lane, _g, t) = self.lane_parts();
         let row_base = self.tmp(PtxType::U32); // lane & ~3
         self.emit("and", &["b32"], vec![reg(&row_base), reg(&lane), imm(!3i128 & 0xffff_ffff)]);
         let col0 = self.tmp(PtxType::U32); // (2t) << 2
@@ -725,21 +757,7 @@ impl<'a> Builder<'a> {
             }
         }
         if f16_accum {
-            for (pair_idx, dst) in d.iter().enumerate() {
-                let lo16 = self.tmp(PtxType::B16);
-                let hi16 = self.tmp(PtxType::B16);
-                self.emit("cvt", &["rn", "f16", "f32"], vec![reg(&lo16), reg(&acc[2 * pair_idx])]);
-                self.emit(
-                    "cvt",
-                    &["rn", "f16", "f32"],
-                    vec![reg(&hi16), reg(&acc[2 * pair_idx + 1])],
-                );
-                self.emit(
-                    "mov",
-                    &["b32"],
-                    vec![reg(dst), PtxOperand::Tuple(vec![reg(&lo16), reg(&hi16)])],
-                );
-            }
+            self.pack_f16_accumulators(&d, &acc);
         } else {
             for (dst, src) in d.iter().zip(&acc) {
                 self.emit("mov", &["f32"], vec![reg(dst), reg(src)]);
@@ -950,6 +968,43 @@ impl<'a> Builder<'a> {
 mod tests {
     use super::*;
     use crate::ptx::parse_ptx;
+
+    #[test]
+    fn packed_f16_mma_preserves_one_rounding_boundary_with_aliased_accumulators() {
+        let src = r#"
+        .version 7.8
+        .target sm_80
+        .address_size 64
+        .visible .entry k() {
+            .reg .b32 %r<8>;
+            .reg .pred %p;
+            mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16
+                {%r0,%r1}, {%r2,%r3,%r4,%r5}, {%r6,%r7}, {%r0,%r1};
+            ret;
+        }
+        "#;
+        for (predicate, hw) in [("", true), ("", false), ("@%p ", true)] {
+            let module = parse_ptx(&src.replace("mma.sync", &format!("{predicate}mma.sync"))).unwrap();
+            let legal = legalize_sm80_with_options(&module, hw).unwrap();
+            let insts: Vec<_> = legal.kernels[0].statements.iter().filter_map(|s| match s {
+                PtxStatement::Instruction(i) => Some(i),
+                _ => None,
+            }).collect();
+            let count = |name: &str| insts.iter().filter(|i| i.opcode == name).count();
+            if hw && predicate.is_empty() {
+                assert_eq!(count("mma"), 1);
+                assert_eq!(count("shfl") + count("fma"), 0);
+                assert_eq!(count("cvt"), 8);
+                let mma = insts.iter().find(|i| i.opcode == "mma").unwrap();
+                assert_eq!(classify_hw_mma_sync(mma), Some(HwMmaSyncShape::F32F16M16N8K16));
+                assert_eq!(mma.operands[0], mma.operands[3]);
+                assert!(!module_needs_sm80_legalization_with_options(&legal, true));
+            } else {
+                assert_eq!(count("mma"), 0);
+                assert_eq!(count("fma"), 64);
+            }
+        }
+    }
 
     #[test]
     fn tf32_mma_uses_scalar_fragments_on_gfx1030() {
