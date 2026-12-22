@@ -227,15 +227,22 @@ fn cmd_info() -> Result<(), String> {
     );
     let links = rt.peer_interconnect_summary();
     if !links.is_empty() {
-        let (_, _, kind, bw) = links[0];
-        println!(
-            "Interconnect    : {} directed {} P2P links ({} GB/s per link)",
-            links.len(),
-            kind,
-            bw
-        );
+        println!("Interconnect    : {}", describe_links(&links));
     }
     Ok(())
+}
+
+fn describe_links(links: &[(usize, usize, &str, u32)]) -> String {
+    let xgmi = links.iter().filter(|edge| edge.2 == "xGMI").count();
+    let pcie = links.iter().filter(|edge| edge.2 == "PCIe").count();
+    let peak = match links.iter().map(|edge| edge.3).max().unwrap_or(0) {
+        0 => "unknown".to_owned(),
+        value => format!("{value} GB/s"),
+    };
+    format!(
+        "{} directed links ({xgmi} xGMI, {pcie} PCIe), peak reported bandwidth {peak}",
+        links.len()
+    )
 }
 
 fn parse_cc_targets(csv: &str) -> Result<Vec<IsaTarget>, String> {
@@ -2159,16 +2166,13 @@ fn cmd_doctor() -> Result<(), String> {
     if devs.len() <= 1 {
         println!("  Topology        : single-GPU node (single-rank `amda-nccl` collectives ready) [OK]");
     } else if links.is_empty() {
-        println!("  Topology        : {} GPUs (host-staged / PCIe fallback P2P)", devs.len());
+        println!("  Topology        : {} GPUs, no interconnect data", devs.len());
     } else {
-        let xgmi_cnt = links.iter().filter(|&&(_, _, k, _)| k.contains("xGMI")).count();
-        let max_bw = links.iter().map(|&(_, _, _, b)| b).max().unwrap_or(0);
-        println!(
-            "  P2P Links       : {} directed links ({} xGMI, peak {} GB/s/link) [OK]",
-            links.len(),
-            xgmi_cnt,
-            max_bw
-        );
+        println!("  Topology        : {}", describe_links(&links));
+        let accessible = links.iter()
+            .filter(|&&(from, to, _, _)| rt.can_access_peer(from, to).unwrap_or(false))
+            .count();
+        println!("  Peer access     : {accessible}/{} reported links, transfers untested", links.len());
     }
 
     // 4. Compiler, Embedded AOT, & Upstream Clang `.cu` Frontend

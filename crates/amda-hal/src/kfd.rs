@@ -1094,10 +1094,19 @@ pub fn parse_kfd_io_link_properties(text: &str) -> Option<KfdIoLink> {
     })
 }
 
-/// Discovers GPU-to-GPU interconnect edges `(from_gpu_idx, to_gpu_idx, KfdIoLink)` from
-/// `/sys/class/kfd/kfd/topology/nodes/*/io_links/*/properties` without opening `/dev/kfd`.
+const TOPOLOGY_NODES: &str = "/sys/class/kfd/kfd/topology/nodes";
+
+/// Discovers directed GPU links from both KFD topology directories.
 pub fn discover_kfd_gpu_io_links() -> Vec<(usize, usize, KfdIoLink)> {
-    let topo_root = std::path::Path::new("/sys/class/kfd/kfd/topology/nodes");
+    discover_gpu_links_at(std::path::Path::new(TOPOLOGY_NODES))
+        .into_iter()
+        .map(|(from, to, link, _)| (from, to, link))
+        .collect()
+}
+
+// The final field distinguishes a direct io_links edge from an indirect
+// p2p_links route. A reported route alone does not grant peer access.
+fn discover_gpu_links_at(topo_root: &std::path::Path) -> Vec<(usize, usize, KfdIoLink, bool)> {
     let Ok(entries) = std::fs::read_dir(topo_root) else {
         return Vec::new();
     };
@@ -1142,28 +1151,42 @@ pub fn discover_kfd_gpu_io_links() -> Vec<(usize, usize, KfdIoLink)> {
         }
     }
 
-    let mut out = Vec::new();
+    let mut edges = BTreeMap::new();
     for path in &sorted_paths {
-        let Ok(links) = std::fs::read_dir(path.join("io_links")) else {
+        let Some(node) = path.file_name().and_then(|s| s.to_str())
+            .and_then(|s| s.parse::<u32>().ok()) else {
             continue;
         };
-        for link_entry in links.flatten() {
-            if let Ok(ltext) = std::fs::read_to_string(link_entry.path().join("properties")) {
-                if let Some(link) = parse_kfd_io_link_properties(&ltext) {
-                    if let (Some(&from_idx), Some(&to_idx)) = (
-                        node_to_gpu_idx.get(&link.node_from),
-                        node_to_gpu_idx.get(&link.node_to),
-                    ) {
-                        if from_idx != to_idx {
-                            out.push((from_idx, to_idx, link));
-                        }
-                    }
+        let Some(&from) = node_to_gpu_idx.get(&node) else {
+            continue;
+        };
+        for (dir, direct) in [("io_links", true), ("p2p_links", false)] {
+            let Ok(links) = std::fs::read_dir(path.join(dir)) else {
+                continue;
+            };
+            for entry in links.flatten() {
+                let Some(link) = std::fs::read_to_string(entry.path().join("properties"))
+                    .ok().and_then(|s| parse_kfd_io_link_properties(&s)) else {
+                    continue;
+                };
+                let Some(&to) = node_to_gpu_idx.get(&link.node_to) else {
+                    continue;
+                };
+                if link.node_from != node || from == to {
+                    continue;
+                }
+                // Prefer direct links, then xGMI and the highest reported bandwidth.
+                let key = (direct, link.is_xgmi(), link.max_bandwidth_mbps);
+                let best = edges.entry((from, to)).or_insert((key, link));
+                if key > best.0 {
+                    *best = (key, link);
                 }
             }
         }
     }
-    out.sort_by_key(|&(f, t, _)| (f, t));
-    out
+    edges.into_iter()
+        .map(|((from, to), ((direct, _, _), link))| (from, to, link, direct))
+        .collect()
 }
 
 /// Hardware queue auxiliary buffer sizes required by KFD/MEC across `num_xcc` XCCs.
@@ -2123,7 +2146,7 @@ pub mod linux {
         code_objects: RwLock<HashMap<u64, KfdCodeObject>>,
         kernels: RwLock<HashMap<u64, KfdKernelEntry>>,
         peer_enabled: RwLock<HashSet<(usize, usize)>>,
-        interconnects: Vec<(usize, usize, &'static str, u32)>,
+        interconnects: Vec<(usize, usize, KfdIoLink, bool)>,
         next_id: AtomicU64,
         watchdog_ms: u64,
     }
@@ -2382,12 +2405,10 @@ pub mod linux {
                 .map(|_| Mutex::new(None))
                 .collect();
 
-            let interconnects: Vec<(usize, usize, &'static str, u32)> = discover_kfd_gpu_io_links()
+            let interconnects = discover_gpu_links_at(std::path::Path::new(TOPOLOGY_NODES))
                 .into_iter()
-                .filter_map(|(f, t, l)| {
-                    let nf = *orig_to_new.get(&f)?;
-                    let nt = *orig_to_new.get(&t)?;
-                    Some((nf, nt, l.kind_str(), (l.max_bandwidth_mbps / 1000).max(1)))
+                .filter_map(|(f, t, link, direct)| {
+                    Some((*orig_to_new.get(&f)?, *orig_to_new.get(&t)?, link, direct))
                 })
                 .collect();
 
@@ -5673,7 +5694,7 @@ pub mod linux {
             if self
                 .interconnects
                 .iter()
-                .any(|&(f, t, _, _)| f == device && t == peer_device)
+                .any(|&(f, t, _, direct)| direct && f == device && t == peer_device)
             {
                 return Ok(true);
             }
@@ -5792,7 +5813,12 @@ pub mod linux {
         }
 
         fn peer_interconnect_summary(&self) -> Vec<(usize, usize, &'static str, u32)> {
-            self.interconnects.clone()
+            self.interconnects
+                .iter()
+                .map(|&(f, t, link, _)| {
+                    (f, t, link.kind_str(), link.max_bandwidth_mbps / 1000)
+                })
+                .collect()
         }
 
         fn export_dmabuf(&self, device: usize, ptr: u64) -> Result<ExportedDmabuf, HalError> {
@@ -6315,3 +6341,41 @@ pub fn try_open_kfd_backend() -> Result<Box<dyn crate::backend::DeviceBackend>, 
 }
 
 const _: () = assert!(size_of::<KfdIoctlCreateQueueArgs>() == 96);
+
+#[cfg(test)]
+mod topology_tests {
+    use super::*;
+
+    #[test]
+    fn direct_and_indirect_peer_routes_are_directed_and_unique() {
+        let root = std::env::temp_dir().join(format!("amda-kfd-links-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let write = |rel: &str, props: &str| {
+            let path = root.join(rel);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("properties"), props).unwrap();
+        };
+        write("0", "simd_count 0");
+        for node in ["2", "10", "11"] {
+            write(node, "gpu_id 1\nsimd_count 128\ngfx_target_version 120001");
+        }
+        write("2/io_links/0", "type 11\nnode_from 2\nnode_to 10\nmax_bandwidth 448000");
+        write("2/io_links/1", "type 2\nnode_from 2\nnode_to 0");
+        write("2/p2p_links/0", "type 2\nnode_from 2\nnode_to 10");
+        write("10/p2p_links/1", "type 2\nnode_from 10\nnode_to 2");
+        write("10/p2p_links/2", "type 2\nnode_from 10\nnode_to 11");
+        write("10/p2p_links/3", "type 2\nnode_from 10\nnode_to 10");
+        write("10/p2p_links/4", "incomplete");
+        let links = discover_gpu_links_at(&root);
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(links.len(), 3);
+        let (from, to, link, direct) = links[0];
+        assert_eq!((from, to, link.kind_str(), direct), (0, 1, "xGMI", true));
+        assert_eq!(link.max_bandwidth_mbps, 448000);
+        for (i, dest) in [(1, 0), (2, 2)] {
+            let (from, to, link, direct) = links[i];
+            assert_eq!((from, to, link.kind_str(), direct), (1, dest, "PCIe", false));
+            assert_eq!(link.max_bandwidth_mbps, 0);
+        }
+    }
+}
