@@ -3863,10 +3863,15 @@ pub mod linux {
             dst: u64,
             src: u64,
             len: usize,
+            local_dtod: bool,
         ) -> Result<(), HalError> {
             let chunks = len.div_ceil(crate::sdma::SDMA_MAX_COPY_CHUNK_BYTES);
-            let mut encoder = SdmaRingEncoder::with_capacity(chunks + 4);
-            encoder.push_copy_linear(src, dst, len);
+            let mut encoder = SdmaRingEncoder::with_capacity(chunks + 6);
+            if local_dtod && sdma_q.isa == IsaTarget::Gfx1030 {
+                encoder.push_gfx1030_dtod(src, dst, len);
+            } else {
+                encoder.push_copy_linear(src, dst, len);
+            }
 
             let seq = {
                 let mut ring_state = sdma_q.ring_state.lock().expect("sdma ring_state lock");
@@ -4296,6 +4301,7 @@ pub mod linux {
                             dst + offset as u64,
                             sdma_q.gpu_va_staging,
                             chunk_len,
+                            false,
                         )?;
                         offset += chunk_len;
                     }
@@ -4337,6 +4343,7 @@ pub mod linux {
                             sdma_q.gpu_va_staging,
                             src + offset as u64,
                             chunk_len,
+                            false,
                         )?;
                         unsafe {
                             core::ptr::copy_nonoverlapping(
@@ -4379,7 +4386,7 @@ pub mod linux {
                     self.active_sdma_queue(device)
                 };
                 if let Some(sdma_q) = maybe_sdma {
-                    return self.sdma_copy_sync(&sdma_q, dst, src, len);
+                    return self.sdma_copy_sync(&sdma_q, dst, src, len, true);
                 }
             }
             if src_info.host_ptr.is_null() || dst_info.host_ptr.is_null() {
@@ -5733,7 +5740,7 @@ pub mod linux {
                 ) {
                     if src_info.mapped_on_gpu && dst_info.mapped_on_gpu {
                         if let Some(sdma_q) = self.ensure_sdma_queue(dst_device) {
-                            return self.sdma_copy_sync(&sdma_q, dst, src, len);
+                            return self.sdma_copy_sync(&sdma_q, dst, src, len, false);
                         }
                     }
                 }

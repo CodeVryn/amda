@@ -712,6 +712,23 @@ local_mem_size 0
     }
 
     #[test]
+    fn gfx1030_dtod_orders_cache_requests_before_completion() {
+        for len in [8, 1064, 4096, sdma::SDMA_MAX_COPY_CHUNK_BYTES + 1] {
+            let mut enc = sdma::SdmaRingEncoder::new();
+            enc.push_gfx1030_dtod(0x1000, 0x800000, len);
+            enc.push_hsa_signal_completion(IsaTarget::Gfx1030, 0x100, 1, None);
+            let mut packets = enc.packets();
+            let gcr = [17, 0, 0xc3a1_0000, 0, 0];
+            assert_eq!(packets.next().unwrap(), gcr);
+            for _ in 0..len.div_ceil(sdma::SDMA_MAX_COPY_CHUNK_BYTES) {
+                assert_eq!(packets.next().unwrap()[0], sdma::SDMA_COPY_LINEAR_HEADER);
+            }
+            assert_eq!(packets.next().unwrap(), gcr);
+            assert_eq!(packets.next().unwrap()[0], sdma::sdma_fence_header(IsaTarget::Gfx1030));
+        }
+    }
+
+    #[test]
     fn sdma_linear_copy_two_mib_chunk_splitting_and_const_fill() {
         let mut enc = SdmaRingEncoder::new();
         enc.push_copy_linear(0x1000, 0x2000, 0);

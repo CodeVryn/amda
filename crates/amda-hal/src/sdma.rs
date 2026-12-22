@@ -443,6 +443,21 @@ impl SdmaRingEncoder {
         }
     }
 
+    // SDMA 5.2, matching Linux sdma_v5_2_ring_emit_mem_sync and
+    // navi10_sdma_pkt_open.h. Zero base/limit select the full cache.
+    // Write back dirty lines before the copy and invalidate stale lines
+    // before signalling completion. Keep both requests on the same ring.
+    pub(crate) fn push_gfx1030_dtod(&mut self, src: u64, dst: u64, len: usize) {
+        const GL2_WB_INV: u32 = (1 << 15) | (1 << 14);
+        const GL1_GLV_GLK_INV: u32 = (1 << 9) | (1 << 8) | (1 << 7);
+        const GLM_GLI_INV: u32 = (1 << 5) | 1;
+        const CONTROL: u32 = GL2_WB_INV | GL1_GLV_GLK_INV | GLM_GLI_INV;
+        const GCR_REQ: [u32; 5] = [17, 0, CONTROL << 16, 0, 0];
+        self.push_raw_packet(&GCR_REQ);
+        self.push_copy_linear(src, dst, len);
+        self.push_raw_packet(&GCR_REQ);
+    }
+
     /// Appends one or more `SDMA_OP_COPY` (`SDMA_SUB_OP_COPY_LINEAR`) packets covering `len` bytes
     /// from `src` to `dst`, automatically splitting transfers larger than `2 MiB` (`0x20_0000`).
     pub fn push_copy_linear(&mut self, src: u64, dst: u64, len: usize) {
