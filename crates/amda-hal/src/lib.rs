@@ -1180,6 +1180,41 @@ local_mem_size 0
         // gfx1030 shares WAVES across SEs: reserve one 1024-thread Wave32 workgroup per SE.
         assert_eq!(kfd::kfd_scratch_waves_per_xcc(IsaTarget::Gfx1030, 4), 128);
         assert_eq!(kfd::kfd_scratch_waves_per_xcc(IsaTarget::Gfx1030, 0), 32);
+        // gfx1200/gfx1201 use per-SE WAVES: 64 waves/SE gives 256 total on 4-SE gfx1201 and 128 on
+        // 2-SE gfx1200, paired with 4 KiB/lane (64 MiB and 32 MiB VRAM respectively).
+        assert_eq!(kfd::kfd_scratch_waves_per_xcc(IsaTarget::Gfx1201, 4), 256);
+        assert_eq!(kfd::kfd_scratch_waves_per_xcc(IsaTarget::Gfx1200, 2), 128);
+        assert_eq!(kfd::kfd_scratch_waves_per_xcc(IsaTarget::Gfx1201, 0), 64);
+        let gfx1201_waves = kfd::kfd_scratch_waves_per_xcc(IsaTarget::Gfx1201, 4);
+        let gfx1201_lane =
+            kfd::kfd_scratch_default_lane_bytes(IsaTarget::Gfx1201, 32 * 1024 * 1024 * 1024, false);
+        assert_eq!(gfx1201_lane, 4_096);
+        assert_eq!(gfx1201_waves * gfx1201_lane * 64, 64 * 1024 * 1024);
+        assert_eq!(
+            kfd::compute_amd_queue_tmpring_size_for_se(
+                IsaTarget::Gfx1201,
+                gfx1201_waves as u32,
+                gfx1201_lane * 64,
+                4
+            ),
+            (1024 << 12) | 64
+        );
+        assert_eq!(
+            kfd::kfd_scratch_default_lane_bytes(IsaTarget::Gfx1200, 16 * 1024 * 1024 * 1024, false),
+            4_096
+        );
+        assert_eq!(
+            kfd::kfd_scratch_default_lane_bytes(IsaTarget::Gfx942, 192 * 1024 * 1024 * 1024, false),
+            32_768
+        );
+        assert_eq!(
+            kfd::kfd_scratch_default_lane_bytes(IsaTarget::Gfx1030, 16 * 1024 * 1024 * 1024, false),
+            16_384
+        );
+        assert_eq!(
+            kfd::kfd_scratch_default_lane_bytes(IsaTarget::Gfx1151, 128 * 1024 * 1024 * 1024, true),
+            8_192
+        );
         assert_eq!(kfd::kfd_scratch_waves_per_xcc(IsaTarget::Gfx942, 8), 32);
         assert_eq!(kfd::kfd_scratch_waves_per_xcc(IsaTarget::Gfx1100, 6), 32);
         let rsrc = kfd::build_scratch_resource_descriptor(0x0000_0123_4567_0000, 512 * 1024 * 1024);
@@ -1191,6 +1226,58 @@ local_mem_size 0
             core::mem::size_of::<kfd::KfdIoctlSetScratchBackingVaArgs>(),
             16
         );
+    }
+
+    #[test]
+    fn kfd_validate_aql_packet_scratch_bounds() {
+        let mut pkt = KernelDispatchPacket {
+            header: encode_aql_header(
+                AqlPacketType::KernelDispatch,
+                false,
+                FenceScope::None,
+                FenceScope::None,
+            ),
+            setup: 1,
+            workgroup_size_x: 64,
+            workgroup_size_y: 1,
+            workgroup_size_z: 1,
+            reserved0: 0,
+            grid_size_x: 64,
+            grid_size_y: 1,
+            grid_size_z: 1,
+            private_segment_size: 0,
+            group_segment_size: 0,
+            kernel_object: 0,
+            kernarg_address: 0,
+            reserved2: 0,
+            completion_signal: 0,
+        };
+        assert!(kfd::validate_aql_packet_scratch(&pkt.to_bytes(), 4_096).is_ok());
+
+        pkt.private_segment_size = 4_096;
+        assert!(kfd::validate_aql_packet_scratch(&pkt.to_bytes(), 4_096).is_ok());
+
+        pkt.private_segment_size = 4_097;
+        let err = kfd::validate_aql_packet_scratch(&pkt.to_bytes(), 4_096).unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, HalError::ExecutionError(_)), "{msg}");
+        assert!(msg.contains("4097"), "{msg}");
+        assert!(msg.contains("4096"), "{msg}");
+        assert!(msg.contains("AMDA_SCRATCH_LANE_BYTES"), "{msg}");
+
+        // Non-dispatch packets (e.g. BarrierAnd) ignore bytes [24..28].
+        let mut barrier = [0u8; 64];
+        barrier[0..2].copy_from_slice(
+            &encode_aql_header(
+                AqlPacketType::BarrierAnd,
+                true,
+                FenceScope::System,
+                FenceScope::System,
+            )
+            .to_le_bytes(),
+        );
+        barrier[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(kfd::validate_aql_packet_scratch(&barrier, 4_096).is_ok());
     }
 
     #[test]

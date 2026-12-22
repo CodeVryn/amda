@@ -1,6 +1,7 @@
 //! Linux `/dev/kfd` ioctl ABI definitions, `/sys/class/kfd` topology parser,
 //! GPUVM virtual address management, hardware signal layout, and native Linux KFD backend.
 
+use crate::aql::AqlPacketType;
 use crate::device::{DeviceInfo, HardwareFeatures};
 use crate::error::HalError;
 use amda_elf::{HsacoImage, IsaTarget, KernelMetadata};
@@ -87,6 +88,10 @@ pub const AMD_QUEUE_PROPERTIES_ENABLE_PROFILING: u32 = 1 << 3;
 
 // Default hardware scratch wave slots per XCC (`32` covers two full 1024-thread workgroups per XCC)
 pub const KFD_DEFAULT_SCRATCH_WAVES_PER_XCC: usize = 32;
+// Default per-SE scratch wave slots on GFX12 (4 SEs × 64 = 256 waves on gfx1201).
+pub const KFD_GFX12_SCRATCH_WAVES_PER_SE: usize = 64;
+// Default per-lane scratch bytes on GFX12 (256 waves × 4 KiB × 64 = 64 MiB on 4-SE gfx1201).
+pub const KFD_GFX12_SCRATCH_LANE_BYTES: usize = 4_096;
 // Wave32 waves in one maximal (1024-thread) workgroup.
 pub const KFD_MAX_WAVE32_WAVES_PER_WORKGROUP: usize = 32;
 pub const KFD_SCRATCH_ALIGNMENT: usize = 65_536;
@@ -442,16 +447,28 @@ pub const fn build_kfd_sdma_create_queue_args(
 /// On gfx1030 the `WAVES` count is shared across shader engines: with the flat default of 32
 /// and 4 SEs, a 512-thread Wave32 workgroup (16 waves) that uses private memory never gets
 /// launched and the dispatch hangs (RX 6800 XT: `WAVES=60` hangs, `WAVES=64` runs). Reserve
-/// one full 1024-thread Wave32 workgroup per SE instead. Other targets keep the default.
+/// one full 1024-thread Wave32 workgroup per SE instead.
+///
+/// On gfx1200/gfx1201, `WAVES` is per-SE: reserving 64 waves/SE gives 256 total waves on a
+/// 4-SE gfx1201 (vs. 32 with the flat default), avoiding severe serialization on any kernel
+/// that uses private scratch. Other targets keep the default.
 pub const fn kfd_scratch_waves_per_xcc(isa: IsaTarget, num_shader_engines: usize) -> usize {
+    let se = if num_shader_engines > 0 {
+        num_shader_engines
+    } else {
+        1
+    };
     match isa {
         IsaTarget::Gfx1030 => {
-            let se = if num_shader_engines > 0 {
-                num_shader_engines
-            } else {
-                1
-            };
             let waves = KFD_MAX_WAVE32_WAVES_PER_WORKGROUP.saturating_mul(se);
+            if waves > KFD_DEFAULT_SCRATCH_WAVES_PER_XCC {
+                waves
+            } else {
+                KFD_DEFAULT_SCRATCH_WAVES_PER_XCC
+            }
+        }
+        IsaTarget::Gfx1200 | IsaTarget::Gfx1201 => {
+            let waves = KFD_GFX12_SCRATCH_WAVES_PER_SE.saturating_mul(se);
             if waves > KFD_DEFAULT_SCRATCH_WAVES_PER_XCC {
                 waves
             } else {
@@ -460,6 +477,46 @@ pub const fn kfd_scratch_waves_per_xcc(isa: IsaTarget, num_shader_engines: usize
         }
         _ => KFD_DEFAULT_SCRATCH_WAVES_PER_XCC,
     }
+}
+
+/// Returns the default per-lane private scratch size in bytes for `isa` and device memory class.
+///
+/// On GFX12 (`gfx1200`/`gfx1201`), pairing `4 KiB/lane` with [`KFD_GFX12_SCRATCH_WAVES_PER_SE`]
+/// keeps scratch VRAM at `64 MiB` on a 4-SE `gfx1201` (`256` waves) and `32 MiB` on a 2-SE
+/// `gfx1200` (`128` waves). Kernels requiring more than the configured lane size fail fast in
+/// [`validate_aql_packet_scratch`] unless `AMDA_SCRATCH_LANE_BYTES` is raised.
+pub const fn kfd_scratch_default_lane_bytes(
+    isa: IsaTarget,
+    vram_bytes: u64,
+    is_apu: bool,
+) -> usize {
+    match isa {
+        IsaTarget::Gfx1200 | IsaTarget::Gfx1201 => KFD_GFX12_SCRATCH_LANE_BYTES,
+        _ if !is_apu && vram_bytes >= 32 * 1024 * 1024 * 1024 => 32_768,
+        _ if !is_apu => 16_384,
+        _ => 8_192,
+    }
+}
+
+/// Validates that a kernel dispatch AQL packet's `private_segment_size` fits inside the
+/// queue's configured per-lane scratch slot so a kernel cannot silently overwrite adjacent
+/// scratch slots.
+pub fn validate_aql_packet_scratch(
+    packet: &[u8; 64],
+    scratch_per_lane_bytes: usize,
+) -> Result<(), HalError> {
+    if packet[0] != AqlPacketType::KernelDispatch as u8 {
+        return Ok(());
+    }
+    let private_segment_size = u32::from_le_bytes([packet[24], packet[25], packet[26], packet[27]]);
+    if private_segment_size as usize > scratch_per_lane_bytes {
+        return Err(HalError::ExecutionError(format!(
+            "kernel dispatch requires {private_segment_size} B private scratch per lane, \
+             exceeding queue scratch lane size {scratch_per_lane_bytes} B \
+             (set AMDA_SCRATCH_LANE_BYTES >= {private_segment_size})"
+        )));
+    }
+    Ok(())
 }
 
 /// Encodes `amd_queue_t.compute_tmpring_size` (`COMPUTE_TMPRING_SIZE` register) for `num_shader_engines`:
@@ -1784,6 +1841,7 @@ pub mod linux {
         doorbell_mmap_len: usize,
         doorbell_offset_in_page: usize,
         write_idx: Mutex<u64>,
+        scratch_per_lane_bytes: usize,
     }
 
     #[derive(Clone, Copy)]
@@ -3660,13 +3718,8 @@ pub mod linux {
             if let Some(existing) = *guard {
                 return Ok(existing);
             }
-            let default_lane_bytes = if !rt.is_apu && rt.vram_bytes >= 32 * 1024 * 1024 * 1024 {
-                32_768usize
-            } else if !rt.is_apu {
-                16_384usize
-            } else {
-                8_192usize
-            };
+            let default_lane_bytes =
+                kfd_scratch_default_lane_bytes(rt.isa, rt.vram_bytes, rt.is_apu);
             let per_lane_bytes = std::env::var("AMDA_SCRATCH_LANE_BYTES")
                 .ok()
                 .and_then(|v| v.trim().parse::<usize>().ok())
@@ -3674,7 +3727,23 @@ pub mod linux {
                 .unwrap_or(default_lane_bytes)
                 .div_ceil(16)
                 * 16;
-            let waves_per_xcc = kfd_scratch_waves_per_xcc(rt.isa, rt.num_shader_engines);
+            let default_waves_per_xcc = kfd_scratch_waves_per_xcc(rt.isa, rt.num_shader_engines);
+            let min_waves = match rt.isa {
+                IsaTarget::Gfx1100
+                | IsaTarget::Gfx1101
+                | IsaTarget::Gfx1102
+                | IsaTarget::Gfx1103
+                | IsaTarget::Gfx1150
+                | IsaTarget::Gfx1151
+                | IsaTarget::Gfx1200
+                | IsaTarget::Gfx1201 => rt.num_shader_engines.max(1),
+                _ => 1,
+            };
+            let waves_per_xcc = std::env::var("AMDA_SCRATCH_WAVES")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|&v| v >= min_waves)
+                .unwrap_or(default_waves_per_xcc);
             let per_wave64_bytes = per_lane_bytes * 64;
             let scratch_bytes = rt
                 .num_xcc
@@ -4531,6 +4600,7 @@ pub mod linux {
                     doorbell_mmap_len,
                     doorbell_offset_in_page: in_page_off,
                     write_idx: Mutex::new(0),
+                    scratch_per_lane_bytes: scratch.per_lane_bytes,
                 },
             );
             Ok(QueueId(id))
@@ -5317,6 +5387,9 @@ pub mod linux {
                 return Err(HalError::KfdError(
                     "KFD queue pointers not mapped".to_owned(),
                 ));
+            }
+            for pkt in packets {
+                validate_aql_packet_scratch(pkt, q.scratch_per_lane_bytes)?;
             }
 
             let mut w_guard = q.write_idx.lock().expect("queue wptr lock");
