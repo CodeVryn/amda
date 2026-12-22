@@ -673,6 +673,7 @@ struct CachedKernels {
     fn_sgemv_strided: usize,
     fn_strsm_f32: usize,
     cu_count: u32,
+    r9700: bool,
     /// `true` on CDNA3 (`gfx942`, FNUZ FP8 requiring `alpha * 4.0`); `false` on CDNA4 (`gfx950`, OCP FP8).
     is_fnuz_fp8: bool,
     /// Optional fast kernel module (`0` when unavailable; dispatch then uses baseline kernels).
@@ -762,14 +763,48 @@ const STREAMK_MAX_WGS: u32 = 608;
 const Q4_SK_WS_PARTIAL_BYTES: usize = 48 * 1024 * 1024;
 const TILE_GEMV_ROWS: u32 = 4;
 
-fn use_tile128(m: u32, n: u32, batch: u32) -> bool {
-    match std::env::var("AMDA_CUBLAS_TILE128").as_deref() {
-        Ok("0") => return false,
-        Ok("1") => return true,
+// Test the device once when the handle's kernel cache is populated. CU count
+// alone would also match unrelated hardware. Keep the default on lookup errors.
+fn is_r9700(ext: &ExtendedCudaApi, cu_count: u32) -> bool {
+    if cu_count != 64 {
+        return false;
+    }
+    type GetName = extern "C" fn(*mut c_char, c_int, c_int) -> c_int;
+    let Some(get_name) = (unsafe { resolve_dyn_symbol::<GetName>(c"cuDeviceGetName") }) else {
+        return false;
+    };
+    let Some(get_device) = ext.cu_ctx_get_device else {
+        return false;
+    };
+    let mut device = 0;
+    let mut name = [0u8; 256];
+    if get_device(&mut device) != CUDA_SUCCESS
+        || get_name(name.as_mut_ptr().cast(), name.len() as c_int, device) != CUDA_SUCCESS
+    {
+        return false;
+    }
+    let Ok(name) = core::ffi::CStr::from_bytes_until_nul(&name) else {
+        return false;
+    };
+    let name = name.to_string_lossy();
+    name.contains("gfx1201") || name.contains("R9700")
+}
+
+fn use_tile128(m: u32, n: u32, k: u32, batch: u32, r9700_tn: bool, mode: Option<&str>) -> bool {
+    match mode {
+        Some("0") => return false,
+        Some("1") => return true,
         _ => {}
     }
     if m < TILE128_MN || n < TILE128_MN {
         return false;
+    }
+    // These TN grids fill 112–192 complete tiles. Shorter K and partial
+    // grids did not show the same improvement on the 64-CU gfx1201.
+    if r9700_tn && batch == 1 && k == 3584
+        && matches!((m, n), (14336 | 16384 | 18944 | 24576, 128) | (3584 | 4096, 512))
+    {
+        return true;
     }
     let tiles = u64::from(m.div_ceil(TILE128_MN))
         * u64::from(n.div_ceil(TILE128_MN))
@@ -810,6 +845,7 @@ impl GemmStrategy {
 
 #[derive(Clone, Copy, Default)]
 struct GemmKernelCaps {
+    r9700_tn: bool,
     has_asm_256x256: bool,
     has_asm_256: bool,
     has_asm_256x128: bool,
@@ -1490,7 +1526,9 @@ fn select_gemm_strategy(
         && tiles_64x64 >= 16
     {
         GemmStrategy::Skinny64x64
-    } else if caps.has_128 && use_tile128(m, n, batch) {
+    } else if caps.has_128
+        && use_tile128(m, n, k, batch, caps.r9700_tn, std::env::var("AMDA_CUBLAS_TILE128").ok().as_deref())
+    {
         GemmStrategy::Tile128
     } else {
         GemmStrategy::Tile64
@@ -2739,6 +2777,7 @@ fn load_gemm_kernels_for_stream(
             fn_sgemv_strided,
             fn_strsm_f32,
             cu_count,
+            r9700: is_r9700(ext_api, cu_count),
             is_fnuz_fp8,
             fast: FastKernels::load(api),
         },
@@ -3847,6 +3886,7 @@ fn dispatch_gemm_with_stream(
         None
     };
     let caps = GemmKernelCaps {
+        r9700_tn: kernels.r9700 && ta_flag == 1 && tb_flag == 0,
         has_asm_256x256,
         has_asm_256,
         has_asm_256x128,
@@ -6762,6 +6802,7 @@ fn dispatch_gemm_lt(
     let ta_imm = ta;
     let tb_imm = tb;
     let caps = GemmKernelCaps {
+        r9700_tn: false,
         has_asm_256x256,
         has_asm_256,
         has_asm_256x128,
@@ -10599,6 +10640,22 @@ mod tests {
             CublasStatusT::CUBLAS_STATUS_INVALID_VALUE
         );
         assert_eq!(cublasDestroy_v2(handle), CublasStatusT::CUBLAS_STATUS_SUCCESS);
+    }
+
+    #[test]
+    fn r9700_tile128_selects_only_measured_tn_grids() {
+        for (m, n) in [(3584, 512), (4096, 512), (14336, 128), (16384, 128),
+                       (18944, 128), (24576, 128)] {
+            assert!(use_tile128(m, n, 3584, 1, true, None));
+            assert!(!use_tile128(m, n, 3584, 1, false, None));
+            assert!(!use_tile128(m, n, 1024, 1, true, None));
+            assert!(!use_tile128(m, n, 3584, 1, true, Some("0")));
+        }
+        assert!(!use_tile128(12288, 128, 3584, 1, true, None));
+        assert!(!use_tile128(3583, 512, 3584, 1, true, None));
+        assert!(!use_tile128(3584, 512, 3584, 2, true, None));
+        assert!(use_tile128(3584, 128, 3584, 1, true, Some("1")));
+        assert!(use_tile128(4096, 4096, 1024, 1, false, None));
     }
 
     #[test]
