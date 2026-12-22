@@ -406,6 +406,17 @@ pub const fn select_kfd_alloc_flags(
     flags
 }
 
+/// Returns `true` when missing `HDP_MEM_FLUSH_CNTL` MMIO remap should fall back to coherent GTT.
+///
+/// RDNA discrete GPUs (`gfx1030` in PR #88/#91) fall back to coherent GTT when the kernel does
+/// not expose `KFD_IOC_ALLOC_MEM_FLAGS_MMIO_REMAP`, avoiding stale HDP lines across BAR/SDMA
+/// transfers. On CDNA3/CDNA4 (`gfx942`/`gfx950`), `MMIO_REMAP` returns `ENOMEM` on stock MI300X
+/// kernels; forcing every allocation into coherent GTT collapses HBM3 bandwidth and GEMM
+/// throughput by >100× (e.g. `662 -> 5.95 TF/s` FP16 on MI300X).
+pub const fn fallback_to_gtt_without_hdp(isa: IsaTarget, has_hdp_mmio: bool) -> bool {
+    !has_hdp_mmio && !matches!(isa, IsaTarget::Gfx942 | IsaTarget::Gfx950)
+}
+
 /// Returns `true` when pushing at `write_idx` will not overwrite an unread AQL ring slot.
 pub const fn aql_ring_has_space(write_idx: u64, read_idx: u64, ring_cap: usize) -> bool {
     write_idx.wrapping_sub(read_idx) < (ring_cap as u64)
@@ -2419,8 +2430,10 @@ pub mod linux {
                 if std::env::var("AMDA_TRACE_KFD_VA").as_deref() == Ok("1") {
                     let mode = if rt.hdp.is_some() {
                         "MMIO"
-                    } else {
+                    } else if fallback_to_gtt_without_hdp(rt.isa, false) {
                         "no MMIO, coherent GTT"
+                    } else {
+                        "no MMIO, keeping VRAM (CDNA)"
                     };
                     eprintln!("amda: gpu_id={} HDP {mode}", rt.gpu_id);
                 }
@@ -2746,9 +2759,11 @@ pub mod linux {
                 .ok_or_else(|| HalError::OutOfMemory("KFD VA reservation size overflow".to_owned()))?;
             let gpu_va = self.reserve_host_gpu_va(device, va_reserve_len, align, executable)?;
 
-            let flags =
-                select_kfd_alloc_flags(rt.is_apu, executable, host_visible || rt.hdp.is_none())
-                    | extra_flags;
+            let flags = select_kfd_alloc_flags(
+                rt.is_apu,
+                executable,
+                host_visible || fallback_to_gtt_without_hdp(rt.isa, rt.hdp.is_some()),
+            ) | extra_flags;
             let ioc_alloc_size = compute_kfd_ioc_alloc_size(map_len, va_reserve_len, flags);
             let mut alloc_args = KfdIoctlAllocMemoryOfGpuArgs {
                 va_addr: gpu_va,
@@ -3158,7 +3173,11 @@ pub mod linux {
             }
             let map_len = size.div_ceil(PAGE_SIZE) * PAGE_SIZE;
             let candidates = [
-                select_kfd_alloc_flags(rt.is_apu, false, rt.hdp.is_none()),
+                select_kfd_alloc_flags(
+                    rt.is_apu,
+                    false,
+                    fallback_to_gtt_without_hdp(rt.isa, rt.hdp.is_some()),
+                ),
                 select_kfd_alloc_flags(rt.is_apu, false, true),
             ];
             let mut last_err = String::from("no allocation attempted");
@@ -6377,5 +6396,16 @@ mod topology_tests {
             assert_eq!((from, to, link.kind_str(), direct), (1, dest, "PCIe", false));
             assert_eq!(link.max_bandwidth_mbps, 0);
         }
+    }
+
+    #[test]
+    fn cdna_keeps_vram_when_hdp_mmio_remap_is_unavailable() {
+        assert!(!fallback_to_gtt_without_hdp(IsaTarget::Gfx942, false));
+        assert!(!fallback_to_gtt_without_hdp(IsaTarget::Gfx950, false));
+        assert!(!fallback_to_gtt_without_hdp(IsaTarget::Gfx942, true));
+        assert!(fallback_to_gtt_without_hdp(IsaTarget::Gfx1030, false));
+        assert!(fallback_to_gtt_without_hdp(IsaTarget::Gfx1100, false));
+        assert!(fallback_to_gtt_without_hdp(IsaTarget::Gfx1201, false));
+        assert!(!fallback_to_gtt_without_hdp(IsaTarget::Gfx1030, true));
     }
 }
