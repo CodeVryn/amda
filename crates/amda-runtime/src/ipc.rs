@@ -377,6 +377,7 @@ mod unix_scm {
                 device: ctx.device_index(),
             },
         );
+        ctx.mark_ipc_exported(ptr);
         let wire = AmdaIpcMemWireHandle {
             magic: IPC_MAGIC,
             pid: std::process::id(),
@@ -524,6 +525,31 @@ mod tests {
         unsafe {
             libc_close(raw_fd);
             libc_close(got_fd);
+        }
+    }
+
+    #[test]
+    fn gfx1201_system_release_is_limited_to_live_exported_copy_destinations() {
+        use crate::launch::DTOD_KERNEL_NAME;
+        for isa in [IsaTarget::Gfx1201, IsaTarget::Gfx942] {
+            let rt = Runtime::with_backend(Arc::new(MockBackend::with_isa(isa)));
+            let ctx = rt.create_context(0).unwrap();
+            let ptr = ctx.alloc(8192).unwrap();
+            let private = ctx.alloc(8192).unwrap();
+            let publish = |addr: u64| ctx.publish_ipc_copy(DTOD_KERNEL_NAME, &addr.to_le_bytes());
+            assert!(!publish(ptr));
+            export_ipc_mem_handle(&ctx, ptr + 256).unwrap();
+            assert_eq!(publish(ptr), isa == IsaTarget::Gfx1201);
+            assert_eq!(publish(ptr + 8176), isa == IsaTarget::Gfx1201);
+            assert!(!publish(ptr + 8192));
+            assert!(!publish(private));
+            assert!(!ctx.publish_ipc_copy("another_kernel", &ptr.to_le_bytes()));
+            ctx.free(ptr).unwrap();
+            let reused = ctx.alloc(8192).unwrap();
+            assert_eq!(reused, ptr);
+            assert!(!publish(reused));
+            ctx.free(reused).unwrap();
+            ctx.free(private).unwrap();
         }
     }
 

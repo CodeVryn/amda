@@ -761,6 +761,25 @@ impl Context {
         self.memory.stats()
     }
 
+    #[cfg(unix)]
+    pub(crate) fn mark_ipc_exported(&self, ptr: u64) {
+        if self.device_info.isa == amda_elf::IsaTarget::Gfx1201 {
+            if let Some((base, _)) = self.memory.allocation_bounds(ptr) {
+                self.memory.mark_ipc_exported(base);
+            }
+        }
+    }
+
+    // The first argument of the internal DtoD kernel is the destination VA.
+    // A peer can read the staged input as soon as the next collective starts.
+    pub(crate) fn publish_ipc_copy(&self, name: &str, args: &[u8]) -> bool {
+        self.device_info.isa == amda_elf::IsaTarget::Gfx1201
+            && name == DTOD_KERNEL_NAME
+            && args.first_chunk::<8>().is_some_and(|dst| {
+                self.memory.is_ipc_exported(u64::from_le_bytes(*dst))
+            })
+    }
+
     /// Checks whether `ptr` belongs to an active device allocation in this context.
     pub fn contains_device_ptr(&self, ptr: u64) -> Option<(u64, usize)> {
         self.memory.contains_ptr(ptr)
@@ -2745,7 +2764,7 @@ impl Context {
         } else {
             FenceScope::Agent
         };
-        let release_scope = if force_sys {
+        let release_scope = if force_sys || self.publish_ipc_copy(&func.name, kernarg_bytes) {
             FenceScope::System
         } else {
             FenceScope::Agent

@@ -243,6 +243,8 @@ pub struct MemoryStats {
 #[derive(Default)]
 struct PoolState {
     live: HashMap<u64, usize>,
+    // Live IPC exports only. Pooled addresses can be reused by private allocations.
+    ipc_exports: BTreeMap<u64, usize>,
     free_buckets: HashMap<usize, Vec<u64>>,
     stats: MemoryStats,
 }
@@ -333,6 +335,7 @@ impl MemoryPool {
                 .live
                 .remove(&ptr)
                 .ok_or(RuntimeError::InvalidHandle("device pointer"))?;
+            st.ipc_exports.remove(&ptr);
             st.stats.active_allocations = st.stats.active_allocations.saturating_sub(1);
             st.stats.active_bytes = st.stats.active_bytes.saturating_sub(bucket);
             if bucket <= MAX_POOL_BUCKET_SIZE {
@@ -364,6 +367,20 @@ impl MemoryPool {
     /// Returns a snapshot of allocator statistics.
     pub fn stats(&self) -> MemoryStats {
         self.state.lock().expect("memory pool lock").stats
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn mark_ipc_exported(&self, base: u64) {
+        let mut st = self.state.lock().expect("memory pool lock");
+        if let Some(&size) = st.live.get(&base) {
+            st.ipc_exports.insert(base, size);
+        }
+    }
+
+    pub(crate) fn is_ipc_exported(&self, ptr: u64) -> bool {
+        let st = self.state.lock().expect("memory pool lock");
+        st.ipc_exports.range(..=ptr).next_back()
+            .is_some_and(|(&base, &size)| ptr - base < size as u64)
     }
 
     /// Returns `(alloc_base, alloc_size)` if `ptr` is the base of or falls within a live allocation.
