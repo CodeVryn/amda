@@ -5559,7 +5559,14 @@ pub mod linux {
                 ));
             }
             for pkt in packets {
-                validate_aql_packet_scratch(pkt, q.scratch_per_lane_bytes)?;
+                if let Err(err) = validate_aql_packet_scratch(pkt, q.scratch_per_lane_bytes) {
+                    static WARNED_SCRATCH_BOUNDS: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    if !WARNED_SCRATCH_BOUNDS.swap(true, Ordering::Relaxed) {
+                        eprintln!("[amda] {err}");
+                    }
+                    return Err(err);
+                }
             }
 
             let mut w_guard = q.write_idx.lock().expect("queue wptr lock");
