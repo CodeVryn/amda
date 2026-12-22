@@ -9,6 +9,7 @@ use crate::backend::{
 };
 use crate::device::{DeviceInfo, HardwareFeatures};
 use crate::error::HalError;
+use amda_compiler::ir::LOCAL_TAG;
 use amda_compiler::{
     AddressSpace, AtomicOp, BinOp, CmpOp, IrInst, IrKernel, IrModule, IrOp, IrOperand, IrType,
     MmaSyncKind, ShuffleMode, SpecialReg, UnaryMathOp, VoteMode,
@@ -1041,8 +1042,10 @@ impl MockBackend {
                         }
                     })?;
                     decode_le_bits(slice)
-                } else if *space == AddressSpace::Private {
-                    let start = addr as usize;
+                } else if *space == AddressSpace::Private
+                    || (*space == AddressSpace::Generic && addr >= LOCAL_TAG)
+                {
+                    let start = (addr & !LOCAL_TAG) as usize;
                     let slice = t.private_mem.get(start..start + size).ok_or_else(|| {
                         HalError::MemoryAccessFault {
                             addr,
@@ -1080,8 +1083,10 @@ impl MockBackend {
                         }
                     })?;
                     slice.copy_from_slice(&raw[..size]);
-                } else if *space == AddressSpace::Private {
-                    let start = addr as usize;
+                } else if *space == AddressSpace::Private
+                    || (*space == AddressSpace::Generic && addr >= LOCAL_TAG)
+                {
+                    let start = (addr & !LOCAL_TAG) as usize;
                     let slice = t.private_mem.get_mut(start..start + size).ok_or_else(|| {
                         HalError::MemoryAccessFault {
                             addr,

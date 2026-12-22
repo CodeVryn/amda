@@ -1297,6 +1297,7 @@ fn lower_kernel(
     }
 
     let mut inline_ctx = LowerCtx {
+        target,
         func_map: &func_map,
         reg_map: &mut reg_map,
         reg_types: &mut reg_types,
@@ -1390,6 +1391,7 @@ fn operand_mentions_warp_reg(op: &PtxOperand) -> bool {
 }
 
 struct LowerCtx<'a> {
+    target: IsaTarget,
     func_map: &'a HashMap<&'a str, &'a PtxFunc>,
     reg_map: &'a mut HashMap<String, u32>,
     reg_types: &'a mut Vec<IrType>,
@@ -1637,6 +1639,10 @@ fn lower_bar_red(
     }
     Ok(())
 }
+
+/// Software local aperture outside gfx1030 global VA. The low word is
+/// the byte offset in the PTX frame, including offset zero.
+pub const LOCAL_TAG: u64 = 0xffff_ffff_0000_0000;
 
 #[allow(clippy::too_many_arguments)]
 fn lower_instruction(
@@ -2194,11 +2200,28 @@ fn lower_instruction(
                 ctx.reg_spaces.insert(dst, AddressSpace::Shared);
                 IrOp::CvtaToShared { dst, src }
             } else if inst.modifiers.iter().any(|m| m == "local") {
-                ctx.reg_spaces.insert(dst, AddressSpace::Private);
-                IrOp::Mov {
-                    dst,
-                    ty: IrType::U64,
-                    src,
+                if ctx.target == IsaTarget::Gfx1030 {
+                    let to_local = inst.modifiers.iter().any(|m| m == "to");
+                    let space = if to_local {
+                        AddressSpace::Private
+                    } else {
+                        AddressSpace::Generic
+                    };
+                    ctx.reg_spaces.insert(dst, space);
+                    IrOp::Bin {
+                        op: if to_local { BinOp::Sub } else { BinOp::Add },
+                        dst,
+                        ty: IrType::U64,
+                        lhs: src,
+                        rhs: IrOperand::ImmU64(LOCAL_TAG),
+                    }
+                } else {
+                    ctx.reg_spaces.insert(dst, AddressSpace::Private);
+                    IrOp::Mov {
+                        dst,
+                        ty: IrType::U64,
+                        src,
+                    }
                 }
             } else if inst.modifiers.iter().any(|m| m == "const") || is_const_sym || src_is_const_reg
             {
@@ -2407,7 +2430,11 @@ fn lower_instruction(
             let lhs = lower_op_ctx(lhs_op, pred, ctx, out, inst_ty)?;
             let rhs = lower_op_ctx(rhs_op, pred, ctx, out, rhs_hint)?;
 
-            if inst.opcode == "add" || inst.opcode == "sub" {
+            // A different predecessor can assign a global pointer to the
+            // same register. Keep a generic join generic.
+            if (inst.opcode == "add" || inst.opcode == "sub")
+                && ctx.reg_spaces.get(&dst) != Some(&AddressSpace::Generic)
+            {
                 if let IrOperand::Reg(lhs_reg) = lhs {
                     if let Some(&sp) = ctx.reg_spaces.get(&lhs_reg) {
                         ctx.reg_spaces.insert(dst, sp);
@@ -3389,6 +3416,7 @@ fn inline_ptx_call(
     let empty_pmap: HashMap<String, u32> = HashMap::new();
     let mut callee_carry: Option<u32> = None;
     let mut sub_ctx = LowerCtx {
+        target: ctx.target,
         func_map: ctx.func_map,
         reg_map: &mut callee_reg_map,
         reg_types: ctx.reg_types,
@@ -8486,6 +8514,47 @@ impl<'a> LlvmEmitter<'a> {
         }
     }
 
+    // Keep the two memory operations in separate blocks. Selecting a
+    // pointer would reintroduce a flat scratch access on gfx1030.
+    fn emit_memory(
+        &mut self,
+        space: AddressSpace,
+        base: &IrOperand,
+        offset: i64,
+        access: impl Fn(&mut Self, String, &str),
+    ) {
+        if space != AddressSpace::Generic
+            || self.target != IsaTarget::Gfx1030
+            || self.kernel.private_bytes == 0
+        {
+            let (ptr, ty) = self.emit_addr_ptr(space, base, offset);
+            access(self, ptr, ty);
+            return;
+        }
+
+        let addr = self.eval_operand(base, IrType::U64);
+        let local = self.next_tmp();
+        let private_bb = self.next_bb("private");
+        let global_bb = self.next_bb("global");
+        let done = self.next_bb("mem_done");
+        let _ = writeln!(self.out, "  {local} = icmp uge i64 {addr}, {LOCAL_TAG}");
+        let _ = writeln!(
+            self.out,
+            "  br i1 {local}, label %{private_bb}, label %{global_bb}"
+        );
+        for (label, segment) in [
+            (private_bb, AddressSpace::Private),
+            (global_bb, AddressSpace::Global),
+        ] {
+            let _ = writeln!(self.out, "{label}:");
+            // Private addressing truncates to the frame offset.
+            let (ptr, ty) = self.emit_addr_ptr(segment, base, offset);
+            access(self, ptr, ty);
+            let _ = writeln!(self.out, "  br label %{done}");
+        }
+        let _ = writeln!(self.out, "{done}:");
+    }
+
     fn emit_op(&mut self, op: &IrOp) {
         match op {
             IrOp::Label(_) | IrOp::Branch(_) => {}
@@ -9204,15 +9273,16 @@ impl<'a> LlvmEmitter<'a> {
                 base,
                 offset,
             } => {
-                let (ptr_val, ptr_ty_str) = self.emit_addr_ptr(*space, base, *offset);
-                let lt = ty.llvm_ty();
-                let align = ty.byte_size().max(1);
-                let res = self.next_tmp();
-                let _ = writeln!(
-                    self.out,
-                    "  {res} = load {lt}, {ptr_ty_str} {ptr_val}, align {align}"
-                );
-                self.store_reg(*dst, &res, *ty);
+                self.emit_memory(*space, base, *offset, |this, ptr_val, ptr_ty_str| {
+                    let lt = ty.llvm_ty();
+                    let align = ty.byte_size().max(1);
+                    let res = this.next_tmp();
+                    let _ = writeln!(
+                        this.out,
+                        "  {res} = load {lt}, {ptr_ty_str} {ptr_val}, align {align}"
+                    );
+                    this.store_reg(*dst, &res, *ty);
+                });
             }
             IrOp::Store {
                 ty,
@@ -9221,14 +9291,15 @@ impl<'a> LlvmEmitter<'a> {
                 offset,
                 src,
             } => {
-                let (ptr_val, ptr_ty_str) = self.emit_addr_ptr(*space, base, *offset);
-                let val = self.eval_operand(src, *ty);
-                let lt = ty.llvm_ty();
-                let align = ty.byte_size().max(1);
-                let _ = writeln!(
-                    self.out,
-                    "  store {lt} {val}, {ptr_ty_str} {ptr_val}, align {align}"
-                );
+                self.emit_memory(*space, base, *offset, |this, ptr_val, ptr_ty_str| {
+                    let val = this.eval_operand(src, *ty);
+                    let lt = ty.llvm_ty();
+                    let align = ty.byte_size().max(1);
+                    let _ = writeln!(
+                        this.out,
+                        "  store {lt} {val}, {ptr_ty_str} {ptr_val}, align {align}"
+                    );
+                });
             }
             IrOp::Barrier => {
                 let _ = writeln!(self.out, "  fence syncscope(\"workgroup\") release");

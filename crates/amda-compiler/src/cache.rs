@@ -162,7 +162,7 @@ impl ArtifactCache {
             if tier == CompileTier::Tier0Fast || !tier1_has_external_llvm() {
                 buf.extend_from_slice(b"gfx1030-isa-v2\0");
             } else {
-                buf.extend_from_slice(b"gfx1030-llvm-v3\0");
+                buf.extend_from_slice(b"gfx1030-llvm-v4\0");
             }
         }
         if target.is_gfx12_family()

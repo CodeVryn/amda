@@ -1,0 +1,25 @@
+.version 8.0
+.target sm_61
+.address_size 64
+.visible .entry mixed_tail(.param .u64 data) {
+    .local .align 8 .b8 zeros[8];
+    .reg .b64 %rd<8>;
+    .reg .b32 %r<4>;
+    .reg .pred %p;
+    ld.param.u64 %rd0, [data];
+    mov.u64 %rd1, zeros;
+    cvta.local.u64 %rd2, %rd1;
+    add.u64 %rd3, %rd2, 0;
+    cvta.to.local.u64 %rd4, %rd3;
+    st.local.u64 [%rd4], 0;
+    mov.u32 %r0, %tid.x;
+    setp.ge.u32 %p, %r0, 17;
+    @%p bra tail;
+    add.u64 %rd3, %rd0, 0;
+tail:
+    ld.v2.u32 {%r1, %r2}, [%rd3];
+    mul.wide.u32 %rd5, %r0, 8;
+    add.u64 %rd6, %rd0, %rd5;
+    st.global.v2.u32 [%rd6+8], {%r1, %r2};
+    ret;
+}

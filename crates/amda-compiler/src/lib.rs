@@ -2413,6 +2413,23 @@ mod tests {
     }
 
     #[test]
+    fn mixed_tail_splits_private_and_global_loads() {
+        let target = IsaTarget::Gfx1030;
+        let ptx = parse_ptx(include_str!("../tests/mixed_tail.ptx")).unwrap();
+        let llvm = emit_llvm_ir(&lower_ptx_to_ir(&ptx, target).unwrap(), target);
+        validate_llvm_ir(&llvm).unwrap();
+        let (_, body) = llvm
+            .split_once("define amdgpu_kernel void @mixed_tail")
+            .unwrap();
+        assert_eq!(body.matches("icmp uge i64").count(), 2);
+        for space in [1, 5] {
+            let load = format!("load i32, ptr addrspace({space}) %t");
+            assert_eq!(body.matches(&load).count(), 2);
+        }
+        assert!(!body.contains("load i32, ptr %"));
+    }
+
+    #[test]
     fn mul_wide_sub64_u16_s16_emits_valid_llvm_ir() {
         const MUL_WIDE_U16_PTX: &str = r#"
             .version 7.8

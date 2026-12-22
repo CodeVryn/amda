@@ -43,7 +43,7 @@ pub fn compute_aot_key(epoch: &str, target: IsaTarget, tier: CompileTier, source
         buf.push(0);
     }
     if target == IsaTarget::Gfx1030 && tier == CompileTier::Tier1Optimizing {
-        buf.extend_from_slice(b"gfx1030-llvm-v3\0");
+        buf.extend_from_slice(b"gfx1030-llvm-v4\0");
     }
     buf.extend_from_slice(source);
     sha256(&buf)
