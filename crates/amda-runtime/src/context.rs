@@ -2096,6 +2096,7 @@ impl Context {
                 raw_kernarg_bytes,
             )
             .and_then(|dec| {
+                let dec = dec.for_target(self.device_info.isa);
                 table
                     .single
                     .get(&(dec.width, dec.qtype))

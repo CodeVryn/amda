@@ -389,9 +389,9 @@ pub struct DecodedGgmlMmvqLaunch {
     pub width: MmvqWaveWidth,
     /// Native `160`-byte `amda_ggml_mmvq_*` kernarg payload.
     pub kernarg: [u8; GGML_MMVQ_KERNARG_BYTES as usize],
-    /// Native grid dimensions `([nrows_dst, grid_y, grid_z])`.
+    /// Native grid dimensions `[ceil(rows / rows_per_wg), grid_y, grid_z]`.
     pub grid_dim: [u32; 3],
-    /// Native block dimensions `([64 | 256, 1, 1])`.
+    /// Native block dimensions `[64 | 128, 1, 1]`.
     pub block_dim: [u32; 3],
     /// Quantized weight pointer (`vx`).
     pub vx_ptr: u64,
@@ -423,6 +423,28 @@ pub struct DecodedGgmlMmvqLaunch {
     pub is_moe: bool,
     /// `true` when `grid_y == 1 && grid_z == 1 && gate_ptr == 0 && !is_moe` (eligible for `Q+K+V` / `Gate+Up` fusion).
     pub is_simple_1d: bool,
+}
+
+impl DecodedGgmlMmvqLaunch {
+    /// Select the native geometry for a single projection after ABI validation.
+    /// On gfx1201, four rows per workgroup amortize activation loads for
+    /// 1,024-row dense Q8 projections, including K=2,560 for Qwen3-4B.
+    /// At 2,048 rows the single-row kernel wins again. Keep gate, MoE and
+    /// QKV dispatch unchanged.
+    #[must_use]
+    pub fn for_target(mut self, target: IsaTarget) -> Self {
+        if target == IsaTarget::Gfx1201
+            && self.qtype == GgmlMmQuantType::Q8_0
+            && self.is_simple_1d
+            && matches!(self.ncols_x, 1024 | 2048 | 2560 | 3072)
+            && self.nrows_dst == 1024
+        {
+            self.width = MmvqWaveWidth::W256;
+            self.grid_dim[0] = self.width.grid_x_for_rows(self.nrows_dst);
+            self.block_dim[0] = self.width.threads();
+        }
+        self
+    }
 }
 
 /// Verifies whether `(name, meta)` is an interceptable `ncols_dst == 1` `llama.cpp` `mul_mat_vec_q`
@@ -6166,6 +6188,50 @@ mod tests {
         assert_eq!(dec_v1.grid_dim, [896, 1, 1]);
         assert_eq!(dec_v1.block_dim, [64, 1, 1]);
         assert!(dec_v1.is_simple_1d);
+
+        // Use a real decoded payload so geometry changes cannot silently
+        // modify the kernel ABI. Other targets and quantizations stay on W64.
+        let mut q8 = parsed_v1;
+        q8.qtype = GgmlMmQuantType::Q8_0;
+        for (k, rows, use_four_rows) in [
+            (1024u32, 1024u32, true),
+            (2048, 1024, true),
+            (2560, 1024, true),
+            (3072, 1024, true),
+            (2528, 1024, false),
+            (2592, 1024, false),
+            (2560, 1023, false),
+            (2560, 1025, false),
+            (2560, 4096, false),
+            (1024, 2048, false),
+            (512, 1024, false),
+            (1024, 1023, false),
+            (1024, 1025, false),
+            (4096, 1024, false),
+        ] {
+            for (offset, value) in [(24, k), (28, rows), (32, k), (36, rows)] {
+                v1_ka[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            let decode = |parsed| decode_ggml_mmvq_launch(
+                parsed, &v1_meta, [rows, 1, 1], [32, 2, 1], &v1_ka,
+            ).unwrap();
+            let original = decode(q8);
+            let gfx12 = original.clone().for_target(IsaTarget::Gfx1201);
+            if use_four_rows {
+                assert_eq!(gfx12.width, MmvqWaveWidth::W256);
+                assert_eq!(gfx12.block_dim, [128, 1, 1]);
+                assert_eq!(gfx12.grid_dim, [rows / 4, 1, 1]);
+                assert_eq!(gfx12.kernarg, original.kernarg);
+            } else {
+                assert_eq!(gfx12, original);
+            }
+            assert_eq!(original.clone().for_target(IsaTarget::Gfx942), original);
+            assert_eq!(original.clone().for_target(IsaTarget::Gfx1200), original);
+            assert_eq!(decode(parsed_v1).for_target(IsaTarget::Gfx1201), decode(parsed_v1));
+            let mut routed = original;
+            routed.is_simple_1d = false;
+            assert_eq!(routed.clone().for_target(IsaTarget::Gfx1201), routed);
+        }
 
         // Reject `ncols_dst == 2` (`ELi2E`) cleanly!
         let ncols2_name = "_Z13mul_mat_vec_qIL9ggml_type2ELi2EEPKvS1_Pfiiii";
