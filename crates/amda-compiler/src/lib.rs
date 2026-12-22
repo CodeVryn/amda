@@ -1519,7 +1519,7 @@ impl Compiler {
                 "FlashAttention Matrix-Core module requires CDNA MFMA or RDNA3/4 WMMA (target {target})"
             )));
         }
-        let src_tag = FLASH_ATTN_AOT_TAG;
+        let src_tag = attention::flash_attn_aot_tag(target);
         let empty_ir = || IrModule {
             target,
             kernels: Vec::new(),

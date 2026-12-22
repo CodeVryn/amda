@@ -1923,7 +1923,7 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
                     let fa_key = ArtifactCache::compute_aot_key(
                         target,
                         CompileTier::Tier1Optimizing,
-                        amda_compiler::FLASH_ATTN_AOT_TAG,
+                        amda_compiler::attention::flash_attn_aot_tag(target),
                     );
                     builder.insert(fa_key, target, CompileTier::Tier1Optimizing, fa_art.hsaco);
                 }

@@ -729,6 +729,7 @@ struct FastKernels {
     flash_splitkv_reduce: usize,
     flash_paged_f16: usize,
     flash_decode_f16: usize,
+    flash_decode_bf16: usize,
     /// Native Wave64/Wave32 + portable PTX Q4_0 GEMV modules.
     q4_native_module: usize,
     q4_native_fn: usize,
@@ -1569,6 +1570,7 @@ struct LoadedFlashKernels {
     splitkv_reduce: usize,
     paged_f16: usize,
     decode_f16: usize,
+    decode_bf16: usize,
 }
 
 impl FastKernels {
@@ -1698,6 +1700,7 @@ impl FastKernels {
                     flash_splitkv_reduce: fk.splitkv_reduce,
                     flash_paged_f16: fk.paged_f16,
                     flash_decode_f16: fk.decode_f16,
+                    flash_decode_bf16: fk.decode_bf16,
                     q4_native_module,
                     q4_native_fn,
                     q4_ptx_module,
@@ -1833,6 +1836,7 @@ impl FastKernels {
             splitkv_reduce: get(c"amda_flash_attn_splitkv_reduce"),
             paged_f16: get(c"amda_flash_attn_paged_f16"),
             decode_f16,
+            decode_bf16: get(c"amda_flash_attn_decode_bf16"),
         }
     }
 
@@ -7369,13 +7373,15 @@ pub extern "C" fn amdaFlashAttentionBf16(
                 (&mut caus as *mut u32).cast(),
                 (&mut q_off as *mut u32).cast(),
             ];
-            let (gx, bx) = if kernels.fast.flash_mfma_f16_br64 != 0 {
-                (sq.div_ceil(128), 512u32)
+            let (func, gx, bx) = if sq <= 4 && kernels.fast.flash_decode_bf16 != 0 {
+                (kernels.fast.flash_decode_bf16, sq, 256u32)
+            } else if kernels.fast.flash_mfma_f16_br64 != 0 {
+                (kernels.fast.flash_mfma_bf16, sq.div_ceil(128), 512u32)
             } else {
-                (sq.div_ceil(32), 128u32)
+                (kernels.fast.flash_mfma_bf16, sq.div_ceil(32), 128u32)
             };
             let rc = (api.cu_launch_kernel)(
-                kernels.fast.flash_mfma_bf16 as CUfunction,
+                func as CUfunction,
                 gx,
                 nh_q,
                 batch_size as u32,

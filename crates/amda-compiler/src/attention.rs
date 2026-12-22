@@ -20,6 +20,17 @@ use std::fmt::Write as _;
 pub const FLASH_ATTN_MODULE_SENTINEL: &str = "; AMDA_FLASH_ATTN_MODULE";
 /// Versioned AOT / artifact-cache key tag for the FlashAttention module.
 pub const FLASH_ATTN_AOT_TAG: &[u8] = b"; AMDA_FLASH_ATTN_MODULE v17";
+
+/// Only gfx1201 adds the BF16 decode entry. Other embedded targets retain
+/// their existing keys and do not require an LLVM sidecar.
+pub fn flash_attn_aot_tag(target: IsaTarget) -> &'static [u8] {
+    if target == IsaTarget::Gfx1201 {
+        b"; AMDA_FLASH_ATTN_MODULE v18"
+    } else {
+        FLASH_ATTN_AOT_TAG
+    }
+}
+
 /// CDNA MFMA prefill FlashAttention-2 kernel name (`grid = (ceil(seq_q / Br), num_heads_q, batch)`).
 pub const FLASH_ATTN_MFMA_F16: &str = "amda_flash_attn_mfma_f16";
 /// CDNA3/CDNA4 4-wave `Br=64` FlashAttention-2 kernel name (higher CU occupancy on moderate `seq_q`).
@@ -40,6 +51,8 @@ pub const GGML_FATTN_MFMA_F16: &str = "amda_ggml_fattn_mfma_f16";
 pub const GGML_FATTN_MFMA_F16_D256: &str = "amda_ggml_fattn_mfma_f16_d256";
 /// CDNA Wave64 split-KV decode FlashAttention-2 kernel name (`grid = (seq_q, num_heads_q, batch)`).
 pub const FLASH_ATTN_DECODE_F16: &str = "amda_flash_attn_decode_f16";
+/// Short-query split KV kernel with BF16 inputs and output.
+pub const FLASH_ATTN_DECODE_BF16: &str = "amda_flash_attn_decode_bf16";
 /// Query rows processed per workgroup by RDNA and legacy CDNA2 [`FLASH_ATTN_MFMA_F16`].
 pub const FLASH_ATTN_MFMA_BR: u32 = 32;
 /// Query rows processed per workgroup by CDNA [`GGML_FATTN_MFMA_F16`] (`Br=64, Bc=64`).
@@ -565,6 +578,18 @@ pub fn flash_attn_module_kernel_metadata_list_for_target(target: IsaTarget) -> V
             args: flash_attn_kernel_args(),
         });
     }
+    if target == IsaTarget::Gfx1201 {
+        out_metas.push(KernelMetadata {
+            name: FLASH_ATTN_DECODE_BF16.to_owned(),
+            symbol: format!("{FLASH_ATTN_DECODE_BF16}.kd"),
+            kernarg_segment_size: FLASH_ATTN_KERNARG_BYTES,
+            group_segment_fixed_size: FLASH_ATTN_DECODE_LDS_BYTES,
+            private_segment_fixed_size: 0,
+            wavefront_size: wf,
+            max_flat_workgroup_size: FLASH_ATTN_DECODE_THREADS,
+            args: flash_attn_kernel_args(),
+        });
+    }
     if crate::tile::tile_mfma_supported(target) {
         out_metas.push(KernelMetadata {
             name: GGML_FATTN_MFMA_F16.to_owned(),
@@ -750,7 +775,10 @@ pub fn emit_flash_attn_module_llvm_ir_for_abi(
         emit_wmma_prefill_kernel(&mut out, false, false, bf16_abi);
         emit_wmma_prefill_kernel(&mut out, false, true, bf16_abi);
     }
-    emit_split_decode_kernel(&mut out);
+    emit_split_decode_kernel(&mut out, false);
+    if target == IsaTarget::Gfx1201 {
+        emit_split_decode_kernel(&mut out, true);
+    }
 
     let wave_features = if is_cdna {
         "-wavefrontsize32,+wavefrontsize64"
@@ -6633,8 +6661,21 @@ fn emit_wmma_prefill_kernel(
     let _ = writeln!(out, "{prev_lbl}:\n  br label %exit\nexit:\n  ret void\n}}\n");
 }
 
-fn emit_split_decode_kernel(out: &mut String) {
-    let name = FLASH_ATTN_DECODE_F16;
+fn emit_split_decode_kernel(out: &mut String, bf16: bool) {
+    let (name, elem) = if bf16 {
+        (FLASH_ATTN_DECODE_BF16, "i16")
+    } else {
+        (FLASH_ATTN_DECODE_F16, "half")
+    };
+    // Storage and final rounding vary by dtype. The dot product, online
+    // softmax and cross-group reduction all accumulate in FP32.
+    let widen = |value: &str, e: u32| {
+        if bf16 {
+            format!("call float @__amda_bf16_to_f32(i16 %{value}{e})")
+        } else {
+            format!("fpext half %{value}{e} to float")
+        }
+    };
     let barrier = "  fence syncscope(\"workgroup\") release\n  call void @llvm.amdgcn.s.barrier()\n  \
                    fence syncscope(\"workgroup\") acquire\n";
     let _ = writeln!(
@@ -6681,6 +6722,7 @@ fn emit_split_decode_kernel(out: &mut String) {
          \x20 %qr_base = add i64 %q_bh_base, %qro\n",
     );
     for e in 0..8u32 {
+        let ql_fp = widen("ql_", e);
         let _ = write!(
             out,
             "  %qd{e} = add i32 %dbase, {e}\n  \
@@ -6688,9 +6730,9 @@ fn emit_split_decode_kernel(out: &mut String) {
              %qd64_{e} = zext i32 %qd{e} to i64\n  \
              %qi0_{e} = add i64 %qr_base, %qd64_{e}\n  \
              %qi_{e} = select i1 %qdok{e}, i64 %qi0_{e}, i64 %q_bh_base\n  \
-             %qp_{e} = getelementptr inbounds half, ptr addrspace(1) %Q, i64 %qi_{e}\n  \
-             %ql_{e} = load half, ptr addrspace(1) %qp_{e}, align 2\n  \
-             %qhf_{e} = fpext half %ql_{e} to float\n  \
+             %qp_{e} = getelementptr inbounds {elem}, ptr addrspace(1) %Q, i64 %qi_{e}\n  \
+             %ql_{e} = load {elem}, ptr addrspace(1) %qp_{e}, align 2\n  \
+             %qhf_{e} = {ql_fp}\n  \
              %qf_{e} = select i1 %qdok{e}, float %qhf_{e}, float 0.0\n"
         );
     }
@@ -6715,7 +6757,8 @@ fn emit_split_decode_kernel(out: &mut String) {
     for e in 0..8u32 {
         let _ = writeln!(out, "  %og{e} = phi float [ 0.0, %init ], [ %og_n{e}, %kv_mrg ]");
     }
-    out.push_str(
+    let _ = write!(
+        out,
         "  %kv_cont = icmp ult i32 %kv, %kv_lim\n\
          \x20 br i1 %kv_cont, label %kv_body, label %lds_red\n\nkv_body:\n\
          \x20 %kv64 = zext i32 %kv to i64\n\
@@ -6723,32 +6766,36 @@ fn emit_split_decode_kernel(out: &mut String) {
          \x20 %kvr_base = add i64 %kv_bh_base, %kvro\n\
          \x20 br i1 %vec_cfg, label %kv_vec, label %kv_scl\n\nkv_vec:\n\
          \x20 %kvi_v = add i64 %kvr_base, %dbase64\n\
-         \x20 %kp_v = getelementptr inbounds half, ptr addrspace(1) %K, i64 %kvi_v\n\
-         \x20 %vp_v = getelementptr inbounds half, ptr addrspace(1) %V, i64 %kvi_v\n\
-         \x20 %kv8 = load <8 x half>, ptr addrspace(1) %kp_v, align 16\n\
-         \x20 %vv8 = load <8 x half>, ptr addrspace(1) %vp_v, align 16\n",
+         \x20 %kp_v = getelementptr inbounds {elem}, ptr addrspace(1) %K, i64 %kvi_v\n\
+         \x20 %vp_v = getelementptr inbounds {elem}, ptr addrspace(1) %V, i64 %kvi_v\n\
+         \x20 %kv8 = load <8 x {elem}>, ptr addrspace(1) %kp_v, align 16\n\
+         \x20 %vv8 = load <8 x {elem}>, ptr addrspace(1) %vp_v, align 16\n",
     );
     for e in 0..8u32 {
+        let kvefp = widen("kve", e);
+        let vvefp = widen("vve", e);
         let _ = write!(
             out,
-            "  %kve{e} = extractelement <8 x half> %kv8, i32 {e}\n  \
-             %kf_v{e} = fpext half %kve{e} to float\n  \
-             %vve{e} = extractelement <8 x half> %vv8, i32 {e}\n  \
-             %vf_v{e} = fpext half %vve{e} to float\n"
+            "  %kve{e} = extractelement <8 x {elem}> %kv8, i32 {e}\n  \
+             %kf_v{e} = {kvefp}\n  \
+             %vve{e} = extractelement <8 x {elem}> %vv8, i32 {e}\n  \
+             %vf_v{e} = {vvefp}\n"
         );
     }
     out.push_str("  br label %kv_dot\n\nkv_scl:\n");
     for e in 0..8u32 {
+        let ksl_fp = widen("ksl_", e);
+        let vsl_fp = widen("vsl_", e);
         let _ = write!(
             out,
             "  %ksi0_{e} = add i64 %kvr_base, %qd64_{e}\n  \
              %ksi_{e} = select i1 %qdok{e}, i64 %ksi0_{e}, i64 %kv_bh_base\n  \
-             %ksp_{e} = getelementptr inbounds half, ptr addrspace(1) %K, i64 %ksi_{e}\n  \
-             %vsp_{e} = getelementptr inbounds half, ptr addrspace(1) %V, i64 %ksi_{e}\n  \
-             %ksl_{e} = load half, ptr addrspace(1) %ksp_{e}, align 2\n  \
-             %vsl_{e} = load half, ptr addrspace(1) %vsp_{e}, align 2\n  \
-             %ksf0_{e} = fpext half %ksl_{e} to float\n  \
-             %vsf0_{e} = fpext half %vsl_{e} to float\n  \
+             %ksp_{e} = getelementptr inbounds {elem}, ptr addrspace(1) %K, i64 %ksi_{e}\n  \
+             %vsp_{e} = getelementptr inbounds {elem}, ptr addrspace(1) %V, i64 %ksi_{e}\n  \
+             %ksl_{e} = load {elem}, ptr addrspace(1) %ksp_{e}, align 2\n  \
+             %vsl_{e} = load {elem}, ptr addrspace(1) %vsp_{e}, align 2\n  \
+             %ksf0_{e} = {ksl_fp}\n  \
+             %vsf0_{e} = {vsl_fp}\n  \
              %kf_s{e} = select i1 %qdok{e}, float %ksf0_{e}, float 0.0\n  \
              %vf_s{e} = select i1 %qdok{e}, float %vsf0_{e}, float 0.0\n"
         );
@@ -6877,14 +6924,19 @@ fn emit_split_decode_kernel(out: &mut String) {
         if e > 0 {
             let _ = writeln!(out, "{prev_lbl}:");
         }
+        let narrow = if bf16 {
+            format!("call i16 @__amda_f32_to_bf16(float %cfv{e})")
+        } else {
+            format!("fptrunc float %cfv{e} to half")
+        };
         let nxt = if e == 7 { "exit".to_owned() } else { format!("cnx{e}") };
         let _ = write!(
             out,
             "  br i1 %qdok{e}, label %cst{e}, label %{nxt}\n\
              cst{e}:\n  %cfv{e} = fmul float {ot}, %inv_l\n  \
-             %cfh{e} = fptrunc float %cfv{e} to half\n  \
-             %co_p{e} = getelementptr inbounds half, ptr addrspace(1) %O, i64 %qi0_{e}\n  \
-             store half %cfh{e}, ptr addrspace(1) %co_p{e}, align 2\n  \
+             %cfh{e} = {narrow}\n  \
+             %co_p{e} = getelementptr inbounds {elem}, ptr addrspace(1) %O, i64 %qi0_{e}\n  \
+             store {elem} %cfh{e}, ptr addrspace(1) %co_p{e}, align 2\n  \
              br label %{nxt}\n"
         );
         prev_lbl = nxt;
@@ -6965,7 +7017,14 @@ mod tests {
                 validate_llvm_ir(&w_ir).expect("rdna flash attn LLVM IR validates");
             }
             let w_metas = flash_attn_module_kernel_metadata_list_for_target(target);
-            assert_eq!(w_metas.len(), 3);
+            if target == IsaTarget::Gfx1201 {
+                assert_eq!(w_metas.len(), 4);
+                assert_eq!(w_metas[3].name, FLASH_ATTN_DECODE_BF16);
+                assert_eq!(w_metas[3].args, w_metas[1].args);
+                assert_eq!(w_metas[3].max_flat_workgroup_size, FLASH_ATTN_DECODE_THREADS);
+            } else {
+                assert_eq!(w_metas.len(), 3);
+            }
             assert_eq!(w_metas[0].name, FLASH_ATTN_MFMA_F16);
             assert_eq!(w_metas[0].wavefront_size, 32);
             assert_eq!(w_metas[0].group_segment_fixed_size, FLASH_ATTN_WMMA_LDS_BYTES);

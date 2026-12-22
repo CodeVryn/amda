@@ -602,9 +602,10 @@ mod tests {
             assert!(fa_art.cache_hit);
             let parsed_fa = amda_elf::parse_hsaco(&fa_art.hsaco).expect("parse FA HSACO");
             assert_eq!(parsed_fa.isa, target);
-            // Embedded AOT for RDNA3/3.5/4 carries 2 kernels (f16 prefill + decode) until the
-            // next AOT rebuild; fresh compilation emits 3 (+bf16 prefill).
-            let expected_fa_kernels: &[usize] = if target == IsaTarget::Gfx942 {
+            let expected_fa_kernels: &[usize] = if target == IsaTarget::Gfx1201 {
+                assert!(parsed_fa.kernels.iter().any(|k| k.name == "amda_flash_attn_decode_bf16"));
+                &[4]
+            } else if target == IsaTarget::Gfx942 {
                 &[10]
             } else {
                 &[2, 3]
