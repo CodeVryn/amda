@@ -12,35 +12,19 @@ Cold kernel compilation goes through a pure-Rust Tier 0 native ISA JIT in `54–
 
 ## Performance summary
 
-Numbers below come from back-to-back runs on the same hardware against Stock ROCm 10.2 (`ggml-hip`, `hipBLASLt`, and `RCCL`). In every row, AMDA is running an unmodified CUDA binary (`sm_61` or `b13146` `sm_89`) with no `/opt/rocm` userspace libraries loaded. New LLM benchmarks standardize on `Qwen4-35B-A3B` variants via [`scripts/bench_qwen4.sh`](scripts/bench_qwen4.sh) (historical `Qwen2.5`/`Qwen3.8` rows are retained for their recorded reports).
+Numbers below come from back-to-back runs on the same hardware against Stock ROCm 10.2 (`ggml-hip`, `hipBLASLt`, and `RCCL`). In every row, AMDA is running an unmodified CUDA binary (`sm_61` or `b13146` `sm_89`) with no `/opt/rocm` userspace libraries loaded. New LLM benchmarks standardize on `Qwen4-35B-A3B` variants via [`scripts/bench_qwen4.sh`](scripts/bench_qwen4.sh); older `Qwen2.5`/`Qwen3.8` models and prior progression runs live in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
 | Workload | Hardware | AMDA | Stock ROCm 10.2 | Speedup / parity | Report |
 | --- | --- | ---: | ---: | ---: | --- |
 | 8× `AllReduce` `4 KiB` / `256 KiB` (`f16`) | 8× MI300X OAM | `18.97` / `26.11 µs` | `180.1` / `184.6 µs` | `7.1×–9.5×` faster | [`m9`](docs/hardware_reports/gfx942-20261216-m9-hotaisle.md) |
 | 8× Fused TP Decode (`4096×512` `f16`) | 8× MI300X OAM | `32.64 µs` (`fused-pipe`) | `196.20 µs` (`hip-graph`) | `6.0×` faster | [`m9`](docs/hardware_reports/gfx942-20261216-m9-hotaisle.md) |
 | 8× `AllReduce` `128 MiB` (`f32`) | 8× MI300X OAM | `275.95 GB/s` | `269.19 GB/s` | `1.03×` xGMI parity | [`m9`](docs/hardware_reports/gfx942-20261216-m9-hotaisle.md) |
-| `Qwen2.5-0.5B Q4_0` (`tg128` / `pp128`) | MI300X (DevCloud) | `1,007.3` / `20,214 tok/s` | `788.3` / `16,111 tok/s` | `1.28×` / `1.25×` faster | [`m88`](docs/hardware_reports/gfx942-20261215-m88.md) |
-| `Qwen2.5-7B Q4_0` (`pp512` / `tg64`) | MI300X (DevCloud) | `14,970` / `337.3 tok/s` | `12,586` / `302.3 tok/s` | `1.19×` / `1.12×` faster | [`m88`](docs/hardware_reports/gfx942-20261215-m88.md) |
-| `Qwen3.8-27B Q4_0` 1-GPU (`pp512` / `tg128`) | MI300X (DevCloud) | `3,092.0` / `99.95 tok/s` | `3,017.4` / `91.65 tok/s` | `1.02×` / `1.09×` faster (`BIT_EXACT`) | [`BENCHMARKS.md`](docs/BENCHMARKS.md) |
-| `Qwen3.8-27B UD-Q4_K_M` 1-GPU (`pp512` / `tg128`) | MI300X (DevCloud) | `2,861.5` / `86.73 tok/s` | `2,852.6` / `93.19 tok/s` | `1.00×` / `0.93×` (`BIT_EXACT`) | [`BENCHMARKS.md`](docs/BENCHMARKS.md) |
-| `Qwen3.8-27B Q4_0` 8× DP (`tg64` sum) | 8× MI300X OAM | `724.6 tok/s` (`19,809` pp) | `728.4 tok/s` (`23,309` pp) | `99.5%` decode parity | [`m9`](docs/hardware_reports/gfx942-20261216-m9-hotaisle.md) |
 | `Qwen4-35B-A3B Q8_0` 1-GPU (`pp512` / `tg128`, `b13146`) | MI300X (DO) | **`7,725.5`** (`v28` all-on) / **`109.4 tok/s`** (`v28` default, `+2.83` vs `base` `106.5`) | n/a (`6,352.2` / `116.12` on `677fdb7`) | **`+21.6%` vs `677fdb7` ROCm `pp512`**, Split-K + `IdT64x32Sb`, `0` faults (`#89`) | [`#89`](https://github.com/cleett/amda/pull/89) |
 | `Qwen4-35B-A3B UD-Q4_K_M` 1-GPU (`pp512` / `tg128`, `b13146`) | MI300X (DO) | **`7,326.8`** (`v28` all-on) / **`99.6 tok/s`** (`v28` default, `+3.04` vs `base` `96.6`) | n/a | **`+5.63%` `pp512`**, **`+3.15%` `tg128`**, `0` faults (`#89`) | [`#89`](https://github.com/cleett/amda/pull/89) |
-| `Qwen4-35B-A3B Q8_0` 1-GPU (`pp512` / `tg128`, `b13146`) | MI300X (DO) | `7,706.8` / `105.9 tok/s` (`+7.98%` vs `v26` `7,137.4` / `105.6`) | n/a (`6,352.2` / `116.12` on `677fdb7`) | `+21.3%` vs `677fdb7` ROCm `pp512`, `0` faults (`#84`) | [`#84`](https://github.com/cleett/amda/pull/84) |
-| `Qwen4-35B-A3B UD-Q4_K_M` 1-GPU (`pp512` / `tg128`, `b13146`) | MI300X (DO) | `7,182.1` / `96.2 tok/s` (`+9.46%` vs `v26` `6,561.1` / `96.8`) | n/a | Option B `J=32` coalesce, `0` faults (`#84`) | [`#84`](https://github.com/cleett/amda/pull/84) |
-| `Qwen4-35B-A3B Q8_0` 1-GPU (`pp512` / `tg128`, `b13146`) | MI300X (DO) | `7,168.5` / `105.8 tok/s` (`+9.58%` vs `v25` `6,542.0` / `106.1`) | n/a (`6,352.2` / `116.12` on `677fdb7`) | `+12.85%` vs `677fdb7` ROCm `pp512`, `0` faults (`#76`) | [`#76`](https://github.com/cleett/amda/pull/76) |
-| `Qwen4-35B-A3B UD-Q4_K_M` 1-GPU (`pp512` / `tg128`, `b13146`) | MI300X (DO) | `6,567.8` / `96.7 tok/s` (`+10.67%` vs `v25` `5,934.6` / `96.4`) | n/a | Coherent 40-layer output, `0` faults (`#76`) | [`#76`](https://github.com/cleett/amda/pull/76) |
-| `Qwen4-35B-A3B Q8_0` 1-GPU (`pp512` / `tg128`, `b13146`) | MI300X (DO) | `5,940.3` / `96.4 tok/s` (`+4.27%` vs `v24` `5,696.9` / `96.0`) | n/a (`6,352.2` / `116.12` on `677fdb7`) | Same-droplet A/B, `mm_ids_helper_8` `3.03×`, `0` faults (`#73`) | [`#73`](https://github.com/cleett/amda/pull/73) |
-| `Qwen4-35B-A3B UD-Q4_K_M` 1-GPU (`pp512` / `tg128`, `b13146`) | MI300X (DO) | `5,219.8` / `86.2 tok/s` (`+3.28%` vs `v24` `5,054.2` / `86.7`) | n/a | Same-droplet A/B, coherent 40-layer output (`#73`) | [`#73`](https://github.com/cleett/amda/pull/73) |
-| `Qwen4-35B-A3B Q8_0` 1-GPU (`pp512` / `tg128`, `b13146`) | MI300X (DO) | **`6,357.7`** / `107.1 tok/s` (`3.02×` vs `a9826ee`) | n/a (`6,352.2` / `116.12` on `677fdb7`) | **Ahead of `677fdb7` ROCm `pp512`**, `0` faults (`#69`) | [`#69`](https://github.com/cleett/amda/pull/69) |
-| `Qwen4-35B-A3B UD-Q4_K_M` 1-GPU (`pp512` / `tg128`, `b13146`) | MI300X (DO) | `5,709.1` / `96.9 tok/s` (`2.75×` vs `a9826ee`) | n/a | Coherent 40-layer GPU output (`#62`/`#64`/`#69`) | [`#69`](https://github.com/cleett/amda/pull/69) |
-| `Qwen4-35B-A3B Q8_0` 1-GPU (`pp512` / `tg128`, `677fdb7`) | MI300X (DevCloud) | `5,163.1` / `98.95 tok/s` | `6,352.2` / `116.12 tok/s` | `0.81×` / `0.85×` (`0` faults) | [`BENCHMARKS.md`](docs/BENCHMARKS.md) |
 | `Qwen4-35B-A3B Q8_0` 8× DP (`444.2B` params) | 8× MI300X OAM | `770.9 tok/s` (`31,339` pp) | n/a (`129.5` 1-GPU) | `0` failures (`25/25` soak) | [`m9`](docs/hardware_reports/gfx942-20261216-m9-hotaisle.md) |
 | `4096³` BF16 / FP8 GEMM | MI325X | `834.1` / `1,488.5 TF/s` | `828.8` / `1,499.1 TF/s` | `1.01×` / `0.99×` | [`m87`](docs/hardware_reports/gfx942-20261215-m87.md) |
 | 8× Node FP8 GEMM (`200` iters) | 8× MI300X OAM | `10.133 PFLOP/s` | n/a | `1.27–1.31 PF/s` per GPU | [`m9`](docs/hardware_reports/gfx942-20261216-m9-hotaisle.md) |
 | `4096³` FP16 / FP8 GEMM (`gfx950` asm DB-LDS) | MI355X | `1,435.9` / `2,769.6 TF/s` | `1,750.6` / `2,898.1 TF/s` | `0.82×` / `0.96×` (`+21%` / `+53%` vs `#42`) | [`#46`](https://github.com/cleett/amda/pull/46) |
-| `4096³` FP16 / FP8 GEMM (`gfx950` asm MFMA) | MI355X | `1,182.1` / `1,808.7 TF/s` | `1,744.8` / `2,885.6 TF/s` | `0.68×` / `0.63×` (`2.44×` / `1.97×` vs `735b3ad`) | [`#42`](https://github.com/cleett/amda/pull/42) |
-| `4096³` FP16 / FP8 GEMM (first CDNA4 run) | MI355X | `485.2` / `916.5 TF/s` | `1,744.8` / `2,885.6 TF/s` | `0.28×` / `0.32×` (CDNA3 MFMA only) | [`gfx950`](docs/hardware_reports/gfx950-20261219-735b3ad.md) |
 | GQA FlashAttention-2 (`28Q/4KV`) | MI325X / MI300X | `264.9` / `260.7 TF/s` | n/a | `0` accuracy failures | [`BENCHMARKS.md`](docs/BENCHMARKS.md) |
 
 ## Tested hardware
