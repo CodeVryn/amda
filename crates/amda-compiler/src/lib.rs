@@ -2400,6 +2400,19 @@ mod tests {
     }
 
     #[test]
+    fn bounds64_preserves_sign_and_high_word() {
+        let target = IsaTarget::Gfx1030;
+        let ptx = parse_ptx(include_str!("../tests/bounds64.ptx")).unwrap();
+        let llvm = emit_llvm_ir(&lower_ptx_to_ir(&ptx, target).unwrap(), target);
+        validate_llvm_ir(&llvm).unwrap();
+        let (_, llvm) = llvm.split_once("define amdgpu_kernel void @bounds64").unwrap();
+        for pred in ["slt", "sgt", "ult", "ugt"] {
+            assert!(llvm.contains(&format!("icmp {pred} i64")));
+        }
+        assert_eq!(llvm.matches(" = select i1 ").count(), 4);
+    }
+
+    #[test]
     fn mul_wide_sub64_u16_s16_emits_valid_llvm_ir() {
         const MUL_WIDE_U16_PTX: &str = r#"
             .version 7.8

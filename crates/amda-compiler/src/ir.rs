@@ -8631,6 +8631,17 @@ impl<'a> LlvmEmitter<'a> {
                             let intr = if is_min { "@llvm.minnum.f64" } else { "@llvm.maxnum.f64" };
                             let _ = writeln!(self.out, "  {res} = call double {intr}(double {l}, double {r})");
                         }
+                        IrType::I64 | IrType::U64 => {
+                            let pred = match (is_min, ty.is_signed_int_ty()) {
+                                (true, true) => "slt",
+                                (true, false) => "ult",
+                                (false, true) => "sgt",
+                                (false, false) => "ugt",
+                            };
+                            let cmp = self.next_tmp();
+                            let _ = writeln!(self.out, "  {cmp} = icmp {pred} i64 {l}, {r}");
+                            let _ = writeln!(self.out, "  {res} = select i1 {cmp}, i64 {l}, i64 {r}");
+                        }
                         _ => {
                             let intr = match (is_min, ty.is_signed_int_ty()) {
                                 (true, true) => "@llvm.smin.i32",
