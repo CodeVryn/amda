@@ -160,8 +160,16 @@ pub const GGML_UNARY_SILU_ADD_F32_THREADS: u32 = 256;
 /// Kernarg byte size for [`GGML_UNARY_SILU_ADD_F32_KERNEL_NAME`] (`5` ptrs + `2` u32 = `48` B).
 pub const GGML_UNARY_SILU_ADD_F32_KERNARG_BYTES: u32 = 48;
 
+/// Exported kernel symbol for fused `unary_gated_op_kernel<op_sigmoid, float>` + `quantize_q8_1`.
+pub const GGML_UNARY_GATED_SIGMOID_Q8_1_KERNEL_NAME: &str =
+    "amda_ggml_unary_gated_sigmoid_q8_1_f32";
+/// Workgroup thread count for [`GGML_UNARY_GATED_SIGMOID_Q8_1_KERNEL_NAME`] (`128` threads = `16` Q8_1 blocks = `512` floats/WG).
+pub const GGML_UNARY_GATED_SIGMOID_Q8_1_THREADS: u32 = 128;
+/// Kernarg byte size for [`GGML_UNARY_GATED_SIGMOID_Q8_1_KERNEL_NAME`] (`4` ptrs + `8` u32 = `64` B).
+pub const GGML_UNARY_GATED_SIGMOID_Q8_1_KERNARG_BYTES: u32 = 64;
+
 /// Number of kernels appended by `hybrid_ops` into `Q4_GEMV_MODULE`.
-pub const HYBRID_OPS_KERNEL_COUNT: usize = 22;
+pub const HYBRID_OPS_KERNEL_COUNT: usize = 23;
 
 /// Parsed upstream BF16 GEMV symbol (`mul_mat_vec_f_bf16_warp_rows` or `mul_mat_vec_f<__nv_bfloat16, ...>`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1008,6 +1016,32 @@ pub(crate) fn unary_gated_q8_1_kernel_metadata(target: IsaTarget) -> KernelMetad
     }
 }
 
+pub(crate) fn unary_gated_sigmoid_q8_1_kernel_metadata(target: IsaTarget) -> KernelMetadata {
+    KernelMetadata {
+        symbol: format!("{GGML_UNARY_GATED_SIGMOID_Q8_1_KERNEL_NAME}.kd"),
+        name: GGML_UNARY_GATED_SIGMOID_Q8_1_KERNEL_NAME.to_owned(),
+        kernarg_segment_size: GGML_UNARY_GATED_SIGMOID_Q8_1_KERNARG_BYTES,
+        group_segment_fixed_size: 0,
+        private_segment_fixed_size: 0,
+        wavefront_size: target.native_wave_size(),
+        max_flat_workgroup_size: GGML_UNARY_GATED_SIGMOID_Q8_1_THREADS,
+        args: vec![
+            ptr_arg("x_ptr", 0),
+            ptr_arg("g_ptr", 8),
+            ptr_arg("dst_f32_ptr", 16),
+            ptr_arg("dst_q8_1_ptr", 24),
+            val32_arg("n_cols", 32),
+            val32_arg("nrows", 36),
+            val32_arg("o0", 40),
+            val32_arg("o1", 44),
+            val32_arg("kx_padded", 48),
+            val32_arg("stride_row_q8_blocks", 52),
+            val32_arg("_pad0", 56),
+            val32_arg("_pad1", 60),
+        ],
+    }
+}
+
 pub(crate) fn unary_silu_q8_1_kernel_metadata(target: IsaTarget) -> KernelMetadata {
     KernelMetadata {
         symbol: format!("{GGML_UNARY_SILU_Q8_1_KERNEL_NAME}.kd"),
@@ -1807,6 +1841,34 @@ pub fn pack_ggml_unary_gated_q8_1_kernargs(
     ka[48..52].copy_from_slice(&kx_padded.to_le_bytes());
     ka[52..56].copy_from_slice(&stride_row_q8_blocks.to_le_bytes());
     ka
+}
+
+/// Packs a `64`-byte kernarg buffer for [`GGML_UNARY_GATED_SIGMOID_Q8_1_KERNEL_NAME`].
+#[allow(clippy::too_many_arguments)]
+pub fn pack_ggml_unary_gated_sigmoid_q8_1_kernargs(
+    x_ptr: u64,
+    g_ptr: u64,
+    dst_f32_ptr: u64,
+    dst_q8_1_ptr: u64,
+    n_cols: u32,
+    nrows: u32,
+    o0: u32,
+    o1: u32,
+    kx_padded: u32,
+    stride_row_q8_blocks: u32,
+) -> [u8; GGML_UNARY_GATED_SIGMOID_Q8_1_KERNARG_BYTES as usize] {
+    pack_ggml_unary_gated_q8_1_kernargs(
+        x_ptr,
+        g_ptr,
+        dst_f32_ptr,
+        dst_q8_1_ptr,
+        n_cols,
+        nrows,
+        o0,
+        o1,
+        kx_padded,
+        stride_row_q8_blocks,
+    )
 }
 
 /// Packs a `48`-byte kernarg buffer for [`GGML_UNARY_SILU_Q8_1_KERNEL_NAME`].
@@ -2928,6 +2990,7 @@ pub(crate) fn append_hybrid_ops_metadata(target: IsaTarget, metas: &mut Vec<Kern
     metas.push(unary_silu_q8_1_kernel_metadata(target));
     metas.push(quantize_q8_1_f32_kernel_metadata(target));
     metas.push(unary_silu_add_f32_kernel_metadata(target));
+    metas.push(unary_gated_sigmoid_q8_1_kernel_metadata(target));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3767,6 +3830,9 @@ fn emit_gdn_mma_d128_cdna(out: &mut String, attr_idx: u32) {
          \x20 %wave256 = shl i32 %wave, 8\n\
          \x20 %w_lane4 = add i32 %wave256, %lane4\n\
          \x20 %is_w0 = icmp eq i32 %wave, 0\n\
+         \x20 %is_w1 = icmp eq i32 %wave, 1\n\
+         \x20 %lane_lt16 = icmp ult i32 %lane, 16\n\
+         \x20 %tl_64 = zext i32 %lane to i64\n\
          \x20 %slice = zext i32 %wg_x to i64\n\
          \x20 %h_idx = zext i32 %wg_y to i64\n\
          \x20 %seq = zext i32 %wg_z to i64\n\
@@ -3877,33 +3943,92 @@ fn emit_gdn_mma_d128_cdna(out: &mut String, attr_idx: u32) {
          \x20 %t0 = phi i64 [ 0, %chunk_loop_pre ], [ %t0_next, %chunk_latch ]\n\
          \x20 %s0 = phi <4 x float> [ %s_init_0, %chunk_loop_pre ], [ %s5s0_3, %chunk_latch ]\n\
          \x20 %s1 = phi <4 x float> [ %s_init_1, %chunk_loop_pre ], [ %s5s1_3, %chunk_latch ]\n\
+         \x20 %has_pref = phi i1 [ false, %chunk_loop_pre ], [ %pref_issued, %chunk_latch ]\n\
+         \x20 %pq0_in = phi <4 x float> [ zeroinitializer, %chunk_loop_pre ], [ %pref_q0_lat, %chunk_latch ]\n\
+         \x20 %pk0_in = phi <4 x float> [ zeroinitializer, %chunk_loop_pre ], [ %pref_k0_lat, %chunk_latch ]\n\
+         \x20 %pq1_in = phi <4 x float> [ zeroinitializer, %chunk_loop_pre ], [ %pref_q1_lat, %chunk_latch ]\n\
+         \x20 %pk1_in = phi <4 x float> [ zeroinitializer, %chunk_loop_pre ], [ %pref_k1_lat, %chunk_latch ]\n\
+         \x20 %pg_in = phi float [ 0.0, %chunk_loop_pre ], [ %pref_g_lat, %chunk_latch ]\n\
+         \x20 %pb_in = phi float [ 0.0, %chunk_loop_pre ], [ %pref_b_lat, %chunk_latch ]\n\
          \x20 %loop_ok = icmp slt i64 %t0, %n_tokens\n\
-         \x20 br i1 %loop_ok, label %step1_qk, label %store_state\n\n\
-         step1_qk:\n\
+         \x20 br i1 %loop_ok, label %step1_entry, label %store_state\n\n\
+         step1_entry:\n\
          \x20 %rem_tok = sub i64 %n_tokens, %t0\n\
          \x20 %rem_lt16 = icmp slt i64 %rem_tok, 16\n\
          \x20 %valid64 = select i1 %rem_lt16, i64 %rem_tok, i64 16\n\
          \x20 %valid = trunc i64 %valid64 to i32\n\
+         \x20 br i1 %has_pref, label %step1_mfma, label %step1_qk\n\n\
+         step1_qk:\n\
          \x20 %t_l = add i64 %t0, %l64\n\
          \x20 %t_l_ok = icmp slt i32 %l, %valid\n\
          \x20 %t_sq2 = mul i64 %t_l, %sq2\n\
          \x20 %qk_t_base = add i64 %qoff, %t_sq2\n\
          \x20 %qk_off0 = add i64 %qk_t_base, %d_row0\n\
-         \x20 %qk_off1 = add i64 %qk_t_base, %d_row1\n",
+         \x20 %qk_off1 = add i64 %qk_t_base, %d_row1\n\
+         \x20 %valid_eq16 = icmp eq i32 %valid, 16\n\
+         \x20 %qk_fast = and i1 %qk_aligned16, %valid_eq16\n\
+         \x20 br i1 %qk_fast, label %step1_qk_fast, label %step1_qk_slow\n\n\
+         step1_qk_fast:\n\
+         \x20 %qp0_f = getelementptr inbounds float, ptr addrspace(1) %q_ptr, i64 %qk_off0\n\
+         \x20 %kp0_f = getelementptr inbounds float, ptr addrspace(1) %k_ptr, i64 %qk_off0\n\
+         \x20 %qp1_f = getelementptr inbounds float, ptr addrspace(1) %q_ptr, i64 %qk_off1\n\
+         \x20 %kp1_f = getelementptr inbounds float, ptr addrspace(1) %k_ptr, i64 %qk_off1\n\
+         \x20 %q0_fv = load <4 x float>, ptr addrspace(1) %qp0_f, align 16\n\
+         \x20 %k0_fv = load <4 x float>, ptr addrspace(1) %kp0_f, align 16\n\
+         \x20 %q1_fv = load <4 x float>, ptr addrspace(1) %qp1_f, align 16\n\
+         \x20 %k1_fv = load <4 x float>, ptr addrspace(1) %kp1_f, align 16\n\
+         \x20 br label %step1_qk_join\n\n\
+         step1_qk_slow:\n\
+         \x20 br i1 %t_l_ok, label %step1_qk_slow_inb, label %step1_qk_join\n\n\
+         step1_qk_slow_inb:\n\
+         \x20 %qp0_s = getelementptr inbounds float, ptr addrspace(1) %q_ptr, i64 %qk_off0\n\
+         \x20 %kp0_s = getelementptr inbounds float, ptr addrspace(1) %k_ptr, i64 %qk_off0\n\
+         \x20 %qp1_s = getelementptr inbounds float, ptr addrspace(1) %q_ptr, i64 %qk_off1\n\
+         \x20 %kp1_s = getelementptr inbounds float, ptr addrspace(1) %k_ptr, i64 %qk_off1\n\
+         \x20 br i1 %qk_aligned16, label %step1_qk_slow_vec, label %step1_qk_slow_sca\n\n\
+         step1_qk_slow_vec:\n\
+         \x20 %q0_sv = load <4 x float>, ptr addrspace(1) %qp0_s, align 16\n\
+         \x20 %k0_sv = load <4 x float>, ptr addrspace(1) %kp0_s, align 16\n\
+         \x20 %q1_sv = load <4 x float>, ptr addrspace(1) %qp1_s, align 16\n\
+         \x20 %k1_sv = load <4 x float>, ptr addrspace(1) %kp1_s, align 16\n\
+         \x20 br label %step1_qk_join\n\n\
+         step1_qk_slow_sca:\n",
     );
-    let q0_raw = emit_gdn_mma_load_f4_guarded(out, "q0", "%q_ptr", "%qk_off0", "%t_l_ok", "%qk_aligned16", "step1_qk");
-    let k0_raw = emit_gdn_mma_load_f4_guarded(out, "k0", "%k_ptr", "%qk_off0", "%t_l_ok", "%qk_aligned16", "q0_done");
-    let q1_raw = emit_gdn_mma_load_f4_guarded(out, "q1", "%q_ptr", "%qk_off1", "%t_l_ok", "%qk_aligned16", "k0_done");
-    let k1_raw = emit_gdn_mma_load_f4_guarded(out, "k1", "%k_ptr", "%qk_off1", "%t_l_ok", "%qk_aligned16", "q1_done");
+    for (tag, ptr_var) in [
+        ("q0", "%qp0_s"),
+        ("k0", "%kp0_s"),
+        ("q1", "%qp1_s"),
+        ("k1", "%kp1_s"),
+    ] {
+        let _ = write!(
+            out,
+            "  %s0_{tag} = load float, ptr addrspace(1) {ptr_var}, align 4\n\
+             \x20 %p1_{tag} = getelementptr inbounds float, ptr addrspace(1) {ptr_var}, i64 1\n\
+             \x20 %s1_{tag} = load float, ptr addrspace(1) %p1_{tag}, align 4\n\
+             \x20 %p2_{tag} = getelementptr inbounds float, ptr addrspace(1) {ptr_var}, i64 2\n\
+             \x20 %s2_{tag} = load float, ptr addrspace(1) %p2_{tag}, align 4\n\
+             \x20 %p3_{tag} = getelementptr inbounds float, ptr addrspace(1) {ptr_var}, i64 3\n\
+             \x20 %s3_{tag} = load float, ptr addrspace(1) %p3_{tag}, align 4\n\
+             \x20 %sv0_{tag} = insertelement <4 x float> undef, float %s0_{tag}, i32 0\n\
+             \x20 %sv1_{tag} = insertelement <4 x float> %sv0_{tag}, float %s1_{tag}, i32 1\n\
+             \x20 %sv2_{tag} = insertelement <4 x float> %sv1_{tag}, float %s2_{tag}, i32 2\n\
+             \x20 %{tag}_scv = insertelement <4 x float> %sv2_{tag}, float %s3_{tag}, i32 3\n"
+        );
+    }
     // Wave 0 prefetches g[0..15] and beta[0..15] before the 12 BF16 MFMAs to hide global load latency.
     let _ = write!(
         out,
-        "  br i1 %is_w0, label %step1_pref_chk, label %step1_mfma\n\n\
+        "  br label %step1_qk_join\n\n\
+         step1_qk_join:\n\
+         \x20 %q0_ld = phi <4 x float> [ %q0_fv, %step1_qk_fast ], [ zeroinitializer, %step1_qk_slow ], [ %q0_sv, %step1_qk_slow_vec ], [ %q0_scv, %step1_qk_slow_sca ]\n\
+         \x20 %k0_ld = phi <4 x float> [ %k0_fv, %step1_qk_fast ], [ zeroinitializer, %step1_qk_slow ], [ %k0_sv, %step1_qk_slow_vec ], [ %k0_scv, %step1_qk_slow_sca ]\n\
+         \x20 %q1_ld = phi <4 x float> [ %q1_fv, %step1_qk_fast ], [ zeroinitializer, %step1_qk_slow ], [ %q1_sv, %step1_qk_slow_vec ], [ %q1_scv, %step1_qk_slow_sca ]\n\
+         \x20 %k1_ld = phi <4 x float> [ %k1_fv, %step1_qk_fast ], [ zeroinitializer, %step1_qk_slow ], [ %k1_sv, %step1_qk_slow_vec ], [ %k1_scv, %step1_qk_slow_sca ]\n\
+         \x20 br i1 %is_w0, label %step1_pref_chk, label %step1_mfma\n\n\
          step1_pref_chk:\n\
          \x20 %pref_ok = icmp slt i32 %lane, %valid\n\
          \x20 br i1 %pref_ok, label %step1_pref_ld, label %step1_mfma\n\n\
          step1_pref_ld:\n\
-         \x20 %tl_64 = zext i32 %lane to i64\n\
          \x20 %tg = add i64 %t0, %tl_64\n\
          \x20 %tg_sb2 = mul i64 %tg, %sb2\n\
          \x20 %gb_off = add i64 %goff, %tg_sb2\n\
@@ -3913,15 +4038,19 @@ fn emit_gdn_mma_d128_cdna(out: &mut String, attr_idx: u32) {
          \x20 %b_ld = load float, ptr addrspace(1) %b_ldp, align 4\n\
          \x20 br label %step1_mfma\n\n\
          step1_mfma:\n\
-         \x20 %g_sc0 = phi float [ 0.0, %k1_done ], [ 0.0, %step1_pref_chk ], [ %g_ld, %step1_pref_ld ]\n\
-         \x20 %b_sc0 = phi float [ 0.0, %k1_done ], [ 0.0, %step1_pref_chk ], [ %b_ld, %step1_pref_ld ]\n\
-         \x20 %q0_sc = fmul <4 x float> {q0_raw}, %scale_v4\n\
-         \x20 %q1_sc = fmul <4 x float> {q1_raw}, %scale_v4\n"
+         \x20 %q0_raw = phi <4 x float> [ %pq0_in, %step1_entry ], [ %q0_ld, %step1_qk_join ], [ %q0_ld, %step1_pref_chk ], [ %q0_ld, %step1_pref_ld ]\n\
+         \x20 %k0_raw = phi <4 x float> [ %pk0_in, %step1_entry ], [ %k0_ld, %step1_qk_join ], [ %k0_ld, %step1_pref_chk ], [ %k0_ld, %step1_pref_ld ]\n\
+         \x20 %q1_raw = phi <4 x float> [ %pq1_in, %step1_entry ], [ %q1_ld, %step1_qk_join ], [ %q1_ld, %step1_pref_chk ], [ %q1_ld, %step1_pref_ld ]\n\
+         \x20 %k1_raw = phi <4 x float> [ %pk1_in, %step1_entry ], [ %k1_ld, %step1_qk_join ], [ %k1_ld, %step1_pref_chk ], [ %k1_ld, %step1_pref_ld ]\n\
+         \x20 %g_sc0 = phi float [ %pg_in, %step1_entry ], [ 0.0, %step1_qk_join ], [ 0.0, %step1_pref_chk ], [ %g_ld, %step1_pref_ld ]\n\
+         \x20 %b_sc0 = phi float [ %pb_in, %step1_entry ], [ 0.0, %step1_qk_join ], [ 0.0, %step1_pref_chk ], [ %b_ld, %step1_pref_ld ]\n\
+         \x20 %q0_sc = fmul <4 x float> %q0_raw, %scale_v4\n\
+         \x20 %q1_sc = fmul <4 x float> %q1_raw, %scale_v4\n"
     );
     let (q0_h, q0_l) = emit_f32_to_bf16_pair_vec4(out, "q0bf", "%q0_sc");
-    let (k0_h, k0_l) = emit_f32_to_bf16_pair_vec4(out, "k0bf", &k0_raw);
+    let (k0_h, k0_l) = emit_f32_to_bf16_pair_vec4(out, "k0bf", "%k0_raw");
     let (q1_h, q1_l) = emit_f32_to_bf16_pair_vec4(out, "q1bf", "%q1_sc");
-    let (k1_h, k1_l) = emit_f32_to_bf16_pair_vec4(out, "k1bf", &k1_raw);
+    let (k1_h, k1_l) = emit_f32_to_bf16_pair_vec4(out, "k1bf", "%k1_raw");
     let (s0_h, s0_l) = emit_f32_to_bf16_pair_vec4(out, "s0bf", "%s0");
     let (s1_h, s1_l) = emit_f32_to_bf16_pair_vec4(out, "s1bf", "%s1");
     let qs_p0 = emit_mfma_bf16_pair(out, "qs_m0", &q0_h, &q0_l, &s0_h, &s0_l, "zeroinitializer");
@@ -4310,17 +4439,30 @@ fn emit_gdn_mma_d128_cdna(out: &mut String, attr_idx: u32) {
          \x20 %s41_dl = load <4 x i16>, ptr addrspace(3) %s41_dlp, align 8\n"
     );
     let w_mat_w1 = emit_mfma_bf16_pair(out, "s4w1", "%s41_mh", "%s41_ml", "%s41_dh", "%s41_dl", "zeroinitializer");
+    let (wh1, wl1) = emit_f32_to_bf16_pair_vec4(out, "s4w1bf", &w_mat_w1);
     let _ = write!(
         out,
-        "  %s41_php = getelementptr inbounds i16, ptr addrspace(3) @{kname}.p_hi, i32 %mat_r_off\n\
+        "  br label %step4_b4\n\n\
+         step4_b4:\n\
+         \x20 %wh1_b4 = phi <4 x i16> [ zeroinitializer, %inv_done ], [ zeroinitializer, %step4_w0 ], [ {wh1}, %step4_w1 ]\n\
+         \x20 %wl1_b4 = phi <4 x i16> [ zeroinitializer, %inv_done ], [ zeroinitializer, %step4_w0 ], [ {wl1}, %step4_w1 ]\n"
+    );
+    emit_gdn_wg_barrier(out);
+    // Decoupled Step 5: Waves 0, 2, 3 enter state update immediately once Wave 0 publishes `wd_hi/lo`,
+    // while Wave 1 computes `O = base_out + P @ W`, transposes via `v_tmp`, and issues the global
+    // `dst_ptr` store after barrier #4 (so its global store latency hides behind `s5s0`/`s5s1` MFMAs).
+    let _ = write!(
+        out,
+        "  br i1 %is_w1, label %step5_w1_o, label %step5_update\n\n\
+         step5_w1_o:\n\
+         \x20 %s41_php = getelementptr inbounds i16, ptr addrspace(3) @{kname}.p_hi, i32 %mat_r_off\n\
          \x20 %s41_plp = getelementptr inbounds i16, ptr addrspace(3) @{kname}.p_lo, i32 %mat_r_off\n\
          \x20 %s41_ph = load <4 x i16>, ptr addrspace(3) %s41_php, align 8\n\
          \x20 %s41_pl = load <4 x i16>, ptr addrspace(3) %s41_plp, align 8\n\
          \x20 %s41_bop = getelementptr inbounds float, ptr addrspace(3) @{kname}.base_out, i32 %lane4\n\
          \x20 %s41_bo = load <4 x float>, ptr addrspace(3) %s41_bop, align 16\n"
     );
-    let (wh1, wl1) = emit_f32_to_bf16_pair_vec4(out, "s4w1bf", &w_mat_w1);
-    let o_mat = emit_mfma_bf16_pair(out, "s4o", "%s41_ph", "%s41_pl", &wh1, &wl1, "%s41_bo");
+    let o_mat = emit_mfma_bf16_pair(out, "s4o", "%s41_ph", "%s41_pl", "%wh1_b4", "%wl1_b4", "%s41_bo");
     for i in 0..4u32 {
         let row_off = i * 16;
         let _ = write!(
@@ -4337,7 +4479,7 @@ fn emit_gdn_mma_d128_cdna(out: &mut String, attr_idx: u32) {
          \x20 %s41_vt_rp = getelementptr inbounds float, ptr addrspace(3) @{kname}.v_tmp, i32 %vtmp_vec_idx\n\
          \x20 %s41_ov4 = load <4 x float>, ptr addrspace(3) %s41_vt_rp, align 16\n\
          \x20 %s41_o_in = icmp slt i32 %r_sub, %valid\n\
-         \x20 br i1 %s41_o_in, label %s41_ost, label %step4_b4\n\n\
+         \x20 br i1 %s41_o_in, label %s41_ost, label %step5_update\n\n\
          s41_ost:\n\
          \x20 %s41_t = add i64 %t0, %r_sub64\n\
          \x20 %s41_ts = mul i64 %s41_t, %out_stride_t\n\
@@ -4347,7 +4489,7 @@ fn emit_gdn_mma_d128_cdna(out: &mut String, attr_idx: u32) {
          \x20 br i1 %o_aligned16, label %s41_ost_vec, label %s41_ost_sca\n\n\
          s41_ost_vec:\n\
          \x20 store <4 x float> %s41_ov4, ptr addrspace(1) %s41_op, align 16\n\
-         \x20 br label %step4_b4\n\n\
+         \x20 br label %step5_update\n\n\
          s41_ost_sca:\n\
          \x20 %s41_oe0 = extractelement <4 x float> %s41_ov4, i32 0\n\
          \x20 store float %s41_oe0, ptr addrspace(1) %s41_op, align 4\n\
@@ -4360,15 +4502,9 @@ fn emit_gdn_mma_d128_cdna(out: &mut String, attr_idx: u32) {
          \x20 %s41_op3 = getelementptr inbounds float, ptr addrspace(1) %s41_op, i64 3\n\
          \x20 %s41_oe3 = extractelement <4 x float> %s41_ov4, i32 3\n\
          \x20 store float %s41_oe3, ptr addrspace(1) %s41_op3, align 4\n\
-         \x20 br label %step4_b4\n\n\
-         step4_b4:\n"
-    );
-    emit_gdn_wg_barrier(out);
-
-    // Step 5 (all 4 waves): S_u = exp(prefix[valid-1]) * S_u + K_u^T @ W_decayed
-    let _ = write!(
-        out,
-        "  %de_l2 = fmul float %pref_last, {LOG2E_F64}\n\
+         \x20 br label %step5_update\n\n\
+         step5_update:\n\
+         \x20 %de_l2 = fmul float %pref_last, {LOG2E_F64}\n\
          \x20 %de_f = call float @llvm.exp2.f32(float %de_l2)\n\
          \x20 %de_i0 = insertelement <4 x float> undef, float %de_f, i32 0\n\
          \x20 %de_v4 = shufflevector <4 x float> %de_i0, <4 x float> undef, <4 x i32> zeroinitializer\n\
@@ -4387,7 +4523,45 @@ fn emit_gdn_mma_d128_cdna(out: &mut String, attr_idx: u32) {
          \x20 %kt0_h = load <4 x i16>, ptr addrspace(3) %kt0_hp, align 8\n\
          \x20 %kt0_l = load <4 x i16>, ptr addrspace(3) %kt0_lp, align 8\n\
          \x20 %kt1_h = load <4 x i16>, ptr addrspace(3) %kt1_hp, align 8\n\
-         \x20 %kt1_l = load <4 x i16>, ptr addrspace(3) %kt1_lp, align 8\n"
+         \x20 %kt1_l = load <4 x i16>, ptr addrspace(3) %kt1_lp, align 8\n\
+         \x20 %t0_next = add i64 %t0, 16\n\
+         \x20 %next_rem = sub i64 %n_tokens, %t0_next\n\
+         \x20 %next_full = icmp sge i64 %next_rem, 16\n\
+         \x20 %pref_issued = and i1 %qk_aligned16, %next_full\n\
+         \x20 br i1 %pref_issued, label %s5_pref_qk, label %s5_mfma\n\n\
+         s5_pref_qk:\n\
+         \x20 %nt_l = add i64 %t0_next, %l64\n\
+         \x20 %nt_sq2 = mul i64 %nt_l, %sq2\n\
+         \x20 %nqk_base = add i64 %qoff, %nt_sq2\n\
+         \x20 %nqk_off0 = add i64 %nqk_base, %d_row0\n\
+         \x20 %nqk_off1 = add i64 %nqk_base, %d_row1\n\
+         \x20 %nqp0 = getelementptr inbounds float, ptr addrspace(1) %q_ptr, i64 %nqk_off0\n\
+         \x20 %nkp0 = getelementptr inbounds float, ptr addrspace(1) %k_ptr, i64 %nqk_off0\n\
+         \x20 %nqp1 = getelementptr inbounds float, ptr addrspace(1) %q_ptr, i64 %nqk_off1\n\
+         \x20 %nkp1 = getelementptr inbounds float, ptr addrspace(1) %k_ptr, i64 %nqk_off1\n\
+         \x20 %pq0_l = load <4 x float>, ptr addrspace(1) %nqp0, align 16\n\
+         \x20 %pk0_l = load <4 x float>, ptr addrspace(1) %nkp0, align 16\n\
+         \x20 %pq1_l = load <4 x float>, ptr addrspace(1) %nqp1, align 16\n\
+         \x20 %pk1_l = load <4 x float>, ptr addrspace(1) %nkp1, align 16\n\
+         \x20 br i1 %is_w0, label %s5_pref_w0, label %s5_mfma\n\n\
+         s5_pref_w0:\n\
+         \x20 br i1 %lane_lt16, label %s5_pref_gb, label %s5_mfma\n\n\
+         s5_pref_gb:\n\
+         \x20 %ntg = add i64 %t0_next, %tl_64\n\
+         \x20 %ntg_sb2 = mul i64 %ntg, %sb2\n\
+         \x20 %ngb_off = add i64 %goff, %ntg_sb2\n\
+         \x20 %ng_p = getelementptr inbounds float, ptr addrspace(1) %g_ptr, i64 %ngb_off\n\
+         \x20 %pg_l = load float, ptr addrspace(1) %ng_p, align 4\n\
+         \x20 %nb_p = getelementptr inbounds float, ptr addrspace(1) %beta_ptr, i64 %ngb_off\n\
+         \x20 %pb_l = load float, ptr addrspace(1) %nb_p, align 4\n\
+         \x20 br label %s5_mfma\n\n\
+         s5_mfma:\n\
+         \x20 %pref_q0_lat = phi <4 x float> [ zeroinitializer, %step5_update ], [ %pq0_l, %s5_pref_qk ], [ %pq0_l, %s5_pref_w0 ], [ %pq0_l, %s5_pref_gb ]\n\
+         \x20 %pref_k0_lat = phi <4 x float> [ zeroinitializer, %step5_update ], [ %pk0_l, %s5_pref_qk ], [ %pk0_l, %s5_pref_w0 ], [ %pk0_l, %s5_pref_gb ]\n\
+         \x20 %pref_q1_lat = phi <4 x float> [ zeroinitializer, %step5_update ], [ %pq1_l, %s5_pref_qk ], [ %pq1_l, %s5_pref_w0 ], [ %pq1_l, %s5_pref_gb ]\n\
+         \x20 %pref_k1_lat = phi <4 x float> [ zeroinitializer, %step5_update ], [ %pk1_l, %s5_pref_qk ], [ %pk1_l, %s5_pref_w0 ], [ %pk1_l, %s5_pref_gb ]\n\
+         \x20 %pref_g_lat = phi float [ 0.0, %step5_update ], [ 0.0, %s5_pref_qk ], [ 0.0, %s5_pref_w0 ], [ %pg_l, %s5_pref_gb ]\n\
+         \x20 %pref_b_lat = phi float [ 0.0, %step5_update ], [ 0.0, %s5_pref_qk ], [ 0.0, %s5_pref_w0 ], [ %pb_l, %s5_pref_gb ]\n"
     );
     let _s0_next = emit_mfma_bf16_pair(out, "s5s0", "%kt0_h", "%kt0_l", "%s5_wdh", "%s5_wdl", "%s0_dec");
     let _s1_next = emit_mfma_bf16_pair(out, "s5s1", "%kt1_h", "%kt1_l", "%s5_wdh", "%s5_wdl", "%s1_dec");
@@ -4397,8 +4571,7 @@ fn emit_gdn_mma_d128_cdna(out: &mut String, attr_idx: u32) {
     );
     emit_gdn_wg_barrier(out);
     out.push_str(
-        "  %t0_next = add i64 %t0, 16\n\
-         \x20 br label %chunk_loop\n\n\
+        "  br label %chunk_loop\n\n\
          store_state:\n\
          \x20 %so_p0 = getelementptr inbounds float, ptr addrspace(1) %state_ptr, i64 %st_off0\n\
          \x20 %so_p1 = getelementptr inbounds float, ptr addrspace(1) %state_ptr, i64 %st_off1\n\
@@ -5787,8 +5960,21 @@ fn emit_quantize_mmq_q8_1_d4_kernel(out: &mut String, attr_idx: u32) {
          \x20 %full_vec = icmp slt i64 %i0_p3, %ne00\n\
          \x20 br i1 %full_vec, label %load_vec4, label %check_tail\n\n\
          load_vec4:\n\
+         \x20 %x_addr = ptrtoint ptr addrspace(1) %x_ptr to i64\n\
+         \x20 %row_bytes = shl i64 %o123, 2\n\
+         \x20 %row_addr = add i64 %x_addr, %row_bytes\n\
+         \x20 %row_al_mask = and i64 %row_addr, 15\n\
+         \x20 %x_aligned16 = icmp eq i64 %row_al_mask, 0\n\
          \x20 %xvp = getelementptr inbounds float, ptr addrspace(1) %x_ptr, i64 %x_off\n\
-         \x20 %xv4 = load <4 x float>, ptr addrspace(1) %xvp, align 4\n\
+         \x20 br i1 %x_aligned16, label %load_vec4_a16, label %load_vec4_a4\n\n\
+         load_vec4_a16:\n\
+         \x20 %xv4_16 = load <4 x float>, ptr addrspace(1) %xvp, align 16\n\
+         \x20 br label %load_vec4_done\n\n\
+         load_vec4_a4:\n\
+         \x20 %xv4_4 = load <4 x float>, ptr addrspace(1) %xvp, align 4\n\
+         \x20 br label %load_vec4_done\n\n\
+         load_vec4_done:\n\
+         \x20 %xv4 = phi <4 x float> [ %xv4_16, %load_vec4_a16 ], [ %xv4_4, %load_vec4_a4 ]\n\
          \x20 %vf0 = extractelement <4 x float> %xv4, i32 0\n\
          \x20 %vf1 = extractelement <4 x float> %xv4, i32 1\n\
          \x20 %vf2 = extractelement <4 x float> %xv4, i32 2\n\
@@ -5828,10 +6014,10 @@ fn emit_quantize_mmq_q8_1_d4_kernel(out: &mut String, attr_idx: u32) {
          zero_vals:\n\
          \x20 br label %quant\n\n\
          quant:\n\
-         \x20 %v0 = phi float [ %vf0, %load_vec4 ], [ %vt0, %lt2_m ], [ 0.0, %zero_vals ]\n\
-         \x20 %v1 = phi float [ %vf1, %load_vec4 ], [ %vt1, %lt2_m ], [ 0.0, %zero_vals ]\n\
-         \x20 %v2 = phi float [ %vf2, %load_vec4 ], [ %vt2, %lt2_m ], [ 0.0, %zero_vals ]\n\
-         \x20 %v3 = phi float [ %vf3, %load_vec4 ], [ 0.0, %lt2_m ], [ 0.0, %zero_vals ]\n\
+         \x20 %v0 = phi float [ %vf0, %load_vec4_done ], [ %vt0, %lt2_m ], [ 0.0, %zero_vals ]\n\
+         \x20 %v1 = phi float [ %vf1, %load_vec4_done ], [ %vt1, %lt2_m ], [ 0.0, %zero_vals ]\n\
+         \x20 %v2 = phi float [ %vf2, %load_vec4_done ], [ %vt2, %lt2_m ], [ 0.0, %zero_vals ]\n\
+         \x20 %v3 = phi float [ %vf3, %load_vec4_done ], [ 0.0, %lt2_m ], [ 0.0, %zero_vals ]\n\
          \x20 %a0 = call float @llvm.fabs.f32(float %v0)\n\
          \x20 %a1 = call float @llvm.fabs.f32(float %v1)\n\
          \x20 %a2 = call float @llvm.fabs.f32(float %v2)\n\
@@ -5885,15 +6071,22 @@ fn emit_quantize_mmq_q8_1_d4_kernel(out: &mut String, attr_idx: u32) {
          \x20 %q_i32_off = add i64 %blk_i32_off, %q_w_off\n\
          \x20 %qp = getelementptr inbounds i32, ptr addrspace(1) %vy_ptr, i64 %q_i32_off\n\
          \x20 store i32 %qpak, ptr addrspace(1) %qp, align 4\n\
-         \x20 %lane8 = and i32 %tid, 7\n\
-         \x20 %is_s0 = icmp eq i32 %lane8, 0\n\
-         \x20 br i1 %is_s0, label %wr_d, label %exit\n\n\
+         \x20 %qd_i32 = bitcast float %qd to i32\n\
+         \x20 %d_sw8 = call i32 @llvm.amdgcn.ds.swizzle(i32 %qd_i32, i32 8223)\n\
+         \x20 %d_sw16_0 = call i32 @llvm.amdgcn.ds.swizzle(i32 %qd_i32, i32 16415)\n\
+         \x20 %d_sw16_1 = call i32 @llvm.amdgcn.ds.swizzle(i32 %d_sw8, i32 16415)\n\
+         \x20 %is_l0 = icmp eq i32 %lane32, 0\n\
+         \x20 br i1 %is_l0, label %wr_d, label %exit\n\n\
          wr_d:\n\
-         \x20 %s_idx = lshr i32 %lane32, 3\n\
-         \x20 %s_idx64 = zext i32 %s_idx to i64\n\
-         \x20 %d_i32_off = add i64 %blk_i32_off, %s_idx64\n\
-         \x20 %dp = getelementptr inbounds i32, ptr addrspace(1) %vy_ptr, i64 %d_i32_off\n\
-         \x20 store float %qd, ptr addrspace(1) %dp, align 4\n\
+         \x20 %d1_f = bitcast i32 %d_sw8 to float\n\
+         \x20 %d2_f = bitcast i32 %d_sw16_0 to float\n\
+         \x20 %d3_f = bitcast i32 %d_sw16_1 to float\n\
+         \x20 %dv0 = insertelement <4 x float> poison, float %qd, i32 0\n\
+         \x20 %dv1 = insertelement <4 x float> %dv0, float %d1_f, i32 1\n\
+         \x20 %dv2 = insertelement <4 x float> %dv1, float %d2_f, i32 2\n\
+         \x20 %dv3 = insertelement <4 x float> %dv2, float %d3_f, i32 3\n\
+         \x20 %dp = getelementptr inbounds i32, ptr addrspace(1) %vy_ptr, i64 %blk_i32_off\n\
+         \x20 store <4 x float> %dv3, ptr addrspace(1) %dp, align 16\n\
          \x20 br label %exit\n\n\
          exit:\n\
          \x20 ret void\n\
@@ -7775,6 +7968,251 @@ fn emit_quantize_q8_1_f32_kernel(out: &mut String, attr_idx: u32) {
     );
 }
 
+/// Emits fused `unary_gated_op_kernel<op_sigmoid, float>` + `quantize_q8_1<float>`:
+/// 128 threads/WG = 16 Q8_1 blocks/WG = 512 floats/WG, 8 lanes × `<4 x float>` per block.
+/// 0 B LDS, 0 barriers, 0 software `fdiv`s (`exp2` + `v_rcp_f32`), optional `dst_f32_ptr`.
+fn emit_unary_gated_sigmoid_q8_1_f32_kernel(out: &mut String, attr_idx: u32) {
+    const SW8: [(u32, u32); 3] = [(4, 4127), (2, 2079), (1, 1055)];
+    let log2e_bits = std::f32::consts::LOG2_E.to_bits();
+    let inv127_bits = (1.0f32 / 127.0f32).to_bits();
+    let kname = GGML_UNARY_GATED_SIGMOID_Q8_1_KERNEL_NAME;
+    let _ = writeln!(
+        out,
+        "define amdgpu_kernel void @{kname}(\
+         ptr addrspace(1) readonly %x_ptr, ptr addrspace(1) readonly %g_ptr, \
+         ptr addrspace(1) writeonly %dst_f32_ptr, ptr addrspace(1) noalias writeonly %dst_q8_1_ptr, \
+         i32 %n_cols, i32 %nrows, i32 %o0, i32 %o1, i32 %kx_padded, i32 %stride_row_q8_blocks, \
+         i32 %_pad0, i32 %_pad1) #{attr_idx} {{"
+    );
+    let _ = write!(
+        out,
+        "entry:\n\
+         \x20 %tid = call i32 @llvm.amdgcn.workitem.id.x()\n\
+         \x20 %wg_x = call i32 @llvm.amdgcn.workgroup.id.x()\n\
+         \x20 %wg_y = call i32 @llvm.amdgcn.workgroup.id.y()\n\
+         \x20 %row_ok = icmp ult i32 %wg_y, %nrows\n\
+         \x20 %grp = lshr i32 %tid, 3\n\
+         \x20 %lane8 = and i32 %tid, 7\n\
+         \x20 %blk_wg = shl i32 %wg_x, 4\n\
+         \x20 %blk = add i32 %blk_wg, %grp\n\
+         \x20 %n_blks = lshr i32 %kx_padded, 5\n\
+         \x20 %blk_ok = icmp ult i32 %blk, %n_blks\n\
+         \x20 %active = and i1 %row_ok, %blk_ok\n\
+         \x20 br i1 %active, label %calc, label %exit\n\n\
+         calc:\n\
+         \x20 %log2e = bitcast i32 {log2e_bits} to float\n\
+         \x20 %col0 = shl i32 %blk, 5\n\
+         \x20 %lane4 = shl i32 %lane8, 2\n\
+         \x20 %col = add i32 %col0, %lane4\n\
+         \x20 %row64 = zext i32 %wg_y to i64\n\
+         \x20 %col64 = zext i32 %col to i64\n\
+         \x20 %o0_64 = zext i32 %o0 to i64\n\
+         \x20 %o1_64 = zext i32 %o1 to i64\n\
+         \x20 %nc64 = zext i32 %n_cols to i64\n\
+         \x20 %xb = mul i64 %row64, %o0_64\n\
+         \x20 %x_off = add i64 %xb, %col64\n\
+         \x20 %gb = mul i64 %row64, %o1_64\n\
+         \x20 %g_off = add i64 %gb, %col64\n\
+         \x20 %fb = mul i64 %row64, %nc64\n\
+         \x20 %f_off = add i64 %fb, %col64\n\
+         \x20 %has_f32 = icmp ne ptr addrspace(1) %dst_f32_ptr, null\n\
+         \x20 %col_p3 = add i32 %col, 3\n\
+         \x20 %full_vec = icmp ult i32 %col_p3, %n_cols\n\
+         \x20 br i1 %full_vec, label %load_vec4, label %check_tail\n\n\
+         load_vec4:\n\
+         \x20 %xvp = getelementptr inbounds float, ptr addrspace(1) %x_ptr, i64 %x_off\n\
+         \x20 %gvp = getelementptr inbounds float, ptr addrspace(1) %g_ptr, i64 %g_off\n\
+         \x20 %xv4 = load <4 x float>, ptr addrspace(1) %xvp, align 4\n\
+         \x20 %gv4 = load <4 x float>, ptr addrspace(1) %gvp, align 4\n"
+    );
+    for c in 0..4 {
+        let _ = write!(
+            out,
+            "  %vx{c} = extractelement <4 x float> %xv4, i32 {c}\n\
+             \x20 %vg{c} = extractelement <4 x float> %gv4, i32 {c}\n\
+             \x20 %nx{c} = fsub float 0.0, %vx{c}\n\
+             \x20 %nl{c} = fmul float %nx{c}, %log2e\n\
+             \x20 %ex{c} = call float @llvm.exp2.f32(float %nl{c})\n\
+             \x20 %dn{c} = fadd float 1.0, %ex{c}\n\
+             \x20 %sg{c} = call float @llvm.amdgcn.rcp.f32(float %dn{c})\n\
+             \x20 %vf{c} = fmul float %sg{c}, %vg{c}\n"
+        );
+    }
+    out.push_str(
+        "  br i1 %has_f32, label %wr_f32_vec4, label %quant\n\n\
+         wr_f32_vec4:\n\
+         \x20 %fv0 = insertelement <4 x float> poison, float %vf0, i32 0\n\
+         \x20 %fv1 = insertelement <4 x float> %fv0, float %vf1, i32 1\n\
+         \x20 %fv2 = insertelement <4 x float> %fv1, float %vf2, i32 2\n\
+         \x20 %fv3 = insertelement <4 x float> %fv2, float %vf3, i32 3\n\
+         \x20 %fvp = getelementptr inbounds float, ptr addrspace(1) %dst_f32_ptr, i64 %f_off\n\
+         \x20 store <4 x float> %fv3, ptr addrspace(1) %fvp, align 4\n\
+         \x20 br label %quant\n\n\
+         check_tail:\n\
+         \x20 %any_tail = icmp ult i32 %col, %n_cols\n\
+         \x20 br i1 %any_tail, label %load_tail0, label %zero_vals\n\n",
+    );
+    for c in 0..3 {
+        let ld_lbl = format!("load_tail{c}");
+        let wr_lbl = format!("tl{c}_wr");
+        let merge_lbl = format!("tl{c}_m");
+        let next_lbl = if c < 2 {
+            format!("tl{}_chk", c + 1)
+        } else {
+            "tail_done".to_owned()
+        };
+        let off_c = if c == 0 {
+            ("%x_off".to_owned(), "%g_off".to_owned(), "%f_off".to_owned())
+        } else {
+            let _ = write!(
+                out,
+                "tl{c}_chk:\n\
+                 \x20 %col_p{c} = add i32 %col, {c}\n\
+                 \x20 %ok{c} = icmp ult i32 %col_p{c}, %n_cols\n\
+                 \x20 br i1 %ok{c}, label %{ld_lbl}, label %tl{c}_z\n\n\
+                 tl{c}_z:\n\
+                 \x20 br label %{merge_lbl}\n\n"
+            );
+            (format!("%x_t{c}"), format!("%g_t{c}"), format!("%f_t{c}"))
+        };
+        let _ = writeln!(out, "{ld_lbl}:");
+        if c > 0 {
+            let _ = write!(
+                out,
+                "  %x_t{c} = add i64 %x_off, {c}\n\
+                 \x20 %g_t{c} = add i64 %g_off, {c}\n\
+                 \x20 %f_t{c} = add i64 %f_off, {c}\n"
+            );
+        }
+        let _ = write!(
+            out,
+            "  %xp{c} = getelementptr inbounds float, ptr addrspace(1) %x_ptr, i64 {}\n\
+             \x20 %gp{c} = getelementptr inbounds float, ptr addrspace(1) %g_ptr, i64 {}\n\
+             \x20 %tx{c} = load float, ptr addrspace(1) %xp{c}, align 4\n\
+             \x20 %tg{c} = load float, ptr addrspace(1) %gp{c}, align 4\n\
+             \x20 %tnx{c} = fsub float 0.0, %tx{c}\n\
+             \x20 %tnl{c} = fmul float %tnx{c}, %log2e\n\
+             \x20 %tex{c} = call float @llvm.exp2.f32(float %tnl{c})\n\
+             \x20 %tdn{c} = fadd float 1.0, %tex{c}\n\
+             \x20 %tsg{c} = call float @llvm.amdgcn.rcp.f32(float %tdn{c})\n\
+             \x20 %tv{c} = fmul float %tsg{c}, %tg{c}\n\
+             \x20 br i1 %has_f32, label %{wr_lbl}, label %{merge_lbl}\n\n\
+             {wr_lbl}:\n\
+             \x20 %fp{c} = getelementptr inbounds float, ptr addrspace(1) %dst_f32_ptr, i64 {}\n\
+             \x20 store float %tv{c}, ptr addrspace(1) %fp{c}, align 4\n\
+             \x20 br label %{merge_lbl}\n\n\
+             {merge_lbl}:\n",
+            off_c.0, off_c.1, off_c.2
+        );
+        if c == 0 {
+            let _ = write!(
+                out,
+                "  %vt0 = phi float [ %tv0, %{ld_lbl} ], [ %tv0, %{wr_lbl} ]\n\
+                 \x20 br label %{next_lbl}\n\n"
+            );
+        } else {
+            let _ = write!(
+                out,
+                "  %vt{c} = phi float [ %tv{c}, %{ld_lbl} ], [ %tv{c}, %{wr_lbl} ], [ 0.0, %tl{c}_z ]\n\
+                 \x20 br label %{next_lbl}\n\n"
+            );
+        }
+    }
+    out.push_str(
+        "tail_done:\n\
+         \x20 br label %quant\n\n\
+         zero_vals:\n\
+         \x20 br label %quant\n\n\
+         quant:\n\
+         \x20 %v0 = phi float [ %vf0, %load_vec4 ], [ %vf0, %wr_f32_vec4 ], [ %vt0, %tail_done ], [ 0.0, %zero_vals ]\n\
+         \x20 %v1 = phi float [ %vf1, %load_vec4 ], [ %vf1, %wr_f32_vec4 ], [ %vt1, %tail_done ], [ 0.0, %zero_vals ]\n\
+         \x20 %v2 = phi float [ %vf2, %load_vec4 ], [ %vf2, %wr_f32_vec4 ], [ %vt2, %tail_done ], [ 0.0, %zero_vals ]\n\
+         \x20 %v3 = phi float [ %vf3, %load_vec4 ], [ %vf3, %wr_f32_vec4 ], [ 0.0, %tail_done ], [ 0.0, %zero_vals ]\n\
+         \x20 %a0 = call float @llvm.fabs.f32(float %v0)\n\
+         \x20 %a1 = call float @llvm.fabs.f32(float %v1)\n\
+         \x20 %a2 = call float @llvm.fabs.f32(float %v2)\n\
+         \x20 %a3 = call float @llvm.fabs.f32(float %v3)\n\
+         \x20 %m01 = call float @llvm.maxnum.f32(float %a0, float %a1)\n\
+         \x20 %m23 = call float @llvm.maxnum.f32(float %a2, float %a3)\n\
+         \x20 %am0 = call float @llvm.maxnum.f32(float %m01, float %m23)\n",
+    );
+    let amax = emit_swizzle_reduce_f32(out, "ugs_mx", "%am0", &SW8, true);
+    let _ = write!(
+        out,
+        "  %inv127 = bitcast i32 {inv127_bits} to float\n\
+         \x20 %qd = fmul float {amax}, %inv127\n\
+         \x20 %qnz = fcmp one float {amax}, 0.0\n\
+         \x20 %amax_rcp = call float @llvm.amdgcn.rcp.f32(float {amax})\n\
+         \x20 %qinv_r = fmul float 127.0, %amax_rcp\n\
+         \x20 %qinv = select i1 %qnz, float %qinv_r, float 0.0\n"
+    );
+    for c in 0..4 {
+        let _ = write!(
+            out,
+            "  %qsc{c} = fmul float %v{c}, %qinv\n\
+             \x20 %qrd{c} = call float @llvm.round.f32(float %qsc{c})\n\
+             \x20 %qcl_lo{c} = call float @llvm.maxnum.f32(float %qrd{c}, float -127.0)\n\
+             \x20 %qcl{c} = call float @llvm.minnum.f32(float %qcl_lo{c}, float 127.0)\n\
+             \x20 %qi{c} = fptosi float %qcl{c} to i32\n"
+        );
+    }
+    out.push_str(
+        "  %sum01 = add i32 %qi0, %qi1\n\
+         \x20 %sum23 = add i32 %qi2, %qi3\n\
+         \x20 %sloc = add i32 %sum01, %sum23\n\
+         \x20 %q0_u = and i32 %qi0, 255\n\
+         \x20 %q1_u = and i32 %qi1, 255\n\
+         \x20 %q1_s = shl i32 %q1_u, 8\n\
+         \x20 %q2_u = and i32 %qi2, 255\n\
+         \x20 %q2_s = shl i32 %q2_u, 16\n\
+         \x20 %q3_s = shl i32 %qi3, 24\n\
+         \x20 %q01 = or i32 %q0_u, %q1_s\n\
+         \x20 %q23 = or i32 %q2_s, %q3_s\n\
+         \x20 %qs_word = or i32 %q01, %q23\n\
+         \x20 %srq64 = zext i32 %stride_row_q8_blocks to i64\n\
+         \x20 %blk64 = zext i32 %blk to i64\n\
+         \x20 %qblk0 = mul i64 %row64, %srq64\n\
+         \x20 %qblk = add i64 %qblk0, %blk64\n\
+         \x20 %qbyte = mul i64 %qblk, 36\n\
+         \x20 %lane_off = add i32 %lane4, 4\n\
+         \x20 %lane_off64 = zext i32 %lane_off to i64\n\
+         \x20 %qoff = add i64 %qbyte, %lane_off64\n\
+         \x20 %qp = getelementptr inbounds i8, ptr addrspace(1) %dst_q8_1_ptr, i64 %qoff\n\
+         \x20 store i32 %qs_word, ptr addrspace(1) %qp, align 4\n",
+    );
+    let mut scur = "%sloc".to_owned();
+    for (step, mask) in SW8 {
+        let _ = write!(
+            out,
+            "  %ugs_ssw_{step} = call i32 @llvm.amdgcn.ds.swizzle(i32 {scur}, i32 {mask})\n\
+             \x20 %ugs_ss_{step} = add i32 {scur}, %ugs_ssw_{step}\n"
+        );
+        scur = format!("%ugs_ss_{step}");
+    }
+    let _ = write!(
+        out,
+        "  %is_l0 = icmp eq i32 %lane8, 0\n\
+         \x20 br i1 %is_l0, label %wr_ds, label %exit\n\n\
+         wr_ds:\n\
+         \x20 %dh = fptrunc float %qd to half\n\
+         \x20 %sumf = sitofp i32 {scur} to float\n\
+         \x20 %dsf = fmul float %qd, %sumf\n\
+         \x20 %sh = fptrunc float %dsf to half\n\
+         \x20 %d16 = bitcast half %dh to i16\n\
+         \x20 %s16 = bitcast half %sh to i16\n\
+         \x20 %d32 = zext i16 %d16 to i32\n\
+         \x20 %s32 = zext i16 %s16 to i32\n\
+         \x20 %s32hi = shl i32 %s32, 16\n\
+         \x20 %ds32 = or i32 %d32, %s32hi\n\
+         \x20 %dsp = getelementptr inbounds i8, ptr addrspace(1) %dst_q8_1_ptr, i64 %qbyte\n\
+         \x20 store i32 %ds32, ptr addrspace(1) %dsp, align 4\n\
+         \x20 br label %exit\n\n\
+         exit:\n\
+         \x20 ret void\n\
+         }}\n\n"
+    );
+}
+
 pub(crate) fn append_hybrid_ops_llvm_ir(out: &mut String, target: IsaTarget) {
     emit_bf16_gemv_w64_kernel(out, target, 4);
     emit_topk_moe_w64_kernel(out, target, 4);
@@ -7799,6 +8237,7 @@ pub(crate) fn append_hybrid_ops_llvm_ir(out: &mut String, target: IsaTarget) {
     emit_unary_silu_q8_1_kernel(out, 6);
     emit_quantize_q8_1_f32_kernel(out, 4);
     emit_unary_silu_add_f32_kernel(out, 6);
+    emit_unary_gated_sigmoid_q8_1_f32_kernel(out, 5);
 }
 
 fn emit_unary_silu_add_f32_kernel(out: &mut String, attr_idx: u32) {
@@ -10264,8 +10703,8 @@ mod tests {
 
     #[test]
     fn quantize_mmq_q8_1_d4_llvm_ir_validates_all_targets() {
-        assert_eq!(crate::q4_gemv::Q4_GEMV_AOT_TAG, b"; AMDA_Q4_GEMV_MODULE v30");
-        assert_eq!(HYBRID_OPS_KERNEL_COUNT, 22);
+        assert_eq!(crate::q4_gemv::Q4_GEMV_AOT_TAG, b"; AMDA_Q4_GEMV_MODULE v32");
+        assert_eq!(HYBRID_OPS_KERNEL_COUNT, 23);
 
         for target in [
             IsaTarget::Gfx942,
@@ -10329,6 +10768,26 @@ mod tests {
                     assert!(fn_ir.contains("@llvm.amdgcn.ds.swizzle(i32 %qm_mx_ri_4, i32 4127)"));
                     assert!(fn_ir.contains("@llvm.amdgcn.ds.swizzle(i32 %qm_mx_ri_2, i32 2079)"));
                     assert!(fn_ir.contains("@llvm.amdgcn.ds.swizzle(i32 %qm_mx_ri_1, i32 1055)"));
+                    assert!(
+                        fn_ir.contains("load <4 x float>, ptr addrspace(1) %xvp, align 16"),
+                        "quantize_mmq_q8_1_d4 must emit align 16 fast-path load on {target}"
+                    );
+                    assert!(
+                        fn_ir.contains("@llvm.amdgcn.ds.swizzle(i32 %qd_i32, i32 8223)"),
+                        "quantize_mmq_q8_1_d4 must gather d4[1] via XOR-8 ds_swizzle on {target}"
+                    );
+                    assert!(
+                        fn_ir.contains("@llvm.amdgcn.ds.swizzle(i32 %qd_i32, i32 16415)"),
+                        "quantize_mmq_q8_1_d4 must gather d4[2] via XOR-16 ds_swizzle on {target}"
+                    );
+                    assert!(
+                        fn_ir.contains("@llvm.amdgcn.ds.swizzle(i32 %d_sw8, i32 16415)"),
+                        "quantize_mmq_q8_1_d4 must gather d4[3] via XOR-16 ds_swizzle on {target}"
+                    );
+                    assert!(
+                        fn_ir.contains("store <4 x float> %dv3, ptr addrspace(1) %dp, align 16"),
+                        "quantize_mmq_q8_1_d4 must coalesce d4[0..3] into one <4 x float> store on {target}"
+                    );
                 }
 
                 // Basic structural IR verification: balanced braces, unique labels, all phi preds exist.
@@ -11426,6 +11885,291 @@ mod tests {
         for r in 0..nrows {
             let b = (r * n_blks_row + 2) * 36;
             assert!(sim[b..b + 36].iter().all(|&v| v == 0));
+        }
+    }
+
+    #[test]
+    fn gdn_mma_d128_cdna_ir_structure_and_optimizations() {
+        let verify_fn_cfg_and_ssa = |fn_ir: &str, name: &str, target: IsaTarget| {
+            assert_eq!(fn_ir.matches('{').count(), fn_ir.matches('}').count());
+            let mut defs = std::collections::HashSet::new();
+            let mut blocks: Vec<(&str, Vec<&str>)> = Vec::new();
+            let mut labels = std::collections::HashSet::new();
+            // Collect parameter names (defined before first block).
+            let header = fn_ir.lines().next().unwrap_or("");
+            let mut hrest = header;
+            while let Some(pos) = hrest.find('%') {
+                let after = &hrest[pos + 1..];
+                let end = after.find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.').unwrap_or(after.len());
+                defs.insert(&after[..end]);
+                hrest = &after[end..];
+            }
+            for line in fn_ir.lines().skip(1) {
+                let raw = line.trim_end();
+                if let Some(lbl) = raw.strip_suffix(':') {
+                    if !lbl.starts_with(' ') && !lbl.starts_with('\t') {
+                        assert!(labels.insert(lbl), "duplicate label {lbl} in {name} on {target}");
+                        blocks.push((lbl, Vec::new()));
+                        continue;
+                    }
+                }
+                let t = raw.trim();
+                if t.is_empty() || t == "}" || t.starts_with(';') {
+                    continue;
+                }
+                if let Some((_, body)) = blocks.last_mut() {
+                    body.push(t);
+                }
+            }
+            // Build exact predecessor map from br / switch terminators.
+            let mut preds: std::collections::HashMap<&str, std::collections::HashSet<&str>> =
+                labels.iter().map(|&l| (l, std::collections::HashSet::new())).collect();
+            for (blk, body) in &blocks {
+                let term = *body.last().unwrap_or_else(|| panic!("empty block {blk} in {name}"));
+                if term.starts_with("br ") || term.starts_with("switch ") {
+                    let mut rest = term;
+                    while let Some(pos) = rest.find("label %") {
+                        let after = &rest[pos + 7..];
+                        let end = after.find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.').unwrap_or(after.len());
+                        let dst = &after[..end];
+                        assert!(labels.contains(dst), "branch to missing label %{dst} from {blk} in {name}");
+                        preds.get_mut(dst).unwrap().insert(*blk);
+                        rest = &after[end..];
+                    }
+                } else {
+                    assert!(term == "ret void", "unexpected terminator `{term}` in {blk} of {name}");
+                }
+                // Check SSA def uniqueness (no duplicate %name or %name colliding with label).
+                for line in body {
+                    if line.starts_with('%') {
+                        if let Some((lhs, _)) = line.split_once(" = ") {
+                            let vname = lhs.trim_start_matches('%');
+                            assert!(!labels.contains(vname), "SSA %{vname} collides with label in {name}");
+                            assert!(defs.insert(vname), "duplicate SSA %{vname} in {name} on {target}");
+                        }
+                    }
+                }
+            }
+            // Verify every phi has EXACTLY the block's predecessor set (and appears before non-phi).
+            for (blk, body) in &blocks {
+                let expected = &preds[blk];
+                let mut seen_non_phi = false;
+                for line in body {
+                    if line.contains(" = phi ") {
+                        assert!(!seen_non_phi, "phi after non-phi in {blk} of {name}: `{line}`");
+                        let mut got = std::collections::HashSet::new();
+                        let mut r = *line;
+                        while let Some(pos) = r.find(", %") {
+                            let after = &r[pos + 3..];
+                            let end = after.find([' ', ']']).unwrap_or(after.len());
+                            let p = &after[..end];
+                            assert!(got.insert(p), "duplicate phi pred %{p} in {blk} of {name}");
+                            r = &after[end..];
+                        }
+                        assert_eq!(
+                            &got, expected,
+                            "phi pred mismatch in {blk} of {name} on {target}: got={got:?} expected={expected:?}"
+                        );
+                    } else {
+                        seen_non_phi = true;
+                    }
+                }
+            }
+        };
+
+        for target in [IsaTarget::Gfx942, IsaTarget::Gfx950] {
+            let ir = crate::q4_gemv::emit_q4_gemv_module_llvm_ir(target);
+            for kname in [
+                GGML_GDN_MMA_D128_KERNEL_NAME,
+                GGML_QUANTIZE_MMQ_Q8_1_D4_KERNEL_NAME,
+                GGML_UNARY_GATED_SIGMOID_Q8_1_KERNEL_NAME,
+            ] {
+                let marker = format!("define amdgpu_kernel void @{kname}(");
+                let start = ir.find(&marker).unwrap_or_else(|| panic!("missing {kname}"));
+                let rest = &ir[start..];
+                let end = rest.find("\n}\n").expect("unterminated kernel");
+                let fn_ir = &rest[..end + 2];
+                verify_fn_cfg_and_ssa(fn_ir, kname, target);
+            }
+
+            let marker = format!("define amdgpu_kernel void @{GGML_GDN_MMA_D128_KERNEL_NAME}(");
+            let start = ir.find(&marker).expect("missing gdn_mma kernel");
+            let rest = &ir[start..];
+            let end = rest.find("\n}\n").expect("unterminated gdn_mma kernel");
+            let fn_ir = &rest[..end + 2];
+
+            // 1. Uniform step1_qk fast-path issues all 4 <4 x float> align 16 loads together.
+            assert!(fn_ir.contains("step1_qk_fast:"));
+            assert!(fn_ir.contains("%q0_fv = load <4 x float>, ptr addrspace(1) %qp0_f, align 16"));
+            assert!(fn_ir.contains("%k0_fv = load <4 x float>, ptr addrspace(1) %kp0_f, align 16"));
+            assert!(fn_ir.contains("%q1_fv = load <4 x float>, ptr addrspace(1) %qp1_f, align 16"));
+            assert!(fn_ir.contains("%k1_fv = load <4 x float>, ptr addrspace(1) %kp1_f, align 16"));
+            assert!(fn_ir.contains("step1_qk_slow_sca:"));
+
+            // 2. step5_w1_o (O = base_out + P @ W + v_tmp + dst_ptr store) is decoupled AFTER step4_b4.
+            let pos_b4 = fn_ir.find("step4_b4:").expect("missing step4_b4");
+            let pos_w1_o = fn_ir.find("step5_w1_o:").expect("missing step5_w1_o");
+            let pos_s5 = fn_ir.find("step5_update:").expect("missing step5_update");
+            assert!(pos_b4 < pos_w1_o && pos_w1_o < pos_s5);
+            assert!(fn_ir[pos_w1_o..pos_s5].contains("store <4 x float> %s41_ov4, ptr addrspace(1) %s41_op, align 16"));
+
+            // 3. Next-chunk prefetch occurs before chunk_latch and skips step1_qk on hit.
+            let pos_pref = fn_ir.find("s5_pref_qk:").expect("missing s5_pref_qk");
+            let pos_latch = fn_ir.find("chunk_latch:").expect("missing chunk_latch");
+            assert!(pos_s5 < pos_pref && pos_pref < pos_latch);
+            assert!(fn_ir.contains("br i1 %has_pref, label %step1_mfma, label %step1_qk"));
+        }
+    }
+
+    #[test]
+    fn unary_gated_sigmoid_q8_1_f32_metadata_pack_ir_and_cpu_reference() {
+        let ka = pack_ggml_unary_gated_sigmoid_q8_1_kernargs(
+            0x1000, 0x2000, 0x3000, 0x4000, 512, 8, 512, 512, 512, 16,
+        );
+        assert_eq!(ka.len(), GGML_UNARY_GATED_SIGMOID_Q8_1_KERNARG_BYTES as usize);
+        assert_eq!(u64::from_le_bytes(ka[0..8].try_into().unwrap()), 0x1000);
+        assert_eq!(u64::from_le_bytes(ka[8..16].try_into().unwrap()), 0x2000);
+        assert_eq!(u64::from_le_bytes(ka[16..24].try_into().unwrap()), 0x3000);
+        assert_eq!(u64::from_le_bytes(ka[24..32].try_into().unwrap()), 0x4000);
+        assert_eq!(u32::from_le_bytes(ka[32..36].try_into().unwrap()), 512);
+        assert_eq!(u32::from_le_bytes(ka[36..40].try_into().unwrap()), 8);
+        assert_eq!(u32::from_le_bytes(ka[48..52].try_into().unwrap()), 512);
+        assert_eq!(u32::from_le_bytes(ka[52..56].try_into().unwrap()), 16);
+
+        for target in [
+            IsaTarget::Gfx942,
+            IsaTarget::Gfx950,
+            IsaTarget::Gfx1100,
+            IsaTarget::Gfx1200,
+        ] {
+            let meta = unary_gated_sigmoid_q8_1_kernel_metadata(target);
+            assert_eq!(meta.name, GGML_UNARY_GATED_SIGMOID_Q8_1_KERNEL_NAME);
+            assert_eq!(meta.kernarg_segment_size, 64);
+            assert_eq!(meta.group_segment_fixed_size, 0);
+            assert_eq!(meta.private_segment_fixed_size, 0);
+            assert_eq!(meta.max_flat_workgroup_size, 128);
+            assert_eq!(meta.wavefront_size, target.native_wave_size());
+
+            let ir = crate::q4_gemv::emit_q4_gemv_module_llvm_ir(target);
+            let marker = format!(
+                "define amdgpu_kernel void @{GGML_UNARY_GATED_SIGMOID_Q8_1_KERNEL_NAME}("
+            );
+            let start = ir.find(&marker).unwrap_or_else(|| panic!("missing kernel on {target}"));
+            let rest = &ir[start..];
+            let end = rest.find("\n}\n").expect("unterminated kernel");
+            let fn_ir = &rest[..end + 2];
+
+            assert!(fn_ir.contains(") #5 {"), "expected attr #5 (128 threads) on {target}");
+            assert!(fn_ir.contains("label %calc"), "expected %calc label on {target}");
+            assert!(!fn_ir.contains("addrspace(3)"), "must use 0 B LDS on {target}");
+            assert!(!fn_ir.contains("s.barrier"), "must use 0 barriers on {target}");
+            assert!(!fn_ir.contains("fdiv "), "must have 0 software fdiv on {target}");
+            assert!(fn_ir.contains("@llvm.exp2.f32") && fn_ir.contains("@llvm.amdgcn.rcp.f32"));
+            assert!(fn_ir.contains("ds.swizzle(i32 %ugs_mx_ri_4, i32 4127)"));
+            assert!(fn_ir.contains("ds.swizzle(i32 %ugs_ss_4, i32 2079)"));
+            assert!(fn_ir.contains("store i32 %qs_word, ptr addrspace(1) %qp, align 4"));
+
+            assert_eq!(fn_ir.matches('{').count(), fn_ir.matches('}').count());
+            let mut labels = std::collections::HashSet::new();
+            for line in fn_ir.lines() {
+                if let Some(lbl) = line.strip_suffix(':') {
+                    if !lbl.starts_with(' ') && !lbl.starts_with('\t') {
+                        assert!(labels.insert(lbl), "duplicate label {lbl} on {target}");
+                    }
+                }
+            }
+            for line in fn_ir.lines() {
+                let t = line.trim();
+                if t.contains("= phi ") {
+                    let mut r = t;
+                    while let Some(pos) = r.find(", %") {
+                        let after = &r[pos + 3..];
+                        let end_lbl = after.find([' ', ']']).unwrap_or(after.len());
+                        let pred = &after[..end_lbl];
+                        assert!(labels.contains(pred), "missing phi pred %{pred} in `{t}` on {target}");
+                        r = &after[end_lbl..];
+                    }
+                }
+            }
+        }
+
+        // Verify numerical accuracy & block_q8_1 byte layout for tg128 (512x8) and tail (131x3).
+        let f32_to_f16_bits = |x: f32| -> u16 {
+            let bits = x.to_bits();
+            let sign = ((bits >> 16) & 0x8000) as u16;
+            let exp = ((bits >> 23) & 0xff) as i32;
+            let mant = bits & 0x7f_ffff;
+            if exp == 0xff {
+                return sign | 0x7c00 | if mant != 0 { 0x0200 } else { 0 };
+            }
+            let e = exp - 127 + 15;
+            if e >= 31 {
+                sign | 0x7c00
+            } else if e <= 0 {
+                sign
+            } else {
+                let h = (e as u32) << 10 | (mant >> 13);
+                let round_bit = (mant >> 12) & 1;
+                let sticky = if (mant & 0xfff) != 0 { 1 } else { 0 };
+                let inc = if round_bit != 0 && (sticky != 0 || (h & 1) != 0) { 1 } else { 0 };
+                sign | (h as u16).wrapping_add(inc)
+            }
+        };
+        let mut seed = 0xCAFE_BABE_1234_5678u64;
+        let mut next_f32 = || -> f32 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((seed >> 40) as u32) as f32 / ((1u32 << 24) as f32);
+            (u * 2.0 - 1.0) * 6.0
+        };
+        let inv_127 = 1.0f32 / 127.0f32;
+        for (n_cols, nrows, kx_padded) in [(512usize, 8usize, 512usize), (131, 3, 160)] {
+            let n_blks_row = kx_padded / 32;
+            let x: Vec<f32> = (0..nrows * n_cols).map(|_| next_f32()).collect();
+            let mut g: Vec<f32> = (0..nrows * n_cols).map(|_| next_f32()).collect();
+            // Force one zero row to test amax == 0 path.
+            for v in &mut g[(nrows - 1) * n_cols..nrows * n_cols] {
+                *v = 0.0;
+            }
+            let mut max_f32_diff = 0.0f32;
+            for r in 0..nrows {
+                for blk in 0..n_blks_row {
+                    let mut sim_vals = [0.0f32; 32];
+                    let mut ref_vals = [0.0f32; 32];
+                    for k in 0..32 {
+                        let col = blk * 32 + k;
+                        if col < n_cols {
+                            let xv = x[r * n_cols + col];
+                            let gv = g[r * n_cols + col];
+                            let sv_fast = (1.0f32 / (1.0f32 + (-xv * std::f32::consts::LOG2_E).exp2())) * gv;
+                            let sv_ref = (1.0f32 / (1.0f32 + (-xv).exp())) * gv;
+                            sim_vals[k] = sv_fast;
+                            ref_vals[k] = sv_ref;
+                            max_f32_diff = max_f32_diff.max((sv_fast - sv_ref).abs());
+                        }
+                    }
+                    let amax_s = sim_vals.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+                    let amax_r = ref_vals.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+                    let qd_s = amax_s * inv_127;
+                    let qd_r = amax_r / 127.0f32;
+                    let qinv_s = if amax_s != 0.0 { 127.0f32 * (1.0f32 / amax_s) } else { 0.0 };
+                    let mut sum_s = 0i32;
+                    let mut sum_r = 0i32;
+                    for k in 0..32 {
+                        let qs = (sim_vals[k] * qinv_s).round().clamp(-127.0, 127.0) as i32;
+                        let qr = if amax_r == 0.0 { 0 } else { (ref_vals[k] / qd_r).round() as i32 };
+                        assert!((qs - qr).abs() <= 1, "q8 diff {qs} vs {qr} at ({r},{blk},{k})");
+                        sum_s += qs;
+                        sum_r += qr;
+                    }
+                    let ds_s = f32_to_f16_bits(qd_s);
+                    let ds_r = f32_to_f16_bits(qd_r);
+                    let ss_s = f32_to_f16_bits(qd_s * sum_s as f32);
+                    let ss_r = f32_to_f16_bits(qd_r * sum_r as f32);
+                    assert!((ds_s as i32 - ds_r as i32).abs() <= 1);
+                    assert!((ss_s as i32 - ss_r as i32).abs() <= 2);
+                }
+            }
+            assert!(max_f32_diff < 1e-5, "sigmoid*g diff too large: {max_f32_diff}");
         }
     }
 }

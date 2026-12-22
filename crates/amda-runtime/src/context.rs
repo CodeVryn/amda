@@ -35,9 +35,10 @@ use amda_compiler::{
     decode_ggml_fattn_tile_launch, decode_ggml_gdn_launch, decode_ggml_gdn_mma_launch,
     decode_ggml_mm_ids_helper_launch, decode_ggml_mmq_fixup_ptrs,
     decode_ggml_mmq_launch_for_target, decode_ggml_mmvq_launch, decode_ggml_quantize_mmq_launch,
-    decode_ggml_topk_moe_launch, mmq_matrix_supported,
-    patch_ggml_fattn_dst_ptr, promote_threshold_from_env, tile_mfma_supported, CompileTier,
-    Compiler, DecodedGgmlFattnLaunch, IrModule, WARP_PACK64_SUFFIX,
+    decode_ggml_topk_moe_launch, fingerprint_ggml_quantize_q8_1, mmq_matrix_supported,
+    pack_ggml_quantize_q8_1_f32_kernargs, patch_ggml_fattn_dst_ptr, promote_threshold_from_env,
+    tile_mfma_supported, CompileTier, Compiler, DecodedGgmlFattnLaunch, IrKernel, IrModule,
+    GGML_QUANTIZE_Q8_1_F32_THREADS, WARP_PACK64_SUFFIX,
 };
 use amda_elf::KernelMetadata;
 use amda_hal::{
@@ -2183,6 +2184,10 @@ impl Context {
                 );
             }
         }
+        let disable_quantize_q8_1 =
+            std::env::var("AMDA_DISABLE_NATIVE_QUANTIZE_Q8_1").as_deref() == Ok("1");
+        let quantize_q8_1_cand =
+            !disable_quantize_q8_1 && active_meta.name.contains("quantize_q8_1");
         let hybrid_table = if !disable_hybrid
             && mmq_override.is_none()
             && mmvq_override.is_none()
@@ -2201,7 +2206,8 @@ impl Context {
                 || func.dsv4_hc_post_symbol.is_some()
                 || func.quantize_mmq_symbol.is_some()
                 || func.mm_ids_helper_symbol.is_some()
-                || rms_norm_2d_cand)
+                || rms_norm_2d_cand
+                || quantize_q8_1_cand)
         {
             self.mmvq_native_table()
         } else {
@@ -2399,6 +2405,16 @@ impl Context {
                     grid_dim,
                     raw_kernarg_bytes,
                     wave64,
+                )?;
+                Some((entry, ng, nb, nka))
+            } else if quantize_q8_1_cand {
+                let entry = table.quantize_q8_1_f32.as_ref()?;
+                let (ng, nb, nka) = decode_ggml_quantize_q8_1_f32_eager(
+                    active_meta,
+                    func.ir_kernel.as_deref(),
+                    grid_dim,
+                    block_dim,
+                    raw_kernarg_bytes,
                 )?;
                 Some((entry, ng, nb, nka))
             } else {
@@ -3254,5 +3270,201 @@ impl Drop for Context {
             }
         }
         let _ = self.backend.destroy_queue(self.default_queue);
+    }
+}
+
+fn decode_ggml_quantize_q8_1_f32_eager(
+    metadata: &KernelMetadata,
+    ir_kernel: Option<&IrKernel>,
+    grid_dim: [u32; 3],
+    block_dim: [u32; 3],
+    kernarg_bytes: &[u8],
+) -> Option<([u32; 3], [u32; 3], Vec<u8>)> {
+    if grid_dim[2] != 1 || block_dim != [256, 1, 1] {
+        return None;
+    }
+    let map = fingerprint_ggml_quantize_q8_1(&metadata.name, metadata, ir_kernel)?;
+    let read_u32 = |off: usize| -> Option<u32> {
+        let s = kernarg_bytes.get(off..off.checked_add(4)?)?;
+        Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    };
+    let read_u64 = |off: usize| -> Option<u64> {
+        let s = kernarg_bytes.get(off..off.checked_add(8)?)?;
+        Some(u64::from_le_bytes([
+            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+        ]))
+    };
+    let a = &metadata.args;
+    let x_ptr = read_u64(a[map.x_idx].offset as usize)?;
+    let vy_ptr = read_u64(a[map.vy_idx].offset as usize)?;
+    let ne00_i64 = read_u64(a[map.ne00_idx].offset as usize)? as i64;
+    let s01 = read_u64(a[map.ne00_idx + 1].offset as usize)? as i64;
+    let ne0_i64 = read_u64(a[map.ne0_idx].offset as usize)? as i64;
+    let ne1 = read_u32(a[map.ne1_idx].offset as usize)?;
+    let ne2_z = read_u32(a[map.ne2_u3_idx].offset as usize + 8)?;
+    if x_ptr == 0
+        || vy_ptr == 0
+        || (x_ptr & 3) != 0
+        || (vy_ptr & 3) != 0
+        || ne00_i64 <= 0
+        || ne00_i64 > i64::from(u32::MAX)
+        || ne0_i64 < ne00_i64
+        || ne0_i64 > i64::from(u32::MAX)
+        || ne1 == 0
+        || grid_dim[1] != ne1
+        || ne2_z != 1
+        || (ne1 > 1 && s01 < ne00_i64)
+    {
+        return None;
+    }
+    let ne00 = ne00_i64 as u32;
+    let ne0 = ne0_i64 as u64;
+    if !ne00.is_multiple_of(32)
+        || !ne0.is_multiple_of(32)
+        || u64::from(grid_dim[0]).saturating_mul(256) < u64::from(ne00)
+    {
+        return None;
+    }
+    let x_len = if ne1 <= 1 {
+        u64::from(ne00).saturating_mul(4)
+    } else {
+        u64::from(ne1.saturating_sub(1))
+            .saturating_mul(s01.max(0) as u64)
+            .saturating_add(u64::from(ne00))
+            .saturating_mul(4)
+    };
+    let vy_len = u64::from(ne1)
+        .saturating_mul(ne0.div_ceil(32))
+        .saturating_mul(36);
+    let x_end = x_ptr.checked_add(x_len)?;
+    let vy_end = vy_ptr.checked_add(vy_len)?;
+    if x_ptr < vy_end && vy_ptr < x_end {
+        return None;
+    }
+    let n_blks_row = (ne0 / 32) as u32;
+    let s01_elems = if ne1 <= 1 { 0 } else { s01.max(0) as u64 };
+    let ka = pack_ggml_quantize_q8_1_f32_kernargs(x_ptr, vy_ptr, s01_elems, ne00, ne1, n_blks_row);
+    Some((
+        [n_blks_row.div_ceil(8), ne1, 1],
+        [GGML_QUANTIZE_Q8_1_F32_THREADS, 1, 1],
+        ka.to_vec(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use amda_elf::{KernelArgMetadata, ValueKind};
+
+    #[test]
+    fn eager_quantize_q8_1_f32_decoder_handles_live_shapes_and_guards() {
+        let arg = |name: &str, offset: u32, size: u32, is_ptr: bool| KernelArgMetadata {
+            name: name.to_owned(),
+            offset,
+            size,
+            value_kind: if is_ptr {
+                ValueKind::GlobalBuffer
+            } else {
+                ValueKind::ByValue
+            },
+        };
+        let meta = KernelMetadata {
+            name: "_Z13quantize_q8_1IfEvPKT_Pvlllllj5uint3".to_owned(),
+            symbol: "_Z13quantize_q8_1IfEvPKT_Pvlllllj5uint3.kd".to_owned(),
+            kernarg_segment_size: 80,
+            group_segment_fixed_size: 0,
+            private_segment_fixed_size: 0,
+            wavefront_size: 64,
+            max_flat_workgroup_size: 256,
+            args: vec![
+                arg("x", 0, 8, true),
+                arg("vy", 8, 8, true),
+                arg("ne00", 16, 8, false),
+                arg("s01", 24, 8, false),
+                arg("s02", 32, 8, false),
+                arg("s03", 40, 8, false),
+                arg("ne0", 48, 8, false),
+                arg("ne1", 56, 4, false),
+                arg("ne2", 60, 12, false),
+            ],
+        };
+        let pack = |x: u64, vy: u64, ne00: i64, s01: i64, ne0: i64, ne1: u32, ne2_z: u32| {
+            let mut ka = vec![0u8; 80];
+            ka[0..8].copy_from_slice(&x.to_le_bytes());
+            ka[8..16].copy_from_slice(&vy.to_le_bytes());
+            ka[16..24].copy_from_slice(&ne00.to_le_bytes());
+            ka[24..32].copy_from_slice(&s01.to_le_bytes());
+            ka[48..56].copy_from_slice(&ne0.to_le_bytes());
+            ka[56..60].copy_from_slice(&ne1.to_le_bytes());
+            ka[68..72].copy_from_slice(&ne2_z.to_le_bytes());
+            ka
+        };
+
+        for (gx, ne00, ne0, ne1) in [
+            (8u32, 2048i64, 2048i64, 1u32),
+            (2, 512, 512, 1),
+            (32, 8192, 8192, 1),
+            (2, 512, 512, 8),
+        ] {
+            let ka = pack(0x10_0000, 0x20_0000, ne00, ne00, ne0, ne1, 1);
+            let (ng, nb, nka) =
+                decode_ggml_quantize_q8_1_f32_eager(&meta, None, [gx, ne1, 1], [256, 1, 1], &ka)
+                    .expect("valid live shape");
+            assert_eq!(ng, [(ne0 as u32 / 32).div_ceil(8), ne1, 1]);
+            assert_eq!(nb, [GGML_QUANTIZE_Q8_1_F32_THREADS, 1, 1]);
+            assert_eq!(
+                nka,
+                pack_ggml_quantize_q8_1_f32_kernargs(
+                    0x10_0000,
+                    0x20_0000,
+                    if ne1 <= 1 { 0 } else { ne00 as u64 },
+                    ne00 as u32,
+                    ne1,
+                    (ne0 / 32) as u32,
+                )
+            );
+        }
+
+        // Guards: overlap, unaligned ptr, ne2_z != 1, non-multiple of 32, bad block dim.
+        assert!(decode_ggml_quantize_q8_1_f32_eager(
+            &meta,
+            None,
+            [2, 1, 1],
+            [256, 1, 1],
+            &pack(0x10_0000, 0x10_0100, 512, 512, 512, 1, 1),
+        )
+        .is_none());
+        assert!(decode_ggml_quantize_q8_1_f32_eager(
+            &meta,
+            None,
+            [2, 1, 1],
+            [256, 1, 1],
+            &pack(0x10_0002, 0x20_0000, 512, 512, 512, 1, 1),
+        )
+        .is_none());
+        assert!(decode_ggml_quantize_q8_1_f32_eager(
+            &meta,
+            None,
+            [2, 1, 1],
+            [256, 1, 1],
+            &pack(0x10_0000, 0x20_0000, 512, 512, 512, 1, 2),
+        )
+        .is_none());
+        assert!(decode_ggml_quantize_q8_1_f32_eager(
+            &meta,
+            None,
+            [2, 1, 1],
+            [256, 1, 1],
+            &pack(0x10_0000, 0x20_0000, 500, 500, 512, 1, 1),
+        )
+        .is_none());
+        assert!(decode_ggml_quantize_q8_1_f32_eager(
+            &meta,
+            None,
+            [2, 1, 1],
+            [128, 1, 1],
+            &pack(0x10_0000, 0x20_0000, 512, 512, 512, 1, 1),
+        )
+        .is_none());
     }
 }

@@ -15,7 +15,7 @@ use std::fmt::Write as _;
 /// Sentinel string passed to `cuModuleLoadData` to request the native matrix-core MMQ module.
 pub const MMQ_MODULE_SENTINEL: &str = "; AMDA_MMQ_MODULE";
 /// Versioned AOT / artifact-cache key tag for the multi-kernel matrix-core MMQ module.
-pub const MMQ_AOT_TAG: &[u8] = b"; AMDA_MMQ_MODULE v12";
+pub const MMQ_AOT_TAG: &[u8] = b"; AMDA_MMQ_MODULE v13";
 /// Workgroup thread count shared across all native `amda_ggml_mmq_*` kernels (`256` threads).
 pub const GGML_MMQ_THREADS: u32 = 256;
 /// Kernarg segment byte size for `amda_ggml_mmq_*` (`6` pointers + `20` scalars = `128` B).
@@ -1554,6 +1554,8 @@ fn emit_mmq_kernel(
         );
         (epi_zero, "%kloop_cmp", "%fn")
     } else {
+        // Software-pipelined single-buffer K-loop: keeps 1x LDS footprint (2-4 WGs/CU on CDNA3)
+        // while overlapping global prefetch of `kb+1` into VGPRs with `compute(kb)` from stage 0.
         let epi_zero = if supports_split_k {
             out.push_str(
                 "  %sk_m1 = sub i32 %split_k, 1\n\
@@ -1567,36 +1569,20 @@ fn emit_mmq_kernel(
                  \x20 br i1 %has_k, label %kloop_pre, label %epi_or_exit\n\n\
                  epi_or_exit:\n\
                  \x20 br i1 %sk_gt1, label %exit_ret, label %epi\n\n\
-                 kloop_pre:\n\
-                 \x20 br label %kloop\n\n\
-                 kloop:\n\
-                 \x20 %kb = phi i32 [ %kb_start, %kloop_pre ], [ %kb_next, %klatch ]\n",
+                 kloop_pre:\n",
             );
             "%epi_or_exit"
         } else {
             out.push_str(
                 "  %has_k = icmp ugt i32 %nchunks, 0\n\
                  \x20 br i1 %has_k, label %kloop_pre, label %epi\n\n\
-                 kloop_pre:\n\
-                 \x20 br label %kloop\n\n\
-                 kloop:\n\
-                 \x20 %kb = phi i32 [ 0, %kloop_pre ], [ %kb_next, %klatch ]\n",
+                 kloop_pre:\n",
             );
             entry_zero_pred
         };
-        for sidx in 0..num_acc_sets {
-            let p = if sidx == 0 { "up" } else { "gt" };
-            for mi in 0..sub_m {
-                for ni in 0..sub_n {
-                    let _ = writeln!(
-                        out,
-                        "  %f_{p}_{mi}_{ni} = phi <{acc_lanes} x float> [ zeroinitializer, %kloop_pre ], [ %fn_{p}_{mi}_{ni}, %klatch ]"
-                    );
-                }
-            }
-        }
-        let yf = emit_prefetch_y_tile(out, "sb", "%kb", bn, col_limit_var);
-        let xf_up = emit_prefetch_x_tile(out, "sb_u", qtype, bm, "%x_ptr", "%kb");
+        // Prologue: prefetch first chunk (`kb_init_var`) into VGPRs and commit to stage `0`
+        let yf = emit_prefetch_y_tile(out, "sb", kb_init_var, bn, col_limit_var);
+        let xf_up = emit_prefetch_x_tile(out, "sb_u", qtype, bm, "%x_ptr", kb_init_var);
         let xf_gt = if variant.has_glu() {
             Some(emit_prefetch_x_tile(
                 out,
@@ -1604,7 +1590,7 @@ fn emit_mmq_kernel(
                 qtype,
                 bm,
                 "%x_gate_ptr",
-                "%kb",
+                kb_init_var,
             ))
         } else {
             None
@@ -1617,9 +1603,62 @@ fn emit_mmq_kernel(
         out.push_str(
             "  fence syncscope(\"workgroup\") release\n\
              \x20 call void @llvm.amdgcn.s.barrier()\n\
-             \x20 fence syncscope(\"workgroup\") acquire\n",
+             \x20 fence syncscope(\"workgroup\") acquire\n\
+             \x20 br label %kloop_pre_end\n\n\
+             kloop_pre_end:\n\
+             \x20 br label %kloop\n\n\
+             kloop:\n",
         );
-        if unroll_ksub {
+        let _ = writeln!(
+            out,
+            "  %kb = phi i32 [ {kb_init_var}, %kloop_pre_end ], [ %kb_next, %klatch_end ]"
+        );
+        for sidx in 0..num_acc_sets {
+            let p = if sidx == 0 { "up" } else { "gt" };
+            for mi in 0..sub_m {
+                for ni in 0..sub_n {
+                    let _ = writeln!(
+                        out,
+                        "  %f_{p}_{mi}_{ni} = phi <{acc_lanes} x float> [ zeroinitializer, %kloop_pre_end ], [ %fn_{p}_{mi}_{ni}, %klatch_end ]"
+                    );
+                }
+            }
+        }
+        // Issue global prefetch for `kb_next` into VGPRs BEFORE computing `kb` from LDS stage `0`.
+        let _ = write!(
+            out,
+            "  %kb_next = add i32 %kb, 1\n\
+             \x20 %has_next = icmp ult i32 %kb_next, {k_end_var}\n\
+             \x20 br i1 %has_next, label %kloop_pf, label %kloop_cmp\n\n\
+             kloop_pf:\n"
+        );
+        let yf_pf = emit_prefetch_y_tile(out, "pf", "%kb_next", bn, col_limit_var);
+        let xf_pf_up = emit_prefetch_x_tile(out, "pf_u", qtype, bm, "%x_ptr", "%kb_next");
+        let xf_pf_gt = if variant.has_glu() {
+            Some(emit_prefetch_x_tile(
+                out,
+                "pf_g",
+                qtype,
+                bm,
+                "%x_gate_ptr",
+                "%kb_next",
+            ))
+        } else {
+            None
+        };
+        out.push_str(
+            "  br label %kloop_pf_end\n\n\
+             kloop_pf_end:\n\
+             \x20 br label %kloop_cmp\n\n\
+             kloop_cmp:\n",
+        );
+        let yf_cmp = emit_y_prefetch_phis(out, "cmp_y", &yf_pf, "%kloop", "%kloop_pf_end");
+        let xf_cmp_up = emit_x_prefetch_phis(out, "cmp_u", qtype, &xf_pf_up, "%kloop", "%kloop_pf_end");
+        let xf_cmp_gt = xf_pf_gt.as_ref().map(|pf| {
+            emit_x_prefetch_phis(out, "cmp_g", qtype, pf, "%kloop", "%kloop_pf_end")
+        });
+
+        let epi_val_pred = if unroll_ksub {
             let cur_f: Vec<Vec<String>> = (0..num_acc_sets)
                 .map(|sidx| {
                     let p = if sidx == 0 { "up" } else { "gt" };
@@ -1644,6 +1683,7 @@ fn emit_mmq_kernel(
                     }
                 }
             }
+            "%kloop_cmp"
         } else {
             out.push_str(
                 "  br label %ksub_pre\n\n\
@@ -1747,20 +1787,35 @@ fn emit_mmq_kernel(
                     }
                 }
             }
+            "%ksub_done"
+        };
+        // On final iteration (`!has_next`), skip both barriers and LDS commit straight to `epi`.
+        out.push_str(
+            "  br i1 %has_next, label %klatch, label %epi\n\n\
+             klatch:\n\
+             \x20 fence syncscope(\"workgroup\") release\n\
+             \x20 call void @llvm.amdgcn.s.barrier()\n\
+             \x20 fence syncscope(\"workgroup\") acquire\n",
+        );
+        emit_store_y_tile(out, &kname, "pf_ys", qtype, bn, "0", "0", &yf_cmp);
+        emit_store_x_tile(
+            out, &kname, "pf_us", qtype, bm, "", "0", "0", "0", &xf_cmp_up,
+        );
+        if let Some(ref xf_gt) = xf_cmp_gt {
+            emit_store_x_tile(
+                out, &kname, "pf_gs", qtype, bm, "_g", "0", "0", "0", xf_gt,
+            );
         }
-        let _ = write!(
-            out,
+        out.push_str(
             "  fence syncscope(\"workgroup\") release\n\
              \x20 call void @llvm.amdgcn.s.barrier()\n\
              \x20 fence syncscope(\"workgroup\") acquire\n\
-             \x20 br label %klatch\n\n\
-             klatch:\n\
-             \x20 %kb_next = add i32 %kb, 1\n\
-             \x20 %k_more = icmp ult i32 %kb_next, {k_end_var}\n\
-             \x20 br i1 %k_more, label %kloop, label %epi\n\n\
-             epi:\n"
+             \x20 br label %klatch_end\n\n\
+             klatch_end:\n\
+             \x20 br label %kloop\n\n\
+             epi:\n",
         );
-        (epi_zero, "%klatch", "%fn")
+        (epi_zero, epi_val_pred, "%fn")
     };
 
     for sidx in 0..num_acc_sets {
@@ -5049,6 +5104,179 @@ mod tests {
                     c_coal <= c_raw,
                     "{label}: coalescing must not add CTAs ({c_coal} vs {c_raw})"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn sb_kloop_is_software_pipelined_with_valid_cfg_and_phis_across_targets() {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        fn parse_fn_cfg(body: &str) -> BTreeMap<&str, (Vec<&str>, Vec<&str>)> {
+            let mut blocks: BTreeMap<&str, (Vec<&str>, Vec<&str>)> = BTreeMap::new();
+            let mut cur: Option<&str> = None;
+            for raw in body.lines() {
+                let line = raw.trim();
+                if line.is_empty() || line.starts_with(';') || line.starts_with("define ") || line == "}" {
+                    continue;
+                }
+                if let Some(lbl) = line.strip_suffix(':') {
+                    if !lbl.contains(' ') {
+                        assert!(
+                            blocks.insert(lbl, (Vec::new(), Vec::new())).is_none(),
+                            "duplicate basic block label `{lbl}`"
+                        );
+                        cur = Some(lbl);
+                        continue;
+                    }
+                }
+                let blk = cur.expect("instruction before first label");
+                blocks.get_mut(blk).unwrap().0.push(line);
+                if let Some(rest) = line.strip_prefix("br ") {
+                    let mut search = rest;
+                    while let Some(pos) = search.find("label %") {
+                        let after = &search[pos + "label %".len()..];
+                        let len = after
+                            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                            .unwrap_or(after.len());
+                        blocks.get_mut(blk).unwrap().1.push(&after[..len]);
+                        search = &after[len..];
+                    }
+                }
+            }
+            blocks
+        }
+
+        fn extract_fn<'a>(ir: &'a str, kname: &str) -> &'a str {
+            let needle = format!("define amdgpu_kernel void @{kname}(");
+            let start = ir.find(&needle).unwrap_or_else(|| panic!("missing fn {kname}"));
+            let rest = &ir[start..];
+            let end = rest.find("\nexit_ret:\n  ret void\n}").unwrap();
+            &rest[..end + "\nexit_ret:\n  ret void\n}".len()]
+        }
+
+        // Validate CFG + PHI predecessors + no duplicate labels across all 84 kernels × 3 targets.
+        for target in [IsaTarget::Gfx942, IsaTarget::Gfx1100, IsaTarget::Gfx1200] {
+            let ir = emit_mmq_module_llvm_ir(target).expect("emit mmq ir");
+            let arch = MmqArch::from_target(target).expect("arch");
+            for variant in MmqTileVariant::ALL {
+                for qtype in GgmlMmQuantType::MMQ_ALL {
+                    let kname = ggml_mmq_kernel_name(variant, qtype);
+                    let body = extract_fn(&ir, &kname);
+                    let cfg = parse_fn_cfg(body);
+                    let mut preds: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+                    for (b, (_, succs)) in &cfg {
+                        for &s in succs {
+                            assert!(
+                                cfg.contains_key(s),
+                                "{target} {kname}: block `{b}` branches to missing `{s}`"
+                            );
+                            preds.entry(s).or_default().insert(b);
+                        }
+                    }
+                    for (b, (insns, _)) in &cfg {
+                        let actual_preds = preds.get(b).cloned().unwrap_or_default();
+                        for insn in insns {
+                            if let Some(pos) = insn.find(" = phi ") {
+                                let mut phi_preds = BTreeSet::new();
+                                let mut search = &insn[pos..];
+                                while let Some(lb) = search.find(", %") {
+                                    let after = &search[lb + 3..];
+                                    let len = after
+                                        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                                        .unwrap_or(after.len());
+                                    phi_preds.insert(&after[..len]);
+                                    search = &after[len..];
+                                }
+                                assert_eq!(
+                                    phi_preds, actual_preds,
+                                    "{target} {kname} block `{b}` phi mismatch: {insn}"
+                                );
+                            }
+                        }
+                    }
+
+                    // Every single-buffered kernel must use the software-pipelined K-loop.
+                    if !variant.uses_double_buffer(arch, qtype) {
+                        for req in ["kloop_pre", "kloop_pre_end", "kloop", "kloop_pf", "kloop_pf_end", "kloop_cmp", "klatch", "klatch_end", "epi"] {
+                            assert!(cfg.contains_key(req), "{target} {kname}: missing block `{req}`");
+                        }
+                        let pf_insns = &cfg["kloop_pf"].0;
+                        assert!(
+                            pf_insns.iter().any(|l| l.starts_with("%pf_ys_lv = load ")),
+                            "{target} {kname}: missing Y prefetch in kloop_pf"
+                        );
+                        assert!(
+                            pf_insns.iter().any(|l| l.starts_with("%pf_u_0_") && l.contains(" = load ")),
+                            "{target} {kname}: missing X up prefetch in kloop_pf"
+                        );
+                        if variant.has_glu() {
+                            assert!(
+                                pf_insns.iter().any(|l| l.starts_with("%pf_g_0_") && l.contains(" = load ")),
+                                "{target} {kname}: missing X gate prefetch in kloop_pf"
+                            );
+                        }
+                        assert!(
+                            !pf_insns.iter().any(|l| l.contains("store ")),
+                            "{target} {kname}: kloop_pf must not store to LDS"
+                        );
+
+                        // Inside klatch: WAR barrier BEFORE all LDS stores, RAW barrier AFTER all LDS stores.
+                        let klatch_pos = body.find("\nklatch:\n").unwrap();
+                        let klatch_end_pos = body.find("\nklatch_end:\n").unwrap();
+                        let klatch_slice = &body[klatch_pos..klatch_end_pos];
+                        let bar = "call void @llvm.amdgcn.s.barrier()";
+                        let first_bar = klatch_slice.find(bar).expect("klatch WAR barrier");
+                        let last_bar = klatch_slice.rfind(bar).expect("klatch RAW barrier");
+                        assert!(
+                            first_bar < last_bar,
+                            "{target} {kname}: klatch must have 2 barriers (WAR + RAW)"
+                        );
+                        let first_st = klatch_slice
+                            .find("store ")
+                            .expect("klatch must contain LDS stores");
+                        let last_st = klatch_slice
+                            .rfind("store ")
+                            .expect("klatch must contain LDS stores");
+                        assert!(
+                            first_bar < first_st && last_st < last_bar,
+                            "{target} {kname}: klatch LDS stores must lie strictly between WAR and RAW barriers"
+                        );
+
+                        // Final iteration skips klatch (and both barriers) directly to epi.
+                        let unroll_ksub = arch == MmqArch::CdnaMfma
+                            && !((variant.has_glu()
+                                || matches!(variant, MmqTileVariant::T128x64 | MmqTileVariant::T128x64Sb))
+                                && qtype == GgmlMmQuantType::Q6K);
+                        let exit_blk = if unroll_ksub { "kloop_cmp" } else { "ksub_done" };
+                        assert_eq!(
+                            cfg[exit_blk].1,
+                            vec!["klatch", "epi"],
+                            "{target} {kname}: `{exit_blk}` must branch to klatch/epi"
+                        );
+
+                        // Single-buffer LDS: all stage offsets in klatch must be 0 (never double-buffered).
+                        assert!(
+                            !klatch_slice.contains("%w_a") && !klatch_slice.contains("%w_b"),
+                            "{target} {kname}: SB klatch must not reference DB stage offsets"
+                        );
+                        // Sanity: double-buffer count stays 1x for all *_sb_* variants.
+                        if matches!(
+                            variant,
+                            MmqTileVariant::T64x32Sb
+                                | MmqTileVariant::T64x64Sb
+                                | MmqTileVariant::IdT64x32Sb
+                                | MmqTileVariant::IdGluT64x32Sb
+                                | MmqTileVariant::T128x64Sb
+                        ) {
+                            assert!(
+                                variant.total_lds_bytes(arch, qtype)
+                                    == variant.lds_bytes(qtype) + variant.ids_lds_bytes(),
+                                "{target} {kname}: SB LDS footprint changed"
+                            );
+                        }
+                    }
+                }
             }
         }
     }

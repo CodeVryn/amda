@@ -24,6 +24,7 @@ use amda_compiler::{
     pack_ggml_quantize_q8_1_f32_kernargs, pack_ggml_rms_norm_f32_w64_kernargs,
     pack_ggml_rms_norm_q8_1_kernargs, pack_ggml_rope_qk_set_rows_v_kernargs,
     pack_ggml_unary_gated_mmq_d4_kernargs, pack_ggml_unary_gated_q8_1_kernargs,
+    pack_ggml_unary_gated_sigmoid_q8_1_kernargs,
     pack_ggml_unary_silu_add_f32_kernargs, pack_ggml_unary_silu_q8_1_kernargs,
     patch_ggml_fattn_dst_ptr, CompileTier, Compiler,
     DecodedGgmlBf16GemvLaunch, DecodedGgmlCvtV4Launch, DecodedGgmlDequantF16Launch,
@@ -275,6 +276,7 @@ struct GraphFusionFlags {
     max_fused_quantize_ncols: u32,
     rope_qk_set_rows_fusion: bool,
     unary_silu_add_fusion: bool,
+    gated_sigmoid_q8_1_fusion: bool,
 }
 
 impl GraphFusionFlags {
@@ -314,6 +316,8 @@ impl GraphFusionFlags {
             // and +1.29 tok/s tg128 on Qwen4 Q8_0 (7,820 / 116.18 vs 7,770 / 114.89); keep opt-in.
             unary_silu_add_fusion: std::env::var("AMDA_ENABLE_UNARY_SILU_ADD").as_deref() == Ok("1")
                 && std::env::var("AMDA_DISABLE_UNARY_SILU_ADD").as_deref() != Ok("1"),
+            gated_sigmoid_q8_1_fusion: std::env::var("AMDA_DISABLE_GATED_SIGMOID_Q8_1").as_deref()
+                != Ok("1"),
         }
     }
 }
@@ -2709,7 +2713,16 @@ impl ExecutionGraph {
         if !self.is_linear_span(ug_idx, q_idx) {
             return None;
         }
-        let ug = decode_ggml_unary_gated_silu_node(&self.nodes[ug_idx])?;
+        let (ug, is_sigmoid) = if let Some(u) = decode_ggml_unary_gated_silu_node(&self.nodes[ug_idx])
+        {
+            (u, false)
+        } else if flags.gated_sigmoid_q8_1_fusion
+            && mmvq_table.unary_gated_sigmoid_q8_1_f32.is_some()
+        {
+            (decode_ggml_unary_gated_sigmoid_node(&self.nodes[ug_idx])?, true)
+        } else {
+            return None;
+        };
         let q0 = decode_ggml_quantize_q8_1_multi_node(&self.nodes[q_idx])?;
         if !validate_unary_gated_quantize_pair(&ug, &q0) {
             return None;
@@ -2725,26 +2738,54 @@ impl ExecutionGraph {
         } else {
             (ug.o0 as u32, ug.o1 as u32)
         };
-        let entry = &mmvq_table.unary_gated_q8_1;
-        let ka = pack_ggml_unary_gated_q8_1_kernargs(
-            ug.x_ptr,
-            ug.g_ptr,
-            if skip_dst_f32 { 0 } else { ug.dst_ptr },
-            q0.vy_ptr,
-            q0.ne00,
-            q0.ne1,
-            eff_o0,
-            eff_o1,
-            q0.ne0 as u32,
-            (q0.ne0 / 32) as u32,
-        );
+        let (entry, grid_dim, block_dim, ka) = if is_sigmoid {
+            let e = mmvq_table.unary_gated_sigmoid_q8_1_f32.as_ref()?;
+            let ka = pack_ggml_unary_gated_sigmoid_q8_1_kernargs(
+                ug.x_ptr,
+                ug.g_ptr,
+                if skip_dst_f32 { 0 } else { ug.dst_ptr },
+                q0.vy_ptr,
+                q0.ne00,
+                q0.ne1,
+                eff_o0,
+                eff_o1,
+                q0.ne0 as u32,
+                (q0.ne0 / 32) as u32,
+            );
+            (
+                e,
+                [(q0.ne0 as u32).div_ceil(512), q0.ne1, 1],
+                [amda_compiler::GGML_UNARY_GATED_SIGMOID_Q8_1_THREADS, 1, 1],
+                ka,
+            )
+        } else {
+            let e = &mmvq_table.unary_gated_q8_1;
+            let ka = pack_ggml_unary_gated_q8_1_kernargs(
+                ug.x_ptr,
+                ug.g_ptr,
+                if skip_dst_f32 { 0 } else { ug.dst_ptr },
+                q0.vy_ptr,
+                q0.ne00,
+                q0.ne1,
+                eff_o0,
+                eff_o1,
+                q0.ne0 as u32,
+                (q0.ne0 / 32) as u32,
+            );
+            (
+                e,
+                [(q0.ne0 as u32).div_ceil(256), q0.ne1, 1],
+                [amda_compiler::GGML_UNARY_GATED_Q8_1_THREADS, 1, 1],
+                ka,
+            )
+        };
         let access = unary_gated_q8_1_access_profile(&ug, &q0, !skip_dst_f32);
         Some((
             StagedStep::Kernel {
                 kernel_handle: entry.handle,
                 metadata: entry.metadata.clone(),
-                grid_dim: [(q0.ne0 as u32).div_ceil(256), q0.ne1, 1],
-                block_dim: [amda_compiler::GGML_UNARY_GATED_Q8_1_THREADS, 1, 1],
+                grid_dim,
+                block_dim,
                 shared_mem: 0,
                 kernarg_bytes: ka.to_vec(),
                 access,
@@ -2754,6 +2795,7 @@ impl ExecutionGraph {
                     quant_idx: q_idx,
                     quant_orig_handle: q0.orig_handle,
                     dst_dead_after_pos: pos + 2,
+                    is_sigmoid,
                     native_meta: entry.metadata.clone(),
                 }),
             },
@@ -6004,6 +6046,7 @@ enum PacketRecipeKind {
         quant_idx: usize,
         quant_orig_handle: KernelHandle,
         dst_dead_after_pos: usize,
+        is_sigmoid: bool,
         native_meta: KernelMetadata,
     },
     NativeUnarySiluQ8_1 {
@@ -9042,13 +9085,14 @@ impl DecodedUnaryGatedSilu {
     }
 }
 
-fn decode_ggml_unary_gated_silu_params(
+fn decode_ggml_unary_gated_params(
     kernel_handle: KernelHandle,
     metadata: &KernelMetadata,
     kernarg_bytes: &[u8],
+    op_tag: &str,
 ) -> Option<DecodedUnaryGatedSilu> {
     if !metadata.name.starts_with("_Z21unary_gated_op_kernelI")
-        || !metadata.name.contains("op_silu")
+        || !metadata.name.contains(op_tag)
         || metadata.name.contains("half")
         || metadata.args.len() != 7
         || metadata.args.iter().any(|arg| arg.size != 8)
@@ -9080,6 +9124,27 @@ fn decode_ggml_unary_gated_silu_params(
         o0,
         o1,
     })
+}
+
+fn decode_ggml_unary_gated_silu_params(
+    kernel_handle: KernelHandle,
+    metadata: &KernelMetadata,
+    kernarg_bytes: &[u8],
+) -> Option<DecodedUnaryGatedSilu> {
+    decode_ggml_unary_gated_params(kernel_handle, metadata, kernarg_bytes, "op_silu")
+}
+
+fn decode_ggml_unary_gated_sigmoid_node(node: &GraphNode) -> Option<DecodedUnaryGatedSilu> {
+    let GraphNode::KernelLaunch {
+        kernel_handle,
+        metadata,
+        kernarg_bytes,
+        ..
+    } = node
+    else {
+        return None;
+    };
+    decode_ggml_unary_gated_params(*kernel_handle, metadata, kernarg_bytes, "op_sigmoid")
 }
 
 fn decode_ggml_unary_gated_silu_node(node: &GraphNode) -> Option<DecodedUnaryGatedSilu> {
@@ -11616,11 +11681,15 @@ impl ExecutableGraph {
                                 quant_idx,
                                 quant_orig_handle,
                                 dst_dead_after_pos,
+                                is_sigmoid,
                                 native_meta,
                             } => {
-                                let Some(ug) =
+                                let ug_opt = if *is_sigmoid {
+                                    nodes.get(*ug_idx).and_then(decode_ggml_unary_gated_sigmoid_node)
+                                } else {
                                     nodes.get(*ug_idx).and_then(decode_ggml_unary_gated_silu_node)
-                                else {
+                                };
+                                let Some(ug) = ug_opt else {
                                     return Ok(Some(false));
                                 };
                                 let Some(q0) = nodes
@@ -11645,18 +11714,50 @@ impl ExecutableGraph {
                                     dst_iv,
                                     &[],
                                 );
-                                let ka = pack_ggml_unary_gated_q8_1_kernargs(
-                                    ug.x_ptr,
-                                    ug.g_ptr,
-                                    if skip_dst_f32 { 0 } else { ug.dst_ptr },
-                                    q0.vy_ptr,
-                                    q0.ne00,
-                                    q0.ne1,
-                                    ug.o0 as u32,
-                                    ug.o1 as u32,
-                                    q0.ne0 as u32,
-                                    (q0.ne0 / 32) as u32,
-                                );
+                                let flat_contiguous = q0.ne1 == 1
+                                    && u64::from(q0.ne00) == ug.k
+                                    && ug.o0 == ug.n
+                                    && ug.o1 == ug.n;
+                                let (eff_o0, eff_o1) = if flat_contiguous {
+                                    (q0.ne00, q0.ne00)
+                                } else {
+                                    (ug.o0 as u32, ug.o1 as u32)
+                                };
+                                let (grid_dim, block_dim, ka) = if *is_sigmoid {
+                                    (
+                                        [(q0.ne0 as u32).div_ceil(512), q0.ne1, 1],
+                                        [amda_compiler::GGML_UNARY_GATED_SIGMOID_Q8_1_THREADS, 1, 1],
+                                        pack_ggml_unary_gated_sigmoid_q8_1_kernargs(
+                                            ug.x_ptr,
+                                            ug.g_ptr,
+                                            if skip_dst_f32 { 0 } else { ug.dst_ptr },
+                                            q0.vy_ptr,
+                                            q0.ne00,
+                                            q0.ne1,
+                                            eff_o0,
+                                            eff_o1,
+                                            q0.ne0 as u32,
+                                            (q0.ne0 / 32) as u32,
+                                        ),
+                                    )
+                                } else {
+                                    (
+                                        [(q0.ne0 as u32).div_ceil(256), q0.ne1, 1],
+                                        [amda_compiler::GGML_UNARY_GATED_Q8_1_THREADS, 1, 1],
+                                        pack_ggml_unary_gated_q8_1_kernargs(
+                                            ug.x_ptr,
+                                            ug.g_ptr,
+                                            if skip_dst_f32 { 0 } else { ug.dst_ptr },
+                                            q0.vy_ptr,
+                                            q0.ne00,
+                                            q0.ne1,
+                                            eff_o0,
+                                            eff_o1,
+                                            q0.ne0 as u32,
+                                            (q0.ne0 / 32) as u32,
+                                        ),
+                                    )
+                                };
                                 if !write_ka(&ka) {
                                     return Ok(Some(false));
                                 }
@@ -11668,8 +11769,8 @@ impl ExecutableGraph {
                                     pkt,
                                     cur_handle,
                                     native_meta,
-                                    [(q0.ne0 as u32).div_ceil(256), q0.ne1, 1],
-                                    [amda_compiler::GGML_UNARY_GATED_Q8_1_THREADS, 1, 1],
+                                    grid_dim,
+                                    block_dim,
                                     0,
                                     ka_va,
                                 )?;
@@ -14389,6 +14490,7 @@ mod tg128_q8_1_fusion_tests {
         )
         .unwrap();
         let flags = GraphFusionFlags {
+            isa: IsaTarget::Gfx942,
             dup_quant_elision: true,
             mmq_glu_fusion: true,
             mmvq_qkv_fusion: true,
@@ -14399,6 +14501,7 @@ mod tg128_q8_1_fusion_tests {
             max_fused_quantize_ncols: MAX_FUSED_QUANTIZE_NCOLS,
             rope_qk_set_rows_fusion: true,
             unary_silu_add_fusion: true,
+            gated_sigmoid_q8_1_fusion: true,
         };
         assert_eq!(
             g.unary_silu_skip_reason(&[0, 1], 0, None, &flags),
@@ -14423,6 +14526,7 @@ mod tg128_q8_1_fusion_tests {
             max_fused_quantize_ncols: MAX_FUSED_QUANTIZE_NCOLS,
             rope_qk_set_rows_fusion: true,
             unary_silu_add_fusion: true,
+            gated_sigmoid_q8_1_fusion: true,
         };
         let make_dec = |qtype: GgmlMmQuantType,
                         ncols: u32,
