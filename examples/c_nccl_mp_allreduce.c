@@ -1,4 +1,4 @@
-// Two processes with independent device masks. Run via scripts/test_nccl_mp.sh.
+// Two or four processes with independent device masks. Run via scripts/test_nccl_mp.sh.
 // Validate every element across the one-shot boundary and repeated stage reuse.
 #include <stdint.h>
 #include <stdio.h>
@@ -31,27 +31,36 @@ static unsigned value(size_t i, int rank, unsigned step) {
 
 int main(int argc, char **argv) {
     ncclUniqueId id;
-    if (argc != 2) return 2;
-    if (!strcmp(argv[1], "id")) {
+    if (argc != 2 && argc != 3) return 2;
+    if (argc == 2 && !strcmp(argv[1], "id")) {
         CHECK(ncclGetUniqueId(&id));
         return fwrite(&id, sizeof(id), 1, stdout) != 1;
     }
+    if (argc == 3 && strcmp(argv[2], "2") && strcmp(argv[2], "4")) return 2;
+    const int nranks = argc == 3 ? atoi(argv[2]) : 2;
+    if (strlen(argv[1]) != 1 || argv[1][0] < '0' || argv[1][0] >= '0' + nranks) return 2;
+    const int rank = argv[1][0] - '0';
     if (fread(&id, sizeof(id), 1, stdin) != 1) return 2;
-    if (strcmp(argv[1], "0") && strcmp(argv[1], "1")) return 2;
-    int rank = atoi(argv[1]), count;
+    int count;
     CHECK(cudaGetDeviceCount(&count));
     if (count != 1) {
         fprintf(stderr, "Rank %d expected one visible GPU, got %d\n", rank, count);
         return 2;
     }
     CHECK(cudaSetDevice(0));
+    char pci[32];
+    CHECK(cudaDeviceGetPCIBusId(pci, sizeof(pci), 0));
+    printf("rank=%d nranks=%d logical=0 pci=%s\n", rank, nranks, pci);
     ncclComm_t comm;
     cudaStream_t stream;
     CHECK(cudaStreamCreate(&stream));
-    CHECK(ncclCommInitRank(&comm, 2, id, rank));
+    CHECK(ncclCommInitRank(&comm, nranks, id, rank));
 
     const size_t mib = 1u << 20;
-    const size_t sizes[] = {4096, 2*mib, 2*mib + 16, 4*mib, 8*mib + 16, 4*mib};
+    const size_t sizes[] = {
+        4096, 2*mib - 16, 2*mib, 2*mib + 16,
+        4*mib - 16, 4*mib, 4*mib + 16, 8*mib + 16, 4*mib
+    };
     const ncclDataType_t types[] = {ncclFloat32, ncclFloat16, ncclBfloat16};
     const size_t capacity = 8*mib + 16;
     unsigned char *host = malloc(capacity);
@@ -78,7 +87,8 @@ int main(int argc, char **argv) {
             for (size_t i = 0; i < n; ++i) {
                 uint32_t got = 0;
                 memcpy(&got, host + i*width, width);
-                unsigned sum = value(i, 0, step) + value(i, 1, step);
+                unsigned sum = 0;
+                for (int r = 0; r < nranks; ++r) sum += value(i, r, step);
                 if (got != encode((float)sum, types[t])) ++errors;
             }
             printf("rank=%d type=%d step=%u bytes=%zu mismatches=%zu/%zu\n",

@@ -1,13 +1,26 @@
 #!/usr/bin/env bash
-# After cargo build --release --workspace, select two idle physical KFD ordinals.
-# Set CUDA_VISIBLE_DEVICES to the two ordinals, then run bash scripts/test_nccl_mp.sh.
+# After cargo build --release --workspace, select two or four idle physical KFD ordinals.
+# Set CUDA_VISIBLE_DEVICES to their comma-separated ordinals, then run bash scripts/test_nccl_mp.sh.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-if [[ ! ${CUDA_VISIBLE_DEVICES:-} =~ ^([0-9]+),([0-9]+)$ || ${BASH_REMATCH[1]} == "${BASH_REMATCH[2]}" ]]; then
-    echo "Select two distinct KFD ordinals with CUDA_VISIBLE_DEVICES" >&2
+if [[ ! ${CUDA_VISIBLE_DEVICES:-} =~ ^[0-9]+(,[0-9]+){1,3}$ ]]; then
+    echo "Select two or four KFD ordinals with CUDA_VISIBLE_DEVICES" >&2
     exit 2
 fi
-devices=("${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}")
+IFS=, read -ra devices <<< "$CUDA_VISIBLE_DEVICES"
+nranks=${#devices[@]}
+if (( nranks != 2 && nranks != 4 )); then
+    echo "Expected two or four ranks" >&2
+    exit 2
+fi
+declare -A seen=()
+for gpu in "${devices[@]}"; do
+    if [[ $gpu == 0?* || -n ${seen[$gpu]:-} ]]; then
+        echo "Use distinct decimal ordinals without leading zeros" >&2
+        exit 2
+    fi
+    seen[$gpu]=1
+done
 build=${CARGO_TARGET_DIR:-target}/release
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
@@ -22,13 +35,17 @@ unset AMDA_NCCL_DISABLE_XGMI AMDA_NCCL_INPROC_ONLY AMDA_DISABLE_COMPUTE_DTOD
 unset AMDA_ASYNC_SYSTEM_FENCE AMDA_SYNC_LAUNCH
 "$tmp/test" id > "$tmp/uid"
 pids=()
-for rank in 0 1; do
+for rank in "${!devices[@]}"; do
     CUDA_VISIBLE_DEVICES="${devices[rank]}" HIP_VISIBLE_DEVICES="${devices[rank]}" \
-        timeout -k 3 60 "$tmp/test" "$rank" < "$tmp/uid" &
+        timeout -k 3 60 "$tmp/test" "$rank" "$nranks" < "$tmp/uid" > "$tmp/$rank.log" 2>&1 &
     pids+=("$!")
 done
 status=0
-for pid in "${pids[@]}"; do
-    wait "$pid" || status=1
+for rank in "${!pids[@]}"; do
+    wait "${pids[rank]}" || {
+        echo "Rank $rank on GPU ${devices[rank]} failed with status $?" >&2
+        status=1
+    }
+    cat "$tmp/$rank.log"
 done
 exit "$status"
