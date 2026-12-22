@@ -117,7 +117,24 @@ struct StoredModule {
     func_handles: Vec<usize>,
 }
 
+// Host-side ranges only. In particular, launch measures submission and does
+// not synchronize the stream or assign GPU time to individual graph nodes.
+fn graph_profile_start() -> Option<f64> {
+    amda_runtime::profile_enabled().then(amda_runtime::profile_now_us)
+}
+
+fn graph_profile_end(start: Option<f64>, ctx: &Context, name: &str, count: impl FnOnce() -> usize) {
+    if let Some(ts) = start {
+        let duration = amda_runtime::profile_now_us() - ts;
+        let unit = if name == "capture" { "nodes" } else { "steps" };
+        amda_runtime::record_profile_event(
+            "graph", name, ctx.device_index(), ts, duration, false, &format!("{unit}={}", count()),
+        );
+    }
+}
+
 struct ActiveStreamCapture {
+    profile_start: Option<f64>,
     graph: ExecutionGraph,
     last_node: Option<usize>,
     mode: c_uint,
@@ -3771,6 +3788,7 @@ pub extern "C" fn cuStreamBeginCapture_v2(
             return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
         }
         let capture = ActiveStreamCapture {
+            profile_start: graph_profile_start(),
             graph: ExecutionGraph::new(),
             last_node: None,
             mode: mode_raw,
@@ -3863,6 +3881,9 @@ pub extern "C" fn cuStreamEndCapture(hStream: CUstream, phGraph: *mut CUgraph) -
                     c.attach_captured_allocs(&mut cap.graph, persistent_ptrs);
                 }
             }
+        }
+        if let Some(c) = &ctx {
+            graph_profile_end(cap.profile_start, c, "capture", || cap.graph.node_count());
         }
         let mut g = global().lock().expect("global lock");
         let id = g.alloc_handle();
@@ -4457,7 +4478,9 @@ pub extern "C" fn cuGraphInstantiate(
                 .ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?;
             (sg.ctx_id, ctx, Arc::clone(&sg.graph))
         };
+        let start = graph_profile_start();
         let exec = Arc::new(ctx.instantiate_graph(&graph_arc).map_err(map_runtime_err)?);
+        graph_profile_end(start, &ctx, "instantiate", || exec.step_count());
         let mut g = global().lock().expect("global lock");
         let id = g.alloc_handle();
         g.graph_execs.insert(id, StoredGraphExec { ctx_id, exec });
@@ -4523,7 +4546,10 @@ pub extern "C" fn cuGraphLaunch(hGraphExec: CUgraphExec, hStream: CUstream) -> C
             };
             (ctx, exec, stream)
         };
-        ctx.launch_graph(&exec, stream).map_err(map_runtime_err)
+        let start = graph_profile_start();
+        ctx.launch_graph(&exec, stream).map_err(map_runtime_err)?;
+        graph_profile_end(start, &ctx, "launch", || exec.step_count());
+        Ok(())
     })
 }
 
@@ -4578,6 +4604,7 @@ fn graph_exec_update_impl(
             Res::CU_GRAPH_EXEC_UPDATE_ERROR,
         ));
     }
+    let start = graph_profile_start();
     let (ctx, sg_ctx_id, exec_arc, graph_clone, need_blocking_try) = {
         let g = global().lock().expect("global lock");
         let sge = g
@@ -4603,7 +4630,15 @@ fn graph_exec_update_impl(
             .try_update_graph_in_place_nonblocking(&sge.exec, &sg.graph)
             .map_err(|e| (map_runtime_err(e), Res::CU_GRAPH_EXEC_UPDATE_ERROR))?
         {
-            Some(true) => return Ok(()),
+            Some(true) => {
+                // Drop the global driver lock before touching the profiling sink.
+                if let Some(ts) = start {
+                    let steps = sge.exec.step_count();
+                    drop(g);
+                    graph_profile_end(Some(ts), &ctx, "update_in_place", || steps);
+                }
+                return Ok(());
+            }
             Some(false) => (ctx, sg.ctx_id, Arc::clone(&sge.exec), Arc::clone(&sg.graph), false),
             None => (ctx, sg.ctx_id, Arc::clone(&sge.exec), Arc::clone(&sg.graph), true),
         }
@@ -4613,6 +4648,7 @@ fn graph_exec_update_impl(
             .try_update_graph_in_place(&exec_arc, &graph_clone)
             .map_err(|e| (map_runtime_err(e), Res::CU_GRAPH_EXEC_UPDATE_ERROR))?
     {
+        graph_profile_end(start, &ctx, "update_in_place", || exec_arc.step_count());
         return Ok(());
     }
     ctx.flush_dirty_queues()
@@ -4621,6 +4657,7 @@ fn graph_exec_update_impl(
         ctx.instantiate_graph(&graph_clone)
             .map_err(|e| (map_runtime_err(e), Res::CU_GRAPH_EXEC_UPDATE_ERROR))?,
     );
+    let profile = start.map(|ts| (ts, new_exec.step_count()));
     let old_exec = {
         let mut g = global().lock().expect("global lock");
         let Some(sge) = g.graph_execs.get_mut(&(hGraphExec as usize)) else {
@@ -4639,6 +4676,9 @@ fn graph_exec_update_impl(
     };
     let _ = ctx.flush_dirty_queues();
     drop(old_exec);
+    if let Some((ts, steps)) = profile {
+        graph_profile_end(Some(ts), &ctx, "update_rebuild", || steps);
+    }
     Ok(())
 }
 
