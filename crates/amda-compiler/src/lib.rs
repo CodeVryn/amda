@@ -1414,7 +1414,7 @@ impl Compiler {
                 "tile GEMM module requires CDNA MFMA or RDNA3/4 WMMA matrix cores (target {target})"
             )));
         }
-        let src_tag = TILE_GEMM_AOT_TAG;
+        let src_tag = tile::tile_gemm_aot_tag(target);
         let empty_ir = || IrModule {
             target,
             kernels: Vec::new(),

@@ -15,7 +15,7 @@ use std::fmt::Write as _;
 /// Sentinel string passed to `cuModuleLoadData` to request the native quantized GEMV module.
 pub const Q4_GEMV_MODULE_SENTINEL: &str = "; AMDA_Q4_GEMV_MODULE";
 /// Versioned AOT / artifact-cache key tag for the multi-kernel quantized GEMV module.
-pub const Q4_GEMV_AOT_TAG: &[u8] = b"; AMDA_Q4_GEMV_MODULE v33";
+pub const Q4_GEMV_AOT_TAG: &[u8] = b"; AMDA_Q4_GEMV_MODULE v34";
 /// Maximum contraction width `K` (`ncols_x`) supported by native `mmvq` (`909 * 32 = 29,088`).
 pub const GGML_MMVQ_MAX_LDS_NCOLS: u32 = 29_088;
 /// Exported kernel symbol name for native `Q4_0 × F32 -> F32` GEMV.
@@ -26,8 +26,8 @@ pub const GGML_RMS_NORM_Q8_1_KERNEL_NAME: &str = "amda_ggml_rms_norm_q8_1";
 pub const GGML_RMS_NORM_Q8_1_THREADS: u32 = 256;
 /// Static LDS bytes for [`GGML_RMS_NORM_Q8_1_KERNEL_NAME`] (`[8 x float]` = `32` B).
 pub const GGML_RMS_NORM_Q8_1_LDS_BYTES: u32 = 32;
-/// Kernarg segment byte size for [`GGML_RMS_NORM_Q8_1_KERNEL_NAME`] (`5` pointers + `6` scalars = `64` B).
-pub const GGML_RMS_NORM_Q8_1_KERNARG_BYTES: u32 = 64;
+/// Kernarg segment byte size for [`GGML_RMS_NORM_Q8_1_KERNEL_NAME`] (`5` pointers + `8` scalars = `72` B).
+pub const GGML_RMS_NORM_Q8_1_KERNARG_BYTES: u32 = 72;
 /// Exported kernel symbol name for fused `FlashAttnCombine + Quantize(Q8_1)` (`n_heads` WGs of `128` threads).
 pub const GGML_FATTN_COMBINE_Q8_1_KERNEL_NAME: &str = "amda_ggml_fattn_combine_q8_1";
 /// Workgroup thread count for [`GGML_FATTN_COMBINE_Q8_1_KERNEL_NAME`].
@@ -75,6 +75,10 @@ pub const Q4_GEMV_LDS_BYTES: u32 = 16;
 pub const Q4_GEMV_KERNARG_BYTES: u32 = 32;
 /// Kernarg segment byte size for `amda_ggml_mmvq_*` (`10` pointers + `20` scalars = `160` B).
 pub const GGML_MMVQ_KERNARG_BYTES: u32 = 160;
+/// Flag bit in `mmvq` kernarg offset `108` (`_reserved` / flags): inline `F32 -> Q8_1` activation source.
+pub const GGML_MMVQ_FLAG_F32_SRC: u32 = 1;
+/// Flag bit in `mmvq` kernarg offset `108` (`_reserved` / flags): multiply final `dst` output by `dst_scale` (offset `156`).
+pub const GGML_MMVQ_FLAG_DST_SCALE: u32 = 2;
 /// Kernarg segment byte size for `amda_ggml_mmvq_qkv3_*` (`10` pointers + `8` scalars = `112` B).
 pub const GGML_MMVQ_QKV3_KERNARG_BYTES: u32 = 112;
 
@@ -897,8 +901,21 @@ pub fn pack_ggml_mmvq_qkv3_kernargs(
     ka
 }
 
-/// Packs a `64`-byte [`GGML_RMS_NORM_Q8_1_KERNEL_NAME`] kernarg block fusing 1D/multi-row
+/// Sets [`GGML_MMVQ_FLAG_DST_SCALE`] in `ka[108..112]` and stores `dst_scale` at `ka[156..160]`
+/// so `amda_ggml_mmvq_*` multiplies each final scalar `f32` output by `dst_scale` in the epilogue.
+/// Leaving [`GGML_MMVQ_FLAG_DST_SCALE`] cleared skips the multiply entirely (bit-exact default).
+pub fn set_ggml_mmvq_dst_scale(
+    ka: &mut [u8; GGML_MMVQ_KERNARG_BYTES as usize],
+    dst_scale: f32,
+) {
+    let flags = u32::from_le_bytes(ka[108..112].try_into().expect("4-byte flags slice"));
+    ka[108..112].copy_from_slice(&(flags | GGML_MMVQ_FLAG_DST_SCALE).to_le_bytes());
+    ka[156..160].copy_from_slice(&dst_scale.to_bits().to_le_bytes());
+}
+
+/// Packs a `72`-byte [`GGML_RMS_NORM_Q8_1_KERNEL_NAME`] kernarg block fusing 1D/multi-row
 /// `rms_norm_f32` and `quantize_q8_1` into a single `256`-thread-per-row workgroup dispatch.
+/// Row `0` of `mul_ptr` and `add_ptr` are broadcast to every row (`mul_stride_row = add_stride_row = 0`).
 #[allow(clippy::too_many_arguments)]
 pub fn pack_ggml_rms_norm_q8_1_kernargs(
     x_ptr: u64,
@@ -913,6 +930,41 @@ pub fn pack_ggml_rms_norm_q8_1_kernargs(
     stride_row_x: u32,
     stride_row_dst: u32,
 ) -> [u8; GGML_RMS_NORM_Q8_1_KERNARG_BYTES as usize] {
+    pack_ggml_rms_norm_q8_1_kernargs_strided(
+        x_ptr,
+        mul_ptr,
+        add_ptr,
+        dst_f32_ptr,
+        vy_q8_1_ptr,
+        ncols,
+        ne0_padded,
+        eps,
+        scale_out,
+        stride_row_x,
+        stride_row_dst,
+        0,
+        0,
+    )
+}
+
+/// Packs a `72`-byte [`GGML_RMS_NORM_Q8_1_KERNEL_NAME`] kernarg block with per-row `mul` and `add`
+/// strides in `f32` elements (matching `stride_row_x` / `stride_row_dst`). A stride of `0` broadcasts row `0`.
+#[allow(clippy::too_many_arguments)]
+pub fn pack_ggml_rms_norm_q8_1_kernargs_strided(
+    x_ptr: u64,
+    mul_ptr: u64,
+    add_ptr: u64,
+    dst_f32_ptr: u64,
+    vy_q8_1_ptr: u64,
+    ncols: u32,
+    ne0_padded: u32,
+    eps: f32,
+    scale_out: f32,
+    stride_row_x: u32,
+    stride_row_dst: u32,
+    mul_stride_row: u32,
+    add_stride_row: u32,
+) -> [u8; GGML_RMS_NORM_Q8_1_KERNARG_BYTES as usize] {
     let mut ka = [0u8; GGML_RMS_NORM_Q8_1_KERNARG_BYTES as usize];
     ka[0..8].copy_from_slice(&x_ptr.to_le_bytes());
     ka[8..16].copy_from_slice(&mul_ptr.to_le_bytes());
@@ -925,6 +977,8 @@ pub fn pack_ggml_rms_norm_q8_1_kernargs(
     ka[52..56].copy_from_slice(&scale_out.to_bits().to_le_bytes());
     ka[56..60].copy_from_slice(&stride_row_x.to_le_bytes());
     ka[60..64].copy_from_slice(&stride_row_dst.to_le_bytes());
+    ka[64..68].copy_from_slice(&mul_stride_row.to_le_bytes());
+    ka[68..72].copy_from_slice(&add_stride_row.to_le_bytes());
     ka
 }
 
@@ -1122,7 +1176,7 @@ fn ggml_mmvq_kernel_metadata(
             val32_arg("nchannels_y", 144),
             val32_arg("shared_stride_col_dst", 148),
             val32_arg("n_routed_experts", 152),
-            val32_arg("_pad2", 156),
+            val32_arg("dst_scale", 156),
         ],
     }
 }
@@ -1185,6 +1239,8 @@ fn ggml_rms_norm_q8_1_kernel_metadata(target: IsaTarget) -> KernelMetadata {
             val32_arg("scale_out", 52),
             val32_arg("stride_row_x", 56),
             val32_arg("stride_row_dst", 60),
+            val32_arg("mul_stride_row", 64),
+            val32_arg("add_stride_row", 68),
         ],
     }
 }
@@ -3127,7 +3183,13 @@ fn emit_single_row_epilogue_store(
         out,
         "  br label %{pfx}_store_res\n\n\
          {pfx}_store_res:\n\
-         \x20 %{pfx}_final_v = phi float [ %{pfx}_up_val, %{pfx}_after_xb ], [ {glu_res}, %{pfx}_after_gb ]\n\
+         \x20 %{pfx}_final_raw = phi float [ %{pfx}_up_val, %{pfx}_after_xb ], [ {glu_res}, %{pfx}_after_gb ]\n\
+         \x20 br i1 %has_dst_scale, label %{pfx}_scale_res, label %{pfx}_do_store\n\n\
+         {pfx}_scale_res:\n\
+         \x20 %{pfx}_final_sc = fmul float %{pfx}_final_raw, %dst_scale\n\
+         \x20 br label %{pfx}_do_store\n\n\
+         {pfx}_do_store:\n\
+         \x20 %{pfx}_final_v = phi float [ %{pfx}_final_raw, %{pfx}_store_res ], [ %{pfx}_final_sc, %{pfx}_scale_res ]\n\
          \x20 %{pfx}_out_p = getelementptr inbounds float, ptr addrspace(1) %dst_ptr, i64 {dst_idx}\n\
          \x20 store float %{pfx}_final_v, ptr addrspace(1) %{pfx}_out_p, align 4\n\
          \x20 br label %{next_lbl}\n\n"
@@ -3201,7 +3263,7 @@ fn emit_mmvq_single_kernel(
          ptr addrspace(1) readonly %shared_up_ptr, \
          ptr addrspace(1) readonly %shared_gate_ptr, \
          ptr addrspace(1) writeonly %shared_dst_ptr, \
-         i32 %nchannels_y, i32 %shared_stride_col_dst, i32 %n_routed_experts, i32 %_pad2) #{attr_idx} {{"
+         i32 %nchannels_y, i32 %shared_stride_col_dst, i32 %n_routed_experts, float %dst_scale) #{attr_idx} {{"
     );
 
     if width == MmvqWaveWidth::W64 {
@@ -3450,7 +3512,9 @@ fn emit_mmvq_single_kernel(
              \x20 %d_sp = mul i64 %sp_dst64, %ssd64\n\
              \x20 %d_ch = mul i64 %ch_dst64, %scd64\n\
              \x20 %d_sc = add i64 %d_sp, %d_ch\n\
-             \x20 %dst_idx = add i64 %d_sc, %row64\n"
+             \x20 %dst_idx = add i64 %d_sc, %row64\n\
+             \x20 %ds_bit = and i32 %_reserved, {GGML_MMVQ_FLAG_DST_SCALE}\n\
+             \x20 %has_dst_scale = icmp ne i32 %ds_bit, 0\n"
         );
         emit_single_row_epilogue_store(
             out,
@@ -3716,7 +3780,9 @@ fn emit_mmvq_single_kernel(
          \x20 %d_ch = mul i64 %ch_dst64, %scd64\n\
          \x20 %d_sc = add i64 %d_sp, %d_ch\n\
          \x20 %dst_idx0 = add i64 %d_sc, %row0_64\n\
-         \x20 %dst_idx1 = add i64 %d_sc, %row1_64\n"
+         \x20 %dst_idx1 = add i64 %d_sc, %row1_64\n\
+         \x20 %ds_bit = and i32 %_reserved, {GGML_MMVQ_FLAG_DST_SCALE}\n\
+         \x20 %has_dst_scale = icmp ne i32 %ds_bit, 0\n"
     );
     emit_single_row_epilogue_store(
         out,
@@ -3996,7 +4062,7 @@ fn emit_mmvq_w256_f32_q8_0_kernel(out: &mut String, target: IsaTarget, attr_idx:
          ptr addrspace(1) readonly %shared_up_ptr, \
          ptr addrspace(1) readonly %shared_gate_ptr, \
          ptr addrspace(1) writeonly %shared_dst_ptr, \
-         i32 %nchannels_y, i32 %shared_stride_col_dst, i32 %n_routed_experts, i32 %_pad2) #{attr_idx} {{"
+         i32 %nchannels_y, i32 %shared_stride_col_dst, i32 %n_routed_experts, float %dst_scale) #{attr_idx} {{"
     );
     let _ = write!(
         out,
@@ -4221,7 +4287,9 @@ fn emit_mmvq_w256_f32_q8_0_kernel(out: &mut String, target: IsaTarget, attr_idx:
          \x20 %d_ch = mul i64 %ch_dst64, %scd64\n\
          \x20 %d_sc = add i64 %d_sp, %d_ch\n\
          \x20 %dst_idx0 = add i64 %d_sc, %row0_64\n\
-         \x20 %dst_idx1 = add i64 %d_sc, %row1_64\n"
+         \x20 %dst_idx1 = add i64 %d_sc, %row1_64\n\
+         \x20 %ds_bit = and i32 %_reserved, {GGML_MMVQ_FLAG_DST_SCALE}\n\
+         \x20 %has_dst_scale = icmp ne i32 %ds_bit, 0\n"
     );
     emit_single_row_epilogue_store(
         out,
@@ -5101,12 +5169,13 @@ fn emit_rms_norm_q8_1_kernel(out: &mut String, attr_idx: u32) {
         out,
         "define amdgpu_kernel void @{kname}(\
          ptr addrspace(1) readonly %in_x_ptr, \
-         ptr addrspace(1) readonly %mul_ptr, \
-         ptr addrspace(1) readonly %add_ptr, \
+         ptr addrspace(1) readonly %in_mul_ptr, \
+         ptr addrspace(1) readonly %in_add_ptr, \
          ptr addrspace(1) writeonly %in_dst_f32_ptr, \
          ptr addrspace(1) noalias writeonly %in_vy_ptr, \
          i32 %ncols, i32 %ne0_padded, float %eps, float %scale_out, \
-         i32 %stride_row_x, i32 %stride_row_dst) #{attr_idx} {{"
+         i32 %stride_row_x, i32 %stride_row_dst, \
+         i32 %mul_stride_row, i32 %add_stride_row) #{attr_idx} {{"
     );
     let _ = write!(
         out,
@@ -5139,8 +5208,16 @@ fn emit_rms_norm_q8_1_kernel(out: &mut String, attr_idx: u32) {
          \x20 %is_sub0 = icmp eq i32 %sub8, 0\n\
          \x20 %ncols4 = lshr i32 %ncols, 2\n\
          \x20 %nb_valid = lshr i32 %ncols, 5\n\
-         \x20 %has_mul = icmp ne ptr addrspace(1) %mul_ptr, null\n\
-         \x20 %has_add = icmp ne ptr addrspace(1) %add_ptr, null\n\
+         \x20 %has_mul = icmp ne ptr addrspace(1) %in_mul_ptr, null\n\
+         \x20 %msr64 = zext i32 %mul_stride_row to i64\n\
+         \x20 %mul_row_off = mul i64 %wg_x64, %msr64\n\
+         \x20 %mul_row_gep = getelementptr inbounds float, ptr addrspace(1) %in_mul_ptr, i64 %mul_row_off\n\
+         \x20 %mul_ptr = select i1 %has_mul, ptr addrspace(1) %mul_row_gep, ptr addrspace(1) null\n\
+         \x20 %has_add = icmp ne ptr addrspace(1) %in_add_ptr, null\n\
+         \x20 %asr64 = zext i32 %add_stride_row to i64\n\
+         \x20 %add_row_off = mul i64 %wg_x64, %asr64\n\
+         \x20 %add_row_gep = getelementptr inbounds float, ptr addrspace(1) %in_add_ptr, i64 %add_row_off\n\
+         \x20 %add_ptr = select i1 %has_add, ptr addrspace(1) %add_row_gep, ptr addrspace(1) null\n\
          \x20 %fast_vgpr = icmp ule i32 %ncols, 8192\n\
          \x20 br i1 %fast_vgpr, label %fg0_chk, label %slow_sq_init\n\n"
     );
@@ -6664,6 +6741,180 @@ mod tests {
                     !fn_ir.contains("_is_odd, label"),
                     "{kname} must not branch on inner per-block odd flag in LDS dot on {target}"
                 );
+            }
+            validate_llvm_ir(&ir).unwrap_or_else(|e| panic!("{target} IR invalid: {e}"));
+        }
+    }
+
+    #[test]
+    fn rms_norm_q8_1_strided_mul_add_metadata_and_ir_validate_all_targets() {
+        assert_eq!(GGML_RMS_NORM_Q8_1_KERNARG_BYTES, 72);
+        let ka_default = pack_ggml_rms_norm_q8_1_kernargs(
+            0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 2048, 2048, 1e-5, 1.0, 2048, 2048,
+        );
+        let ka_zero_stride = pack_ggml_rms_norm_q8_1_kernargs_strided(
+            0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 2048, 2048, 1e-5, 1.0, 2048, 2048, 0, 0,
+        );
+        assert_eq!(ka_default, ka_zero_stride);
+        assert_eq!(u32::from_le_bytes(ka_default[64..68].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(ka_default[68..72].try_into().unwrap()), 0);
+
+        let ka_strided = pack_ggml_rms_norm_q8_1_kernargs_strided(
+            0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 2048, 2048, 1e-5, 1.0, 2048, 2048, 2048, 512,
+        );
+        assert_eq!(
+            u32::from_le_bytes(ka_strided[64..68].try_into().unwrap()),
+            2048
+        );
+        assert_eq!(
+            u32::from_le_bytes(ka_strided[68..72].try_into().unwrap()),
+            512
+        );
+
+        for target in [
+            IsaTarget::Gfx942,
+            IsaTarget::Gfx950,
+            IsaTarget::Gfx1100,
+            IsaTarget::Gfx1200,
+        ] {
+            let metas = q4_gemv_module_kernel_metadata_list(target);
+            let meta = metas
+                .iter()
+                .find(|m| m.name == GGML_RMS_NORM_Q8_1_KERNEL_NAME)
+                .expect("missing rms_norm_q8_1 metadata");
+            assert_eq!(meta.kernarg_segment_size, 72);
+            let mul_arg = meta
+                .args
+                .iter()
+                .find(|a| a.name == "mul_stride_row")
+                .expect("missing mul_stride_row arg");
+            let add_arg = meta
+                .args
+                .iter()
+                .find(|a| a.name == "add_stride_row")
+                .expect("missing add_stride_row arg");
+            assert_eq!((mul_arg.offset, mul_arg.size), (64, 4));
+            assert_eq!((add_arg.offset, add_arg.size), (68, 4));
+
+            let ir = emit_q4_gemv_module_llvm_ir(target);
+            let marker = format!("define amdgpu_kernel void @{GGML_RMS_NORM_Q8_1_KERNEL_NAME}(");
+            let start = ir.find(&marker).expect("missing rms_norm_q8_1 def");
+            let rest = &ir[start..];
+            let end = rest.find("\n}\n").expect("closing brace");
+            let fn_ir = &rest[..end + 2];
+            assert!(fn_ir.contains("i32 %mul_stride_row, i32 %add_stride_row)"));
+            assert!(fn_ir.contains("%mul_row_off = mul i64 %wg_x64, %msr64"));
+            assert!(fn_ir.contains(
+                "%mul_row_gep = getelementptr inbounds float, ptr addrspace(1) %in_mul_ptr, i64 %mul_row_off"
+            ));
+            assert!(fn_ir.contains("%add_row_off = mul i64 %wg_x64, %asr64"));
+            assert!(fn_ir.contains(
+                "%add_row_gep = getelementptr inbounds float, ptr addrspace(1) %in_add_ptr, i64 %add_row_off"
+            ));
+            assert!(fn_ir.contains(
+                "%mul_ptr = select i1 %has_mul, ptr addrspace(1) %mul_row_gep, ptr addrspace(1) null"
+            ));
+            assert!(fn_ir.contains(
+                "%add_ptr = select i1 %has_add, ptr addrspace(1) %add_row_gep, ptr addrspace(1) null"
+            ));
+            validate_llvm_ir(&ir).unwrap_or_else(|e| panic!("{target} IR invalid: {e}"));
+        }
+    }
+
+    #[test]
+    fn mmvq_dst_scale_epilogue_metadata_and_ir_validate_all_targets() {
+        assert_eq!(GGML_MMVQ_KERNARG_BYTES, 160);
+        assert_eq!(GGML_MMVQ_FLAG_F32_SRC, 1);
+        assert_eq!(GGML_MMVQ_FLAG_DST_SCALE, 2);
+
+        let mut ka = pack_single_mmvq_kernarg(
+            0x1000, 0x2000, 0x3000, 0, 0, 0, 2048, 256, 64, 0, 256, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0.0,
+            0, 0, 0, 0, 1, 0, u32::MAX,
+        );
+        // Default: flag bit 1 cleared, dst_scale bytes == 0 (bit-exact default, no multiply).
+        assert_eq!(
+            u32::from_le_bytes(ka[108..112].try_into().unwrap()) & GGML_MMVQ_FLAG_DST_SCALE,
+            0
+        );
+        assert_eq!(&ka[156..160], &[0, 0, 0, 0]);
+
+        // Preserves existing flag bits (e.g. F32_SRC) while enabling DST_SCALE.
+        ka[108..112].copy_from_slice(&GGML_MMVQ_FLAG_F32_SRC.to_le_bytes());
+        set_ggml_mmvq_dst_scale(&mut ka, 0.25);
+        assert_eq!(
+            u32::from_le_bytes(ka[108..112].try_into().unwrap()),
+            GGML_MMVQ_FLAG_F32_SRC | GGML_MMVQ_FLAG_DST_SCALE
+        );
+        assert_eq!(
+            f32::from_bits(u32::from_le_bytes(ka[156..160].try_into().unwrap())),
+            0.25
+        );
+
+        let kernels = [
+            (
+                ggml_mmvq_kernel_name(MmvqWaveWidth::W64, GgmlMmQuantType::Q8_0),
+                "write_out:",
+            ),
+            (
+                ggml_mmvq_kernel_name(MmvqWaveWidth::W256, GgmlMmQuantType::Q8_0),
+                "write_row0:",
+            ),
+            (
+                ggml_mmvq_kernel_name(MmvqWaveWidth::W64, GgmlMmQuantType::Q4K),
+                "write_out:",
+            ),
+            (
+                ggml_mmvq_kernel_name(MmvqWaveWidth::W64, GgmlMmQuantType::Q6K),
+                "write_out:",
+            ),
+            (GGML_MMVQ_W256_F32_Q8_0_KERNEL_NAME.to_owned(), "write_row0:"),
+        ];
+        for target in [
+            IsaTarget::Gfx942,
+            IsaTarget::Gfx950,
+            IsaTarget::Gfx1100,
+            IsaTarget::Gfx1200,
+        ] {
+            let metas = q4_gemv_module_kernel_metadata_list(target);
+            let ir = emit_q4_gemv_module_llvm_ir(target);
+            for (kname, ep_label) in &kernels {
+                let meta = metas
+                    .iter()
+                    .find(|m| m.name == *kname)
+                    .unwrap_or_else(|| panic!("missing {kname} metadata on {target}"));
+                assert_eq!(meta.kernarg_segment_size, 160);
+                let ds_arg = meta
+                    .args
+                    .iter()
+                    .find(|a| a.name == "dst_scale")
+                    .unwrap_or_else(|| panic!("missing dst_scale arg in {kname}"));
+                assert_eq!((ds_arg.offset, ds_arg.size), (156, 4));
+
+                let marker = format!("define amdgpu_kernel void @{kname}(");
+                let start = ir
+                    .find(&marker)
+                    .unwrap_or_else(|| panic!("missing {kname} def on {target}"));
+                let rest = &ir[start..];
+                let end = rest.find("\n}\n").expect("closing brace");
+                let fn_ir = &rest[..end + 2];
+                assert!(fn_ir.contains("float %dst_scale)"));
+                let ep_pos = fn_ir
+                    .find(ep_label)
+                    .unwrap_or_else(|| panic!("missing {ep_label} in {kname}"));
+                let (pre_ep, ep_ir) = fn_ir.split_at(ep_pos);
+                let pre_body = pre_ep.split("entry:").nth(1).expect("entry block");
+                assert!(
+                    !pre_body.contains("dst_scale"),
+                    "{kname} must not touch dst_scale before epilogue on {target}"
+                );
+                assert!(ep_ir.contains("%ds_bit = and i32 %_reserved, 2"));
+                assert!(ep_ir.contains("%has_dst_scale = icmp ne i32 %ds_bit, 0"));
+                assert!(ep_ir.contains("br i1 %has_dst_scale, label %ep0_scale_res, label %ep0_do_store"));
+                assert!(ep_ir.contains("%ep0_final_sc = fmul float %ep0_final_raw, %dst_scale"));
+                if *ep_label == "write_row0:" {
+                    assert!(ep_ir.contains("br i1 %has_dst_scale, label %ep1_scale_res, label %ep1_do_store"));
+                    assert!(ep_ir.contains("%ep1_final_sc = fmul float %ep1_final_raw, %dst_scale"));
+                }
             }
             validate_llvm_ir(&ir).unwrap_or_else(|e| panic!("{target} IR invalid: {e}"));
         }

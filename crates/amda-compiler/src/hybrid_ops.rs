@@ -1348,10 +1348,12 @@ fn parse_li_u32(s: &str) -> Option<(u32, &str)> {
     Some((val, &rest[end + 1..]))
 }
 
-/// Matches upstream `ggml_cuda_gated_delta_net_mma::gdn_single<C, V, BLOCKS>(ggml_cuda_gdn_mma_args)`.
+/// Matches upstream `ggml_cuda_gated_delta_net_mma::gdn_single<C, V, BLOCKS>(ggml_cuda_gdn_mma_args)`
+/// (`llama-b13146`) and `gdn_single<float, C, V, BLOCKS>(ggml_cuda_gdn_mma_args<float>)`
+/// (`llama-b13603`).
 ///
 /// Exact upstream struct layout (`ggml/src/ggml-cuda/gated-delta-net-mma.cuh` @ `ade310008`,
-/// `sizeof == 184` bytes):
+/// `sizeof == 184` bytes; identical for `ggml_cuda_gdn_mma_args<float>`):
 /// - `0..64`:   `q, k, v, g, beta, state, dst, state_out` (`8 × ptr`)
 /// - `64..176`: `H, H_k, n_tokens, n_seqs, rq3, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3` (`14 × int64_t`)
 /// - `176..180`: `scale` (`float`)
@@ -1361,6 +1363,11 @@ pub fn parse_ggml_gdn_mma_symbol(
     meta: &KernelMetadata,
 ) -> Option<ParsedGgmlGdnMmaSymbol> {
     let rest = name.strip_prefix("_ZN29ggml_cuda_gated_delta_net_mma10gdn_singleI")?;
+    let (templated_f32, rest) = if let Some(after_f) = rest.strip_prefix('f') {
+        (true, after_f)
+    } else {
+        (false, rest)
+    };
     let (chunk_size, rest) = parse_li_u32(rest)?;
     let (v_tile, rest) = parse_li_u32(rest)?;
     let (blocks, rest) = if let Some((b, r)) = parse_li_u32(rest) {
@@ -1368,7 +1375,12 @@ pub fn parse_ggml_gdn_mma_symbol(
     } else {
         (1, rest)
     };
-    if rest != "EEv22ggml_cuda_gdn_mma_args" {
+    let expected_tail = if templated_f32 {
+        "EEv22ggml_cuda_gdn_mma_argsIT_E"
+    } else {
+        "EEv22ggml_cuda_gdn_mma_args"
+    };
+    if rest != expected_tail {
         return None;
     }
     if chunk_size < 16
@@ -2690,30 +2702,58 @@ pub(crate) fn dsv4_hc_post_w64_kernel_metadata(target: IsaTarget) -> KernelMetad
     }
 }
 
-pub fn parse_ggml_mm_ids_helper_symbol(
-    name: &str,
-    meta: &KernelMetadata,
-) -> Option<ParsedGgmlMmIdsHelperSymbol> {
-    let info = parse_itanium_template(name)?;
-    if info.base_name != "mm_ids_helper" || info.template_args.len() != 1 {
-        return None;
-    }
-    let n_expert_used = i32::try_from(info.template_args[0].as_i64()?).ok()?;
-    if n_expert_used != 8 {
-        return None;
-    }
-    let a = &meta.args;
-    if a.len() != 17
-        || a[0..4].iter().any(|x| x.size != 8)
+/// Validates `mm_ids_helper<8>` parameter sizes and returns the `dst` arg index:
+/// `Some(12)` for the 17-arg `llama-b13146` ABI, `Some(13)` for the 18-arg `llama-b13603` ABI
+/// (which inserts a `bool` argument at index `12` before `dst`).
+fn mm_ids_helper_dst_arg_index(a: &[KernelArgMetadata]) -> Option<usize> {
+    let dst_idx = match a.len() {
+        17 => 12,
+        18 => 13,
+        _ => return None,
+    };
+    if a[0..4].iter().any(|x| x.size != 8)
         || a[4..7].iter().any(|x| x.size != 4)
         || a[7].size != 12
         || a[8..10].iter().any(|x| x.size != 4)
         || (a[10].size != 1 && a[10].size != 4)
         || a[11].size != 4
-        || a[12].size != 8
-        || a[13..15].iter().any(|x| x.size != 4)
-        || a[15..17].iter().any(|x| x.size != 8)
+        || (dst_idx == 13 && a[12].size != 1 && a[12].size != 4)
+        || a[dst_idx].size != 8
+        || a[dst_idx + 1..dst_idx + 3].iter().any(|x| x.size != 4)
+        || a[dst_idx + 3..dst_idx + 5].iter().any(|x| x.size != 8)
     {
+        return None;
+    }
+    Some(dst_idx)
+}
+
+/// Matches upstream `mm_ids_helper<8>` (`llama-b13146`, 17 args) and
+/// `mm_ids_helper<8, GGML_TYPE_F32>` (`llama-b13603`, 18 args with an extra `bool` before `dst`).
+pub fn parse_ggml_mm_ids_helper_symbol(
+    name: &str,
+    meta: &KernelMetadata,
+) -> Option<ParsedGgmlMmIdsHelperSymbol> {
+    let info = parse_itanium_template(name)?;
+    if info.base_name != "mm_ids_helper" {
+        return None;
+    }
+    let dst_idx = mm_ids_helper_dst_arg_index(&meta.args)?;
+    let n_expert_used = match info.template_args.as_slice() {
+        [n_ex_arg] if dst_idx == 12 => i32::try_from(n_ex_arg.as_i64()?).ok()?,
+        [n_ex_arg, type_arg] if dst_idx == 13 => {
+            let is_f32_dst = matches!(
+                type_arg,
+                crate::ggml_fingerprint::ItaniumTemplateArg::EnumLiteral { enum_name, val: 0 }
+                    if enum_name == "ggml_type"
+            );
+            if !is_f32_dst {
+                return None;
+            }
+            i32::try_from(n_ex_arg.as_i64()?).ok()?
+        }
+        _ => return None,
+    };
+    if n_expert_used != 8 {
         return None;
     }
     Some(ParsedGgmlMmIdsHelperSymbol { n_expert_used })
@@ -2721,13 +2761,17 @@ pub fn parse_ggml_mm_ids_helper_symbol(
 
 /// Decodes an intercepted `mm_ids_helper<8>` launch into [`DecodedGgmlMmIdsHelperLaunch`].
 ///
-/// Exact upstream parameter layout (`ggml/src/ggml-cuda/mmid.cu` at `ade310008`):
+/// Exact upstream parameter layout (`ggml/src/ggml-cuda/mmid.cu` at `ade310008`, 17 args):
 /// `0: ids (ptr)`, `1: ids_src1 (ptr)`, `2: ids_dst (ptr)`, `3: tile_spec (ptr)`,
 /// `4: n_tokens (i32)`, `5: n_expert_used_var (i32)`, `6: nchannels_y (i32)`,
 /// `7: tile_width (uint3 {mp, L, d})`, `8: si1 (i32)`, `9: sis1 (i32)`,
 /// `10: write_inverse (bool)`, `11: ne_store (i32)`, `12: dst (ptr)`,
 /// `13: n_experts (i32)`, `14: nrows (i32)`, `15: stride_channel_dst (i64)`,
 /// `16: stride_col_dst (i64)`.
+///
+/// `llama-b13603` (`mm_ids_helper<8, ggml_type0>`, 18 args) inserts an extra `bool` at arg `12`,
+/// shifting `dst..stride_col_dst` to indices `13..18`. Non-zero values for that extra `bool` are
+/// conservatively rejected until its upstream semantics are verified against `b13603` `mmid.cu`.
 pub fn decode_ggml_mm_ids_helper_launch(
     parsed: ParsedGgmlMmIdsHelperSymbol,
     meta: &KernelMetadata,
@@ -2743,23 +2787,11 @@ pub fn decode_ggml_mm_ids_helper_launch(
         || block_dim[1] != 1
         || block_dim[2] != 1
         || (block_dim[0] != 32 && block_dim[0] != 64)
-        || meta.args.len() != 17
     {
         return None;
     }
     let a = &meta.args;
-    if a[0..4].iter().any(|x| x.size != 8)
-        || a[4..7].iter().any(|x| x.size != 4)
-        || a[7].size != 12
-        || a[8..10].iter().any(|x| x.size != 4)
-        || (a[10].size != 1 && a[10].size != 4)
-        || a[11].size != 4
-        || a[12].size != 8
-        || a[13..15].iter().any(|x| x.size != 4)
-        || a[15..17].iter().any(|x| x.size != 8)
-    {
-        return None;
-    }
+    let dst_idx = mm_ids_helper_dst_arg_index(a)?;
 
     let ids_ptr = read_le_u64(ptx_kernargs, a[0].offset as usize)?;
     let ids_src1_ptr = read_le_u64(ptx_kernargs, a[1].offset as usize)?;
@@ -2780,11 +2812,21 @@ pub fn decode_ggml_mm_ids_helper_launch(
         read_le_u32(ptx_kernargs, a[10].offset as usize)? != 0
     };
     let _ne_store = read_le_i32(ptx_kernargs, a[11].offset as usize)?;
-    let dst_ptr = read_le_u64(ptx_kernargs, a[12].offset as usize)?;
-    let n_experts = read_le_i32(ptx_kernargs, a[13].offset as usize)?;
-    let nrows = read_le_i32(ptx_kernargs, a[14].offset as usize)?;
-    let stride_channel_dst = read_le_i64(ptx_kernargs, a[15].offset as usize)?;
-    let stride_col_dst = read_le_i64(ptx_kernargs, a[16].offset as usize)?;
+    if dst_idx == 13 {
+        let extra_bool_nonzero = if a[12].size == 1 {
+            *ptx_kernargs.get(a[12].offset as usize)? != 0
+        } else {
+            read_le_u32(ptx_kernargs, a[12].offset as usize)? != 0
+        };
+        if extra_bool_nonzero {
+            return None;
+        }
+    }
+    let dst_ptr = read_le_u64(ptx_kernargs, a[dst_idx].offset as usize)?;
+    let n_experts = read_le_i32(ptx_kernargs, a[dst_idx + 1].offset as usize)?;
+    let nrows = read_le_i32(ptx_kernargs, a[dst_idx + 2].offset as usize)?;
+    let stride_channel_dst = read_le_i64(ptx_kernargs, a[dst_idx + 3].offset as usize)?;
+    let stride_col_dst = read_le_i64(ptx_kernargs, a[dst_idx + 4].offset as usize)?;
 
     if ids_ptr == 0
         || ids_src1_ptr == 0
@@ -8645,11 +8687,43 @@ mod tests {
         assert_eq!(parsed.v_tile, 32);
         assert_eq!(parsed.blocks, 1);
 
-        // Non-matching symbol / bad struct size rejected.
+        // b13603: leading `float` template arg (`If`) + templated `ggml_cuda_gdn_mma_args<float>`.
+        let sym_b13603 = "_ZN29ggml_cuda_gated_delta_net_mma10gdn_singleIfLi16ELi32ELi1EEEv22ggml_cuda_gdn_mma_argsIT_E";
+        let mut meta_b13603 = meta.clone();
+        meta_b13603.symbol = format!("{sym_b13603}.kd");
+        meta_b13603.name = sym_b13603.to_owned();
+        let parsed_b13603 = parse_ggml_gdn_mma_symbol(sym_b13603, &meta_b13603)
+            .expect("parse b13603 gdn_single<float,16,32,1>");
+        assert_eq!(parsed_b13603, parsed);
+
+        // b13603 default BLOCKS=1 form.
+        let sym_b13603_d1 = "_ZN29ggml_cuda_gated_delta_net_mma10gdn_singleIfLi16ELi32EEEv22ggml_cuda_gdn_mma_argsIT_E";
+        assert_eq!(
+            parse_ggml_gdn_mma_symbol(sym_b13603_d1, &meta_b13603),
+            Some(parsed)
+        );
+
+        // Non-matching symbol / mismatched template / non-f32 / bad struct size rejected.
         assert!(parse_ggml_gdn_mma_symbol("other_kernel", &meta).is_none());
+        assert!(parse_ggml_gdn_mma_symbol(
+            "_ZN29ggml_cuda_gated_delta_net_mma10gdn_singleIfLi16ELi32ELi1EEEv22ggml_cuda_gdn_mma_args",
+            &meta
+        )
+        .is_none());
+        assert!(parse_ggml_gdn_mma_symbol(
+            "_ZN29ggml_cuda_gated_delta_net_mma10gdn_singleILi16ELi32ELi1EEEv22ggml_cuda_gdn_mma_argsIT_E",
+            &meta
+        )
+        .is_none());
+        assert!(parse_ggml_gdn_mma_symbol(
+            "_ZN29ggml_cuda_gated_delta_net_mma10gdn_singleIDhLi16ELi32ELi1EEEv22ggml_cuda_gdn_mma_argsIT_E",
+            &meta_b13603
+        )
+        .is_none());
         let mut bad_meta = meta.clone();
         bad_meta.args[0].size = 180;
         assert!(parse_ggml_gdn_mma_symbol(sym, &bad_meta).is_none());
+        assert!(parse_ggml_gdn_mma_symbol(sym_b13603, &bad_meta).is_none());
 
         // Pack exact ggml_cuda_gdn_mma_args layout (184 B, ade310008).
         let mut ka = [0u8; 184];
@@ -8683,6 +8757,9 @@ mod tests {
         ka[180] = 1; // eligible = true
 
         let dec = decode_ggml_gdn_mma_launch(parsed, &meta, &ka).expect("decode gdn_mma");
+        let dec_b13603 = decode_ggml_gdn_mma_launch(parsed_b13603, &meta_b13603, &ka)
+            .expect("decode b13603 gdn_mma");
+        assert_eq!(dec_b13603, dec);
         assert_eq!(dec.q_ptr, 0x10_0000);
         assert_eq!(dec.state_out_ptr, 0x10_7000);
         assert_eq!(dec.h, 32);
@@ -10734,7 +10811,7 @@ mod tests {
 
     #[test]
     fn quantize_mmq_q8_1_d4_llvm_ir_validates_all_targets() {
-        assert_eq!(crate::q4_gemv::Q4_GEMV_AOT_TAG, b"; AMDA_Q4_GEMV_MODULE v33");
+        assert_eq!(crate::q4_gemv::Q4_GEMV_AOT_TAG, b"; AMDA_Q4_GEMV_MODULE v34");
         assert_eq!(HYBRID_OPS_KERNEL_COUNT, 23);
 
         for target in [
@@ -11378,6 +11455,177 @@ mod tests {
             [32, 1, 1],
             &ka_tw0,
             64
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn mm_ids_helper_8_b13603_symbol_parse_decode_and_guards() {
+        let sym_b13146 =
+            "_Z13mm_ids_helperILi8EEvPKiPiS2_P25ggml_cuda_mm_id_tile_speciii5uint3iibiPfiill";
+        let sym_b13603 = "_Z13mm_ids_helperILi8EL9ggml_type0EEvPKiPiS3_P25ggml_cuda_mm_id_tile_speciii5uint3iibibPN20ggml_cuda_float_typeIXT0_EE4typeEiill";
+        let make_b13603_meta = |name: &str, bool_size: u32, extra_bool_size: u32| {
+            let args = vec![
+                ptr_arg("ids", 0),
+                ptr_arg("ids_src1", 8),
+                ptr_arg("ids_dst", 16),
+                ptr_arg("tile_spec", 24),
+                val32_arg("n_tokens", 32),
+                val32_arg("n_expert_used_var", 36),
+                val32_arg("nchannels_y", 40),
+                KernelArgMetadata {
+                    name: "tile_width".to_owned(),
+                    offset: 44,
+                    size: 12,
+                    value_kind: ValueKind::ByValue,
+                },
+                val32_arg("si1", 56),
+                val32_arg("sis1", 60),
+                KernelArgMetadata {
+                    name: "write_inverse".to_owned(),
+                    offset: 64,
+                    size: bool_size,
+                    value_kind: ValueKind::ByValue,
+                },
+                val32_arg("ne_store", 68),
+                KernelArgMetadata {
+                    name: "extra_bool".to_owned(),
+                    offset: 72,
+                    size: extra_bool_size,
+                    value_kind: ValueKind::ByValue,
+                },
+                ptr_arg("dst", 80),
+                val32_arg("n_experts", 88),
+                val32_arg("nrows", 92),
+                i64_arg("stride_channel_dst", 96),
+                i64_arg("stride_col_dst", 104),
+            ];
+            KernelMetadata {
+                symbol: format!("{name}.kd"),
+                name: name.to_owned(),
+                kernarg_segment_size: 112,
+                group_segment_fixed_size: 2560,
+                private_segment_fixed_size: 0,
+                wavefront_size: 64,
+                max_flat_workgroup_size: 64,
+                args,
+            }
+        };
+
+        let meta_b1 = make_b13603_meta(sym_b13603, 1, 1);
+        let parsed = parse_ggml_mm_ids_helper_symbol(sym_b13603, &meta_b1)
+            .expect("parse b13603 mm_ids_helper<8, ggml_type0>");
+        assert_eq!(parsed.n_expert_used, 8);
+
+        // Reject mismatched arg counts, wrong template enum/count, and wrong arg sizes.
+        assert!(parse_ggml_mm_ids_helper_symbol(sym_b13603, &mm_ids_ref_metadata(sym_b13603, 1))
+            .is_none());
+        assert!(parse_ggml_mm_ids_helper_symbol(sym_b13146, &meta_b1).is_none());
+        let sym_f16 = "_Z13mm_ids_helperILi8EL9ggml_type1EEvPKiPiS3_P25ggml_cuda_mm_id_tile_speciii5uint3iibibPN20ggml_cuda_float_typeIXT0_EE4typeEiill";
+        assert!(parse_ggml_mm_ids_helper_symbol(sym_f16, &make_b13603_meta(sym_f16, 1, 1)).is_none());
+        let sym_ex4 = "_Z13mm_ids_helperILi4EL9ggml_type0EEvPKiPiS3_P25ggml_cuda_mm_id_tile_speciii5uint3iibibPN20ggml_cuda_float_typeIXT0_EE4typeEiill";
+        assert!(parse_ggml_mm_ids_helper_symbol(sym_ex4, &make_b13603_meta(sym_ex4, 1, 1)).is_none());
+        assert!(
+            parse_ggml_mm_ids_helper_symbol(sym_b13603, &make_b13603_meta(sym_b13603, 1, 8))
+                .is_none()
+        );
+        let mut bad_dst = meta_b1.clone();
+        bad_dst.args[13].size = 4;
+        assert!(parse_ggml_mm_ids_helper_symbol(sym_b13603, &bad_dst).is_none());
+
+        let tw = mm_ids_init_fastdiv(64);
+        let build_ka_b13603 = |extra_bytes: [u8; 8], dst_p: u64, winv: bool| {
+            let mut ka = [0u8; 112];
+            ka[0..8].copy_from_slice(&0x1000u64.to_le_bytes());
+            ka[8..16].copy_from_slice(&0x2000u64.to_le_bytes());
+            ka[16..24].copy_from_slice(&0x3000u64.to_le_bytes());
+            ka[24..32].copy_from_slice(&0x4000u64.to_le_bytes());
+            ka[32..36].copy_from_slice(&512i32.to_le_bytes());
+            ka[36..40].copy_from_slice(&8i32.to_le_bytes());
+            ka[40..44].copy_from_slice(&1i32.to_le_bytes());
+            ka[44..48].copy_from_slice(&tw[0].to_le_bytes());
+            ka[48..52].copy_from_slice(&tw[1].to_le_bytes());
+            ka[52..56].copy_from_slice(&tw[2].to_le_bytes());
+            ka[56..60].copy_from_slice(&8i32.to_le_bytes());
+            ka[60..64].copy_from_slice(&1i32.to_le_bytes());
+            ka[64..68].copy_from_slice(&u32::from(winv).to_le_bytes());
+            ka[68..72].copy_from_slice(&640i32.to_le_bytes());
+            ka[72..80].copy_from_slice(&extra_bytes);
+            ka[80..88].copy_from_slice(&dst_p.to_le_bytes());
+            ka[88..92].copy_from_slice(&256i32.to_le_bytes());
+            ka[92..96].copy_from_slice(&2048i32.to_le_bytes());
+            ka[96..104].copy_from_slice(&2048i64.to_le_bytes());
+            ka[104..112].copy_from_slice(&(8 * 2048i64).to_le_bytes());
+            ka
+        };
+
+        // 1-byte extra_bool == 0 with dirty padding bytes 73..80 must still decode cleanly.
+        let ka_ok_1b = build_ka_b13603([0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], 0x5000, true);
+        let dec = decode_ggml_mm_ids_helper_launch(
+            parsed,
+            &meta_b1,
+            [561, 1, 1],
+            [64, 1, 1],
+            &ka_ok_1b,
+            64,
+        )
+        .expect("decode valid b13603 1B bool");
+        assert_eq!(dec.dst_ptr, 0x5000);
+        assert_eq!(dec.n_experts, 256);
+        assert_eq!(dec.nrows, 2048);
+        assert_eq!(dec.stride_channel_dst, 2048);
+        assert_eq!(dec.stride_col_dst, 8 * 2048);
+        assert_eq!(dec.nblocks_zero, 304);
+        assert!(dec.write_inverse);
+        assert_eq!(dec.block_dim, [64, 1, 1]);
+
+        // 4-byte extra_bool == 0 also decodes cleanly.
+        let meta_b4 = make_b13603_meta(sym_b13603, 4, 4);
+        assert!(parse_ggml_mm_ids_helper_symbol(sym_b13603, &meta_b4).is_some());
+        let ka_ok_4b = build_ka_b13603([0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF], 0x6000, false);
+        let dec4 = decode_ggml_mm_ids_helper_launch(
+            parsed,
+            &meta_b4,
+            [561, 1, 1],
+            [32, 1, 1],
+            &ka_ok_4b,
+            32,
+        )
+        .expect("decode valid b13603 4B bool");
+        assert_eq!(dec4.dst_ptr, 0x6000);
+        assert!(!dec4.write_inverse);
+
+        // Non-zero extra_bool is rejected safely for both 1-byte and 4-byte bool ABIs.
+        let ka_nz_1b = build_ka_b13603([1, 0, 0, 0, 0, 0, 0, 0], 0x5000, true);
+        assert!(decode_ggml_mm_ids_helper_launch(
+            parsed,
+            &meta_b1,
+            [561, 1, 1],
+            [64, 1, 1],
+            &ka_nz_1b,
+            64,
+        )
+        .is_none());
+        let ka_nz_4b = build_ka_b13603([0, 0, 1, 0, 0, 0, 0, 0], 0x5000, true);
+        assert!(decode_ggml_mm_ids_helper_launch(
+            parsed,
+            &meta_b4,
+            [561, 1, 1],
+            [64, 1, 1],
+            &ka_nz_4b,
+            64,
+        )
+        .is_none());
+
+        // Null shifted dst_ptr rejected when zero blocks are active.
+        let ka_null_dst = build_ka_b13603([0; 8], 0, false);
+        assert!(decode_ggml_mm_ids_helper_launch(
+            parsed,
+            &meta_b1,
+            [561, 1, 1],
+            [64, 1, 1],
+            &ka_null_dst,
+            64,
         )
         .is_none());
     }

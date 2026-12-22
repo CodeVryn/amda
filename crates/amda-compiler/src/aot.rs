@@ -591,6 +591,8 @@ mod tests {
                 91
             } else if crate::tile_m8::tile_pingpong_supported(target) {
                 67
+            } else if target == IsaTarget::Gfx1201 {
+                20
             } else {
                 18
             };

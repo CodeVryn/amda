@@ -22,7 +22,7 @@ use amda_compiler::{
     pack_fused_kernargs, pack_ggml_fattn_combine_q8_1_kernargs, pack_ggml_mmq_kernargs,
     pack_ggml_mmvq_glu_q8_1_kernargs, pack_ggml_mmvq_qkv3_kernargs,
     pack_ggml_quantize_q8_1_f32_kernargs, pack_ggml_rms_norm_f32_w64_kernargs,
-    pack_ggml_rms_norm_q8_1_kernargs, pack_ggml_rope_qk_set_rows_v_kernargs,
+    pack_ggml_rope_qk_set_rows_v_kernargs,
     pack_ggml_unary_gated_mmq_d4_kernargs, pack_ggml_unary_gated_q8_1_kernargs,
     pack_ggml_unary_gated_sigmoid_q8_1_kernargs,
     pack_ggml_unary_silu_add_f32_kernargs, pack_ggml_unary_silu_q8_1_kernargs,
@@ -34,6 +34,9 @@ use amda_compiler::{
     ParsedGgmlDsv4HcPostSymbol, ParsedGgmlDsv4HcPreSymbol, ParsedGgmlFattnTileSymbol,
     ParsedGgmlGdnMmaSymbol, ParsedGgmlGdnSymbol, ParsedGgmlMmIdsHelperSymbol, ParsedGgmlMmqSymbol,
     ParsedGgmlMmvqSymbol, ParsedGgmlQuantizeMmqSymbol, ParsedGgmlTopkMoeSymbol,
+};
+use amda_compiler::q4_gemv::{
+    pack_ggml_rms_norm_q8_1_kernargs_strided, set_ggml_mmvq_dst_scale,
 };
 use amda_elf::{IsaTarget, KernelMetadata};
 use amda_hal::{
@@ -270,6 +273,7 @@ struct GraphFusionFlags {
     mmq_glu_fusion: bool,
     mmvq_qkv_fusion: bool,
     quantize_mmvq_fusion: bool,
+    w64_q8_1_fusion: bool,
     w256_q8_1_fusion: bool,
     moe_q8_1_fusion: bool,
     max_fused_quantize_rows: u32,
@@ -277,6 +281,7 @@ struct GraphFusionFlags {
     rope_qk_set_rows_fusion: bool,
     unary_silu_add_fusion: bool,
     gated_sigmoid_q8_1_fusion: bool,
+    mmvq_scale_fusion: bool,
 }
 
 impl GraphFusionFlags {
@@ -301,6 +306,12 @@ impl GraphFusionFlags {
             mmvq_qkv_fusion: std::env::var("AMDA_DISABLE_MMVQ_QKV_FUSION").as_deref() != Ok("1"),
             quantize_mmvq_fusion: std::env::var("AMDA_DISABLE_QUANTIZE_MMVQ_FUSION").as_deref()
                 != Ok("1"),
+            // Live MI300X A/B (`v33`): W64 `flags=1` redundant LDS quantize (`mmvq_bx64`,
+            // 24.5 us/call) regressed `Q8_0` `tg128` (119.52 vs 126.57 tok/s) and
+            // `UD-Q4_K_M` `tg128` (108.22 vs 122.08 tok/s); keep opt-in while leaving
+            // `quantize_mmvq_fusion` (unary_silu/gated/rms_norm/fattn_combine/mmvq_glu Q8_1) on.
+            w64_q8_1_fusion: std::env::var("AMDA_ENABLE_W64_Q8_1_FUSION").as_deref() == Ok("1")
+                && std::env::var("AMDA_DISABLE_W64_Q8_1_FUSION").as_deref() != Ok("1"),
             // Live MI300X A/B (`v28`): `mmvq_w256_f32_q8_0` regressed `tg128` by ~2.9 tok/s
             // on Q8_0 (106.47 vs 109.37 tok/s) and ~2.6 tok/s on UD-Q4_K_M (96.96 vs 99.60);
             // keep it opt-in until the inline W256 quantize stage is reworked.
@@ -317,6 +328,8 @@ impl GraphFusionFlags {
             unary_silu_add_fusion: std::env::var("AMDA_ENABLE_UNARY_SILU_ADD").as_deref() == Ok("1")
                 && std::env::var("AMDA_DISABLE_UNARY_SILU_ADD").as_deref() != Ok("1"),
             gated_sigmoid_q8_1_fusion: std::env::var("AMDA_DISABLE_GATED_SIGMOID_Q8_1").as_deref()
+                != Ok("1"),
+            mmvq_scale_fusion: std::env::var("AMDA_DISABLE_MMVQ_SCALE_FUSION").as_deref()
                 != Ok("1"),
         }
     }
@@ -2573,6 +2586,7 @@ impl ExecutionGraph {
                             native_meta: down_entry.metadata.clone(),
                             fused_quantize: None,
                             vy_override: Some((alt_ptr, q_idx, q0.orig_handle, pos + 3)),
+                            fused_scale: None,
                         }),
                     }
                 },
@@ -2601,7 +2615,7 @@ impl ExecutionGraph {
             return None;
         }
         let entry = &mmvq_table.rms_norm_q8_1;
-        let ka = pack_ggml_rms_norm_q8_1_kernargs(
+        let ka = pack_ggml_rms_norm_q8_1_kernargs_strided(
             rms.x_ptr,
             rms.mul_ptr,
             rms.add_ptr,
@@ -2613,6 +2627,8 @@ impl ExecutionGraph {
             rms.scale_out,
             rms.stride_row_x,
             rms.ncols,
+            rms.mul_stride_row,
+            rms.add_stride_row,
         );
         let access = rms_norm_q8_1_direct_access_profile(&rms);
         Some(StagedStep::Kernel {
@@ -2661,7 +2677,7 @@ impl ExecutionGraph {
         }
         let ne0_padded_row = rms_norm_quantize_ne0_padded_row(&rms, &q0);
         let entry = &mmvq_table.rms_norm_q8_1;
-        let ka = pack_ggml_rms_norm_q8_1_kernargs(
+        let ka = pack_ggml_rms_norm_q8_1_kernargs_strided(
             rms.x_ptr,
             rms.mul_ptr,
             rms.add_ptr,
@@ -2673,6 +2689,8 @@ impl ExecutionGraph {
             rms.scale_out,
             rms.stride_row_x,
             rms.ncols,
+            rms.mul_stride_row,
+            rms.add_stride_row,
         );
         let access = rms_norm_q8_1_access_profile(&rms, &q0);
         Some((
@@ -3450,6 +3468,7 @@ impl ExecutionGraph {
                             native_meta: wo_entry.metadata.clone(),
                             fused_quantize: None,
                             vy_override: Some((alt_ptr, q_idx, q0.orig_handle, pos + 3)),
+                            fused_scale: None,
                         }),
                     }
                 },
@@ -3739,7 +3758,10 @@ impl ExecutionGraph {
             return None;
         }
         let entry = match dec.width {
-            MmvqWaveWidth::W64 => mmvq_table.single.get(&(dec.width, dec.qtype))?,
+            MmvqWaveWidth::W64 if flags.w64_q8_1_fusion => {
+                mmvq_table.single.get(&(dec.width, dec.qtype))?
+            }
+            MmvqWaveWidth::W64 => return None,
             MmvqWaveWidth::W256
                 if flags.w256_q8_1_fusion
                     && dec.qtype == amda_compiler::GgmlMmQuantType::Q8_0 =>
@@ -3771,6 +3793,7 @@ impl ExecutionGraph {
                     native_meta: entry.metadata.clone(),
                     fused_quantize: Some((q_idx, q0.orig_handle, pos + 2)),
                     vy_override: None,
+                    fused_scale: None,
                 }),
             },
             2,
@@ -5047,10 +5070,35 @@ impl ExecutionGraph {
                             ) {
                                 let dec = dec.for_target(isa);
                                 if let Some(entry) = table.single.get(&(dec.width, dec.qtype)) {
+                                    let mut ka = dec.kernarg;
+                                    let mut fused_scale: Option<(usize, KernelHandle)> = None;
+                                    let mut consumed = 1usize;
+                                    if fusion_flags.mmvq_scale_fusion
+                                        && !dec.is_moe
+                                        && dec.grid_dim[1] == 1
+                                        && dec.grid_dim[2] == 1
+                                        && pos + 1 < topo.len()
+                                        && topo[pos + 1] == idx + 1
+                                        && self.is_linear_span(idx, topo[pos + 1])
+                                    {
+                                        let sc_idx = topo[pos + 1];
+                                        if let Some(sc) =
+                                            decode_ggml_scale_f32_node(&self.nodes[sc_idx])
+                                        {
+                                            if sc.x_ptr == dec.dst_ptr
+                                                && sc.is_in_place_pure_scale(u64::from(dec.nrows_dst))
+                                            {
+                                                set_ggml_mmvq_dst_scale(&mut ka, sc.scale);
+                                                fused_scale = Some((sc_idx, sc.orig_handle));
+                                                consumed = 2;
+                                                fused_pairs += 1;
+                                            }
+                                        }
+                                    }
                                     maybe_trace_mmvq_bx64(
                                         &entry.metadata.name,
                                         &dec,
-                                        &dec.kernarg,
+                                        &ka,
                                         false,
                                         "single_node",
                                     );
@@ -5061,7 +5109,7 @@ impl ExecutionGraph {
                                         grid_dim: dec.grid_dim,
                                         block_dim: dec.block_dim,
                                         shared_mem: 0,
-                                        kernarg_bytes: dec.kernarg.to_vec(),
+                                        kernarg_bytes: ka.to_vec(),
                                         access,
                                         recipe: Box::new(PacketRecipeKind::NativeMmvqSingle {
                                             node_idx: idx,
@@ -5071,9 +5119,10 @@ impl ExecutionGraph {
                                             native_meta: entry.metadata.clone(),
                                             fused_quantize: None,
                                             vy_override: None,
+                                            fused_scale,
                                         }),
                                     });
-                                    pos += 1;
+                                    pos += consumed;
                                     continue;
                                 }
                             }
@@ -6326,6 +6375,7 @@ enum PacketRecipeKind {
         native_meta: KernelMetadata,
         fused_quantize: Option<(usize, KernelHandle, usize)>,
         vy_override: Option<(u64, usize, KernelHandle, usize)>,
+        fused_scale: Option<(usize, KernelHandle)>,
     },
     NativeSimpleOverride {
         node_idx: usize,
@@ -7005,10 +7055,16 @@ fn packet_recipe_unchanged(
             node_idx,
             fused_quantize,
             vy_override,
+            fused_scale,
             ..
         } => {
             if changed_nodes[*node_idx] {
                 return false;
+            }
+            if let Some((s_idx, _)) = *fused_scale {
+                if changed_nodes[s_idx] {
+                    return false;
+                }
             }
             if let Some((q_idx, _, after_pos)) = *fused_quantize {
                 if changed_nodes[q_idx]
@@ -7074,6 +7130,8 @@ struct DecodedRmsNormF32MultiRow {
     stride_row_x: u32,
     mul_is_bcast: bool,
     add_is_bcast: bool,
+    mul_stride_row: u32,
+    add_stride_row: u32,
     c_stride_row: u32,
     x_bytes: u64,
     dst_bytes: u64,
@@ -7133,6 +7191,8 @@ struct DecodedRmsNormF32 {
     ncols: u32,
     nrows: u32,
     stride_row_x: u32,
+    mul_stride_row: u32,
+    add_stride_row: u32,
     x_bytes: u64,
     dst_bytes: u64,
     mul_bytes: u64,
@@ -7174,39 +7234,57 @@ fn decode_ggml_rms_norm_f32_params(
     {
         return None;
     }
-    let (mul_ptr, mul_bytes, mul_is_bcast) = if map.do_mul {
+    let (mul_ptr, mul_bytes, mul_is_bcast, mul_stride_row) = if map.do_mul {
         let p = read_ka_u64(kernarg_bytes, a[map.mul_ptr_idx].offset as usize)?;
-        let mul_stride_row =
+        let mul_stride_row_i =
             read_ka_u64(kernarg_bytes, a[map.mul_stride_row_idx].offset as usize)? as i64;
         let mul_ncols = read_ka_u32(kernarg_bytes, a[map.mul_ncols_u3_idx].offset as usize + 8)?;
         let mul_nrows = read_ka_u32(kernarg_bytes, a[map.mul_nrows_u3_idx].offset as usize + 8)?;
-        if p == 0 || mul_ncols < ncols || mul_nrows == 0 || mul_stride_row < 0 {
+        if p == 0 || mul_ncols < ncols || mul_nrows == 0 || mul_stride_row_i < 0 {
+            return None;
+        }
+        let is_bcast = mul_nrows == 1 || mul_stride_row_i == 0;
+        if !is_bcast && mul_nrows < nrows {
             return None;
         }
         let span = u64::from(mul_nrows.min(nrows).saturating_sub(1))
-            .saturating_mul(mul_stride_row as u64)
+            .saturating_mul(mul_stride_row_i as u64)
             .saturating_add(u64::from(ncols))
             .saturating_mul(4);
-        (p, span, mul_nrows == 1 || mul_stride_row == 0)
+        let sr = if is_bcast {
+            0
+        } else {
+            u32::try_from(mul_stride_row_i).ok()?
+        };
+        (p, span, is_bcast, sr)
     } else {
-        (0, 0, true)
+        (0, 0, true, 0)
     };
-    let (add_ptr, add_bytes, add_is_bcast) = if map.do_add {
+    let (add_ptr, add_bytes, add_is_bcast, add_stride_row) = if map.do_add {
         let p = read_ka_u64(kernarg_bytes, a[map.add_ptr_idx].offset as usize)?;
-        let add_stride_row =
+        let add_stride_row_i =
             read_ka_u64(kernarg_bytes, a[map.add_stride_row_idx].offset as usize)? as i64;
         let add_ncols = read_ka_u32(kernarg_bytes, a[map.add_ncols_u3_idx].offset as usize + 8)?;
         let add_nrows = read_ka_u32(kernarg_bytes, a[map.add_nrows_u3_idx].offset as usize + 8)?;
-        if p == 0 || add_ncols < ncols || add_nrows == 0 || add_stride_row < 0 {
+        if p == 0 || add_ncols < ncols || add_nrows == 0 || add_stride_row_i < 0 {
+            return None;
+        }
+        let is_bcast = add_nrows == 1 || add_stride_row_i == 0;
+        if !is_bcast && add_nrows < nrows {
             return None;
         }
         let span = u64::from(add_nrows.min(nrows).saturating_sub(1))
-            .saturating_mul(add_stride_row as u64)
+            .saturating_mul(add_stride_row_i as u64)
             .saturating_add(u64::from(ncols))
             .saturating_mul(4);
-        (p, span, add_nrows == 1 || add_stride_row == 0)
+        let sr = if is_bcast {
+            0
+        } else {
+            u32::try_from(add_stride_row_i).ok()?
+        };
+        (p, span, is_bcast, sr)
     } else {
-        (0, 0, true)
+        (0, 0, true, 0)
     };
     let scale_out = if map.do_scale {
         f32::from_bits(read_ka_u32(kernarg_bytes, a[map.scale_out_idx].offset as usize)?)
@@ -7254,6 +7332,8 @@ fn decode_ggml_rms_norm_f32_params(
         stride_row_x,
         mul_is_bcast,
         add_is_bcast,
+        mul_stride_row,
+        add_stride_row,
         c_stride_row,
         x_bytes,
         dst_bytes,
@@ -7289,11 +7369,7 @@ fn decode_ggml_rms_norm_f32_multi_node(node: &GraphNode) -> Option<DecodedRmsNor
 
 fn decode_ggml_rms_norm_f32_node(node: &GraphNode) -> Option<DecodedRmsNormF32> {
     let dec = decode_ggml_rms_norm_f32_multi_node(node)?;
-    if dec.nrows > 1
-        && (!dec.mul_is_bcast
-            || !dec.add_is_bcast
-            || (dec.convert_q8_1_ptr != 0 && dec.c_stride_row != dec.ncols / 32))
-    {
+    if dec.nrows > 1 && dec.convert_q8_1_ptr != 0 && dec.c_stride_row != dec.ncols / 32 {
         return None;
     }
     Some(DecodedRmsNormF32 {
@@ -7305,6 +7381,8 @@ fn decode_ggml_rms_norm_f32_node(node: &GraphNode) -> Option<DecodedRmsNormF32> 
         ncols: dec.ncols,
         nrows: dec.nrows,
         stride_row_x: dec.stride_row_x,
+        mul_stride_row: dec.mul_stride_row,
+        add_stride_row: dec.add_stride_row,
         x_bytes: dec.x_bytes,
         dst_bytes: dec.dst_bytes,
         mul_bytes: dec.mul_bytes,
@@ -8149,6 +8227,183 @@ fn extract_bin_bcast_op_tag(name: &str) -> &str {
     }
 }
 
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct DecodedScaleF32 {
+    pub(crate) orig_handle: KernelHandle,
+    pub(crate) x_ptr: u64,
+    pub(crate) dst_ptr: u64,
+    pub(crate) scale: f32,
+    pub(crate) bias: f32,
+    pub(crate) ne00: u64,
+}
+
+#[allow(dead_code)]
+impl DecodedScaleF32 {
+    pub(crate) fn byte_len(self) -> u64 {
+        self.ne00.saturating_mul(4)
+    }
+
+    fn x_interval(self) -> ByteInterval {
+        ByteInterval::from_base_len(self.x_ptr, self.byte_len())
+    }
+
+    fn dst_interval(self) -> ByteInterval {
+        ByteInterval::from_base_len(self.dst_ptr, self.byte_len())
+    }
+
+    /// Returns `true` when this launch is a contiguous in-place pure multiply (`bias == 0.0`,
+    /// `x_ptr == dst_ptr`, finite `scale`) matching `expected_ne00`.
+    pub(crate) fn is_in_place_pure_scale(self, expected_ne00: u64) -> bool {
+        self.x_ptr == self.dst_ptr
+            && self.bias == 0.0
+            && self.scale.is_finite()
+            && self.ne00 == expected_ne00
+            && expected_ne00 > 0
+    }
+}
+
+#[allow(dead_code)]
+fn decode_ggml_scale_f32_params(
+    kernel_handle: KernelHandle,
+    metadata: &KernelMetadata,
+    grid_dim: [u32; 3],
+    block_dim: [u32; 3],
+    kernarg_bytes: &[u8],
+) -> Option<DecodedScaleF32> {
+    if grid_dim[0] == 0
+        || grid_dim[1] != 1
+        || grid_dim[2] != 1
+        || block_dim[0] == 0
+        || block_dim[1] != 1
+        || block_dim[2] != 1
+    {
+        return None;
+    }
+    let a = &metadata.args;
+    if metadata.name == "_Z9scale_f32IfEvPKT_PS0_ffj5uint3S4_S4_jjjjjj" {
+        const EXPECTED_SIZES: [u32; 14] = [8, 8, 4, 4, 4, 12, 12, 12, 4, 4, 4, 4, 4, 4];
+        if a.len() != EXPECTED_SIZES.len()
+            || a.iter().zip(EXPECTED_SIZES).any(|(arg, sz)| arg.size != sz)
+        {
+            return None;
+        }
+        let x_ptr = read_ka_u64(kernarg_bytes, a[0].offset as usize)?;
+        let dst_ptr = read_ka_u64(kernarg_bytes, a[1].offset as usize)?;
+        let scale = f32::from_bits(read_ka_u32(kernarg_bytes, a[2].offset as usize)?);
+        let bias = f32::from_bits(read_ka_u32(kernarg_bytes, a[3].offset as usize)?);
+        let ne00 = u64::from(read_ka_u32(kernarg_bytes, a[4].offset as usize)?);
+        let ne0_d = u64::from(read_ka_u32(kernarg_bytes, a[5].offset as usize + 8)?);
+        let ne1_d = u64::from(read_ka_u32(kernarg_bytes, a[6].offset as usize + 8)?);
+        let ne2_d = u64::from(read_ka_u32(kernarg_bytes, a[7].offset as usize + 8)?);
+        let s01 = u64::from(read_ka_u32(kernarg_bytes, a[8].offset as usize)?);
+        let s02 = u64::from(read_ka_u32(kernarg_bytes, a[9].offset as usize)?);
+        let s03 = u64::from(read_ka_u32(kernarg_bytes, a[10].offset as usize)?);
+        let s1 = u64::from(read_ka_u32(kernarg_bytes, a[11].offset as usize)?);
+        let s2 = u64::from(read_ka_u32(kernarg_bytes, a[12].offset as usize)?);
+        let s3 = u64::from(read_ka_u32(kernarg_bytes, a[13].offset as usize)?);
+        let launched = u64::from(grid_dim[0]).saturating_mul(u64::from(block_dim[0]));
+        if x_ptr == 0
+            || dst_ptr == 0
+            || ne00 == 0
+            || ne0_d == 0
+            || ne1_d == 0
+            || ne2_d == 0
+            || launched < ne00
+            || !scale.is_finite()
+            || !bias.is_finite()
+        {
+            return None;
+        }
+        let is_1d = ne0_d == ne00 && ne1_d == 1 && ne2_d == 1;
+        let is_contig_nd = s01 == ne0_d
+            && s1 == s01
+            && s02 == ne0_d.checked_mul(ne1_d)?
+            && s2 == s02
+            && s03 == s02.checked_mul(ne2_d)?
+            && s3 == s03;
+        if !is_1d && !is_contig_nd {
+            return None;
+        }
+        return Some(DecodedScaleF32 {
+            orig_handle: kernel_handle,
+            x_ptr,
+            dst_ptr,
+            scale,
+            bias,
+            ne00,
+        });
+    }
+    let suffix = metadata.name.strip_prefix("_Z9scale_f32PKfPfff")?;
+    let (expected_k_size, is_unsigned_k) = match suffix {
+        "i" => (4, false),
+        "j" => (4, true),
+        "l" | "x" => (8, false),
+        "m" => (8, true),
+        _ => return None,
+    };
+    if a.len() != 5
+        || a[0].size != 8
+        || a[1].size != 8
+        || a[2].size != 4
+        || a[3].size != 4
+        || a[4].size != expected_k_size
+    {
+        return None;
+    }
+    let x_ptr = read_ka_u64(kernarg_bytes, a[0].offset as usize)?;
+    let dst_ptr = read_ka_u64(kernarg_bytes, a[1].offset as usize)?;
+    let scale = f32::from_bits(read_ka_u32(kernarg_bytes, a[2].offset as usize)?);
+    let bias = f32::from_bits(read_ka_u32(kernarg_bytes, a[3].offset as usize)?);
+    let ne00 = match (a[4].size, is_unsigned_k) {
+        (4, false) => {
+            let k = read_ka_u32(kernarg_bytes, a[4].offset as usize)? as i32;
+            if k <= 0 {
+                return None;
+            }
+            k as u64
+        }
+        (4, true) => u64::from(read_ka_u32(kernarg_bytes, a[4].offset as usize)?),
+        (8, false) => {
+            let k = read_ka_u64(kernarg_bytes, a[4].offset as usize)? as i64;
+            if k <= 0 {
+                return None;
+            }
+            k as u64
+        }
+        (8, true) => read_ka_u64(kernarg_bytes, a[4].offset as usize)?,
+        _ => return None,
+    };
+    let launched = u64::from(grid_dim[0]).saturating_mul(u64::from(block_dim[0]));
+    if x_ptr == 0 || dst_ptr == 0 || ne00 == 0 || launched < ne00 || !scale.is_finite() || !bias.is_finite() {
+        return None;
+    }
+    Some(DecodedScaleF32 {
+        orig_handle: kernel_handle,
+        x_ptr,
+        dst_ptr,
+        scale,
+        bias,
+        ne00,
+    })
+}
+
+#[allow(dead_code)]
+pub(crate) fn decode_ggml_scale_f32_node(node: &GraphNode) -> Option<DecodedScaleF32> {
+    let GraphNode::KernelLaunch {
+        kernel_handle,
+        metadata,
+        grid_dim,
+        block_dim,
+        kernarg_bytes,
+        ..
+    } = node
+    else {
+        return None;
+    };
+    decode_ggml_scale_f32_params(*kernel_handle, metadata, *grid_dim, *block_dim, kernarg_bytes)
+}
+
 fn decode_scale_f32_trace_fields(
     metadata: &KernelMetadata,
     kernarg_bytes: &[u8],
@@ -8208,7 +8463,7 @@ pub(crate) fn rms_norm_2d_trace_enabled() -> bool {
 }
 
 pub(crate) fn rms_norm_bx4_enabled() -> bool {
-    std::env::var("AMDA_RMS_NORM_BX4").as_deref() == Ok("1")
+    std::env::var("AMDA_RMS_NORM_BX4").as_deref() != Ok("0")
 }
 
 fn rms_norm_w64_grid_eligible_with(grid_dim: [u32; 3], allow_bx4: bool) -> bool {
@@ -8243,9 +8498,9 @@ fn decode_ggml_rms_norm_f32_w64_launch(
     kernarg_bytes: &[u8],
     is_wave64: bool,
 ) -> Option<([u32; 3], [u32; 3], Vec<u8>, StepAccessProfile)> {
-    // Restrict to 2D launches (`grid_dim[1] > 1`, e.g. `pp512`) by default: 1D decode launches
-    // (`grid_dim[1] == 1`) regressed `-2.2 tok/s` on `tg128` when routed to `rms_norm_f32_w64`.
-    // `AMDA_RMS_NORM_BX4=1` opts in to 1D launches with `grid_dim[0] >= 4` while keeping `bx=1` guarded.
+    // Default ON for 2D launches and 1D launches with `grid_dim[0] >= 4` (`v34` MI300X A/B:
+    // +275.7 / +479.3 tok/s pp512 and +0.93 / +0.30 tok/s tg128 on Qwen4 Q8_0 / UD-Q4_K_M);
+    // `AMDA_RMS_NORM_BX4=0` disables 1D launches while keeping `bx < 4` guarded.
     if !rms_norm_w64_grid_eligible(grid_dim) {
         return None;
     }
@@ -10018,7 +10273,8 @@ fn validate_single_quantize_mmvq_pair(
     }
     match dec.width {
         MmvqWaveWidth::W64 => {
-            if dec.nrows_dst > flags.max_fused_quantize_rows
+            if !flags.w64_q8_1_fusion
+                || dec.nrows_dst > flags.max_fused_quantize_rows
                 || q0.ne00 > flags.max_fused_quantize_ncols
             {
                 return false;
@@ -11931,7 +12187,7 @@ impl ExecutableGraph {
                                     return Ok(Some(false));
                                 }
                                 let ne0_padded_row = rms_norm_quantize_ne0_padded_row(&rms, &q0);
-                                let ka = pack_ggml_rms_norm_q8_1_kernargs(
+                                let ka = pack_ggml_rms_norm_q8_1_kernargs_strided(
                                     rms.x_ptr,
                                     rms.mul_ptr,
                                     rms.add_ptr,
@@ -11943,6 +12199,8 @@ impl ExecutableGraph {
                                     rms.scale_out,
                                     rms.stride_row_x,
                                     rms.ncols,
+                                    rms.mul_stride_row,
+                                    rms.add_stride_row,
                                 );
                                 if !write_ka(&ka) {
                                     return Ok(Some(false));
@@ -12285,7 +12543,7 @@ impl ExecutableGraph {
                                 {
                                     return Ok(Some(false));
                                 }
-                                let ka = pack_ggml_rms_norm_q8_1_kernargs(
+                                let ka = pack_ggml_rms_norm_q8_1_kernargs_strided(
                                     rms.x_ptr,
                                     rms.mul_ptr,
                                     rms.add_ptr,
@@ -12297,6 +12555,8 @@ impl ExecutableGraph {
                                     rms.scale_out,
                                     rms.stride_row_x,
                                     rms.ncols,
+                                    rms.mul_stride_row,
+                                    rms.add_stride_row,
                                 );
                                 if !write_ka(&ka) {
                                     return Ok(Some(false));
@@ -13362,6 +13622,7 @@ impl ExecutableGraph {
                                 native_meta,
                                 fused_quantize,
                                 vy_override,
+                                fused_scale,
                             } => {
                                 let Some(node) = nodes.get(*node_idx) else {
                                     return Ok(Some(false));
@@ -13377,7 +13638,8 @@ impl ExecutableGraph {
                                 let mut fused_x_src = None;
                                 let mut single_smem = 0u32;
                                 if let Some((q_idx, q_orig_h, after_pos)) = *fused_quantize {
-                                    let width_ok = dec.width == MmvqWaveWidth::W64
+                                    let width_ok = (dec.width == MmvqWaveWidth::W64
+                                        && fusion_flags.w64_q8_1_fusion)
                                         || (dec.width == MmvqWaveWidth::W256
                                             && dec.qtype == amda_compiler::GgmlMmQuantType::Q8_0
                                             && fusion_flags.w256_q8_1_fusion);
@@ -13428,6 +13690,27 @@ impl ExecutableGraph {
                                     }
                                     dec.vy_ptr = alt_ptr;
                                     ka[8..16].copy_from_slice(&alt_ptr.to_le_bytes());
+                                }
+                                if let Some((sc_idx, sc_orig_h)) = *fused_scale {
+                                    if !fusion_flags.mmvq_scale_fusion
+                                        || dec.is_moe
+                                        || dec.grid_dim[1] != 1
+                                        || dec.grid_dim[2] != 1
+                                    {
+                                        return Ok(Some(false));
+                                    }
+                                    let Some(sc) =
+                                        nodes.get(sc_idx).and_then(decode_ggml_scale_f32_node)
+                                    else {
+                                        return Ok(Some(false));
+                                    };
+                                    if sc.orig_handle != sc_orig_h
+                                        || sc.x_ptr != dec.dst_ptr
+                                        || !sc.is_in_place_pure_scale(u64::from(dec.nrows_dst))
+                                    {
+                                        return Ok(Some(false));
+                                    }
+                                    set_ggml_mmvq_dst_scale(&mut ka, sc.scale);
                                 }
                                 if !write_ka(&ka) {
                                     return Ok(Some(false));
@@ -14788,6 +15071,7 @@ mod tg128_q8_1_fusion_tests {
             mmq_glu_fusion: true,
             mmvq_qkv_fusion: true,
             quantize_mmvq_fusion: true,
+            w64_q8_1_fusion: false,
             w256_q8_1_fusion: false,
             moe_q8_1_fusion: true,
             max_fused_quantize_rows: MAX_FUSED_QUANTIZE_ROWS,
@@ -14795,6 +15079,7 @@ mod tg128_q8_1_fusion_tests {
             rope_qk_set_rows_fusion: true,
             unary_silu_add_fusion: true,
             gated_sigmoid_q8_1_fusion: true,
+            mmvq_scale_fusion: true,
         };
         assert_eq!(
             g.unary_silu_skip_reason(&[0, 1], 0, None, &flags),
@@ -14813,6 +15098,7 @@ mod tg128_q8_1_fusion_tests {
             mmq_glu_fusion: true,
             mmvq_qkv_fusion: true,
             quantize_mmvq_fusion: true,
+            w64_q8_1_fusion: false,
             w256_q8_1_fusion: true,
             moe_q8_1_fusion: true,
             max_fused_quantize_rows: MAX_FUSED_QUANTIZE_ROWS,
@@ -14820,6 +15106,7 @@ mod tg128_q8_1_fusion_tests {
             rope_qk_set_rows_fusion: true,
             unary_silu_add_fusion: true,
             gated_sigmoid_q8_1_fusion: true,
+            mmvq_scale_fusion: true,
         };
         let make_dec = |qtype: GgmlMmQuantType,
                         ncols: u32,
@@ -14931,6 +15218,8 @@ mod tg128_q8_1_fusion_tests {
             ncols: 2048,
             nrows: 4,
             stride_row_x: 2048,
+            mul_stride_row: 0,
+            add_stride_row: 0,
             x_bytes: 4 * 2048 * 4,
             dst_bytes: 4 * 2048 * 4,
             mul_bytes: 0,
@@ -15029,5 +15318,459 @@ mod tg128_q8_1_fusion_tests {
             decode_scale_f32_trace_fields(&meta, &ka),
             (Some(0x1111_0000), Some(0x2222_0000), Some(0.5), Some(-1.25))
         );
+    }
+
+    #[test]
+    fn decode_ggml_scale_f32_node_and_in_place_checks() {
+        let make_scale_node = |name: &str,
+                               x_ptr: u64,
+                               dst_ptr: u64,
+                               scale: f32,
+                               bias: f32,
+                               k_bytes: &[u8],
+                               grid_dim: [u32; 3],
+                               block_dim: [u32; 3]| {
+            let mut ka = Vec::with_capacity(24 + k_bytes.len());
+            ka.extend_from_slice(&x_ptr.to_le_bytes());
+            ka.extend_from_slice(&dst_ptr.to_le_bytes());
+            ka.extend_from_slice(&scale.to_bits().to_le_bytes());
+            ka.extend_from_slice(&bias.to_bits().to_le_bytes());
+            ka.extend_from_slice(k_bytes);
+            let meta = KernelMetadata {
+                name: name.to_owned(),
+                symbol: format!("{name}.kd"),
+                kernarg_segment_size: ka.len() as u32,
+                group_segment_fixed_size: 0,
+                private_segment_fixed_size: 0,
+                wavefront_size: 64,
+                max_flat_workgroup_size: 256,
+                args: vec![
+                    amda_elf::KernelArgMetadata {
+                        name: "x".into(),
+                        offset: 0,
+                        size: 8,
+                        value_kind: amda_elf::ValueKind::GlobalBuffer,
+                    },
+                    amda_elf::KernelArgMetadata {
+                        name: "dst".into(),
+                        offset: 8,
+                        size: 8,
+                        value_kind: amda_elf::ValueKind::GlobalBuffer,
+                    },
+                    amda_elf::KernelArgMetadata {
+                        name: "scale".into(),
+                        offset: 16,
+                        size: 4,
+                        value_kind: amda_elf::ValueKind::ByValue,
+                    },
+                    amda_elf::KernelArgMetadata {
+                        name: "bias".into(),
+                        offset: 20,
+                        size: 4,
+                        value_kind: amda_elf::ValueKind::ByValue,
+                    },
+                    amda_elf::KernelArgMetadata {
+                        name: "k".into(),
+                        offset: 24,
+                        size: k_bytes.len() as u32,
+                        value_kind: amda_elf::ValueKind::ByValue,
+                    },
+                ],
+            };
+            GraphNode::KernelLaunch {
+                kernel_handle: KernelHandle(42),
+                metadata: meta,
+                ir_kernel: None,
+                warp_packed: None,
+                mmvq_symbol: None,
+                mmq_symbol: None,
+                is_mmq_fixup: false,
+                fattn_tile_symbol: None,
+                is_fattn_combine: false,
+                bf16_gemv_symbol: None,
+                topk_moe_symbol: None,
+                gdn_symbol: None,
+                gdn_mma_symbol: None,
+                is_concat_non_cont_u32: false,
+                is_dequant_q4_k_f16: false,
+                is_dequant_q5_k_f16: false,
+                is_dequant_iq4_xs_f16: false,
+                is_cvt_f32_to_f16_v4: false,
+                is_cvt_f16_to_f32_v4: false,
+                dsv4_hc_pre_symbol: None,
+                dsv4_hc_post_symbol: None,
+                quantize_mmq_symbol: None,
+                mm_ids_helper_symbol: None,
+                grid_dim,
+                block_dim,
+                shared_mem: 0,
+                kernarg_bytes: ka,
+                raw_args: None,
+            }
+        };
+
+        // Valid in-place pure scale with int32 element count (e.g. mmvq[260,1,1] + scale_f32).
+        let n_ok = make_scale_node(
+            "_Z9scale_f32PKfPfffi",
+            0x1000_0000,
+            0x1000_0000,
+            0.25,
+            0.0,
+            &260i32.to_le_bytes(),
+            [2, 1, 1],
+            [256, 1, 1],
+        );
+        let d = decode_ggml_scale_f32_node(&n_ok).expect("valid scale_f32 i32");
+        assert_eq!(
+            d,
+            DecodedScaleF32 {
+                orig_handle: KernelHandle(42),
+                x_ptr: 0x1000_0000,
+                dst_ptr: 0x1000_0000,
+                scale: 0.25,
+                bias: 0.0,
+                ne00: 260,
+            }
+        );
+        assert_eq!(d.byte_len(), 260 * 4);
+        assert!(d.is_in_place_pure_scale(260));
+        assert!(!d.is_in_place_pure_scale(256));
+
+        // Valid 64-bit element count suffix (`l` / `x` / `m`).
+        let d_i64 = decode_ggml_scale_f32_node(&make_scale_node(
+            "_Z9scale_f32PKfPfffl",
+            0x2000_0000,
+            0x2000_0000,
+            2.0,
+            -0.0,
+            &512i64.to_le_bytes(),
+            [2, 1, 1],
+            [256, 1, 1],
+        ))
+        .expect("valid scale_f32 i64");
+        assert!(d_i64.is_in_place_pure_scale(512));
+
+        // Non-zero bias or out-of-place decodes cleanly, fails `is_in_place_pure_scale`.
+        let d_bias = decode_ggml_scale_f32_node(&make_scale_node(
+            "_Z9scale_f32PKfPfffi",
+            0x1000_0000,
+            0x1000_0000,
+            0.25,
+            1.0,
+            &260i32.to_le_bytes(),
+            [2, 1, 1],
+            [256, 1, 1],
+        ))
+        .unwrap();
+        assert!(!d_bias.is_in_place_pure_scale(260));
+
+        let d_oop = decode_ggml_scale_f32_node(&make_scale_node(
+            "_Z9scale_f32PKfPfffi",
+            0x1000_0000,
+            0x2000_0000,
+            0.25,
+            0.0,
+            &260i32.to_le_bytes(),
+            [2, 1, 1],
+            [256, 1, 1],
+        ))
+        .unwrap();
+        assert!(!d_oop.is_in_place_pure_scale(260));
+
+        // Reject malformed launches: wrong name, null ptr, non-positive k, insufficient grid,
+        // non-1D grid, non-finite scale/bias, mismatched k arg size.
+        assert!(decode_ggml_scale_f32_node(&make_scale_node(
+            "_Z13scale_f32_fooPKfPfffi",
+            0x1000_0000,
+            0x1000_0000,
+            0.25,
+            0.0,
+            &260i32.to_le_bytes(),
+            [2, 1, 1],
+            [256, 1, 1],
+        ))
+        .is_none());
+        assert!(decode_ggml_scale_f32_node(&make_scale_node(
+            "_Z9scale_f32PKfPfffi",
+            0,
+            0x1000_0000,
+            0.25,
+            0.0,
+            &260i32.to_le_bytes(),
+            [2, 1, 1],
+            [256, 1, 1],
+        ))
+        .is_none());
+        assert!(decode_ggml_scale_f32_node(&make_scale_node(
+            "_Z9scale_f32PKfPfffi",
+            0x1000_0000,
+            0x1000_0000,
+            0.25,
+            0.0,
+            &0i32.to_le_bytes(),
+            [1, 1, 1],
+            [256, 1, 1],
+        ))
+        .is_none());
+        assert!(decode_ggml_scale_f32_node(&make_scale_node(
+            "_Z9scale_f32PKfPfffi",
+            0x1000_0000,
+            0x1000_0000,
+            0.25,
+            0.0,
+            &(-4i32).to_le_bytes(),
+            [1, 1, 1],
+            [256, 1, 1],
+        ))
+        .is_none());
+        assert!(decode_ggml_scale_f32_node(&make_scale_node(
+            "_Z9scale_f32PKfPfffi",
+            0x1000_0000,
+            0x1000_0000,
+            0.25,
+            0.0,
+            &260i32.to_le_bytes(),
+            [1, 1, 1],
+            [256, 1, 1],
+        ))
+        .is_none());
+        assert!(decode_ggml_scale_f32_node(&make_scale_node(
+            "_Z9scale_f32PKfPfffi",
+            0x1000_0000,
+            0x1000_0000,
+            0.25,
+            0.0,
+            &260i32.to_le_bytes(),
+            [2, 2, 1],
+            [256, 1, 1],
+        ))
+        .is_none());
+        assert!(decode_ggml_scale_f32_node(&make_scale_node(
+            "_Z9scale_f32PKfPfffi",
+            0x1000_0000,
+            0x1000_0000,
+            f32::NAN,
+            0.0,
+            &260i32.to_le_bytes(),
+            [2, 1, 1],
+            [256, 1, 1],
+        ))
+        .is_none());
+        assert!(decode_ggml_scale_f32_node(&make_scale_node(
+            "_Z9scale_f32PKfPfffi",
+            0x1000_0000,
+            0x1000_0000,
+            0.25,
+            f32::INFINITY,
+            &260i32.to_le_bytes(),
+            [2, 1, 1],
+            [256, 1, 1],
+        ))
+        .is_none());
+        assert!(decode_ggml_scale_f32_node(&make_scale_node(
+            "_Z9scale_f32PKfPfffi",
+            0x1000_0000,
+            0x1000_0000,
+            0.25,
+            0.0,
+            &260i64.to_le_bytes(),
+            [2, 1, 1],
+            [256, 1, 1],
+        ))
+        .is_none());
+        assert!(decode_ggml_scale_f32_node(&make_scale_node(
+            "_Z9scale_f32PKfPfffl",
+            0x1000_0000,
+            0x1000_0000,
+            0.25,
+            0.0,
+            &260i32.to_le_bytes(),
+            [2, 1, 1],
+            [256, 1, 1],
+        ))
+        .is_none());
+
+        // Live 14-arg `scale_f32<float>` template (fastdiv uint3 carries divisor in `.z`).
+        let make_scale14_node = |ne0: u32,
+                                 ne1: u32,
+                                 ne2: u32,
+                                 k: u32,
+                                 s0: [u32; 3],
+                                 sd: [u32; 3],
+                                 scale: f32,
+                                 bias: f32| {
+            let mut ka = Vec::with_capacity(88);
+            ka.extend_from_slice(&0x1000_0000u64.to_le_bytes());
+            ka.extend_from_slice(&0x1000_0000u64.to_le_bytes());
+            ka.extend_from_slice(&scale.to_bits().to_le_bytes());
+            ka.extend_from_slice(&bias.to_bits().to_le_bytes());
+            ka.extend_from_slice(&k.to_le_bytes());
+            for d in [ne0, ne1, ne2] {
+                ka.extend_from_slice(&0u32.to_le_bytes()); // mp
+                ka.extend_from_slice(&0u32.to_le_bytes()); // L
+                ka.extend_from_slice(&d.to_le_bytes()); // z = divisor
+            }
+            for s in [s0[0], s0[1], s0[2], sd[0], sd[1], sd[2]] {
+                ka.extend_from_slice(&s.to_le_bytes());
+            }
+            let sizes: [u32; 14] = [8, 8, 4, 4, 4, 12, 12, 12, 4, 4, 4, 4, 4, 4];
+            let mut off = 0u32;
+            let args = sizes
+                .iter()
+                .enumerate()
+                .map(|(i, &sz)| {
+                    let a = amda_elf::KernelArgMetadata {
+                        name: format!("a{i}"),
+                        offset: off,
+                        size: sz,
+                        value_kind: if i < 2 {
+                            amda_elf::ValueKind::GlobalBuffer
+                        } else {
+                            amda_elf::ValueKind::ByValue
+                        },
+                    };
+                    off += sz;
+                    a
+                })
+                .collect();
+            let name = "_Z9scale_f32IfEvPKT_PS0_ffj5uint3S4_S4_jjjjjj";
+            GraphNode::KernelLaunch {
+                kernel_handle: KernelHandle(43),
+                metadata: KernelMetadata {
+                    name: name.to_owned(),
+                    symbol: format!("{name}.kd"),
+                    kernarg_segment_size: ka.len() as u32,
+                    group_segment_fixed_size: 0,
+                    private_segment_fixed_size: 0,
+                    wavefront_size: 64,
+                    max_flat_workgroup_size: 256,
+                    args,
+                },
+                ir_kernel: None,
+                warp_packed: None,
+                mmvq_symbol: None,
+                mmq_symbol: None,
+                is_mmq_fixup: false,
+                fattn_tile_symbol: None,
+                is_fattn_combine: false,
+                bf16_gemv_symbol: None,
+                topk_moe_symbol: None,
+                gdn_symbol: None,
+                gdn_mma_symbol: None,
+                is_concat_non_cont_u32: false,
+                is_dequant_q4_k_f16: false,
+                is_dequant_q5_k_f16: false,
+                is_dequant_iq4_xs_f16: false,
+                is_cvt_f32_to_f16_v4: false,
+                is_cvt_f16_to_f32_v4: false,
+                dsv4_hc_pre_symbol: None,
+                dsv4_hc_post_symbol: None,
+                quantize_mmq_symbol: None,
+                mm_ids_helper_symbol: None,
+                grid_dim: [2, 1, 1],
+                block_dim: [256, 1, 1],
+                shared_mem: 0,
+                kernarg_bytes: ka,
+                raw_args: None,
+            }
+        };
+        let d14 = decode_ggml_scale_f32_node(&make_scale14_node(
+            260,
+            1,
+            1,
+            260,
+            [260, 260, 260],
+            [260, 260, 260],
+            0.25,
+            0.0,
+        ))
+        .expect("valid 14-arg 1D scale_f32<float>");
+        assert!(d14.is_in_place_pure_scale(260));
+        assert!((d14.scale - 0.25).abs() < f32::EPSILON);
+        assert!(decode_ggml_scale_f32_node(&make_scale14_node(
+            65,
+            4,
+            1,
+            260,
+            [65, 260, 260],
+            [65, 260, 260],
+            0.25,
+            0.0,
+        ))
+        .is_some());
+        assert!(decode_ggml_scale_f32_node(&make_scale14_node(
+            65,
+            4,
+            1,
+            260,
+            [128, 512, 512],
+            [128, 512, 512],
+            0.25,
+            0.0,
+        ))
+        .is_none());
+    }
+
+    #[test]
+    fn w64_q8_1_fusion_default_opt_in_and_kill_switch() {
+        let mut ka = [0u8; amda_compiler::GGML_MMVQ_KERNARG_BYTES as usize];
+        ka[0..8].copy_from_slice(&0x30_0000u64.to_le_bytes());
+        ka[8..16].copy_from_slice(&0x20_0000u64.to_le_bytes());
+        ka[16..24].copy_from_slice(&0x40_0000u64.to_le_bytes());
+        ka[48..52].copy_from_slice(&2048u32.to_le_bytes());
+        ka[52..56].copy_from_slice(&256u32.to_le_bytes());
+        ka[56..60].copy_from_slice(&64u32.to_le_bytes());
+        ka[60..64].copy_from_slice(&64u32.to_le_bytes());
+        ka[64..68].copy_from_slice(&256u32.to_le_bytes());
+        let dec = DecodedGgmlMmvqLaunch {
+            qtype: GgmlMmQuantType::Q8_0,
+            width: MmvqWaveWidth::W64,
+            kernarg: ka,
+            grid_dim: [256, 1, 1],
+            block_dim: [32, 4, 1],
+            vx_ptr: 0x30_0000,
+            vy_ptr: 0x20_0000,
+            dst_ptr: 0x40_0000,
+            x_bias_ptr: 0,
+            gate_ptr: 0,
+            gate_bias_ptr: 0,
+            ids_ptr: 0,
+            shared_up_ptr: 0,
+            ncols_x: 2048,
+            nrows_dst: 256,
+            stride_row_x: 64,
+            glu_op: 0,
+            glu_limit: 0.0,
+            is_moe: false,
+            is_simple_1d: true,
+        };
+        let q0 = DecodedQuantizeQ8_1 {
+            orig_handle: KernelHandle(10),
+            x_ptr: 0x10_0000,
+            vy_ptr: 0x20_0000,
+            ne00: 2048,
+            ne1: 1,
+            s01: 2048,
+            ne0: 2048,
+        };
+        let mut flags = GraphFusionFlags {
+            isa: IsaTarget::Gfx942,
+            dup_quant_elision: true,
+            mmq_glu_fusion: true,
+            mmvq_qkv_fusion: true,
+            quantize_mmvq_fusion: true,
+            w64_q8_1_fusion: false,
+            w256_q8_1_fusion: false,
+            moe_q8_1_fusion: true,
+            max_fused_quantize_rows: MAX_FUSED_QUANTIZE_ROWS,
+            max_fused_quantize_ncols: MAX_FUSED_QUANTIZE_NCOLS,
+            rope_qk_set_rows_fusion: true,
+            unary_silu_add_fusion: true,
+            gated_sigmoid_q8_1_fusion: true,
+            mmvq_scale_fusion: true,
+        };
+        assert!(!validate_single_quantize_mmvq_pair(&q0, &dec, &flags));
+        flags.w64_q8_1_fusion = true;
+        assert!(validate_single_quantize_mmvq_pair(&q0, &dec, &flags));
     }
 }

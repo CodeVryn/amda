@@ -1,10 +1,12 @@
-//! AMDA Tile IR: CDNA Matrix-Core (MFMA) GEMM and Wave64 Vectorized GEMV kernel generation.
+//! AMDA Tile IR: matrix-core GEMM and Wave64 vectorized GEMV kernel generation.
 //!
-//! Emits hand-scheduled LLVM AMDGPU IR for CDNA (`gfx908`, `gfx90a`, `gfx942`):
+//! Emits hand-scheduled LLVM AMDGPU IR for CDNA (MFMA) and RDNA (WMMA):
 //!
 //! * `amda_tile_gemm_{f16,bf16}` (`64x64x32`) & `amda_tile128_gemm_{f16,bf16}` (`128x128x32`) —
 //!   17-argument ABI matching the PTX `amda_gemm_*` cuBLAS kernels:
 //!   `(A, B, C, m, n, k, lda, ldb, ldc, sa, sb, sc, ta, tb, alpha, beta, out_is_f32)`.
+//! * `amda_tile_gemm_{f16,bf16}_batched_indirect` — 64x64 tiles with device pointer arrays
+//!   on CDNA and gfx1201. The 14-argument ABI is shared with the PTX fallback.
 //! * `amda_tile{,128}_gemm_lt_{a}_{b}` — 21-argument `cublasLt` ABI matching `amda_gemm_lt_*`:
 //!   appends `(out_kind, bias_ptr, a_scale_ptr, b_scale_ptr, flags)` and decodes NVIDIA/OCP
 //!   `e4m3fn` (bias 7) and `e5m2` (bias 15) bit-exactly into `half` during the double-buffered
@@ -29,15 +31,29 @@ use std::fmt::Write as _;
 
 /// Text sentinel passed to `cuModuleLoadData` to request the Tile GEMM module.
 pub const TILE_GEMM_MODULE_SENTINEL: &str = "; AMDA_TILE_GEMM_MODULE";
-/// Shared AOT cache tag for compiled Tile GEMM modules.
+/// Original cache tag for targets whose Tile GEMM module has not changed.
 pub const TILE_GEMM_AOT_TAG: &[u8] = b"; AMDA_TILE_GEMM_MODULE v25";
+
+/// Preserve existing AOT entries on targets whose generated module did not change.
+pub fn tile_gemm_aot_tag(target: IsaTarget) -> &'static [u8] {
+    if target == IsaTarget::Gfx1201 {
+        b"; AMDA_TILE_GEMM_MODULE v26"
+    } else {
+        TILE_GEMM_AOT_TAG
+    }
+}
+
+fn indirect_tile_supported(target: IsaTarget) -> bool {
+    tile_mfma_supported(target) || target == IsaTarget::Gfx1201
+}
+
 /// 64x64 FP16 MFMA tile GEMM kernel name.
 pub const TILE_GEMM_F16: &str = "amda_tile_gemm_f16";
 /// 64x64 BF16 MFMA tile GEMM kernel name (gfx90a / gfx942).
 pub const TILE_GEMM_BF16: &str = "amda_tile_gemm_bf16";
-/// 64x64 FP16 MFMA pointer-array batched-indirect GEMM kernel name (CDNA).
+/// 64x64 FP16 pointer-array GEMM kernel name (CDNA and gfx1201).
 pub const TILE_GEMM_F16_BATCHED_INDIRECT: &str = "amda_tile_gemm_f16_batched_indirect";
-/// 64x64 BF16 MFMA pointer-array batched-indirect GEMM kernel name (gfx90a / gfx942 / gfx950).
+/// 64x64 BF16 pointer-array GEMM kernel name (gfx90a, gfx942, gfx950 and gfx1201).
 pub const TILE_GEMM_BF16_BATCHED_INDIRECT: &str = "amda_tile_gemm_bf16_batched_indirect";
 /// 128x128 FP16 MFMA tile GEMM kernel name.
 pub const TILE128_GEMM_F16: &str = "amda_tile128_gemm_f16";
@@ -423,7 +439,7 @@ pub fn tile_gemv_kernel_metadata(name: &str) -> KernelMetadata {
     make_tile_meta(name, TILE_GEMM_KERNARG_BYTES, TILE_GEMV_LDS_BYTES, tile_gemm_kernel_args())
 }
 
-/// Ordered metadata list for every kernel emitted by [`emit_tile_gemm_module_llvm_ir`] on Wave64 CDNA.
+/// Ordered metadata list for every kernel emitted by [`emit_tile_gemm_module_llvm_ir`].
 pub fn tile_module_kernel_metadata_list(bf16: Option<Bf16OperandAbi>) -> Vec<KernelMetadata> {
     tile_module_kernel_metadata_list_for_target(IsaTarget::Gfx942, bf16)
 }
@@ -451,7 +467,7 @@ pub fn tile_module_kernel_metadata_list_for_target(
         out.push(tile_lt_gemm_kernel_metadata(TILE_LT_BF16));
         out.push(tile128_lt_gemm_kernel_metadata(TILE128_LT_BF16));
     }
-    if tile_mfma_supported(target) {
+    if indirect_tile_supported(target) {
         out.push(tile_batched_indirect_gemm_kernel_metadata(
             TILE_GEMM_F16_BATCHED_INDIRECT,
         ));
@@ -650,7 +666,7 @@ pub fn emit_tile_gemm_module_llvm_ir(
             );
         }
     }
-    if arch == MatrixArch::CdnaMfma {
+    if indirect_tile_supported(target) {
         emit_tile_kernel(
             &mut out,
             TileKernelSpec {
@@ -856,6 +872,59 @@ fn emit_vec8_decode(out: &mut String, tag: &str, elem: GlobalElem, st: &str) {
     }
 }
 
+fn emit_tile_lane_mapping(out: &mut String, arch: MatrixArch, tile_mn: u32, use_native_fp8: bool) {
+    match arch {
+        MatrixArch::CdnaMfma => {
+            let wave_shift = if tile_mn == 128 { 6u32 } else { 5u32 };
+            let _ = write!(
+                out,
+                "  %wave = lshr i32 %tid, 6\n\
+                 \x20 %lane = and i32 %tid, 63\n\
+                 \x20 %l16 = and i32 %lane, 15\n\
+                 \x20 %lg = lshr i32 %lane, 4\n\
+                 \x20 %lk = shl i32 %lg, 2\n\
+                 \x20 %w_and1 = and i32 %wave, 1\n\
+                 \x20 %wm = shl i32 %w_and1, {wave_shift}\n\
+                 \x20 %w_shr1 = lshr i32 %wave, 1\n\
+                 \x20 %wn = shl i32 %w_shr1, {wave_shift}\n"
+            );
+        }
+        MatrixArch::Gfx11Wmma => {
+            let wm_shift = if tile_mn == 128 { 5u32 } else { 4u32 };
+            let wn_shift = if tile_mn == 128 { 6u32 } else { 5u32 };
+            let _ = write!(
+                out,
+                "  %wave = lshr i32 %tid, 5\n\
+                 \x20 %lane = and i32 %tid, 31\n\
+                 \x20 %l16 = and i32 %lane, 15\n\
+                 \x20 %lg = lshr i32 %lane, 4\n\
+                 \x20 %lk = add i32 0, 0\n\
+                 \x20 %w_m = and i32 %wave, 3\n\
+                 \x20 %wm = shl i32 %w_m, {wm_shift}\n\
+                 \x20 %w_n = lshr i32 %wave, 2\n\
+                 \x20 %wn = shl i32 %w_n, {wn_shift}\n"
+            );
+        }
+        MatrixArch::Gfx12Wmma => {
+            let wm_shift = if tile_mn == 128 { 5u32 } else { 4u32 };
+            let wn_shift = if tile_mn == 128 { 6u32 } else { 5u32 };
+            let lk_shift = if use_native_fp8 { 2u32 } else { 3u32 };
+            let _ = write!(
+                out,
+                "  %wave = lshr i32 %tid, 5\n\
+                 \x20 %lane = and i32 %tid, 31\n\
+                 \x20 %l16 = and i32 %lane, 15\n\
+                 \x20 %lg = lshr i32 %lane, 4\n\
+                 \x20 %lk = shl i32 %lg, {lk_shift}\n\
+                 \x20 %w_m = and i32 %wave, 3\n\
+                 \x20 %wm = shl i32 %w_m, {wm_shift}\n\
+                 \x20 %w_n = lshr i32 %wave, 2\n\
+                 \x20 %wn = shl i32 %w_n, {wn_shift}\n"
+            );
+        }
+    }
+}
+
 fn emit_tile_kernel(out: &mut String, spec: TileKernelSpec<'_>, tile_mn: u32) {
     debug_assert!(tile_mn == 64 || tile_mn == 128);
     let name = spec.name;
@@ -913,7 +982,6 @@ fn emit_tile_kernel(out: &mut String, spec: TileKernelSpec<'_>, tile_mn: u32) {
     let kq_shift: u32 = if use_native_fp8 { 4 } else { 3 };
     let lds_kq_shift: u32 = 3; // 8 x i16s = 16B per chunk in LDS
     if spec.indirect {
-        let wave_shift = if tile_mn == 128 { 6u32 } else { 5u32 };
         let _ = write!(
             out,
             "entry:\n\
@@ -927,17 +995,13 @@ fn emit_tile_kernel(out: &mut String, spec: TileKernelSpec<'_>, tile_mn: u32) {
              \x20 %c_pp = getelementptr inbounds ptr addrspace(1), ptr addrspace(1) %C_array, i64 %bz64\n\
              \x20 %C = load ptr addrspace(1), ptr addrspace(1) %c_pp, align 8\n\
              \x20 %c_off = add i64 0, 0\n\
-             \x20 %ldc64 = zext i32 %ldc to i64\n\
-             \x20 %wave = lshr i32 %tid, 6\n\
-             \x20 %lane = and i32 %tid, 63\n\
-             \x20 %l16 = and i32 %lane, 15\n\
-             \x20 %lg = lshr i32 %lane, 4\n\
-             \x20 %lk = shl i32 %lg, 2\n\
-             \x20 %w_and1 = and i32 %wave, 1\n\
-             \x20 %wm = shl i32 %w_and1, {wave_shift}\n\
-             \x20 %w_shr1 = lshr i32 %wave, 1\n\
-             \x20 %wn = shl i32 %w_shr1, {wave_shift}\n\
-             \x20 %alpha = fadd float %alpha_in, 0.0\n\
+             \x20 %ldc64 = zext i32 %ldc to i64\n"
+        );
+        // The zero-K edge goes directly to the epilogue, which needs lane
+        // coordinates even when no address in A or B may be dereferenced.
+        emit_tile_lane_mapping(out, arch, tile_mn, use_native_fp8);
+        out.push_str(
+            "\x20 %alpha = fadd float %alpha_in, 0.0\n\
              \x20 %k_zero = icmp eq i32 %k, 0\n\
              \x20 br i1 %k_zero, label %epi, label %k_prep\n\n\
              k_prep:\n\
@@ -1046,56 +1110,7 @@ fn emit_tile_kernel(out: &mut String, spec: TileKernelSpec<'_>, tile_mn: u32) {
     }
 
     if !spec.indirect {
-        match arch {
-            MatrixArch::CdnaMfma => {
-                let wave_shift = if tile_mn == 128 { 6u32 } else { 5u32 };
-                let _ = write!(
-                    out,
-                    "  %wave = lshr i32 %tid, 6\n\
-                     \x20 %lane = and i32 %tid, 63\n\
-                     \x20 %l16 = and i32 %lane, 15\n\
-                     \x20 %lg = lshr i32 %lane, 4\n\
-                     \x20 %lk = shl i32 %lg, 2\n\
-                     \x20 %w_and1 = and i32 %wave, 1\n\
-                     \x20 %wm = shl i32 %w_and1, {wave_shift}\n\
-                     \x20 %w_shr1 = lshr i32 %wave, 1\n\
-                     \x20 %wn = shl i32 %w_shr1, {wave_shift}\n"
-                );
-            }
-            MatrixArch::Gfx11Wmma => {
-                let wm_shift = if tile_mn == 128 { 5u32 } else { 4u32 };
-                let wn_shift = if tile_mn == 128 { 6u32 } else { 5u32 };
-                let _ = write!(
-                    out,
-                    "  %wave = lshr i32 %tid, 5\n\
-                     \x20 %lane = and i32 %tid, 31\n\
-                     \x20 %l16 = and i32 %lane, 15\n\
-                     \x20 %lg = lshr i32 %lane, 4\n\
-                     \x20 %lk = add i32 0, 0\n\
-                     \x20 %w_m = and i32 %wave, 3\n\
-                     \x20 %wm = shl i32 %w_m, {wm_shift}\n\
-                     \x20 %w_n = lshr i32 %wave, 2\n\
-                     \x20 %wn = shl i32 %w_n, {wn_shift}\n"
-                );
-            }
-            MatrixArch::Gfx12Wmma => {
-                let wm_shift = if tile_mn == 128 { 5u32 } else { 4u32 };
-                let wn_shift = if tile_mn == 128 { 6u32 } else { 5u32 };
-                let lk_shift = if use_native_fp8 { 2u32 } else { 3u32 };
-                let _ = write!(
-                    out,
-                    "  %wave = lshr i32 %tid, 5\n\
-                     \x20 %lane = and i32 %tid, 31\n\
-                     \x20 %l16 = and i32 %lane, 15\n\
-                     \x20 %lg = lshr i32 %lane, 4\n\
-                     \x20 %lk = shl i32 %lg, {lk_shift}\n\
-                     \x20 %w_m = and i32 %wave, 3\n\
-                     \x20 %wm = shl i32 %w_m, {wm_shift}\n\
-                     \x20 %w_n = lshr i32 %wave, 2\n\
-                     \x20 %wn = shl i32 %w_n, {wn_shift}\n"
-                );
-            }
-        }
+        emit_tile_lane_mapping(out, arch, tile_mn, use_native_fp8);
     }
     for idx in 0..sub_m {
         let off = idx * 16;
@@ -2214,14 +2229,19 @@ mod tests {
                 .expect("rdna wmma module");
             assert!(w_ir.contains("@llvm.amdgcn.wmma.f32.16x16x16.f16"));
             assert!(w_ir.contains("@llvm.amdgcn.wmma.f32.16x16x16.bf16"));
-            assert!(!w_ir.contains(TILE_GEMM_F16_BATCHED_INDIRECT));
-            assert!(!w_ir.contains(TILE_GEMM_BF16_BATCHED_INDIRECT));
+            let indirect = rdna_target == IsaTarget::Gfx1201;
+            assert_eq!(w_ir.contains(TILE_GEMM_F16_BATCHED_INDIRECT), indirect);
+            assert_eq!(w_ir.contains(TILE_GEMM_BF16_BATCHED_INDIRECT), indirect);
+            assert_eq!(tile_gemm_aot_tag(rdna_target) != TILE_GEMM_AOT_TAG, indirect);
             assert!(w_ir.contains(frag_str));
             assert!(w_ir.contains("+wavefrontsize32,-wavefrontsize64"));
             validate_llvm_ir(&w_ir).expect("rdna wmma module validates");
             let metas =
                 tile_module_kernel_metadata_list_for_target(rdna_target, Some(Bf16OperandAbi::I16));
             assert!(metas.iter().all(|m| m.wavefront_size == 32));
+            for name in [TILE_GEMM_F16_BATCHED_INDIRECT, TILE_GEMM_BF16_BATCHED_INDIRECT] {
+                assert_eq!(metas.iter().any(|m| m.name == name), indirect);
+            }
         }
 
         let ir908 = emit_tile_gemm_module_llvm_ir(IsaTarget::Gfx908, Some(Bf16OperandAbi::I16))
