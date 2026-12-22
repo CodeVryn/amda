@@ -1997,6 +1997,21 @@ pub mod linux {
             unsafe { core::ptr::copy(src.as_ptr(), self.host_ptr, src.len()) };
             publish_host_write(self.hdp);
         }
+
+        // SAFETY: host_ptr must be readable for dst.len() bytes.
+        unsafe fn read_host(&self, dst: &mut [u8]) {
+            // Earlier CPU reads can leave lines in the HDP that a later SDMA
+            // or GPU write does not replace. Go through the HDP register
+            // before reading so the CPU sees the data in VRAM.
+            publish_host_write(self.hdp);
+            if (self.host_ptr as usize).abs_diff(dst.as_mut_ptr() as usize) >= dst.len() {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(self.host_ptr, dst.as_mut_ptr(), dst.len())
+                };
+            } else {
+                unsafe { core::ptr::copy(self.host_ptr, dst.as_mut_ptr(), dst.len()) };
+            }
+        }
     }
 
     #[test]
@@ -2019,6 +2034,26 @@ pub mod linux {
         let mut encoder = SdmaRingEncoder::with_capacity(1);
         encoder.push_copy_linear(0x1000, 0x2000, 8);
         assert_eq!(encoder.total_dwords(), 7);
+    }
+
+    #[test]
+    fn host_read_goes_through_hdp_first() {
+        // The mock MEM register aliases the first source word, so a flush
+        // before the copy is visible in the bytes read back.
+        let mut words = [7u32, 9];
+        let ptr = words.as_mut_ptr();
+        let page = HdpPage {
+            addr: ptr as usize,
+            handle: 0,
+        };
+        let src = KfdResolvedSlice {
+            host_ptr: ptr.cast(),
+            mapped_on_gpu: true,
+            hdp: Some(&page),
+        };
+        let mut out = [0xaau8; 8];
+        unsafe { src.read_host(&mut out) };
+        assert_eq!(out, [0, 0, 0, 0, 9, 0, 0, 0]);
     }
 
     struct KfdEventPageState {
@@ -4320,17 +4355,7 @@ pub mod linux {
                     "GPU allocation lacks host mmap access".to_owned(),
                 ));
             }
-            unsafe {
-                if (src_info.host_ptr as usize).abs_diff(dst.as_mut_ptr() as usize) >= dst.len() {
-                    core::ptr::copy_nonoverlapping(
-                        src_info.host_ptr as *const u8,
-                        dst.as_mut_ptr(),
-                        dst.len(),
-                    );
-                } else {
-                    core::ptr::copy(src_info.host_ptr as *const u8, dst.as_mut_ptr(), dst.len());
-                }
-            }
+            unsafe { src_info.read_host(dst) };
             Ok(())
         }
 
@@ -4365,21 +4390,13 @@ pub mod linux {
             if len <= 4096 {
                 let mut stack_tmp = [0u8; 4096];
                 unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        src_info.host_ptr as *const u8,
-                        stack_tmp.as_mut_ptr(),
-                        len,
-                    );
+                    src_info.read_host(&mut stack_tmp[..len]);
                     dst_info.write_host(&stack_tmp[..len]);
                 }
             } else {
                 let mut tmp = vec![0u8; len];
                 unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        src_info.host_ptr as *const u8,
-                        tmp.as_mut_ptr(),
-                        len,
-                    );
+                    src_info.read_host(&mut tmp);
                     dst_info.write_host(&tmp);
                 }
             }
