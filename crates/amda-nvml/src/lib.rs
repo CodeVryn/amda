@@ -495,6 +495,7 @@ fn probe_pci_info_in(
     sysfs_root: Option<&Path>,
     dev_idx: usize,
     fallback_isa: IsaTarget,
+    address: Option<amda_hal::device::PciAddress>,
 ) -> NvmlPciInfoT {
     let fallback_bus = ((dev_idx + 1) & 0xFF) as c_uint;
     let fallback_bdf = format!("0000:{fallback_bus:02x}:00.0");
@@ -507,9 +508,21 @@ fn probe_pci_info_in(
     let mut pci_device_id = amd_pci_device_id(fallback_isa);
     let mut pci_subsys_id: c_uint = 0x0B0C_1002;
 
-    if let Some(base) = sysfs_root.and_then(|root| resolve_drm_device_dir_in(root, dev_idx)) {
+    // Prefer the same KFD address as CUDA even if DRM enumeration differs
+    // or the container exposes only part of sysfs.
+    let base = if let Some(addr) = address {
+        domain = addr.domain.into();
+        bus = addr.bus.into();
+        device_num = addr.device.into();
+        bus_id_str = format!("{domain:04x}:{bus:02x}:{device_num:02x}.{:x}", addr.function);
+        bus_id_legacy_str.clone_from(&bus_id_str);
+        sysfs_root.map(|root| root.join("bus/pci/devices").join(&bus_id_str))
+    } else {
+        sysfs_root.and_then(|root| resolve_drm_device_dir_in(root, dev_idx))
+    };
+    if let Some(base) = base {
         if let Ok(uevent) = fs::read_to_string(base.join("uevent")) {
-            if let Some(parsed) = parse_pci_slot_name(&uevent) {
+            if let Some(parsed) = parse_pci_slot_name(&uevent).filter(|_| address.is_none()) {
                 domain = parsed.domain;
                 bus = parsed.bus;
                 device_num = parsed.device;
@@ -687,6 +700,19 @@ pub extern "C" fn nvmlDeviceGetMemoryInfo(
     })
 }
 
+fn legacy_uuid(idx: usize, info: &DeviceInfo) -> String {
+    format!("GPU-amda-{}-{idx:04}", info.isa)
+}
+
+fn device_uuid(idx: usize, info: &DeviceInfo) -> String {
+    let Some(bytes) = info.uuid else {
+        return legacy_uuid(idx, info);
+    };
+    // Match cuDeviceGetUuid byte order, independently of CUDA visibility.
+    let hex = format!("{:032x}", u128::from_be_bytes(bytes));
+    format!("GPU-{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..])
+}
+
 #[no_mangle]
 pub extern "C" fn nvmlDeviceGetUUID(
     device: NvmlDeviceT,
@@ -695,7 +721,7 @@ pub extern "C" fn nvmlDeviceGetUUID(
 ) -> NvmlReturnT {
     nvml_try(|| {
         let (idx, info) = get_runtime_and_device(device)?;
-        let formatted = format!("GPU-amda-{}-{idx:04}", info.isa);
+        let formatted = device_uuid(idx, &info);
         write_cstr_buf(uuid, length as usize, &formatted)
     })
 }
@@ -783,7 +809,7 @@ pub extern "C" fn nvmlDeviceGetPciInfo_v3(
         } else {
             linux_sysfs_root()
         };
-        let out = probe_pci_info_in(sysfs, idx, info.isa);
+        let out = probe_pci_info_in(sysfs, idx, info.isa, info.pci_address);
         unsafe {
             *pci = out;
         }
@@ -963,11 +989,14 @@ pub extern "C" fn nvmlDeviceGetHandleByPciBusId_v2(
         for idx in 0..count {
             let handle = (idx + 1) as NvmlDeviceT;
             let mut pci = NvmlPciInfoT::default();
-            if nvmlDeviceGetPciInfo_v3(handle, &mut pci) == NvmlReturnT::NVML_SUCCESS
-                && pci.domain == wanted.domain
-                && pci.bus == wanted.bus
-                && pci.device == wanted.device
-                && wanted.function == 0
+            if nvmlDeviceGetPciInfo_v3(handle, &mut pci) != NvmlReturnT::NVML_SUCCESS {
+                continue;
+            }
+            let bytes = pci.busId.map(|b| b as u8);
+            if CStr::from_bytes_until_nul(&bytes)
+                .ok()
+                .and_then(|s| s.to_str().ok())
+                == Some(wanted.bus_id.as_str())
             {
                 unsafe {
                     *device = handle;
@@ -975,11 +1004,11 @@ pub extern "C" fn nvmlDeviceGetHandleByPciBusId_v2(
                 return Ok(());
             }
         }
-        // `libcuda` (amda-cuda) reports synthetic `0000:00:<ordinal>.0` bus IDs from
-        // `cuDeviceGetPCIBusId`; PyTorch feeds those straight into NVML, so resolve them by ordinal.
+        // Only mock CUDA devices use synthetic ordinal aliases. A real
+        // 0000:00:xx.0 may be an unrelated PCI device.
         if wanted.domain == 0 && wanted.bus == 0 && wanted.function == 0 {
             let idx = wanted.device as usize;
-            if idx < count {
+            if idx < count && get_runtime_and_device((idx + 1) as NvmlDeviceT)?.1.backend_name == "mock-virtual-gpu" {
                 unsafe {
                     *device = (idx + 1) as NvmlDeviceT;
                 }
@@ -1011,31 +1040,17 @@ pub extern "C" fn nvmlDeviceGetHandleByUUID(
             .to_str()
             .map_err(|_| NvmlReturnT::NVML_ERROR_INVALID_ARGUMENT)?
             .trim();
-        let count = {
-            let st = state().lock().expect("nvml state lock");
-            if st.init_count == 0 {
-                return Err(NvmlReturnT::NVML_ERROR_UNINITIALIZED);
-            }
-            st.devices
-                .as_ref()
-                .ok_or(NvmlReturnT::NVML_ERROR_UNINITIALIZED)?
-                .len()
-        };
-        for idx in 0..count {
-            let handle = (idx + 1) as NvmlDeviceT;
-            let mut buf = [0 as c_char; 96];
-            if nvmlDeviceGetUUID(handle, buf.as_mut_ptr(), buf.len() as c_uint)
-                == NvmlReturnT::NVML_SUCCESS
+        let st = state().lock().expect("nvml state lock");
+        let devices = st.devices.as_ref().ok_or(NvmlReturnT::NVML_ERROR_UNINITIALIZED)?;
+        for (idx, info) in devices.iter().enumerate() {
+            // Keep previously returned AMDA UUIDs usable as lookup aliases.
+            if device_uuid(idx, info).eq_ignore_ascii_case(target)
+                || legacy_uuid(idx, info).eq_ignore_ascii_case(target)
             {
-                let cur = unsafe { CStr::from_ptr(buf.as_ptr()) }
-                    .to_str()
-                    .unwrap_or_default();
-                if cur.eq_ignore_ascii_case(target) {
-                    unsafe {
-                        *device = handle;
-                    }
-                    return Ok(());
+                unsafe {
+                    *device = (idx + 1) as NvmlDeviceT;
                 }
+                return Ok(());
             }
         }
         Err(NvmlReturnT::NVML_ERROR_NOT_FOUND)
@@ -1176,6 +1191,38 @@ mod tests {
     use core::ffi::CStr;
 
     static NVML_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn kfd_identity_uses_cuda_bytes_and_full_pci_function() {
+        let _guard = NVML_TEST_LOCK.lock().expect("nvml lock");
+        assert_eq!(nvmlInit_v2(), NvmlReturnT::NVML_SUCCESS);
+        let legacy = {
+            let mut st = state().lock().expect("state");
+            let info = &mut st.devices.as_mut().unwrap()[0];
+            info.backend_name = "kfd";
+            info.uuid = Some(*b"0123456789abcdef");
+            info.pci_address = Some(amda_hal::device::PciAddress {
+                domain: 1, bus: 0xc1, device: 2, function: 3,
+            });
+            std::ffi::CString::new(legacy_uuid(0, info)).unwrap()
+        };
+        let handle = 1 as NvmlDeviceT;
+        let mut uuid = [0; 41];
+        assert_eq!(nvmlDeviceGetUUID(handle, uuid.as_mut_ptr(), 41), NvmlReturnT::NVML_SUCCESS);
+        let expected = c"GPU-30313233-3435-3637-3839-616263646566";
+        assert_eq!(unsafe { CStr::from_ptr(uuid.as_ptr()) }, expected);
+        let mut by_id = core::ptr::null_mut();
+        for name in [expected, &legacy] {
+            assert_eq!(nvmlDeviceGetHandleByUUID(name.as_ptr(), &mut by_id), NvmlReturnT::NVML_SUCCESS);
+            assert_eq!(by_id, handle);
+        }
+        assert_eq!(nvmlDeviceGetHandleByPciBusId(c"00000001:C1:02.3".as_ptr(), &mut by_id), NvmlReturnT::NVML_SUCCESS);
+        assert_eq!(by_id, handle);
+        for invalid in [c"0001:c1:02.0", c"0000:00:00.0"] {
+            assert_eq!(nvmlDeviceGetHandleByPciBusId(invalid.as_ptr(), &mut by_id), NvmlReturnT::NVML_ERROR_NOT_FOUND);
+        }
+        assert_eq!(nvmlShutdown(), NvmlReturnT::NVML_SUCCESS);
+    }
 
     #[test]
     fn nvml_power_uuid_lookup_and_conf_compute_state() {
@@ -1528,7 +1575,7 @@ MODALIAS=pci:v00001002d000074A1
                 power_mw: None,
             }
         );
-        let pci0 = probe_pci_info_in(Some(&tmp_root), 0, IsaTarget::Gfx942);
+        let pci0 = probe_pci_info_in(Some(&tmp_root), 0, IsaTarget::Gfx942, None);
         assert_eq!(pci0.domain, 0);
         assert_eq!(pci0.bus, 0xC1);
         assert_eq!(pci0.device, 0);
@@ -1537,7 +1584,7 @@ MODALIAS=pci:v00001002d000074A1
         let bus0 = unsafe { CStr::from_ptr(pci0.busId.as_ptr()) }.to_str().unwrap();
         assert_eq!(bus0, "0000:c1:00.0");
 
-        let pci1 = probe_pci_info_in(Some(&tmp_root), 1, IsaTarget::Gfx942);
+        let pci1 = probe_pci_info_in(Some(&tmp_root), 1, IsaTarget::Gfx942, None);
         assert_eq!(pci1.bus, 0xE3);
         let bus1 = unsafe { CStr::from_ptr(pci1.busId.as_ptr()) }.to_str().unwrap();
         assert_eq!(bus1, "0000:e3:00.0");
@@ -1558,10 +1605,10 @@ MODALIAS=pci:v00001002d000074A1
         fs::write(c10.join("device"), "0x744c\n").unwrap();
         fs::write(c10.join("uevent"), "PCI_SLOT_NAME=0000:45:00.0\n").unwrap();
 
-        let fb0 = probe_pci_info_in(Some(&tmp_root), 0, IsaTarget::Gfx1100);
+        let fb0 = probe_pci_info_in(Some(&tmp_root), 0, IsaTarget::Gfx1100, None);
         assert_eq!(fb0.bus, 0x03);
         assert_eq!(fb0.pciDeviceId, 0x744C_1002);
-        let fb1 = probe_pci_info_in(Some(&tmp_root), 1, IsaTarget::Gfx1100);
+        let fb1 = probe_pci_info_in(Some(&tmp_root), 1, IsaTarget::Gfx1100, None);
         assert_eq!(fb1.bus, 0x45);
 
         let _ = fs::remove_dir_all(&tmp_root);
