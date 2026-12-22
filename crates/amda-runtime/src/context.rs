@@ -122,17 +122,27 @@ impl Runtime {
             None => Compiler::new(),
         };
 
-        Ok(Self {
-            backend,
-            compiler: Arc::new(compiler),
-        })
+        Ok(Self::with_backend_and_compiler(backend, compiler))
     }
 
     /// Creates a runtime explicitly backed by `backend`.
     pub fn with_backend(backend: Arc<dyn DeviceBackend>) -> Self {
+        Self::with_backend_and_compiler(backend, Compiler::new())
+    }
+
+    fn with_backend_and_compiler(backend: Arc<dyn DeviceBackend>, compiler: Compiler) -> Self {
+        let devices = backend.devices();
+        let compiler = if !devices.is_empty()
+            && devices.iter().all(|d| d.backend_name == "mock-virtual-gpu")
+        {
+            compiler.with_ir_only_fallback()
+        } else {
+            compiler
+        };
+
         Self {
             backend,
-            compiler: Arc::new(Compiler::new()),
+            compiler: Arc::new(compiler),
         }
     }
 

@@ -10,8 +10,8 @@ pub use descriptor::{
     AMDHSA_PROP_ENABLE_SGPR_KERNARG_SEGMENT_PTR, AMDHSA_PROP_ENABLE_WAVEFRONT_SIZE32,
 };
 pub use elf64::{
-    append_amda_sections_to_hsaco, build_hsaco, build_hsaco_with_rodata, parse_hsaco, ElfSection,
-    HsacoImage, IsaTarget, ELF_MAGIC, EM_AMDGPU, NT_AMDGPU_METADATA,
+    append_amda_sections_to_hsaco, build_hsaco, build_hsaco_with_rodata, build_ir_only_hsaco,
+    parse_hsaco, ElfSection, HsacoImage, IsaTarget, ELF_MAGIC, EM_AMDGPU, NT_AMDGPU_METADATA,
 };
 pub use error::ElfError;
 pub use metadata::{
@@ -80,6 +80,97 @@ mod tests {
             .find(|s| s.name == ".text")
             .expect(".text section must exist");
         assert_eq!(text_sec.data, code);
+    }
+
+    #[test]
+    fn ir_only_hsaco_contains_no_machine_code() {
+        let kernels = sample_kernels();
+        let ir_payload = b"AMDA_IR_TEST_PAYLOAD";
+
+        let hsaco = build_ir_only_hsaco(IsaTarget::Gfx1150, &kernels, ir_payload);
+        let parsed = parse_hsaco(&hsaco).expect("IR-only HSACO must parse");
+
+        assert_eq!(parsed.kernels, kernels);
+        assert_eq!(parsed.amda_ir_payload.as_deref(), Some(ir_payload.as_slice()));
+        assert!(parsed.sections.iter().any(|s| s.name == ".text" && s.data.is_empty()));
+        assert!(!parsed.has_machine_code());
+        assert!(!parsed.has_legacy_placeholder_layout());
+    }
+
+    #[test]
+    fn detects_only_the_legacy_placeholder_layout() {
+        let mut kernels = sample_kernels();
+        let mut second_kernel = kernels[0].clone();
+        second_kernel.name = "second".to_owned();
+        second_kernel.symbol = "second.kd".to_owned();
+        second_kernel.group_segment_fixed_size = 512;
+        kernels.push(second_kernel);
+
+        for (isa, endpgm) in [
+            (IsaTarget::Gfx1150, 0xBFB0_0000u32),
+            (IsaTarget::Gfx942, 0xBF81_0000u32),
+        ] {
+            for meta in &mut kernels {
+                meta.wavefront_size = isa.native_wave_size();
+            }
+            let mut placeholder_text = vec![0; 68];
+            placeholder_text[..4].copy_from_slice(&endpgm.to_le_bytes());
+            placeholder_text[64..].copy_from_slice(&endpgm.to_le_bytes());
+            let rodata: Vec<_> = kernels
+                .iter()
+                .enumerate()
+                .flat_map(|(idx, meta)| {
+                    AmdhsaKernelDescriptor::new(
+                        isa,
+                        8,
+                        16,
+                        meta.group_segment_fixed_size,
+                        meta.kernarg_segment_size,
+                        (idx * 64) as i64,
+                    )
+                    .to_bytes()
+                })
+                .collect();
+            let hsaco = build_hsaco_with_rodata(
+                isa,
+                &kernels,
+                Some(&rodata),
+                &placeholder_text,
+                Some(b"IR"),
+            );
+            let parsed = parse_hsaco(&hsaco).expect("legacy placeholder must parse");
+            assert!(parsed.has_machine_code());
+            assert!(parsed.has_legacy_placeholder_layout());
+
+            let single_hsaco = build_hsaco_with_rodata(
+                isa,
+                &kernels[..1],
+                Some(&rodata[..64]),
+                &endpgm.to_le_bytes(),
+                Some(b"IR"),
+            );
+            let single = parse_hsaco(&single_hsaco).expect("single-kernel placeholder must parse");
+            assert!(single.has_legacy_placeholder_layout());
+
+            let mut with_code = parsed.clone();
+            let text = with_code.sections.iter_mut().find(|s| s.name == ".text").unwrap();
+            text.data[4] = 1;
+            assert!(!with_code.has_legacy_placeholder_layout());
+
+            let mut wrong_descriptor = parsed.clone();
+            wrong_descriptor.kernel_descriptors[1].kernel_code_entry_byte_offset = 256;
+            assert!(!wrong_descriptor.has_legacy_placeholder_layout());
+
+            let mut llvm_layout = parsed.clone();
+            let note = llvm_layout.sections.iter_mut().find(|s| s.name == ".note").unwrap();
+            note.name = ".note.amda".to_owned();
+            assert!(!llvm_layout.has_legacy_placeholder_layout());
+
+            let native_noop = build_hsaco(isa, &kernels[..1], &endpgm.to_le_bytes(), None);
+            let native_noop = parse_hsaco(&native_noop).expect("native noop must parse");
+            assert!(native_noop.has_machine_code());
+            assert!(!native_noop.has_legacy_placeholder_layout());
+        }
     }
 
     #[test]

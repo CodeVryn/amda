@@ -278,6 +278,7 @@ pub struct CompiledArtifact {
     /// Selected compilation tier (`Tier0Fast` or `Tier1Optimizing`).
     pub tier: CompileTier,
     /// Packaged AMDGPU HSACO ELF64 binary (with `PT_NOTE`, `.rodata` descriptors, `.text`, and `.amda.ir`).
+    /// IR-only artifacts carry `.amda.ir` and an empty `.text`.
     pub hsaco: Vec<u8>,
     /// Emitted LLVM IR targeting `amdgcn-amd-amdhsa` (populated on Tier 1).
     pub llvm_ir: Option<String>,
@@ -291,10 +292,41 @@ pub struct CompiledArtifact {
     pub cache_hit: bool,
 }
 
+/// Returns whether a code object lacks usable GPU machine code and requires an IR interpreter.
+pub fn hsaco_requires_ir_interpreter(image: &HsacoImage) -> bool {
+    if !image.has_machine_code() {
+        return true;
+    }
+    if !image.has_legacy_placeholder_layout() {
+        return false;
+    }
+    // Older versions emitted a synthetic s_endpgm for every kernel on register exhaustion.
+    // The single-kernel layout can legitimately describe an empty kernel, so inspect its IR as well.
+    // Multiple legacy placeholders are spaced 64 bytes apart; native kernels are aligned to 256 bytes.
+    if image.kernels.len() > 1 {
+        return true;
+    }
+    image
+        .amda_ir_payload
+        .as_deref()
+        .and_then(|bytes| IrModule::from_bytes(bytes).ok())
+        .is_none_or(|ir| {
+            ir.target != image.isa
+                || ir.kernels.len() != image.kernels.len()
+                || ir.kernels.iter().any(|kernel| {
+                    kernel
+                        .insts
+                        .iter()
+                        .any(|inst| !matches!(&inst.op, IrOp::Label(_) | IrOp::Return))
+                })
+        })
+}
+
 /// Top-level compiler driver coordinating parsing, IR lowering, tiered codegen, and caching.
 pub struct Compiler {
     cache: ArtifactCache,
     auto_tiers: RwLock<HashMap<[u8; 32], CompileTier>>,
+    allow_ir_only_fallback: bool,
 }
 
 impl Default for Compiler {
@@ -309,6 +341,7 @@ impl Compiler {
         Self {
             cache: ArtifactCache::from_env(),
             auto_tiers: RwLock::new(HashMap::new()),
+            allow_ir_only_fallback: false,
         }
     }
 
@@ -317,7 +350,15 @@ impl Compiler {
         Self {
             cache: ArtifactCache::new(cache_dir),
             auto_tiers: RwLock::new(HashMap::new()),
+            allow_ir_only_fallback: false,
         }
+    }
+
+    /// Allows IR-only artifacts on native register exhaustion for IR interpretation or inspection.
+    /// By default, compilation requires executable GPU machine code.
+    pub fn with_ir_only_fallback(mut self) -> Self {
+        self.allow_ir_only_fallback = true;
+        self
     }
 
     /// Returns artifact cache hit/miss counters.
@@ -325,14 +366,38 @@ impl Compiler {
         self.cache.stats()
     }
 
-    /// Returns `true` when a Tier 1 HSACO for `(target, source)` already exists in AOT or cache.
+    /// Returns `true` when a reusable Tier 1 HSACO for `(target, source)` exists in AOT or cache.
     pub fn has_tier1_aot_or_cached(&self, target: IsaTarget, source: &[u8]) -> bool {
+        let is_usable = |hsaco: Vec<u8>| {
+            parse_hsaco(&hsaco)
+                .is_ok_and(|image| image.isa == target && self.can_reuse_cached_hsaco(&image))
+        };
         let aot_key = ArtifactCache::compute_aot_key(target, CompileTier::Tier1Optimizing, source);
-        if probe_aot_exists(&aot_key) {
+        if aot::lookup_aot_artifact(&aot_key, |hsaco| is_usable(hsaco).then_some(())).is_some() {
             return true;
         }
         let cache_key = ArtifactCache::compute_key(target, CompileTier::Tier1Optimizing, source);
-        self.cache.probe_cached(&cache_key).is_some()
+        self.cache.probe_cached(&cache_key).is_some_and(is_usable)
+    }
+
+    fn can_reuse_cached_hsaco(&self, image: &HsacoImage) -> bool {
+        if self.allow_ir_only_fallback && !image.has_machine_code() {
+            return image.amda_ir_payload.is_some();
+        }
+        !hsaco_requires_ir_interpreter(image)
+    }
+
+    fn cache_compiled_artifact(
+        &self,
+        key: [u8; 32],
+        artifact: &CompiledArtifact,
+    ) -> Result<(), CompileError> {
+        if self.allow_ir_only_fallback && artifact.regalloc.iter().any(|r| r.code_bytes == 0) {
+            self.cache.put_memory_only(key, &artifact.hsaco);
+            Ok(())
+        } else {
+            self.cache.put(key, &artifact.hsaco)
+        }
     }
 
     /// Compiles UTF-8 PTX assembly using [`TierPolicy::from_env`].
@@ -363,13 +428,12 @@ impl Compiler {
 
         if let Some(tier) = known_tier {
             let aot_key = ArtifactCache::compute_aot_key(target, tier, ptx_src.as_bytes());
-            if let Some(aot_hsaco) = lookup_aot_hsaco(&aot_key) {
-                if let Ok(art) =
-                    self.hydrate_cached_artifact(aot_hsaco, Some(ptx_src), None, target, tier)
-                {
-                    self.cache.record_hit();
-                    return Ok(art);
-                }
+            if let Some(art) = aot::lookup_aot_artifact(&aot_key, |hsaco| {
+                self.hydrate_cached_artifact(hsaco, Some(ptx_src), None, target, tier)
+                    .ok()
+            }) {
+                self.cache.record_hit();
+                return Ok(art);
             }
             let key = ArtifactCache::compute_key(target, tier, ptx_src.as_bytes());
             if let Some(cached_hsaco) = self.cache.get(&key) {
@@ -382,27 +446,22 @@ impl Compiler {
             let ptx_mod = parse_ptx(ptx_src)?;
             let ir = lower_ptx_to_ir(&ptx_mod, target)?;
             let artifact = self.emit_ir_for_tier(ir, target, tier, false)?;
-            self.cache.put(key, &artifact.hsaco)?;
+            self.cache_compiled_artifact(key, &artifact)?;
             return Ok(artifact);
         }
 
         let auto_key = compute_auto_key(target, ptx_src.as_bytes());
         for &aot_tier in &[CompileTier::Tier1Optimizing, CompileTier::Tier0Fast] {
             let aot_key = ArtifactCache::compute_aot_key(target, aot_tier, ptx_src.as_bytes());
-            if let Some(aot_hsaco) = lookup_aot_hsaco(&aot_key) {
-                if let Ok(art) = self.hydrate_cached_artifact(
-                    aot_hsaco,
-                    Some(ptx_src),
-                    None,
-                    target,
-                    aot_tier,
-                ) {
-                    if let Ok(mut g) = self.auto_tiers.write() {
-                        g.insert(auto_key, aot_tier);
-                    }
-                    self.cache.record_hit();
-                    return Ok(art);
+            if let Some(art) = aot::lookup_aot_artifact(&aot_key, |hsaco| {
+                self.hydrate_cached_artifact(hsaco, Some(ptx_src), None, target, aot_tier)
+                    .ok()
+            }) {
+                if let Ok(mut g) = self.auto_tiers.write() {
+                    g.insert(auto_key, aot_tier);
                 }
+                self.cache.record_hit();
+                return Ok(art);
             }
         }
 
@@ -454,7 +513,7 @@ impl Compiler {
         self.cache.record_miss();
 
         let artifact = self.emit_ir_for_tier(ir, target, tier, false)?;
-        self.cache.put(key, &artifact.hsaco)?;
+        self.cache_compiled_artifact(key, &artifact)?;
         Ok(artifact)
     }
 
@@ -467,11 +526,12 @@ impl Compiler {
     ) -> Result<CompiledArtifact, CompileError> {
         let ir_bytes = ir.to_bytes();
         let aot_key = ArtifactCache::compute_aot_key(target, tier, &ir_bytes);
-        if let Some(aot_hsaco) = lookup_aot_hsaco(&aot_key) {
-            if let Ok(art) = self.hydrate_cached_artifact(aot_hsaco, None, Some(ir), target, tier) {
-                self.cache.record_hit();
-                return Ok(art);
-            }
+        if let Some(art) = aot::lookup_aot_artifact(&aot_key, |hsaco| {
+            self.hydrate_cached_artifact(hsaco, None, Some(ir), target, tier)
+                .ok()
+        }) {
+            self.cache.record_hit();
+            return Ok(art);
         }
         let key = ArtifactCache::compute_key(target, tier, &ir_bytes);
         if let Some(cached_hsaco) = self.cache.get(&key) {
@@ -483,7 +543,7 @@ impl Compiler {
         }
 
         let artifact = self.emit_ir_for_tier(ir.clone(), target, tier, false)?;
-        self.cache.put(key, &artifact.hsaco)?;
+        self.cache_compiled_artifact(key, &artifact)?;
         Ok(artifact)
     }
 
@@ -533,13 +593,12 @@ impl Compiler {
         };
         for &aot_tier in aot_candidates {
             let aot_key = ArtifactCache::compute_aot_key(target, aot_tier, &key_payload);
-            if let Some(aot_hsaco) = lookup_aot_hsaco(&aot_key) {
-                if let Ok(art) =
-                    self.hydrate_cached_artifact(aot_hsaco, None, Some(&ir), target, aot_tier)
-                {
-                    self.cache.record_hit();
-                    return Ok(art);
-                }
+            if let Some(art) = aot::lookup_aot_artifact(&aot_key, |hsaco| {
+                self.hydrate_cached_artifact(hsaco, None, Some(&ir), target, aot_tier)
+                    .ok()
+            }) {
+                self.cache.record_hit();
+                return Ok(art);
             }
         }
         let threshold = promote_threshold_from_env();
@@ -554,7 +613,7 @@ impl Compiler {
         }
 
         let artifact = self.emit_ir_for_tier(ir, target, tier, false)?;
-        self.cache.put(key, &artifact.hsaco)?;
+        self.cache_compiled_artifact(key, &artifact)?;
         Ok(artifact)
     }
 
@@ -584,13 +643,12 @@ impl Compiler {
         };
         for &cand_tier in tier_candidates {
             let aot_key = ArtifactCache::compute_aot_key(target, cand_tier, &key_payload);
-            if let Some(aot_hsaco) = lookup_aot_hsaco(&aot_key) {
-                if let Ok(art) =
-                    self.hydrate_cached_artifact(aot_hsaco, None, None, target, cand_tier)
-                {
-                    self.cache.record_hit();
-                    return Ok(art);
-                }
+            if let Some(art) = aot::lookup_aot_artifact(&aot_key, |hsaco| {
+                self.hydrate_cached_artifact(hsaco, None, None, target, cand_tier)
+                    .ok()
+            }) {
+                self.cache.record_hit();
+                return Ok(art);
             }
         }
         // Probe memory & disk cache before lexing/parsing a single byte of PTX.
@@ -645,6 +703,11 @@ impl Compiler {
                 "cached HSACO ISA mismatch: got {}, expected {target}",
                 parsed.isa
             )));
+        }
+        if !self.can_reuse_cached_hsaco(&parsed) {
+            return Err(CompileError::InvalidFatbin(
+                "cached HSACO lacks usable GPU machine code".to_owned(),
+            ));
         }
         let ir = if let Some(payload) = &parsed.amda_ir_payload {
             IrModule::from_bytes(payload)?
@@ -856,8 +919,8 @@ impl Compiler {
         }
 
         let ir_bytes = ir.to_bytes();
-        // External LLVM unavailable or disabled on Tier 1: try Tier 0 machine codegen as fallback,
-        // and gracefully emit placeholder descriptors + s_endpgm if Tier 0 register caps are exceeded.
+        // If LLVM is unavailable or codegen fails, try Tier 0 machine codegen as fallback.
+        // Register exhaustion is an error unless the caller explicitly permits IR-only artifacts.
         // Drop any Tier-1-only `__amda_wp64` companion metadata since Tier 0 only emits base kernels.
         let metas = base_metas;
         match compile_tier0_native(&ir, target) {
@@ -880,47 +943,11 @@ impl Compiler {
                     cache_hit,
                 })
             }
-            Err(err) if crate::backend::regalloc::is_regalloc_exhausted(&err) => {
-                let endpgm = fallback_endpgm_bytes(target);
-                let mut placeholder_text = Vec::with_capacity(ir.kernels.len().max(1) * 64);
-                let mut placeholder_rodata = Vec::with_capacity(ir.kernels.len() * 64);
-                let mut descriptors = Vec::with_capacity(ir.kernels.len());
-
-                for kernel in &ir.kernels {
-                    while !placeholder_text.len().is_multiple_of(64) {
-                        placeholder_text.push(0);
-                    }
-                    let entry_off = placeholder_text.len() as i64;
-                    placeholder_text.extend_from_slice(&endpgm);
-                    let kd = AmdhsaKernelDescriptor::new(
-                        target,
-                        8,
-                        16,
-                        kernel.shared_bytes,
-                        kernel.metadata.kernarg_segment_size,
-                        entry_off,
-                    );
-                    placeholder_rodata.extend_from_slice(&kd.to_bytes());
-                    descriptors.push(kd);
-                }
-                if placeholder_text.is_empty() {
-                    placeholder_text.extend_from_slice(&endpgm);
-                }
-
-                let hsaco = build_hsaco_with_rodata(
-                    target,
-                    &metas,
-                    Some(&placeholder_rodata),
-                    &placeholder_text,
-                    Some(&ir_bytes),
-                );
-                let regalloc = synthesize_regalloc_from_descriptors(
-                    target,
-                    &descriptors,
-                    placeholder_text.len(),
-                    &ir,
-                    None,
-                );
+            Err(err)
+                if self.allow_ir_only_fallback && crate::backend::regalloc::is_regalloc_exhausted(&err) =>
+            {
+                let hsaco = amda_elf::build_ir_only_hsaco(target, &metas, &ir_bytes);
+                let regalloc = synthesize_regalloc_from_descriptors(target, &[], 0, &ir, None);
                 Ok(CompiledArtifact {
                     tier,
                     hsaco,
@@ -990,6 +1017,11 @@ impl Compiler {
                     "HSACO target ISA mismatch: image is {}, expected {target}",
                     parsed.isa
                 )));
+            }
+            if !self.allow_ir_only_fallback && hsaco_requires_ir_interpreter(&parsed) {
+                return Err(CompileError::InvalidFatbin(
+                    "HSACO lacks usable GPU machine code".to_owned(),
+                ));
             }
             let ir = if let Some(payload) = &parsed.amda_ir_payload {
                 IrModule::from_bytes(payload)?
@@ -1765,6 +1797,7 @@ fn compute_auto_key(target: IsaTarget, source: &[u8]) -> [u8; 32] {
     sha256(&buf)
 }
 
+#[cfg(test)]
 const fn fallback_endpgm_bytes(target: IsaTarget) -> [u8; 4] {
     if target.is_gfx11_family() || target.is_gfx12_family() {
         0xBFB0_0000u32.to_le_bytes()
@@ -1909,7 +1942,9 @@ fn synthesize_regalloc_from_descriptors(
         .into_iter()
         .enumerate()
         .map(|(idx, kname)| {
-            let (sgpr_count, vgpr_count, code_bytes) = if let Some(kd) = descriptors.get(idx) {
+            let (sgpr_count, vgpr_count, code_bytes) = if total_text_bytes == 0 {
+                (0, 0, 0)
+            } else if let Some(kd) = descriptors.get(idx) {
                 let vgprs = (kd.granulated_vgprs() + 1) * vgpr_gran_step;
                 let sgprs = if target.is_rdna() {
                     16
@@ -1928,7 +1963,9 @@ fn synthesize_regalloc_from_descriptors(
                 (16, 8, (total_text_bytes / n_kernels).max(4))
             };
 
-            let estimated_waves_per_simd = if target.is_rdna() {
+            let estimated_waves_per_simd = if total_text_bytes == 0 {
+                0
+            } else if target.is_rdna() {
                 let gran = vgpr_count.max(1).div_ceil(8) * 8;
                 (1536 / gran).clamp(1, 16)
             } else {
@@ -2395,8 +2432,251 @@ mod tests {
     }
 
     #[test]
+    fn strict_tier1_reports_register_exhaustion_without_llvm() {
+        let _guard = crate::llvm_toolchain::DisableExternalLlvmGuard::new();
+        let compiler = Compiler::with_cache_dir(None);
+        let error = compiler
+            .compile_ptx_with_policy(
+                &build_high_sgpr_pressure_ptx(),
+                IsaTarget::Gfx1100,
+                TierPolicy::ForceTier1,
+            )
+            .expect_err("native register exhaustion must be returned to the caller");
+        assert!(crate::backend::regalloc::is_regalloc_exhausted(&error));
+    }
+
+    fn temporary_artifact_path(name: &str) -> PathBuf {
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("amda-{name}-{}-{timestamp}", std::process::id()))
+    }
+
+    #[test]
+    fn mock_tier1_ir_only_fallback_is_cached_only_in_memory() {
+        let _guard = crate::llvm_toolchain::DisableExternalLlvmGuard::new();
+        let cache_dir = temporary_artifact_path("mock-ir-cache");
+        let compiler = Compiler::with_cache_dir(Some(cache_dir.clone())).with_ir_only_fallback();
+        let ptx = build_high_sgpr_pressure_ptx();
+        let target = IsaTarget::Gfx1100;
+        let artifact = compiler
+            .compile_ptx_with_policy(&ptx, target, TierPolicy::ForceTier1)
+            .expect("an interpreter may execute IR when native register allocation fails");
+        let image = parse_hsaco(&artifact.hsaco).unwrap();
+        assert!(hsaco_requires_ir_interpreter(&image));
+        assert!(!image.has_machine_code());
+        assert!(image.amda_ir_payload.is_some());
+        assert!(!artifact.cache_hit);
+        assert_eq!(artifact.regalloc[0].code_bytes, 0);
+        assert!(!cache_dir.exists());
+
+        let warm = compiler
+            .compile_ptx_with_policy(&ptx, target, TierPolicy::ForceTier1)
+            .unwrap();
+        assert!(warm.cache_hit);
+        assert_eq!(warm.hsaco, artifact.hsaco);
+        assert_eq!(warm.regalloc[0].code_bytes, 0);
+
+        let strict = Compiler::with_cache_dir(None);
+        assert!(strict.compile_module_artifact(&artifact.hsaco, target).is_err());
+        assert!(compiler.compile_module_artifact(&artifact.hsaco, target).is_ok());
+    }
+
+    // Reconstruct the synthetic HSACO generated by earlier versions on native register exhaustion.
+    fn legacy_placeholder_hsaco(ptx: &str, target: IsaTarget) -> Vec<u8> {
+        let ir = lower_ptx_to_ir(&parse_ptx(ptx).unwrap(), target).unwrap();
+        let mut metas = Vec::new();
+        let mut descriptors = Vec::new();
+        let mut text = vec![0; (ir.kernels.len() - 1) * 64 + 4];
+        for (index, kernel) in ir.kernels.iter().enumerate() {
+            let entry_offset = index * 64;
+            text[entry_offset..entry_offset + 4].copy_from_slice(&fallback_endpgm_bytes(target));
+            metas.push(kernel.metadata.clone());
+            descriptors.extend_from_slice(
+                &AmdhsaKernelDescriptor::new(
+                    target,
+                    8,
+                    16,
+                    kernel.shared_bytes,
+                    kernel.metadata.kernarg_segment_size,
+                    entry_offset as i64,
+                )
+                .to_bytes(),
+            );
+        }
+        build_hsaco_with_rodata(
+            target,
+            &metas,
+            Some(&descriptors),
+            &text,
+            Some(&ir.to_bytes()),
+        )
+    }
+
+    #[test]
+    fn legacy_placeholder_cache_entry_is_recompiled() {
+        let _guard = crate::llvm_toolchain::DisableExternalLlvmGuard::new();
+        let cache_dir = temporary_artifact_path("legacy-placeholder-cache");
+        let target = IsaTarget::Gfx1100;
+        let key = ArtifactCache::compute_key(
+            target,
+            CompileTier::Tier1Optimizing,
+            VECTOR_ADD_PTX.as_bytes(),
+        );
+        let legacy = legacy_placeholder_hsaco(VECTOR_ADD_PTX, target);
+        let image = parse_hsaco(&legacy).unwrap();
+        assert!(image.has_legacy_placeholder_layout());
+        assert!(hsaco_requires_ir_interpreter(&image));
+        let seed = Compiler::with_cache_dir(Some(cache_dir.clone()));
+        seed.cache.put(key, &legacy).unwrap();
+
+        let compiler = Compiler::with_cache_dir(Some(cache_dir.clone()));
+        assert!(!compiler.has_tier1_aot_or_cached(target, VECTOR_ADD_PTX.as_bytes()));
+        assert!(compiler.compile_module_artifact(&legacy, target).is_err());
+
+        let artifact = compiler
+            .compile_ptx_with_policy(VECTOR_ADD_PTX, target, TierPolicy::ForceTier1)
+            .unwrap();
+        assert!(!artifact.cache_hit);
+        assert!(artifact.native_asm.is_some());
+
+        let fresh = Compiler::with_cache_dir(Some(cache_dir.clone()));
+        let warm = fresh
+            .compile_ptx_with_policy(VECTOR_ADD_PTX, target, TierPolicy::ForceTier1)
+            .unwrap();
+        assert!(warm.cache_hit);
+        assert_eq!(warm.hsaco, artifact.hsaco);
+        assert!(!hsaco_requires_ir_interpreter(&parse_hsaco(&warm.hsaco).unwrap()));
+        std::fs::remove_file(cache_dir.join(format!("{}.hsaco", to_hex(&key)))).unwrap();
+        std::fs::remove_dir(cache_dir).unwrap();
+    }
+
+    fn write_test_aot_bundle(name: &str, key: [u8; 32], target: IsaTarget, hsaco: Vec<u8>) -> PathBuf {
+        let mut builder = AotBundleBuilder::new();
+        builder.insert(key, target, CompileTier::Tier1Optimizing, hsaco);
+        let (bytes, _) = builder.finish().unwrap();
+        let bundle_path = temporary_artifact_path(name).with_extension("amda-aot");
+        std::fs::write(&bundle_path, bytes).unwrap();
+        bundle_path
+    }
+
+    // The calling test holds DisableExternalLlvmGuard while modifying the environment.
+    fn with_test_aot_bundles<T>(bundles: &[PathBuf], test: impl FnOnce() -> T) -> T {
+        let previous_bundles = std::env::var_os("AMDA_AOT_BUNDLE");
+        let previous_disable_aot = std::env::var_os("AMDA_DISABLE_AOT");
+        let mut paths = bundles.to_vec();
+        if let Some(previous) = &previous_bundles {
+            paths.extend(std::env::split_paths(previous));
+        }
+        std::env::set_var("AMDA_AOT_BUNDLE", std::env::join_paths(paths).unwrap());
+        std::env::remove_var("AMDA_DISABLE_AOT");
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(test));
+
+        match previous_bundles {
+            Some(value) => std::env::set_var("AMDA_AOT_BUNDLE", value),
+            None => std::env::remove_var("AMDA_AOT_BUNDLE"),
+        }
+        match previous_disable_aot {
+            Some(value) => std::env::set_var("AMDA_DISABLE_AOT", value),
+            None => std::env::remove_var("AMDA_DISABLE_AOT"),
+        }
+        for path in bundles {
+            std::fs::remove_file(path).unwrap();
+        }
+        result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
+
+    #[test]
+    fn legacy_placeholder_aot_entry_is_recompiled() {
+        let _guard = crate::llvm_toolchain::DisableExternalLlvmGuard::new();
+        let ptx = VECTOR_ADD_PTX.replace("vector_add", "legacy_aot_cache_test");
+        let target = IsaTarget::Gfx1100;
+        let tier = CompileTier::Tier1Optimizing;
+        let key = ArtifactCache::compute_aot_key(target, tier, ptx.as_bytes());
+        let legacy = legacy_placeholder_hsaco(&ptx, target);
+        let bundle = write_test_aot_bundle("legacy-placeholder", key, target, legacy);
+
+        with_test_aot_bundles(&[bundle], || {
+            let compiler = Compiler::with_cache_dir(None);
+            assert!(probe_aot_exists(&key));
+            assert!(!compiler.has_tier1_aot_or_cached(target, ptx.as_bytes()));
+            let artifact = compiler
+                .compile_ptx_with_policy(&ptx, target, TierPolicy::ForceTier1)
+                .expect("legacy AOT placeholder must be recompiled");
+            assert!(!artifact.cache_hit);
+            assert!(artifact.native_asm.is_some());
+            assert!(!hsaco_requires_ir_interpreter(&parse_hsaco(&artifact.hsaco).unwrap()));
+        });
+    }
+
+    #[test]
+    fn legacy_placeholder_aot_entry_does_not_hide_valid_later_bundle() {
+        let _guard = crate::llvm_toolchain::DisableExternalLlvmGuard::new();
+        let ptx = VECTOR_ADD_PTX.replace("vector_add", "legacy_aot_precedence_test");
+        let target = IsaTarget::Gfx1100;
+        let tier = CompileTier::Tier1Optimizing;
+        let key = ArtifactCache::compute_aot_key(target, tier, ptx.as_bytes());
+        let legacy = legacy_placeholder_hsaco(&ptx, target);
+        let valid = Compiler::with_cache_dir(None)
+            .compile_ptx_with_policy(&ptx, target, TierPolicy::ForceTier1)
+            .unwrap();
+        assert!(valid.native_asm.is_some());
+        let first = write_test_aot_bundle("legacy-first", key, target, legacy.clone());
+        let second = write_test_aot_bundle("native-second", key, target, valid.hsaco.clone());
+
+        with_test_aot_bundles(&[first, second], || {
+            // Raw lookup retains bundle precedence; the compiler must find the usable artifact.
+            assert_eq!(lookup_aot_hsaco(&key).unwrap(), legacy);
+            let compiler = Compiler::with_cache_dir(None);
+            assert!(compiler.has_tier1_aot_or_cached(target, ptx.as_bytes()));
+            let warm = compiler
+                .compile_ptx_with_policy(&ptx, target, TierPolicy::ForceTier1)
+                .unwrap();
+            assert!(warm.cache_hit);
+            assert_eq!(warm.hsaco, valid.hsaco);
+            assert!(!hsaco_requires_ir_interpreter(&parse_hsaco(&warm.hsaco).unwrap()));
+        });
+    }
+
+    #[test]
+    fn legacy_placeholder_layout_can_describe_a_valid_noop() {
+        const PTX: &str = "\n.version 7.8\n.target sm_80\n.address_size 64\n.visible .entry noop() { ret; }\n";
+        let compiler = Compiler::with_cache_dir(None);
+        let target = IsaTarget::Gfx1100;
+        let legacy = legacy_placeholder_hsaco(PTX, target);
+        let image = parse_hsaco(&legacy).unwrap();
+        assert!(image.has_legacy_placeholder_layout());
+        assert!(!hsaco_requires_ir_interpreter(&image));
+        assert!(compiler.compile_module_artifact(&legacy, target).is_ok());
+    }
+
+    #[test]
+    fn legacy_multi_kernel_placeholders_are_not_native_noops() {
+        const PTX: &str = "\n.version 7.8\n.target sm_80\n.address_size 64\n.visible .entry noop1() { ret; }\n.visible .entry noop2() { ret; }\n";
+        let compiler = Compiler::with_cache_dir(None);
+        let target = IsaTarget::Gfx1100;
+        let legacy = legacy_placeholder_hsaco(PTX, target);
+        let image = parse_hsaco(&legacy).unwrap();
+        assert!(image.has_legacy_placeholder_layout());
+        assert!(hsaco_requires_ir_interpreter(&image));
+        assert!(compiler.compile_module_artifact(&legacy, target).is_err());
+
+        let native = compiler.compile_ptx_with_policy(PTX, target, TierPolicy::ForceTier0).unwrap();
+        let image = parse_hsaco(&native.hsaco).unwrap();
+        assert!(!image.has_legacy_placeholder_layout());
+        assert!(!hsaco_requires_ir_interpreter(&image));
+        assert!(compiler.compile_module_artifact(&native.hsaco, target).is_ok());
+    }
+
+    #[test]
     fn tier1_and_warm_cache_bypass_tier0_regalloc_cap() {
         let _env_lock = crate::llvm_toolchain::read_external_llvm_env_lock();
+        if !crate::cache::tier1_has_external_llvm() {
+            // The test above covers register exhaustion when external LLVM is unavailable.
+            return;
+        }
         let high_sgpr_ptx = build_high_sgpr_pressure_ptx();
         let compiler = Compiler::with_cache_dir(None);
 

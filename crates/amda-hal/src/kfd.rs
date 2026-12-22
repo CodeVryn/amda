@@ -1470,6 +1470,12 @@ pub fn compute_hsaco_load_layout(image: &HsacoImage) -> Result<HsacoLoadLayout, 
             "HSACO lacks .text machine code section".to_owned(),
         ));
     }
+    if amda_compiler::hsaco_requires_ir_interpreter(image) {
+        return Err(HalError::InvalidCodeObject(
+            "HSACO requires the MockBackend IR interpreter and cannot run on KFD hardware"
+                .to_owned(),
+        ));
+    }
 
     let text_sh_addr = text_sec.map_or(0, |s| s.addr);
     let rodata_sh_addr = rodata_sec.map_or(0, |s| s.addr);

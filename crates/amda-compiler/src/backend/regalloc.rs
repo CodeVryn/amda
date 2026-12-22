@@ -65,6 +65,7 @@ pub struct RegAllocSummary {
 #[derive(Debug, Clone)]
 pub struct KernelAllocation {
     pub divergence: Vec<Divergence>,
+    /// Physical assignments for referenced IR registers. Entries for unused registers are unspecified.
     pub reg_map: Vec<PhysReg>,
     /// Entry EXEC for each divergent loop, live from its header through its back edge.
     pub loop_masks: HashMap<String, u8>,
@@ -382,11 +383,7 @@ pub fn allocate_registers(
     let mut intervals: Vec<(usize, usize, usize)> = (0..n_regs)
         // A declared register that never occurs in an instruction needs no physical register.
         .filter(|&idx| first_use[idx] != usize::MAX)
-        .map(|idx| {
-            let s = first_use[idx];
-            let e = last_use[idx].max(s);
-            (s, e, idx)
-        })
+        .map(|idx| (first_use[idx], last_use[idx], idx))
         .collect();
     // Allocate saved EXEC like a predicate. Nested loops need distinct masks,
     // and a surrounding forward branch may already own s[8:9].

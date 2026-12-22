@@ -434,17 +434,27 @@ pub fn probe_aot_exists(key: &[u8; 32]) -> bool {
 /// Looks up and LZ4-decompresses `key` from external (`AMDA_AOT_BUNDLE` / `<prefix>/share/amda/aot`)
 /// or embedded (`core_builtin.amda-aot`) bundles.
 pub fn lookup_aot_hsaco(key: &[u8; 32]) -> Option<Vec<u8>> {
+    lookup_aot_artifact(key, Some)
+}
+
+/// Searches AOT bundles in precedence order, continuing if the caller rejects an artifact.
+pub(crate) fn lookup_aot_artifact<T>(
+    key: &[u8; 32],
+    mut accept: impl FnMut(Vec<u8>) -> Option<T>,
+) -> Option<T> {
     if !aot_enabled() {
         return None;
     }
     for path in discover_external_bundle_paths() {
         if let Some(idx) = load_cached_external_bundle(&path) {
             if let Some(hsaco) = idx.get(key) {
-                return Some(hsaco);
+                if let Some(artifact) = accept(hsaco) {
+                    return Some(artifact);
+                }
             }
         }
     }
-    embedded_aot().and_then(|idx| idx.get(key))
+    embedded_aot().and_then(|idx| idx.get(key)).and_then(accept)
 }
 
 /// Summarizes embedded and external `.amda-aot` bundles for `amda info`.

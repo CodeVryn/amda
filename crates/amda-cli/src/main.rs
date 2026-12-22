@@ -475,7 +475,11 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
 
     let path = input_path.ok_or("missing <file.ptx> path")?;
     let raw_bytes = fs::read(&path).map_err(|e| format!("read '{path}': {e}"))?;
-    let compiler = Compiler::new();
+    let compiler = if matches!(emit, EmitKind::Llvm | EmitKind::Ir) {
+        Compiler::new().with_ir_only_fallback()
+    } else {
+        Compiler::new()
+    };
     let art = match amda_compiler::inspect_module_bytes(&raw_bytes).map_err(|e| e.to_string())? {
         amda_compiler::ExtractedInput::RawPtx(ptx_src) => compiler
             .compile_ptx_with_policy(ptx_src, target, policy)
@@ -2053,6 +2057,10 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
                 continue;
             };
             if targets.contains(&parsed.isa) {
+                if amda_compiler::hsaco_requires_ir_interpreter(&parsed) {
+                    eprintln!("Skipping HSACO without executable kernel code: {}", p.display());
+                    continue;
+                }
                 builder.insert(key, parsed.isa, CompileTier::Tier1Optimizing, hsaco);
             }
         }
@@ -2887,6 +2895,33 @@ mod tests {
             .expect("seed Tier 0 HSACO");
         assert!(!seeded.cache_hit);
 
+        // A cache with interpreter-only kernels must not export them as executable AOT code.
+        let metadata = [seeded.ir.kernels[0].metadata.clone()];
+        let ir_bytes = seeded.ir.to_bytes();
+        let descriptor = amda_elf::AmdhsaKernelDescriptor::new(
+            IsaTarget::Gfx1151,
+            8,
+            16,
+            metadata[0].group_segment_fixed_size,
+            metadata[0].kernarg_segment_size,
+            0,
+        );
+        let legacy = amda_elf::build_hsaco_with_rodata(
+            IsaTarget::Gfx1151,
+            &metadata,
+            Some(&descriptor.to_bytes()),
+            &0xBFB0_0000u32.to_le_bytes(),
+            Some(&ir_bytes),
+        );
+        let ir_only = amda_elf::build_ir_only_hsaco(IsaTarget::Gfx1151, &metadata, &ir_bytes);
+        for (key, hsaco) in [([0x55; 32], legacy), ([0xAA; 32], ir_only)] {
+            fs::write(
+                cache_dir.join(format!("{}.hsaco", amda_compiler::to_hex(&key))),
+                hsaco,
+            )
+            .expect("seed interpreter-only cache artifact");
+        }
+
         let cache_bundle = tmp.join("from_cache.amda-aot");
         cmd_bundle(&[
             "--from-cache".to_owned(),
@@ -2897,6 +2932,8 @@ mod tests {
             cache_bundle.to_string_lossy().into_owned(),
         ])
         .expect("bundle --from-cache");
+        let index = AotIndex::from_bytes(fs::read(&cache_bundle).unwrap()).unwrap();
+        assert_eq!(index.len(), 1, "only the executable artifact may be exported");
         cmd_bundle(&[
             "--inspect".to_owned(),
             cache_bundle.to_string_lossy().into_owned(),

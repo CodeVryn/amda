@@ -247,11 +247,16 @@ impl ArtifactCache {
         None
     }
 
-    /// Stores a compiled HSACO artifact under `key` in memory and on disk (if configured).
-    pub fn put(&self, key: [u8; 32], hsaco: &[u8]) -> Result<(), CompileError> {
+    /// Stores an artifact only for the lifetime of this compiler.
+    pub(crate) fn put_memory_only(&self, key: [u8; 32], hsaco: &[u8]) {
         if let Ok(mut guard) = self.mem.write() {
             guard.insert(key, hsaco.to_vec());
         }
+    }
+
+    /// Stores a compiled HSACO artifact under `key` in memory and on disk (if configured).
+    pub fn put(&self, key: [u8; 32], hsaco: &[u8]) -> Result<(), CompileError> {
+        self.put_memory_only(key, hsaco);
         if let Some(dir) = &self.disk_dir {
             fs::create_dir_all(dir)
                 .map_err(|e| CompileError::CacheIo(format!("create cache dir: {e}")))?;

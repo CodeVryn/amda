@@ -301,6 +301,69 @@ pub struct HsacoImage {
     pub amda_ir_payload: Option<Vec<u8>>,
 }
 
+impl HsacoImage {
+    /// Returns whether the image contains bytes in its machine-code section.
+    pub fn has_machine_code(&self) -> bool {
+        self.sections
+            .iter()
+            .any(|section| section.name == ".text" && !section.data.is_empty())
+    }
+
+    /// Recognizes the exact layout used by the old interpreter fallback builder.
+    /// An actual no-op kernel can have this layout too, so callers must inspect its IR
+    /// before treating it as a failed compilation.
+    pub fn has_legacy_placeholder_layout(&self) -> bool {
+        let expected_sections = [
+            ("", SHT_NULL, 0),
+            (".text", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR),
+            (".rodata", SHT_PROGBITS, SHF_ALLOC),
+            (".note", SHT_NOTE, 0),
+            (".amda.ir", SHT_PROGBITS, 0),
+            (".shstrtab", SHT_STRTAB, 0),
+        ];
+        if self.kernels.is_empty()
+            || self.amda_ir_payload.is_none()
+            || self.kernel_descriptors.len() != self.kernels.len()
+            || !self
+                .sections
+                .iter()
+                .map(|section| (section.name.as_str(), section.sh_type, section.sh_flags))
+                .eq(expected_sections)
+        {
+            return false;
+        }
+
+        let text = &self.sections[1].data;
+        let groups = text.chunks(64);
+        let endpgm = s_endpgm_bytes(self.isa);
+        if text.len() % 64 != endpgm.len() || groups.len() != self.kernels.len() {
+            return false;
+        }
+
+        for (index, ((code, meta), descriptor)) in groups
+            .zip(&self.kernels)
+            .zip(&self.kernel_descriptors)
+            .enumerate()
+        {
+            if !code.starts_with(&endpgm) || code[endpgm.len()..].iter().any(|&byte| byte != 0) {
+                return false;
+            }
+            let expected = AmdhsaKernelDescriptor::new(
+                self.isa,
+                8,
+                16,
+                meta.group_segment_fixed_size,
+                meta.kernarg_segment_size,
+                (index * 64) as i64,
+            );
+            if *descriptor != expected {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 /// Parses an AMDGPU HSACO ELF64 byte image, validating ELF headers and decoding `.note` metadata.
 pub fn parse_hsaco(bytes: &[u8]) -> Result<HsacoImage, ElfError> {
     if bytes.len() < ELF64_EHDR_SIZE {
@@ -465,6 +528,42 @@ pub fn build_hsaco_with_rodata(
     code_bytes: &[u8],
     amda_ir_payload: Option<&[u8]>,
 ) -> Vec<u8> {
+    let fallback_endpgm = s_endpgm_bytes(isa);
+    let text_data = if code_bytes.is_empty() {
+        &fallback_endpgm[..]
+    } else {
+        code_bytes
+    };
+    build_hsaco_image(isa, kernels, rodata_bytes, text_data, amda_ir_payload)
+}
+
+/// Builds an HSACO containing serialized AMDA IR for interpretation, with no machine code.
+/// The empty `.text` section makes this artifact unsuitable for GPU execution.
+pub fn build_ir_only_hsaco(
+    isa: IsaTarget,
+    kernels: &[KernelMetadata],
+    ir_payload: &[u8],
+) -> Vec<u8> {
+    build_hsaco_image(isa, kernels, None, &[], Some(ir_payload))
+}
+
+fn s_endpgm_bytes(isa: IsaTarget) -> [u8; 4] {
+    // Only RDNA3/RDNA3.5/RDNA4 (GFX11/GFX12) renumbered SOPP `s_endpgm` to `0xBFB0_0000`;
+    // CDNA (GFX9) and RDNA2 (`Gfx1030`) both encode `s_endpgm` as `0xBF81_0000`.
+    if isa.is_gfx11_family() || isa.is_gfx12_family() {
+        0xBFB0_0000u32.to_le_bytes()
+    } else {
+        0xBF81_0000u32.to_le_bytes()
+    }
+}
+
+fn build_hsaco_image(
+    isa: IsaTarget,
+    kernels: &[KernelMetadata],
+    rodata_bytes: Option<&[u8]>,
+    text_data: &[u8],
+    amda_ir_payload: Option<&[u8]>,
+) -> Vec<u8> {
     let msgpack = encode_amdhsa_metadata(kernels);
     let note_bytes = build_amdgpu_note(&msgpack);
 
@@ -496,18 +595,6 @@ pub fn build_hsaco_with_rodata(
 
     let text_offset = align_up(headers_end, 16);
     let text_vaddr: u64 = 0x1000;
-    // Only RDNA3/RDNA3.5/RDNA4 (GFX11/GFX12) renumbered SOPP `s_endpgm` to `0xBFB0_0000`;
-    // CDNA (GFX9) and RDNA2 (`Gfx1030`) both encode `s_endpgm` as `0xBF81_0000`.
-    let fallback_endpgm: [u8; 4] = if isa.is_gfx11_family() || isa.is_gfx12_family() {
-        0xBFB0_0000u32.to_le_bytes()
-    } else {
-        0xBF81_0000u32.to_le_bytes()
-    };
-    let text_data = if code_bytes.is_empty() {
-        &fallback_endpgm[..]
-    } else {
-        code_bytes
-    };
 
     let mut cursor = text_offset + text_data.len();
 

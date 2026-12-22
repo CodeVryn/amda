@@ -542,6 +542,96 @@ size_in_bytes 65536
     }
 
     #[test]
+    fn kfd_load_layout_rejects_interpreter_only_artifacts_and_accepts_native_noops() {
+        use amda_compiler::{compile_tier0_native, lower_ptx_to_ir, parse_ptx};
+        use amda_elf::{
+            build_hsaco_with_rodata, build_ir_only_hsaco, parse_hsaco, AmdhsaKernelDescriptor,
+        };
+
+        let store_ptx = parse_ptx(
+            r#"
+                .version 7.8
+                .target sm_80
+                .address_size 64
+                .visible .entry store_value(.param .u64 out) {
+                    .reg .b64 %rd;
+                    .reg .b32 %v;
+                    ld.param.u64 %rd, [out];
+                    mov.u32 %v, 42;
+                    st.global.u32 [%rd], %v;
+                    ret;
+                }
+            "#,
+        )
+        .unwrap();
+        let noop_ptx = parse_ptx(
+            r#"
+                .version 7.8
+                .target sm_80
+                .address_size 64
+                .visible .entry noop() { ret; }
+            "#,
+        )
+        .unwrap();
+
+        for target in [IsaTarget::Gfx1100, IsaTarget::Gfx942] {
+            let ir = lower_ptx_to_ir(&store_ptx, target).unwrap();
+            let meta = ir.kernels[0].metadata.clone();
+            let payload = ir.to_bytes();
+            let descriptor = AmdhsaKernelDescriptor::new(
+                target,
+                8,
+                16,
+                meta.group_segment_fixed_size,
+                meta.kernarg_segment_size,
+                0,
+            );
+            let endpgm = match target {
+                IsaTarget::Gfx1100 => 0xBFB0_0000u32,
+                _ => 0xBF81_0000u32,
+            };
+
+            // The old compiler emitted a synthetic descriptor and a lone s_endpgm for this IR.
+            let legacy = build_hsaco_with_rodata(
+                target,
+                std::slice::from_ref(&meta),
+                Some(&descriptor.to_bytes()),
+                &endpgm.to_le_bytes(),
+                Some(&payload),
+            );
+            let legacy_image = parse_hsaco(&legacy).unwrap();
+            assert!(legacy_image.has_legacy_placeholder_layout());
+            assert!(matches!(
+                compute_hsaco_load_layout(&legacy_image),
+                Err(HalError::InvalidCodeObject(_))
+            ));
+
+            let mock_only = build_ir_only_hsaco(target, &[meta], &payload);
+            let mock_image = parse_hsaco(&mock_only).unwrap();
+            assert!(!mock_image.has_machine_code());
+            assert!(matches!(
+                compute_hsaco_load_layout(&mock_image),
+                Err(HalError::InvalidCodeObject(_))
+            ));
+
+            // A real native kernel that does nothing can legitimately consist of s_endpgm alone.
+            let noop_ir = lower_ptx_to_ir(&noop_ptx, target).unwrap();
+            let noop_native = compile_tier0_native(&noop_ir, target).unwrap();
+            let noop = build_hsaco_with_rodata(
+                target,
+                &[noop_ir.kernels[0].metadata.clone()],
+                Some(&noop_native.combined_rodata),
+                &noop_native.combined_text,
+                Some(&noop_ir.to_bytes()),
+            );
+            let noop_image = parse_hsaco(&noop).unwrap();
+            assert_eq!(noop_native.combined_text, endpgm.to_le_bytes());
+            assert!(noop_image.has_legacy_placeholder_layout());
+            assert!(compute_hsaco_load_layout(&noop_image).is_ok());
+        }
+    }
+
+    #[test]
     fn kfd_uapi_create_event_offsets_aql_alloc_size_and_hsaco_vaddr_layout() {
         use amda_elf::{ElfSection, HsacoImage, KernelMetadata};
 
