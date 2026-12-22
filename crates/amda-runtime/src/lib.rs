@@ -3583,6 +3583,7 @@ mod tests {
         let n2 = g.add_kernel_node(&f_mmvq, [896, 1, 1], [32, 4, 1], 0, dn_ka, &[n1]).unwrap();
         g.add_kernel_node(&f_ft, [2, 1, 1], [64, 1, 1], 0, ft_ka, &[n2]).unwrap();
 
+        let _glu_on = EnvVarGuard::set("AMDA_ENABLE_MMVQ_GLU_Q8_1", "1");
         let exec = ctx.instantiate_graph(&g).unwrap();
         assert_eq!(exec.fused_pairs(), 1, "mmvq_glu + quantize_q8_1 must fuse via alt_vy_scratch when fattn_tile overwrites vy_alias");
         assert_eq!(exec.step_count(), 3, "4 nodes collapse to [amda_ggml_mmvq_glu_q8_1_q4_0, down, fattn_tile]");

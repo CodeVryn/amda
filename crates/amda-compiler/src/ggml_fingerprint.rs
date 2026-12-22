@@ -361,12 +361,15 @@ pub fn fingerprint_ggml_rms_norm_f32(
         return None;
     }
 
-    let convert_dst_idx = a
-        .iter()
-        .enumerate()
-        .skip(scale_out_idx + 1)
-        .find(|(_, arg)| arg.size >= 32)
-        .map(|(idx, _)| idx);
+    let convert_dst_idx = if matched_name && !expect_convert {
+        None
+    } else {
+        a.iter()
+            .enumerate()
+            .skip(scale_out_idx + 1)
+            .find(|(_, arg)| arg.size >= 32)
+            .map(|(idx, _)| idx)
+    };
 
     if matched_name && expect_convert && convert_dst_idx.is_none() {
         return None;
@@ -1023,6 +1026,16 @@ mod tests {
         assert_eq!(matched.convert_dst_idx, Some(26));
         assert_eq!(matched.scale_out_idx, 25);
         assert!(matched.do_scale && !matched.do_mul && !matched.do_add);
+
+        // `b13603`: `rms_norm_f32<..., void>` appends a trailing `rms_norm_convert_dst<void>` arg
+        // even when `do_convert == false`; `convert_dst_idx` must stay `None`.
+        let void_conv_meta = meta.clone();
+        let void_conv_sym =
+            "_Z12rms_norm_f32IfLi512ELi1ELb1ELb1ELb0ELb0EfvEvPKT_PS0_iiilllfPKflll5uint3S6_S6_S6_PKT6_lllS6_S6_S6_S6_f20rms_norm_convert_dstIT7_E";
+        let matched_void =
+            fingerprint_ggml_rms_norm_f32(void_conv_sym, &void_conv_meta, None).expect("b13603 void convert");
+        assert!(matched_void.do_mul && !matched_void.do_add && !matched_void.do_scale);
+        assert!(matched_void.convert_dst_idx.is_none());
     }
 
     #[test]
