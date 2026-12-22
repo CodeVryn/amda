@@ -48,6 +48,7 @@ pub const KFD_IOC_ALLOC_MEM_FLAGS_VRAM: u32 = 1 << 0;
 pub const KFD_IOC_ALLOC_MEM_FLAGS_GTT: u32 = 1 << 1;
 pub const KFD_IOC_ALLOC_MEM_FLAGS_USERPTR: u32 = 1 << 2;
 pub const KFD_IOC_ALLOC_MEM_FLAGS_DOORBELL: u32 = 1 << 3;
+pub const KFD_IOC_ALLOC_MEM_FLAGS_MMIO_REMAP: u32 = 1 << 4;
 pub const KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE: u32 = 1 << 31;
 pub const KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE: u32 = 1 << 30;
 pub const KFD_IOC_ALLOC_MEM_FLAGS_PUBLIC: u32 = 1 << 29;
@@ -1785,8 +1786,100 @@ pub mod linux {
         }
     }
 
-    #[derive(Clone)]
+    // KFD remaps HDP_MEM_FLUSH_CNTL at byte 0 and HDP_REG_FLUSH_CNTL at 4.
+    // Only the former drains host writes to memory. Never map this BO into GPUVM.
+    struct HdpPage {
+        addr: usize,
+        handle: u64,
+    }
+
+    impl HdpPage {
+        fn map(fd: c_int, gpu_id: u32) -> Option<Self> {
+            // Reserve a unique page-aligned VA for the KFD allocation.
+            unsafe {
+                let va = mmap(
+                    core::ptr::null_mut(),
+                    PAGE_SIZE,
+                    PROT_NONE,
+                    MAP_PRIVATE | MAP_ANONYMOUS,
+                    -1,
+                    0,
+                );
+                if va as usize == MAP_FAILED {
+                    return None;
+                }
+                let mut args = KfdIoctlAllocMemoryOfGpuArgs {
+                    va_addr: va as u64,
+                    size: PAGE_SIZE as u64,
+                    handle: 0,
+                    mmap_offset: 0,
+                    gpu_id,
+                    flags: KFD_IOC_ALLOC_MEM_FLAGS_MMIO_REMAP | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE,
+                };
+                if ioctl(
+                    fd,
+                    AMDKFD_IOC_ALLOC_MEMORY_OF_GPU.into(),
+                    core::ptr::addr_of_mut!(args).cast::<c_void>(),
+                ) != 0
+                {
+                    munmap(va, PAGE_SIZE);
+                    return None;
+                }
+                let page = Self {
+                    addr: va as usize,
+                    handle: args.handle,
+                };
+                if mmap(
+                    va,
+                    PAGE_SIZE,
+                    PROT_READ | PROT_WRITE,
+                    MAP_FIXED | MAP_SHARED,
+                    fd,
+                    args.mmap_offset as c_long,
+                ) as usize
+                    == MAP_FAILED
+                {
+                    page.release(fd);
+                    return None;
+                }
+                madvise(va, PAGE_SIZE, MADV_DONTFORK);
+                Some(page)
+            }
+        }
+
+        fn release(self, fd: c_int) {
+            let mut args = KfdIoctlFreeMemoryOfGpuArgs {
+                handle: self.handle,
+            };
+            unsafe {
+                munmap(self.addr as *mut c_void, PAGE_SIZE);
+                ioctl(
+                    fd,
+                    AMDKFD_IOC_FREE_MEMORY_OF_GPU.into(),
+                    core::ptr::addr_of_mut!(args).cast::<c_void>(),
+                );
+            }
+        }
+    }
+
+    fn publish_host_write(hdp: Option<&HdpPage>) {
+        if let Some(page) = hdp {
+            // A compiler release fence alone cannot drain WC stores. Use a full
+            // hardware fence before MMIO, then drain the posted MMIO write as
+            // in the gfx1030 reproducer. The read is not a completion flag.
+            fence(Ordering::SeqCst);
+            let reg = page.addr as *mut u32;
+            unsafe {
+                core::ptr::write_volatile(reg, 0);
+                core::ptr::read_volatile(reg);
+            }
+        } else {
+            fence(Ordering::Release);
+        }
+    }
+
     struct KfdDeviceRuntime {
+        hdp: Option<HdpPage>,
         gpu_id: u32,
         drm_fd: c_int,
         owns_drm_fd: bool,
@@ -1806,6 +1899,7 @@ pub mod linux {
 
     #[derive(Clone)]
     struct KfdAllocation {
+        is_vram: bool,
         device: usize,
         gpu_va: u64,
         map_len: usize,
@@ -1891,9 +1985,40 @@ pub mod linux {
         Active(Arc<KfdSdmaQueue>),
     }
 
-    struct KfdResolvedSlice {
+    struct KfdResolvedSlice<'a> {
+        hdp: Option<&'a HdpPage>,
         host_ptr: *mut u8,
         mapped_on_gpu: bool,
+    }
+
+    impl KfdResolvedSlice<'_> {
+        // SAFETY: host_ptr must be writable for src.len() bytes.
+        unsafe fn write_host(&self, src: &[u8]) {
+            unsafe { core::ptr::copy(src.as_ptr(), self.host_ptr, src.len()) };
+            publish_host_write(self.hdp);
+        }
+    }
+
+    #[test]
+    fn host_write_flushes_before_sdma_copy() {
+        // Alias the mock MEM register to the last destination word. A missing
+        // or premature flush leaves the nonzero payload there. REG must survive.
+        let mut words = [0u32, 1, 42];
+        let ptr = words.as_mut_ptr();
+        let page = HdpPage {
+            addr: ptr.wrapping_add(1) as usize,
+            handle: 0,
+        };
+        let dst = KfdResolvedSlice {
+            host_ptr: ptr.cast(),
+            mapped_on_gpu: true,
+            hdp: Some(&page),
+        };
+        unsafe { dst.write_host(&[0xff; 8]) };
+        assert_eq!(words, [u32::MAX, 0, 42]);
+        let mut encoder = SdmaRingEncoder::with_capacity(1);
+        encoder.push_copy_linear(0x1000, 0x2000, 8);
+        assert_eq!(encoder.total_dwords(), 7);
     }
 
     struct KfdEventPageState {
@@ -2090,6 +2215,7 @@ pub mod linux {
                     1
                 };
                 dev_rt.push(KfdDeviceRuntime {
+                    hdp: None,
                     gpu_id: props.gpu_id,
                     drm_fd: pfd.drm_fd,
                     owns_drm_fd,
@@ -2195,6 +2321,20 @@ pub mod linux {
                     Some((nf, nt, l.kind_str(), (l.max_bandwidth_mbps / 1000).max(1)))
                 })
                 .collect();
+
+            for rt in &mut dev_rt {
+                if !rt.is_apu {
+                    rt.hdp = HdpPage::map(fd, rt.gpu_id);
+                }
+                if std::env::var("AMDA_TRACE_KFD_VA").as_deref() == Ok("1") {
+                    let mode = if rt.hdp.is_some() {
+                        "MMIO"
+                    } else {
+                        "no MMIO, coherent GTT"
+                    };
+                    eprintln!("amda: gpu_id={} HDP {mode}", rt.gpu_id);
+                }
+            }
 
             Ok(Self {
                 kfd_fd: fd,
@@ -2516,7 +2656,9 @@ pub mod linux {
                 .ok_or_else(|| HalError::OutOfMemory("KFD VA reservation size overflow".to_owned()))?;
             let gpu_va = self.reserve_host_gpu_va(device, va_reserve_len, align, executable)?;
 
-            let flags = select_kfd_alloc_flags(rt.is_apu, executable, host_visible) | extra_flags;
+            let flags =
+                select_kfd_alloc_flags(rt.is_apu, executable, host_visible || rt.hdp.is_none())
+                    | extra_flags;
             let ioc_alloc_size = compute_kfd_ioc_alloc_size(map_len, va_reserve_len, flags);
             let mut alloc_args = KfdIoctlAllocMemoryOfGpuArgs {
                 va_addr: gpu_va,
@@ -2653,6 +2795,7 @@ pub mod linux {
             }
 
             let rec = KfdAllocation {
+                is_vram: flags & KFD_IOC_ALLOC_MEM_FLAGS_VRAM != 0,
                 device,
                 gpu_va,
                 map_len,
@@ -2821,6 +2964,7 @@ pub mod linux {
             }
 
             let rec = KfdAllocation {
+                is_vram: false,
                 device,
                 gpu_va: gpu_page_va,
                 map_len,
@@ -2924,7 +3068,7 @@ pub mod linux {
             }
             let map_len = size.div_ceil(PAGE_SIZE) * PAGE_SIZE;
             let candidates = [
-                select_kfd_alloc_flags(rt.is_apu, false, false),
+                select_kfd_alloc_flags(rt.is_apu, false, rt.hdp.is_none()),
                 select_kfd_alloc_flags(rt.is_apu, false, true),
             ];
             let mut last_err = String::from("no allocation attempted");
@@ -3040,6 +3184,7 @@ pub mod linux {
                 self.allocations.write().expect("allocations lock").insert(
                     va,
                     KfdAllocation {
+                        is_vram: flags & KFD_IOC_ALLOC_MEM_FLAGS_VRAM != 0,
                         device,
                         gpu_va: va,
                         map_len,
@@ -3184,7 +3329,7 @@ pub mod linux {
             addr: u64,
             len: usize,
             target_gpu_id: u32,
-        ) -> Result<KfdResolvedSlice, HalError> {
+        ) -> Result<KfdResolvedSlice<'_>, HalError> {
             let allocs = self.allocations.read().expect("allocations read lock");
             let (&base, rec) = allocs
                 .range(..=addr)
@@ -3214,6 +3359,8 @@ pub mod linux {
             };
             let mapped_on_gpu = rec.mapped_gpu_ids.contains(&target_gpu_id);
             Ok(KfdResolvedSlice {
+                // A peer mapping needs the allocation owner's HDP.
+                hdp: self.dev_rt[rec.device].hdp.as_ref().filter(|_| rec.is_vram),
                 host_ptr,
                 mapped_on_gpu,
             })
@@ -3291,7 +3438,7 @@ pub mod linux {
         }
 
         fn create_device_sdma_queue(&self, device: usize) -> Result<KfdSdmaQueue, HalError> {
-            let rt = self.check_device(device)?.clone();
+            let rt = self.check_device(device)?;
             let isa = self.devices[device].isa;
             let ring_bytes = SDMA_DEFAULT_RING_BYTES;
 
@@ -3870,7 +4017,10 @@ pub mod linux {
                 let _ = self.free_kfd_buffer(ptr);
             }
 
-            for rt in &self.dev_rt {
+            for rt in &mut self.dev_rt {
+                if let Some(page) = rt.hdp.take() {
+                    page.release(self.kfd_fd);
+                }
                 if rt.owns_drm_fd && rt.drm_fd >= 0 {
                     unsafe { close(rt.drm_fd) };
                 }
@@ -3953,6 +4103,7 @@ pub mod linux {
                 unsafe {
                     core::ptr::write_bytes(rec.host_addr as *mut u8, 0, rec.map_len);
                 }
+                publish_host_write(self.dev_rt[device].hdp.as_ref().filter(|_| rec.is_vram));
                 fence(Ordering::SeqCst);
             } else {
                 let zeros = vec![0u8; size.max(1)];
@@ -4084,6 +4235,7 @@ pub mod linux {
             if !dst_info.host_ptr.is_null()
                 && core::ptr::eq(dst_info.host_ptr as *const u8, src.as_ptr())
             {
+                publish_host_write(dst_info.hdp);
                 fence(Ordering::SeqCst);
                 return Ok(());
             }
@@ -4120,14 +4272,7 @@ pub mod linux {
                     "GPU allocation lacks host mmap access".to_owned(),
                 ));
             }
-            unsafe {
-                if (dst_info.host_ptr as usize).abs_diff(src.as_ptr() as usize) >= src.len() {
-                    core::ptr::copy_nonoverlapping(src.as_ptr(), dst_info.host_ptr, src.len());
-                } else {
-                    core::ptr::copy(src.as_ptr(), dst_info.host_ptr, src.len());
-                }
-            }
-            fence(Ordering::Release);
+            unsafe { dst_info.write_host(src) };
             Ok(())
         }
 
@@ -4225,7 +4370,7 @@ pub mod linux {
                         stack_tmp.as_mut_ptr(),
                         len,
                     );
-                    core::ptr::copy_nonoverlapping(stack_tmp.as_ptr(), dst_info.host_ptr, len);
+                    dst_info.write_host(&stack_tmp[..len]);
                 }
             } else {
                 let mut tmp = vec![0u8; len];
@@ -4235,7 +4380,7 @@ pub mod linux {
                         tmp.as_mut_ptr(),
                         len,
                     );
-                    core::ptr::copy_nonoverlapping(tmp.as_ptr(), dst_info.host_ptr, len);
+                    dst_info.write_host(&tmp);
                 }
             }
             Ok(())
@@ -4310,7 +4455,7 @@ pub mod linux {
         }
 
         fn create_queue(&self, device: usize, ring_size: usize) -> Result<QueueId, HalError> {
-            let rt = self.check_device(device)?.clone();
+            let rt = self.check_device(device)?;
             let ring_cap = ring_size.max(64).next_power_of_two();
             let ring_bytes = (ring_cap * 64).max(PAGE_SIZE);
             let q_sizes = rt.q_sizes;
@@ -4358,7 +4503,7 @@ pub mod linux {
                 }
             };
 
-            let scratch = match self.ensure_device_scratch(device, &rt) {
+            let scratch = match self.ensure_device_scratch(device, rt) {
                 Ok(s) => s,
                 Err(e) => {
                     let _ = self.free_kfd_buffer(ring_alloc.gpu_va);
@@ -5290,6 +5435,7 @@ pub mod linux {
                 patched_entries.push((kd_gpu_va, meta.clone()));
             }
 
+            publish_host_write(self.dev_rt[device].hdp.as_ref().filter(|_| alloc.is_vram));
             let mut kernel_ids = Vec::with_capacity(patched_entries.len());
             let mut kguard = self.kernels.write().expect("kernels write lock");
             for (kd_gpu_va, metadata) in patched_entries {
@@ -5470,7 +5616,7 @@ pub mod linux {
         }
 
         fn enable_peer_access(&self, device: usize, peer_device: usize) -> Result<(), HalError> {
-            let accessor_rt = self.check_device(device)?.clone();
+            let accessor_rt = self.check_device(device)?;
             self.check_device(peer_device)?;
             if device == peer_device {
                 return Err(HalError::InvalidHandle("self peer device"));
@@ -5527,7 +5673,7 @@ pub mod linux {
             src: u64,
             len: usize,
         ) -> Result<(), HalError> {
-            let dst_rt = self.check_device(dst_device)?.clone();
+            let dst_rt = self.check_device(dst_device)?;
             self.check_device(src_device)?;
             if len == 0 || (dst_device == src_device && dst == src) {
                 return Ok(());
@@ -5630,7 +5776,7 @@ pub mod linux {
             bo_size: usize,
             align: usize,
         ) -> Result<u64, HalError> {
-            let rt = self.check_device(device)?.clone();
+            let rt = self.check_device(device)?;
             if dmabuf_fd < 0 || bo_size == 0 {
                 return Err(HalError::InvalidHandle("invalid DMA-BUF fd or size"));
             }
@@ -5708,6 +5854,7 @@ pub mod linux {
             self.allocations.write().expect("allocations lock").insert(
                 gpu_va,
                 KfdAllocation {
+                    is_vram: false,
                     device,
                     gpu_va,
                     map_len,
