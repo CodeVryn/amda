@@ -420,6 +420,8 @@ impl MockBackend {
         let devices = (0..n)
             .map(|index| DeviceInfo {
                 index,
+                pci_address: None,
+                uuid: None,
                 name: name.to_owned(),
                 isa,
                 vram_bytes: vram_gb * 1024 * 1024 * 1024,

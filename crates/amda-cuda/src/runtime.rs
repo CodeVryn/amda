@@ -19,13 +19,13 @@ use crate::driver::{
     cuStreamQuery, cuStreamSynchronize, cuStreamWaitEvent, cuda_warp_size,
     device_get_mem_pool_internal, device_set_mem_pool_internal, driver_func_info, FunctionInfo,
     ensure_initialized_and_context,
-    format_pci_bus_id, get_device_cache_config_for, get_device_info, get_device_limit_for,
+    get_device_cache_config_for, get_device_info, get_device_limit_for,
     get_or_init_runtime, graph_add_barrier_node_internal, graph_add_memcpy_node_internal,
     graph_add_memset_node_internal, graph_get_nodes_internal, graph_node_count_for_dot,
     graph_node_get_dependencies_internal, graph_node_get_type_internal, invalidate_device_captures,
     is_device_ptr, isa_hw_metrics, load_module_from_slice, map_runtime_err,
     mem_pool_create_internal, mem_pool_destroy_internal, mem_pool_get_attr_internal,
-    mem_pool_get_or_init_default, mem_pool_set_attr_internal, parse_pci_bus_id_ordinal,
+    mem_pool_get_or_init_default, mem_pool_set_attr_internal,
     read_module_image_bytes, reset_device_contexts, set_device_cache_config_for,
     set_device_limit_for, stream_capture_info_internal, stream_get_priority_internal, validate_stream,
 };
@@ -843,17 +843,13 @@ fn query_device_prop_info(
 }
 
 macro_rules! fill_common_device_props {
-    ($out:expr, $device:expr, $info:expr, $bus_bits:expr, $l2_bytes:expr, $lds:expr) => {{
+    ($out:expr, $info:expr, $bus_bits:expr, $l2_bytes:expr, $lds:expr) => {{
         let name_bytes = $info.name.as_bytes();
         let copy_len = name_bytes.len().min($out.name.len() - 1);
         for (i, &b) in name_bytes[..copy_len].iter().enumerate() {
             $out.name[i] = b as c_char;
         }
-        let isa_bytes = $info.isa.to_string();
-        for (i, &b) in isa_bytes.as_bytes().iter().take(12).enumerate() {
-            $out.uuid[i] = b;
-        }
-        $out.uuid[15] = $device as u8;
+        $out.uuid = crate::driver::device_uuid(&$info);
         $out.totalGlobalMem = $info.vram_bytes as usize;
         $out.sharedMemPerBlock = $lds;
         $out.regsPerBlock = 65_536;
@@ -873,7 +869,10 @@ macro_rules! fill_common_device_props {
         $out.canMapHostMemory = 1;
         $out.surfaceAlignment = 512;
         $out.concurrentKernels = 1;
-        $out.pciDeviceID = $device;
+        let pci = crate::driver::pci_address(&$info);
+        $out.pciDomainID = pci.domain.into();
+        $out.pciBusID = pci.bus.into();
+        $out.pciDeviceID = pci.device.into();
         $out.asyncEngineCount = 2;
         $out.unifiedAddressing = 1;
         $out.memoryBusWidth = $bus_bits;
@@ -912,7 +911,7 @@ pub extern "C" fn cudaGetDeviceProperties(prop: *mut CudaDeviceProp, device: c_i
         let (core_khz, mem_khz, bus_bits, l2_bytes) = isa_hw_metrics(info.isa);
         let lds = info.features.lds_bytes_per_cu as usize;
         let mut out = CudaDeviceProp::default();
-        fill_common_device_props!(out, device, info, bus_bits, l2_bytes, lds);
+        fill_common_device_props!(out, info, bus_bits, l2_bytes, lds);
         out.clockRate = core_khz;
         out.deviceOverlap = 1;
         out.computeMode = 0;
@@ -942,7 +941,7 @@ fn get_device_properties_v13_impl(prop: *mut CudaDeviceProp13, device: c_int) ->
         let (_core_khz, _mem_khz, bus_bits, l2_bytes) = isa_hw_metrics(info.isa);
         let lds = info.features.lds_bytes_per_cu as usize;
         let mut out = CudaDeviceProp13::default();
-        fill_common_device_props!(out, device, info, bus_bits, l2_bytes, lds);
+        fill_common_device_props!(out, info, bus_bits, l2_bytes, lds);
         unsafe {
             *prop = out;
         }
@@ -1528,16 +1527,7 @@ pub extern "C" fn cudaDeviceGetPCIBusId(
         if device < 0 || device >= count {
             return CudaErrorT::CudaErrorInvalidDevice;
         }
-        let formatted = format_pci_bus_id(device as usize);
-        let bytes = formatted.as_bytes();
-        if (len as usize) <= bytes.len() {
-            return CudaErrorT::CudaErrorInvalidValue;
-        }
-        unsafe {
-            core::ptr::copy_nonoverlapping(bytes.as_ptr(), pciBusId as *mut u8, bytes.len());
-            *pciBusId.add(bytes.len()) = 0;
-        }
-        CudaErrorT::CudaSuccess
+        map_cu_result(crate::driver::cuDeviceGetPCIBusId(pciBusId, len, device))
     })
 }
 
@@ -1550,21 +1540,10 @@ pub extern "C" fn cudaDeviceGetByPCIBusId(
         if device.is_null() || pciBusId.is_null() {
             return CudaErrorT::CudaErrorInvalidValue;
         }
-        let mut count: c_int = 0;
-        let rc = cudaGetDeviceCount(&mut count);
-        if rc != CudaErrorT::CudaSuccess {
-            return rc;
+        if let Err(e) = get_or_init_runtime() {
+            return map_cu_result(e);
         }
-        let Ok(s) = (unsafe { CStr::from_ptr(pciBusId).to_str() }) else {
-            return CudaErrorT::CudaErrorInvalidValue;
-        };
-        let Some(ord) = parse_pci_bus_id_ordinal(s, count as usize) else {
-            return CudaErrorT::CudaErrorInvalidValue;
-        };
-        unsafe {
-            *device = ord as c_int;
-        }
-        CudaErrorT::CudaSuccess
+        map_cu_result(crate::driver::cuDeviceGetByPCIBusId(device, pciBusId))
     })
 }
 

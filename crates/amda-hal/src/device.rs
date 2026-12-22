@@ -114,10 +114,21 @@ impl HardwareFeatures {
     }
 }
 
+/// PCI identity before any visibility mask reorders the device list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PciAddress {
+    pub domain: u16,
+    pub bus: u8,
+    pub device: u8,
+    pub function: u8,
+}
+
 /// Discovered AMD GPU device description.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceInfo {
     pub index: usize,
+    pub pci_address: Option<PciAddress>,
+    pub uuid: Option<[u8; 16]>,
     pub name: String,
     pub isa: IsaTarget,
     pub vram_bytes: u64,

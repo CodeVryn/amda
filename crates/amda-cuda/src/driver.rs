@@ -905,43 +905,38 @@ pub(crate) fn get_device_cache_config_for(dev: usize) -> c_int {
     g.device_cache_configs.get(&dev).copied().unwrap_or(0)
 }
 
-pub(crate) fn format_pci_bus_id(dev: usize) -> String {
-    format!("0000:00:{dev:02x}.0")
+pub(crate) fn pci_address(info: &DeviceInfo) -> amda_hal::device::PciAddress {
+    info.pci_address.unwrap_or(amda_hal::device::PciAddress {
+        domain: 0,
+        bus: 0,
+        device: info.index as u8,
+        function: 0,
+    })
 }
 
-pub(crate) fn parse_pci_bus_id_ordinal(pci_str: &str, device_count: usize) -> Option<usize> {
+pub(crate) fn device_uuid(info: &DeviceInfo) -> [u8; 16] {
+    info.uuid.unwrap_or_else(|| {
+        let mut bytes = [0; 16];
+        let isa = info.isa.as_str().as_bytes();
+        let len = isa.len().min(12);
+        bytes[..len].copy_from_slice(&isa[..len]);
+        bytes[15] = info.index as u8;
+        bytes
+    })
+}
+
+fn parse_pci_bus_id_ordinal(pci_str: &str, devices: &[DeviceInfo]) -> Option<usize> {
     let trimmed = pci_str.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let (addr_part, func_part) = match trimmed.split_once('.') {
-        Some((a, f)) => (a, Some(f)),
-        None => (trimmed, None),
+    let (address, function) = trimmed.split_once('.').unwrap_or((trimmed, "0"));
+    let (prefix, device) = address.rsplit_once(':')?;
+    let (domain, bus) = prefix.split_once(':').unwrap_or(("0", prefix));
+    let wanted = amda_hal::device::PciAddress {
+        domain: u16::from_str_radix(domain, 16).ok()?,
+        bus: u8::from_str_radix(bus, 16).ok()?,
+        device: u8::from_str_radix(device, 16).ok()?,
+        function: u8::from_str_radix(function, 16).ok()?,
     };
-    if let Some(f) = func_part {
-        if u32::from_str_radix(f, 16).ok()? != 0 {
-            return None;
-        }
-    }
-    let cols: Vec<&str> = addr_part.split(':').collect();
-    let (domain, bus, slot) = match cols.as_slice() {
-        [dom, b, s] => (
-            u32::from_str_radix(dom, 16).ok()?,
-            u32::from_str_radix(b, 16).ok()?,
-            usize::from_str_radix(s, 16).ok()?,
-        ),
-        [b, s] => (
-            0u32,
-            u32::from_str_radix(b, 16).ok()?,
-            usize::from_str_radix(s, 16).ok()?,
-        ),
-        _ => return None,
-    };
-    if domain == 0 && bus == 0 && slot < device_count {
-        Some(slot)
-    } else {
-        None
-    }
+    devices.iter().position(|info| pci_address(info) == wanted)
 }
 
 /// Returns [`AliasStats`] for an instantiated [`CUgraphExec`] handle, if valid.
@@ -1334,8 +1329,8 @@ pub extern "C" fn cuDeviceGetAttribute(
             CU_DEVICE_ATTRIBUTE_COMPUTE_MODE => 0,
             CU_DEVICE_ATTRIBUTE_CONCURRENT_KERNELS => 1,
             CU_DEVICE_ATTRIBUTE_ECC_ENABLED => 0,
-            CU_DEVICE_ATTRIBUTE_PCI_BUS_ID => 0,
-            CU_DEVICE_ATTRIBUTE_PCI_DEVICE_ID => dev,
+            CU_DEVICE_ATTRIBUTE_PCI_BUS_ID => pci_address(info).bus.into(),
+            CU_DEVICE_ATTRIBUTE_PCI_DEVICE_ID => pci_address(info).device.into(),
             CU_DEVICE_ATTRIBUTE_TCC_DRIVER => 0,
             CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE => mem_khz,
             CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH => bus_bits,
@@ -1343,7 +1338,7 @@ pub extern "C" fn cuDeviceGetAttribute(
             CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR => 2048,
             CU_DEVICE_ATTRIBUTE_ASYNC_ENGINE_COUNT => 2,
             CU_DEVICE_ATTRIBUTE_UNIFIED_ADDRESSING => 1,
-            CU_DEVICE_ATTRIBUTE_PCI_DOMAIN_ID => 0,
+            CU_DEVICE_ATTRIBUTE_PCI_DOMAIN_ID => pci_address(info).domain.into(),
             CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR => reported_cuda_compute_capability().0,
             CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR => reported_cuda_compute_capability().1,
             CU_DEVICE_ATTRIBUTE_STREAM_PRIORITIES_SUPPORTED => 1,
@@ -1514,7 +1509,11 @@ pub extern "C" fn cuDeviceGetPCIBusId(
         if (dev as usize) >= rt.devices().len() {
             return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
         }
-        let formatted = format_pci_bus_id(dev as usize);
+        let pci = pci_address(&rt.devices()[dev as usize]);
+        let formatted = format!(
+            "{:04x}:{:02x}:{:02x}.{:x}",
+            pci.domain, pci.bus, pci.device, pci.function
+        );
         let bytes = formatted.as_bytes();
         if (len as usize) <= bytes.len() {
             return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
@@ -1539,7 +1538,7 @@ pub extern "C" fn cuDeviceGetByPCIBusId(dev: *mut CUdevice, pciBusId: *const c_c
                 .to_str()
                 .map_err(|_| CUresult::CUDA_ERROR_INVALID_VALUE)?
         };
-        let ord = parse_pci_bus_id_ordinal(s, rt.devices().len())
+        let ord = parse_pci_bus_id_ordinal(s, rt.devices())
             .ok_or(CUresult::CUDA_ERROR_INVALID_VALUE)?;
         unsafe {
             *dev = ord as CUdevice;
@@ -1555,12 +1554,9 @@ pub extern "C" fn cuDeviceGetUuid(uuid: *mut CUuuid, dev: CUdevice) -> CUresult 
             return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
         }
         let info = get_device_info(dev as usize)?;
-        let mut out = CUuuid::default();
-        let isa_str = info.isa.to_string();
-        for (i, &b) in isa_str.as_bytes().iter().take(12).enumerate() {
-            out.bytes[i] = b as c_char;
-        }
-        out.bytes[15] = (dev as u8) as c_char;
+        let out = CUuuid {
+            bytes: device_uuid(&info).map(|byte| byte as c_char),
+        };
         unsafe {
             *uuid = out;
         }
@@ -6112,5 +6108,43 @@ mod tests {
         assert_eq!(parse_cuda_arch("90a"), (9, 0));
         assert_eq!(parse_cuda_arch("89"), (8, 9));
         assert_eq!(parse_cuda_arch("unknown"), (8, 9));
+    }
+}
+
+#[cfg(test)]
+mod pci_identity_tests {
+    use super::*;
+    use amda_hal::kfd::{device_info_from_kfd, parse_kfd_topology_properties};
+
+    fn gpu(index: usize, location: u32, id: u64) -> DeviceInfo {
+        let props = parse_kfd_topology_properties(&format!(
+            "simd_count 128\ngfx_target_version 120001\ndomain 42\nlocation_id {location}\nunique_id {id}\n"
+        )).unwrap();
+        device_info_from_kfd(index, &props).unwrap()
+    }
+
+    #[test]
+    fn identity_survives_reordering_and_hiding_a_peer() {
+        let mut first = gpu(0, 0xc31a, 0xa123456789abcdef);
+        let mut second = gpu(1, 0xa300, 15);
+        let uuid = device_uuid(&first);
+        assert_eq!(uuid, *b"a123456789abcdef");
+        assert_eq!(device_uuid(&second), *b"000000000000000f");
+        first.index = 1;
+        second.index = 0;
+        let visible = [second, first];
+        assert_eq!(device_uuid(&visible[1]), uuid);
+        assert_eq!(parse_pci_bus_id_ordinal("002A:C3:03.2", &visible), Some(1));
+        assert_eq!(parse_pci_bus_id_ordinal("002a:a3:00", &visible), Some(0));
+        for hidden in ["002a:c3:03.2", "0000:00:00.0", "002a:a3:00.1", "bad"] {
+            assert_eq!(parse_pci_bus_id_ordinal(hidden, &visible[..1]), None);
+        }
+    }
+
+    #[test]
+    fn zero_unique_id_falls_back_to_physical_location() {
+        let a = gpu(0, 0xc300, 0);
+        assert_eq!(device_uuid(&a), device_uuid(&gpu(1, 0xc300, 0)));
+        assert_ne!(device_uuid(&a), device_uuid(&gpu(0, 0xa300, 0)));
     }
 }

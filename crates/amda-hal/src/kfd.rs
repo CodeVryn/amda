@@ -2,7 +2,7 @@
 //! GPUVM virtual address management, hardware signal layout, and native Linux KFD backend.
 
 use crate::aql::AqlPacketType;
-use crate::device::{DeviceInfo, HardwareFeatures};
+use crate::device::{DeviceInfo, HardwareFeatures, PciAddress};
 use crate::error::HalError;
 use amda_elf::{HsacoImage, IsaTarget, KernelMetadata};
 use core::mem::size_of;
@@ -849,6 +849,9 @@ impl KfdGpuVaAllocator {
 /// Parsed GPU properties from `/sys/class/kfd/kfd/topology/nodes/<n>/properties`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KfdNodeProps {
+    pub domain: Option<u16>,
+    pub location_id: Option<u32>,
+    pub unique_id: Option<u64>,
     pub gpu_id: u32,
     pub simd_count: u32,
     pub simd_per_cu: u32,
@@ -895,6 +898,9 @@ pub fn decode_gfx_target_version(ver: u32) -> Result<IsaTarget, HalError> {
 
 /// Parses a KFD sysfs `properties` text block. Returns `None` for CPU-only topology nodes.
 pub fn parse_kfd_topology_properties(text: &str) -> Option<KfdNodeProps> {
+    let mut domain = None;
+    let mut location_id = None;
+    let mut unique_id = None;
     let mut gpu_id = 0u32;
     let mut simd_count = 0u32;
     let mut simd_per_cu = 2u32;
@@ -921,6 +927,9 @@ pub fn parse_kfd_topology_properties(text: &str) -> Option<KfdNodeProps> {
         let val_str = parts.next().unwrap_or("").trim();
 
         match key {
+            "domain" => domain = val_str.parse().ok(),
+            "location_id" => location_id = val_str.parse().ok(),
+            "unique_id" => unique_id = val_str.parse::<u64>().ok().filter(|&v| v != 0),
             "gpu_id" => gpu_id = val_str.parse().unwrap_or(0),
             "simd_count" => simd_count = val_str.parse().unwrap_or(0),
             "simd_per_cu" => simd_per_cu = val_str.parse().unwrap_or(2).max(1),
@@ -953,6 +962,9 @@ pub fn parse_kfd_topology_properties(text: &str) -> Option<KfdNodeProps> {
         .unwrap_or_else(|_| format!("gfx{gfx_target_version}"));
 
     Some(KfdNodeProps {
+        domain,
+        location_id,
+        unique_id,
         gpu_id,
         simd_count,
         simd_per_cu,
@@ -1710,8 +1722,30 @@ pub fn device_info_from_kfd(index: usize, props: &KfdNodeProps) -> Result<Device
         8 * 1024 * 1024 * 1024
     };
 
+    let pci_address = props.location_id.map(|loc| PciAddress {
+        domain: props.domain.unwrap_or(0),
+        bus: (loc >> 8) as u8,
+        device: ((loc >> 3) & 31) as u8,
+        function: (loc & 7) as u8,
+    });
+    // HIP reports the 16 lowercase hex digits of the nonzero KFD unique ID.
+    // Keep the physical location (including partition bits) as a fallback.
+    let mut uuid = [0u8; 16];
+    if let Some(id) = props.unique_id {
+        uuid.copy_from_slice(format!("{id:016x}").as_bytes());
+    } else if let Some(loc) = props.location_id {
+        uuid[..4].copy_from_slice(b"PCI:");
+        uuid[4..6].copy_from_slice(&props.domain.unwrap_or(0).to_le_bytes());
+        uuid[6..10].copy_from_slice(&loc.to_le_bytes());
+    } else {
+        uuid[..4].copy_from_slice(b"KFD:");
+        uuid[4..8].copy_from_slice(&props.gpu_id.to_le_bytes());
+        uuid[8..].copy_from_slice(&(index as u64).to_le_bytes());
+    }
     Ok(DeviceInfo {
         index,
+        pci_address,
+        uuid: Some(uuid),
         name: props.name.clone(),
         isa,
         vram_bytes: effective_vram,
