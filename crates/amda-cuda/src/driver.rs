@@ -5229,6 +5229,18 @@ pub extern "C" fn cuCtxDisablePeerAccess(peerContext: CUcontext) -> CUresult {
     })
 }
 
+// Runtime peer copies bypass the driver entry point. Check the caller's
+// stream before switching devices or performing any eager side effects.
+pub(crate) fn reject_captured_peer_copy(stream: CUstream) -> Result<(), CUresult> {
+    if is_default_stream(stream) && current_ctx_id().is_none() {
+        return Ok(());
+    }
+    try_capture_stream_op(stream, |_| {
+        Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED)
+    })?;
+    Ok(())
+}
+
 #[no_mangle]
 pub extern "C" fn cuMemcpyPeer(
     dstDevice: CUdeviceptr,
