@@ -16,6 +16,33 @@ macOS hosts don't have `/dev/kfd`, so local runs there exercise AMDA's in-proces
 | Radeon 780M / 890M APU (Phoenix / Strix Point) | `gfx1103` / `gfx1150` | ~16–48 GB (shared) | LPDDR5X / ~102–136 GB/s | Mini-PC | Wave32, WMMA, BF16, unified memory | Quiet SSH test box for `unified_memory = true` paths without needing `HSA_OVERRIDE_GFX_VERSION`. |
 | Ryzen AI Max+ 395 (Strix Halo) | `gfx1151` (RDNA3.5 APU) | Up to 96–112 GB (of 128 GB) | 256-bit LPDDR5X / ~256 GB/s | ~$1,800–$2,300 | 40 CUs, Wave32, WMMA, BF16, zero-copy unified memory | Single-box host for 70B+ and large MoE models. AMDA reads unified GTT size (`mem_info_gtt_total` / `mem_banks` `heap_type 0`) and maps `cudaMallocHost`/`cudaMallocManaged` zero-copy via `USERPTR`. |
 
+### M9 single-process multi-GPU benchmark
+
+Build for 2, 4 or 8 ranks. Omitting `-DNRANKS` selects eight. Choose idle devices
+with `CUDA_VISIBLE_DEVICES` in the desired rank order before running the example.
+
+```bash
+cargo build --release --workspace
+bash scripts/install_dropin_shims.sh target/release dist/lib
+cc -std=c11 -O2 -DNRANKS=2 -Icrates/amda-cuda/include -Icrates/amda-cublas/include \
+  -Icrates/amda-nccl/include examples/c_m9_nccl_bench.c -Ltarget/release \
+  -lamda_nccl -lamda_cublas -lamda_cuda -lm -o target/release/c_m9_nccl_bench
+AMDA_BACKEND=kfd LD_LIBRARY_PATH="$PWD/dist/lib:${LD_LIBRARY_PATH:-}" \
+  target/release/c_m9_nccl_bench
+```
+
+Use `--allreduce-only` or `--tp-only` to isolate a sweep. Check the exit status
+and `SUMMARY: failures=0`. Accuracy checks run before timing and sample collective
+outputs on every rank. For TP, the mode column reports the requested fusion
+policy. Pipelined rows synchronize after the entire batch of launches.
+In-place AllReduce checks a nonzero input once, then uses zeros during
+timing to avoid overflow from repeatedly reducing the previous sum.
+
+Both the two-rank and four-rank sweeps completed on PCIe Radeon AI PRO
+R9700 GPUs (gfx1201, KFD). The default eight-rank configuration was
+compile-tested only. This example uses one process with `ncclCommInitAll`.
+Cross-process IPC needs a separate `ncclCommInitRank` test.
+
 ## 2. Cloud testing on MI300X and MI325X (`gfx942`)
 
 For datacenter CDNA3 runs, spin up an MI300X (`gpu-mi300x1-192gb-devcloud` or `gpu-mi300x8-1536gb-devcloud`, `$1.99` / `$15.92/hr` on `api.devcloud.amd.com`) or MI325X (`gpu-mi325x1-256gb`, 256 GB HBM3E) Droplet (`gfx942`, Wave64, MFMA, FP8, 304 CUs, 8 XCCs). That lets you test AMDA back-to-back against Stock ROCm 10.2 on the exact same machine.

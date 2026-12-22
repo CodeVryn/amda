@@ -1,4 +1,4 @@
-// M9 multi-GPU xGMI4 collective & fused TP benchmark for AMDA (pure CUDA/cuBLAS/NCCL API).
+// M9 multi-GPU collective and TP benchmark for AMDA (CUDA/cuBLAS/NCCL APIs).
 #define _POSIX_C_SOURCE 200809L
 
 #include <math.h>
@@ -12,7 +12,18 @@
 #include "amda_cuda.h"
 #include "amda_nccl.h"
 
+// Override with -DNRANKS=2 or -DNRANKS=4 for smaller machines.
+// The power-of-two buffer sizes must split evenly across ranks.
+#ifndef NRANKS
 #define NRANKS 8
+#endif
+#if NRANKS != 2 && NRANKS != 4 && NRANKS != 8
+#error "NRANKS must be 2, 4 or 8"
+#endif
+
+static float max_error(float current, float error) {
+    return isfinite(error) ? fmaxf(current, error) : INFINITY;
+}
 
 #define CHECK_CUDA(call)                                                       \
     do {                                                                       \
@@ -224,7 +235,7 @@ static int run_allreduce_bench(ncclComm_t comms[NRANKS], cudaStream_t streams[NR
         CHECK_CUDA(cudaMalloc(&d_recv[r], max_bytes));
     }
 
-    printf("\n=== AMDA M9 8x MI325X AllReduce Sweep ===\n");
+    printf("\n=== AMDA M9 %d GPUs AllReduce Sweep ===\n", NRANKS);
     printf("%-10s %-6s %-10s %-10s %-10s %-10s %-10s\n",
            "BYTES", "DTYPE", "MODE", "LAT_US", "ALGBW_GBS", "BUSBW_GBS", "MAX_ERR");
 
@@ -275,7 +286,7 @@ static int run_allreduce_bench(ncclComm_t comms[NRANKS], cudaStream_t streams[NR
                         float got = read_elem_as_f32(h_out, i, dt);
                         float ref = (float)expected_allreduce_sum_at(i, dt);
                         float err = fabsf(got - ref);
-                        if (err > max_err) max_err = err;
+                        max_err = max_error(max_err, err);
                     }
                     // Also check tail elements for large buffers.
                     if (count > 4096) {
@@ -286,7 +297,7 @@ static int run_allreduce_bench(ncclComm_t comms[NRANKS], cudaStream_t streams[NR
                             float got = read_elem_as_f32(h_out, i, dt);
                             float ref = (float)expected_allreduce_sum_at(tail_off + i, dt);
                             float err = fabsf(got - ref);
-                            if (err > max_err) max_err = err;
+                            max_err = max_error(max_err, err);
                         }
                     }
                 }
@@ -295,6 +306,16 @@ static int run_allreduce_bench(ncclComm_t comms[NRANKS], cudaStream_t streams[NR
                             bytes, dt->name, inplace, max_err, dt->tol);
                     failures++;
                     if (failures >= max_fail) return failures;
+                }
+
+                // Repeated in-place sums grow exponentially. Keep the timed
+                // inputs finite after checking one nonzero reduction above.
+                if (inplace) {
+                    for (int r = 0; r < NRANKS; r++) {
+                        CHECK_CUDA(cudaSetDevice(r));
+                        CHECK_CUDA(cudaMemset(d_send[r], 0, bytes));
+                        CHECK_CUDA(cudaDeviceSynchronize());
+                    }
                 }
 
                 // Eager timing.
@@ -356,6 +377,9 @@ static int run_allreduce_bench(ncclComm_t comms[NRANKS], cudaStream_t streams[NR
                         CHECK_CUDA(cudaSetDevice(r));
                         CHECK_CUDA(cudaMemcpy(d_send[r], h_init, bytes, cudaMemcpyHostToDevice));
                         CHECK_CUDA(cudaMemset(d_recv[r], 0, bytes));
+                        // Finish clearing every rank before any graph can write peer memory.
+                        // This barrier is outside the timed replay loop.
+                        CHECK_CUDA(cudaDeviceSynchronize());
                     }
                     for (int r = 0; r < NRANKS; r++) {
                         CHECK_CUDA(cudaSetDevice(r));
@@ -365,13 +389,15 @@ static int run_allreduce_bench(ncclComm_t comms[NRANKS], cudaStream_t streams[NR
 
                     float g_err = 0.0f;
                     size_t check_elems = count < 4096 ? count : 4096;
-                    CHECK_CUDA(cudaSetDevice(3));
-                    CHECK_CUDA(cudaMemcpy(h_out, d_recv[3], check_elems * dt->elem_size, cudaMemcpyDeviceToHost));
-                    for (size_t i = 0; i < check_elems; i++) {
-                        float got = read_elem_as_f32(h_out, i, dt);
-                        float ref = (float)expected_allreduce_sum_at(i, dt);
-                        float err = fabsf(got - ref);
-                        if (err > g_err) g_err = err;
+                    for (int r = 0; r < NRANKS; r++) {
+                        CHECK_CUDA(cudaSetDevice(r));
+                        CHECK_CUDA(cudaMemcpy(h_out, d_recv[r], check_elems * dt->elem_size, cudaMemcpyDeviceToHost));
+                        for (size_t i = 0; i < check_elems; i++) {
+                            float got = read_elem_as_f32(h_out, i, dt);
+                            float ref = (float)expected_allreduce_sum_at(i, dt);
+                            float err = fabsf(got - ref);
+                            g_err = max_error(g_err, err);
+                        }
                     }
                     if (g_err > dt->tol) {
                         fprintf(stderr, "ACCURACY FAIL Graph AllReduce bytes=%zu dtype=%s err=%g\n",
@@ -458,7 +484,7 @@ static int run_ag_rs_bench(ncclComm_t comms[NRANKS], cudaStream_t streams[NRANKS
         CHECK_CUDA(cudaMalloc(&d_full[r], max_bytes));
     }
 
-    printf("\n=== AMDA M9 8x MI325X AllGather & ReduceScatter (FP16 / BF16) ===\n");
+    printf("\n=== AMDA M9 %d GPUs AllGather & ReduceScatter (FP16 / BF16) ===\n", NRANKS);
     printf("%-14s %-10s %-6s %-10s %-10s %-10s %-10s\n",
            "OP", "TOTAL_B", "DTYPE", "LAT_US", "ALGBW_GBS", "BUSBW_GBS", "MAX_ERR");
 
@@ -499,7 +525,7 @@ static int run_ag_rs_bench(ncclComm_t comms[NRANKS], cudaStream_t streams[NRANKS
                                           nchk * dt->elem_size, cudaMemcpyDeviceToHost));
                     for (size_t i = 0; i < nchk; i++) {
                         float err = fabsf(read_elem_as_f32(h_out, i, dt) - read_elem_as_f32(h_init, i, dt));
-                        if (err > ag_err) ag_err = err;
+                        ag_err = max_error(ag_err, err);
                     }
                 }
             }
@@ -559,7 +585,7 @@ static int run_ag_rs_bench(ncclComm_t comms[NRANKS], cudaStream_t streams[NRANKS
                     float got = read_elem_as_f32(h_out, i, dt);
                     float ref = (float)expected_allreduce_sum_at(base_idx + i, dt);
                     float err = fabsf(got - ref);
-                    if (err > rs_err) rs_err = err;
+                    rs_err = max_error(rs_err, err);
                 }
             }
             if (rs_err > dt->tol) {
@@ -615,7 +641,10 @@ static int run_tp_decode_graph_bench(ncclComm_t comms[NRANKS], cudaStream_t stre
         {8192, 1024},
     };
     const char *fusion_env = getenv("AMDA_DISABLE_TP_FUSION");
-    const char *mode_label = (fusion_env && strcmp(fusion_env, "1") == 0) ? "unfused" : "fused";
+    // This is the requested policy. Actual fusion depends on the captured graph.
+    const char *mode_label = "auto";
+    if (fusion_env && strcmp(fusion_env, "1") == 0) mode_label = "disabled";
+    if (fusion_env && strcmp(fusion_env, "0") == 0) mode_label = "enabled";
 
     cublasHandle_t handles[NRANKS];
     CUmodule xgmi_mods[NRANKS];
@@ -633,7 +662,7 @@ static int run_tp_decode_graph_bench(ncclComm_t comms[NRANKS], cudaStream_t stre
         CHECK_CU(cuModuleGetFunction(&rms_bf16[r], xgmi_mods[r], "amda_tp_rmsnorm_bf16"));
     }
 
-    printf("\n=== AMDA M9 8x MI325X TP Decode Layer Graph (%s) ===\n", mode_label);
+    printf("\n=== AMDA M9 %d GPUs TP Decode Layer Graph (%s) ===\n", NRANKS, mode_label);
     printf("%-12s %-6s %-10s %-10s %-10s\n",
            "SHAPE(MxKl)", "DTYPE", "MODE", "LAT_US", "MAX_ERR");
 
@@ -642,7 +671,7 @@ static int run_tp_decode_graph_bench(ncclComm_t comms[NRANKS], cudaStream_t stre
     const float alpha = 1.0f;
     const float beta = 0.0f;
 
-    for (size_t si = 0; si < 2; si++) {
+    for (size_t si = 0; si < sizeof(SHAPES) / sizeof(SHAPES[0]); si++) {
         int M = SHAPES[si].M;
         int K_local = SHAPES[si].K_local;
         for (size_t di = 0; di < 2; di++) {
@@ -716,7 +745,7 @@ static int run_tp_decode_graph_bench(ncclComm_t comms[NRANKS], cudaStream_t stre
             }
             double inv_rms = 1.0 / sqrt(ss / (double)M + (double)eps);
 
-            // Capture 8 rank graphs: GEMV + AllReduce + ResidualAdd + RMSNorm
+            // Capture one graph per rank: GEMV + AllReduce + ResidualAdd + RMSNorm
             cudaGraph_t graphs[NRANKS];
             cudaGraphExec_t execs[NRANKS];
             uint64_t u_count = (uint64_t)M;
@@ -758,7 +787,7 @@ static int run_tp_decode_graph_bench(ncclComm_t comms[NRANKS], cudaStream_t stre
                 CHECK_CUDA(cudaGraphInstantiate(&execs[r], graphs[r], 0));
             }
 
-            // Launch once and validate norm_out across ranks 0 and 7.
+            // Launch once and validate norm_out on every rank.
             for (int r = 0; r < NRANKS; r++) {
                 CHECK_CUDA(cudaSetDevice(r));
                 CHECK_CUDA(cudaGraphLaunch(execs[r], streams[r]));
@@ -766,16 +795,14 @@ static int run_tp_decode_graph_bench(ncclComm_t comms[NRANKS], cudaStream_t stre
             sync_all_streams(streams);
 
             float max_err = 0.0f;
-            int chk_ranks[2] = {0, NRANKS - 1};
-            for (int ri = 0; ri < 2; ri++) {
-                int r = chk_ranks[ri];
+            for (int r = 0; r < NRANKS; r++) {
                 CHECK_CUDA(cudaSetDevice(r));
                 CHECK_CUDA(cudaMemcpy(h_out, d_norm[r], v_bytes, cudaMemcpyDeviceToHost));
                 for (int m = 0; m < M; m++) {
                     double ref = hidden_ref[m] * inv_rms * (double)read_elem_as_f32(h_gamma, (size_t)m, dt);
                     float got = read_elem_as_f32(h_out, (size_t)m, dt);
                     float err = fabsf(got - (float)ref);
-                    if (err > max_err) max_err = err;
+                    max_err = max_error(max_err, err);
                 }
             }
             float tp_tol = (dt->nccl_dtype == ncclFloat16) ? 1.5e-2f : 5.0e-2f;
