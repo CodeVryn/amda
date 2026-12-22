@@ -264,6 +264,7 @@ fn resolve_cuda_api() -> Result<&'static CudaDispatchTable, CublasStatusT> {
 type CUevent = *mut c_void;
 
 struct ExtendedCudaApi {
+    cu_stream_synchronize: Option<extern "C" fn(CUstream) -> c_int>,
     cu_ctx_get_device: Option<extern "C" fn(*mut c_int) -> c_int>,
     cu_device_get_attribute: Option<extern "C" fn(*mut c_int, c_int, c_int) -> c_int>,
     cu_mem_alloc: Option<extern "C" fn(*mut CUdeviceptr, usize) -> c_int>,
@@ -337,6 +338,9 @@ fn resolve_extended_cuda_api() -> &'static ExtendedCudaApi {
             ) -> c_int {
                 amda_cuda::cuEventElapsedTime(ms, s.cast(), e.cast()) as c_int
             }
+            extern "C" fn wrap_cu_stream_sync(st: CUstream) -> c_int {
+                amda_cuda::cuStreamSynchronize(st) as c_int
+            }
             extern "C" fn wrap_cu_stream_capturing(st: CUstream, out: *mut c_int) -> c_int {
                 let mut status = amda_cuda::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE;
                 let rc = amda_cuda::cuStreamIsCapturing(st, &mut status) as c_int;
@@ -348,6 +352,8 @@ fn resolve_extended_cuda_api() -> &'static ExtendedCudaApi {
                 rc
             }
             ExtendedCudaApi {
+                cu_stream_synchronize: resolve_dyn_symbol(c"cuStreamSynchronize")
+                    .or(Some(wrap_cu_stream_sync)),
                 cu_ctx_get_device: resolve_dyn_symbol(c"cuCtxGetDevice")
                     .or(Some(wrap_cu_ctx_get_device)),
                 cu_device_get_attribute: resolve_dyn_symbol(c"cuDeviceGetAttribute")
@@ -377,6 +383,7 @@ fn resolve_extended_cuda_api() -> &'static ExtendedCudaApi {
         }
         #[cfg(not(test))]
         ExtendedCudaApi {
+            cu_stream_synchronize: resolve_dyn_symbol(c"cuStreamSynchronize"),
             cu_ctx_get_device: resolve_dyn_symbol(c"cuCtxGetDevice"),
             cu_device_get_attribute: resolve_dyn_symbol(c"cuDeviceGetAttribute"),
             cu_mem_alloc: resolve_dyn_symbol(c"cuMemAlloc_v2"),
@@ -7602,6 +7609,15 @@ pub extern "C" fn amdaFlashAttentionPaged(
 
         // Portable / MockBackend host fallback
         let ext = resolve_extended_cuda_api();
+        // The host must wait for producers on the handle's stream. The driver
+        // also invalidates an active capture here, before any host reads or
+        // writes could silently bypass the graph.
+        let sync = ext.cu_stream_synchronize.ok_or(CublasStatusT::CUBLAS_STATUS_NOT_SUPPORTED)?;
+        match sync(stream as CUstream) {
+            CUDA_SUCCESS => {}
+            900 | 901 => return Err(CublasStatusT::CUBLAS_STATUS_NOT_SUPPORTED),
+            _ => return Err(CublasStatusT::CUBLAS_STATUS_EXECUTION_FAILED),
+        }
         let (Some(dtoh), Some(htod)) = (ext.cu_memcpy_dtoh, ext.cu_memcpy_htod) else {
             return Err(CublasStatusT::CUBLAS_STATUS_NOT_SUPPORTED);
         };
@@ -10656,6 +10672,60 @@ mod tests {
         assert!(!use_tile128(3584, 512, 3584, 2, true, None));
         assert!(use_tile128(3584, 128, 3584, 1, true, Some("1")));
         assert!(use_tile128(4096, 4096, 1024, 1, false, None));
+    }
+
+    #[test]
+    fn paged_host_fallback_rejects_capture_before_writing() {
+        use amda_cuda::{cudaStreamBeginCapture, cudaStreamEndCapture, CudaStreamCaptureMode};
+        use std::ptr::null_mut;
+
+        let _guard = BLAS_TEST_LOCK.lock().expect("blas lock");
+        assert_eq!(cudaSetDevice(0), CudaErrorT::CudaSuccess);
+        let mut h = null_mut();
+        let mut stream = null_mut();
+        assert_eq!(cublasCreate_v2(&mut h), CublasStatusT::CUBLAS_STATUS_SUCCESS);
+        assert_eq!(amda_cuda::cudaStreamCreate(&mut stream), CudaErrorT::CudaSuccess);
+        let mut data = [null_mut(); 6];
+        for ptr in &mut data {
+            assert_eq!(cudaMalloc(ptr, 4), CudaErrorT::CudaSuccess);
+            assert_eq!(amda_cuda::cudaMemset(*ptr, 0, 4), CudaErrorT::CudaSuccess);
+        }
+        let [q, k, v, out, table, lens] = data;
+        // An empty context normally writes zeros, distinguishing eager execution
+        // from a rejected capture that must leave the sentinel intact.
+        for st in [stream, null_mut()] {
+            assert_eq!(cublasSetStream_v2(h, st), CublasStatusT::CUBLAS_STATUS_SUCCESS);
+            for fp8 in [0, 1] {
+                let call = || amdaFlashAttentionPaged(
+                    h, q, k, v, out, table.cast(), lens.cast(), 1, 1, 1, 1, 2, 1, 1,
+                    1.0, 1, fp8, 1.0, 1.0,
+                );
+                assert_eq!(amda_cuda::cudaMemset(out, 0x55, 4), CudaErrorT::CudaSuccess);
+                assert_eq!(amda_cuda::cudaDeviceSynchronize(), CudaErrorT::CudaSuccess);
+                let mode = CudaStreamCaptureMode::cudaStreamCaptureModeRelaxed;
+                assert_eq!(cudaStreamBeginCapture(st, mode), CudaErrorT::CudaSuccess);
+                assert_eq!(call(), CublasStatusT::CUBLAS_STATUS_NOT_SUPPORTED);
+                let mut graph = null_mut();
+                assert_eq!(cudaStreamEndCapture(st, &mut graph), CudaErrorT::CudaErrorStreamCaptureInvalidated);
+                assert!(graph.is_null());
+                let read = || {
+                    let mut value = 0u32;
+                    assert_eq!(
+                        cudaMemcpy((&mut value as *mut u32).cast(), out, 4, CudaMemcpyKind::DeviceToHost),
+                        CudaErrorT::CudaSuccess
+                    );
+                    value
+                };
+                assert_eq!(read(), 0x55555555);
+                assert_eq!(call(), CublasStatusT::CUBLAS_STATUS_SUCCESS);
+                assert_eq!(read(), 0);
+            }
+        }
+        for ptr in data {
+            assert_eq!(cudaFree(ptr), CudaErrorT::CudaSuccess);
+        }
+        assert_eq!(amda_cuda::cudaStreamDestroy(stream), CudaErrorT::CudaSuccess);
+        assert_eq!(cublasDestroy_v2(h), CublasStatusT::CUBLAS_STATUS_SUCCESS);
     }
 
     #[test]
