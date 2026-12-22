@@ -4101,8 +4101,8 @@ mod tests {
         assert_eq!(exec.fused_pairs(), 1, "paired mul_mat_q_stream_k_fixup must be elided");
         assert_eq!(
             exec.step_count(),
-            2,
-            "512x128 shallow K (n_chunks=32 < 64) skips Split-K memset: T64x32 + GluT64x64"
+            3,
+            "512x128 (n_chunks=32 >= 16) emits Split-K memset + T64x32 + GluT64x64"
         );
 
         ctx.launch_graph(&exec, None).unwrap();
@@ -4111,7 +4111,7 @@ mod tests {
             let mut disp = rec.dispatched.lock().unwrap();
             assert_eq!(disp.len(), 2);
             assert_eq!(disp[0].0, "amda_ggml_mmq_t64x32_q4_0");
-            assert_eq!(disp[0].1, [8 * 256, 4, 1]);
+            assert_eq!(disp[0].1, [8 * 256, 4, 4]);
             assert_eq!(disp[1].0, "amda_ggml_mmq_glu_t64x64_q4_0");
             assert_eq!(rec.mock_launches.load(Ordering::Relaxed), 0);
             disp.clear();
@@ -4142,8 +4142,8 @@ mod tests {
             let mut disp = rec.dispatched.lock().unwrap();
             assert_eq!(disp.len(), 2);
             assert_eq!(disp[0].0, "amda_ggml_mmq_t64x32_q4_0");
-            // 512/64 = 8 M-tiles, 64/32 = 2 N-tiles => AQL grid_size = [8*256, 2, 1]
-            assert_eq!(disp[0].1, [8 * 256, 2, 1]);
+            // 512/64 = 8 M-tiles, 64/32 = 2 N-tiles, split_k = 4 => AQL grid_size = [8*256, 2, 4]
+            assert_eq!(disp[0].1, [8 * 256, 2, 4]);
             disp.clear();
         }
 
@@ -4500,7 +4500,8 @@ mod tests {
         let g = build_prefill_graph(b_attn);
         let exec = ctx.instantiate_graph(&g).unwrap();
         assert_eq!(exec.fused_pairs(), 5, "dup_qmmq + fattn_combine + mmq_glu must elide 5 launches");
-        assert_eq!(exec.step_count(), 6);
+        // 6 kernel steps + 2 Split-K NativeMmqClear steps (Q & K have n_chunks=28 >= 16, base_ctas=112 < 228).
+        assert_eq!(exec.step_count(), 8);
 
         ctx.launch_graph(&exec, None).unwrap();
         ctx.synchronize().unwrap();
@@ -4525,7 +4526,8 @@ mod tests {
         g_live.add_kernel_node(&f_rd, [1, 1, 1], [64, 1, 1], 0, tail_ka, &[10]).unwrap();
         let exec_live = ctx.instantiate_graph(&g_live).unwrap();
         assert_eq!(exec_live.fused_pairs(), 3, "dup_qmmq(x2) + fattn_combine still elided when Gate stays live");
-        assert_eq!(exec_live.step_count(), 9);
+        // 9 kernel steps + 4 Split-K NativeMmqClear steps (Q, K, Gate, Up).
+        assert_eq!(exec_live.step_count(), 13);
 
         drop(exec_live);
         drop(exec);
@@ -4918,6 +4920,9 @@ mod tests {
         .unwrap();
 
         let mut g = ExecutionGraph::new();
+        // Match real KFD hardware where `NativeMmqClear` lowers to an AQL `memset_d32` packet
+        // so `wavefront_schedule_aql_batch` keeps `Q || K` and `bcast(Q) || bcast(K)` grouped.
+        g.set_force_gpu_memops(true);
         let q0 = g.add_kernel_node(&f_qmmq, [128, 1, 1], [128, 1, 1], 0, make_qmmq_ka(), &[]).unwrap();
         let mq = g.add_kernel_node(&f_mmq, [64, 1, 1], [256, 1, 1], 0, make_mmq_ka(b_w_q, b_q), &[q0]).unwrap();
         let bq = g.add_kernel_node(&f_bcast, [14, 128, 1], [256, 1, 1], 0, make_bcast_ka(b_q, b_q, 3584, 128), &[mq]).unwrap();
@@ -6708,6 +6713,259 @@ mod tests {
             .instantiate_graph_with_fusion(&build_moe(dst + 4096, vy, vx, ids, dst, 2048, 256, 1), true)
             .unwrap();
         assert_eq!(exec_alias_dst.fused_pairs(), 0, "x_ptr aliasing multi-expert dst must NOT fuse");
+
+        ctx.unload_module(module).unwrap();
+    }
+
+    #[test]
+    fn pp512_rms_norm_2d_and_unary_gated_mmq_d4_live_signatures_intercept() {
+        let _env_lock = Q8_1_FUSION_ENV_LOCK.lock().unwrap();
+        let _g_en = EnvVarGuard::remove("AMDA_DISABLE_RMS_NORM_2D");
+        let _g_ug = EnvVarGuard::remove("AMDA_DISABLE_UNARY_GATED_MMQ_D4");
+        let _g_hyb = EnvVarGuard::remove("AMDA_DISABLE_HYBRID_NATIVE");
+
+        let mock = Arc::new(MockBackend::with_isa(IsaTarget::Gfx942));
+        let rec = Track2PacketRecorder::new(Arc::clone(&mock), 0xB400_0000);
+        let rt = Runtime::with_backend(Arc::clone(&rec) as Arc<dyn amda_hal::DeviceBackend>);
+        let ctx = rt.create_context(0).unwrap();
+        ctx.set_force_mmvq_fastpath(true);
+
+        let table = ctx.mmvq_native_table().expect("v27 native table loads");
+        assert!(table.rms_norm_f32_w64.is_some(), "v27 AOT must include rms_norm_f32_w64");
+        assert!(
+            table.unary_gated_mmq_d4.is_some(),
+            "v27 AOT must include unary_gated_mmq_q8_1_d4"
+        );
+
+        let rms_1 = "_Z12rms_norm_f32IfLi512ELi1ELb1ELb1ELb0ELb0EfEvPKT_PS0_iiilllfPKflll5uint3S6_S6_S6_PKT6_lllS6_S6_S6_S6_f";
+        let rms_2 = "_Z12rms_norm_f32IfLi32ELi1ELb1ELb0ELb0ELb1EfEvPKT_PS0_iiilllfPKflll5uint3S6_S6_S6_PKT6_lllS6_S6_S6_S6_f";
+        let rms_3 = "_Z12rms_norm_f32IfLi32ELi1ELb1ELb1ELb0ELb0EfEvPKT_PS0_iiilllfPKflll5uint3S6_S6_S6_PKT6_lllS6_S6_S6_S6_f";
+        let ug_sym = "_Z21unary_gated_op_kernelIXadL_ZN38_INTERNAL_6862213c_8_unary_cu_eb6d53667op_siluEfEEfEvPKT0_S3_PS1_llll";
+        let qmmq_sym = "_Z17quantize_mmq_q8_1IfL18mmq_q8_1_ds_layout0ELb0EEvPKT_PKiPvllllliii";
+
+        let rms_params = "(
+               .param .u64 p0, .param .u64 p1, .param .u32 p2, .param .u32 p3, .param .u32 p4,
+               .param .u64 p5, .param .u64 p6, .param .u64 p7, .param .f32 p8,
+               .param .u64 p9, .param .u64 p10, .param .u64 p11, .param .u64 p12,
+               .param .align 4 .b8 p13[12], .param .align 4 .b8 p14[12], .param .align 4 .b8 p15[12], .param .align 4 .b8 p16[12],
+               .param .u64 p17, .param .u64 p18, .param .u64 p19, .param .u64 p20,
+               .param .align 4 .b8 p21[12], .param .align 4 .b8 p22[12], .param .align 4 .b8 p23[12], .param .align 4 .b8 p24[12],
+               .param .f32 p25
+             ) { ret; }";
+        let ptx = format!(
+            ".version 8.0\n.target sm_80\n.address_size 64\n\
+             .visible .entry {rms_1}{rms_params}\n\
+             .visible .entry {rms_2}{rms_params}\n\
+             .visible .entry {rms_3}{rms_params}\n\
+             .visible .entry {ug_sym}(\n\
+               .param .u64 u0, .param .u64 u1, .param .u64 u2,\n\
+               .param .u64 u3, .param .u64 u4, .param .u64 u5, .param .u64 u6\n\
+             ) {{ ret; }}\n\
+             .visible .entry {qmmq_sym}(\n\
+               .param .u64 q0, .param .u64 q1, .param .u64 q2, .param .u64 q3,\n\
+               .param .u64 q4, .param .u64 q5, .param .u64 q6, .param .u64 q7,\n\
+               .param .u32 q8, .param .u32 q9, .param .u32 q10\n\
+             ) {{ ret; }}\n"
+        );
+        let module = ctx.load_module(ptx.as_bytes()).unwrap();
+        let f_rms1 = module.get_function(rms_1).unwrap();
+        let f_rms2 = module.get_function(rms_2).unwrap();
+        let f_rms3 = module.get_function(rms_3).unwrap();
+        let f_ug = module.get_function(ug_sym).unwrap();
+        let f_qmmq = module.get_function(qmmq_sym).unwrap();
+
+        let write_field = |buf: &mut [u8], meta: &amda_elf::KernelMetadata, idx: usize, bytes: &[u8]| {
+            let off = meta.args[idx].offset as usize;
+            buf[off..off + bytes.len()].copy_from_slice(bytes);
+        };
+        let make_rms_ka = |meta: &amda_elf::KernelMetadata,
+                           x: u64,
+                           dst: u64,
+                           mul: u64,
+                           ncols: u32,
+                           nrows: u32,
+                           nch: u32,
+                           scale_out: f32| {
+            let mut ka = vec![0u8; meta.kernarg_segment_size as usize];
+            write_field(&mut ka, meta, 0, &x.to_le_bytes());
+            write_field(&mut ka, meta, 1, &dst.to_le_bytes());
+            write_field(&mut ka, meta, 2, &ncols.to_le_bytes());
+            write_field(&mut ka, meta, 3, &nch.to_le_bytes());
+            write_field(&mut ka, meta, 4, &1u32.to_le_bytes());
+            write_field(&mut ka, meta, 5, &u64::from(ncols).to_le_bytes());
+            write_field(&mut ka, meta, 6, &(u64::from(nrows) * u64::from(ncols)).to_le_bytes());
+            write_field(&mut ka, meta, 8, &1e-6_f32.to_le_bytes());
+            write_field(&mut ka, meta, 9, &mul.to_le_bytes());
+            write_field(&mut ka, meta, 10, &u64::from(ncols).to_le_bytes());
+            write_field(&mut ka, meta, 11, &0u64.to_le_bytes());
+            let m_nc = meta.args[13].offset as usize + 8;
+            ka[m_nc..m_nc + 4].copy_from_slice(&ncols.to_le_bytes());
+            let m_nr = meta.args[14].offset as usize + 8;
+            ka[m_nr..m_nr + 4].copy_from_slice(&1u32.to_le_bytes());
+            let m_nch = meta.args[15].offset as usize + 8;
+            ka[m_nch..m_nch + 4].copy_from_slice(&1u32.to_le_bytes());
+            let m_ns = meta.args[16].offset as usize + 8;
+            ka[m_ns..m_ns + 4].copy_from_slice(&1u32.to_le_bytes());
+            write_field(&mut ka, meta, 25, &scale_out.to_le_bytes());
+            ka
+        };
+
+        let x = 0x1_0000_0000u64;
+        let dst = 0x2_0000_0000u64;
+        let mul = 0x3_0000_0000u64;
+
+        // 1) All 3 live 2D `pp512` `rms_norm_f32` launches intercept by default.
+        let mut g_rms = ExecutionGraph::new();
+        let n1 = g_rms
+            .add_kernel_node(
+                &f_rms1,
+                [4, 512, 1],
+                [512, 1, 1],
+                0,
+                make_rms_ka(&f_rms1.metadata, x, dst, mul, 2048, 4, 512, 1.0),
+                &[],
+            )
+            .unwrap();
+        let n2 = g_rms
+            .add_kernel_node(
+                &f_rms2,
+                [8, 512, 1],
+                [64, 1, 1],
+                0,
+                make_rms_ka(&f_rms2.metadata, x, dst, 0, 128, 8, 512, 0.25),
+                &[n1],
+            )
+            .unwrap();
+        let _n3 = g_rms
+            .add_kernel_node(
+                &f_rms3,
+                [16, 512, 1],
+                [64, 1, 1],
+                0,
+                make_rms_ka(&f_rms3.metadata, x, dst, mul, 128, 16, 512, 1.0),
+                &[n2],
+            )
+            .unwrap();
+        let exec_rms = ctx.instantiate_graph_with_fusion(&g_rms, true).unwrap();
+        ctx.launch_graph(&exec_rms, None).unwrap();
+        ctx.synchronize().unwrap();
+        {
+            let dispatched = rec.dispatched.lock().unwrap();
+            assert_eq!(dispatched.len(), 3);
+            for (name, _, _, _, _) in dispatched.iter() {
+                assert_eq!(name, amda_compiler::GGML_RMS_NORM_F32_W64_KERNEL_NAME);
+            }
+            // AQL packets encode `grid_size = grid_dim * block_dim` (wave64 => 64 threads/WG).
+            assert_eq!(dispatched[0].1, [4 * 64, 512, 1]);
+            assert_eq!(dispatched[0].2, [64, 1, 1]);
+            assert_eq!(dispatched[1].1, [4 * 64, 512, 1]); // Wave64 pair_mode halves 8 -> 4
+            assert_eq!(dispatched[1].2, [64, 1, 1]);
+            assert_eq!(f32::from_le_bytes(dispatched[1].4[100..104].try_into().unwrap()), 0.25);
+            assert_eq!(dispatched[2].1, [8 * 64, 512, 1]); // Wave64 pair_mode halves 16 -> 8
+            assert_eq!(dispatched[2].2, [64, 1, 1]);
+        }
+
+        // 2) 1D `tg128` (`grid_dim[1] == 1`) MUST NOT intercept (avoids -2.2 tok/s decode regression).
+        rec.dispatched.lock().unwrap().clear();
+        let mut g_1d = ExecutionGraph::new();
+        g_1d.add_kernel_node(
+            &f_rms1,
+            [4, 1, 1],
+            [512, 1, 1],
+            0,
+            make_rms_ka(&f_rms1.metadata, x, dst, mul, 2048, 4, 1, 1.0),
+            &[],
+        )
+        .unwrap();
+        let exec_1d = ctx.instantiate_graph_with_fusion(&g_1d, true).unwrap();
+        ctx.launch_graph(&exec_1d, None).unwrap();
+        ctx.synchronize().unwrap();
+        {
+            let dispatched = rec.dispatched.lock().unwrap();
+            assert!(
+                dispatched.is_empty(),
+                "1D rms_norm_f32 must fall back to PTX, not native rms_norm_f32_w64"
+            );
+        }
+
+        // 3) Kill-switch `AMDA_DISABLE_RMS_NORM_2D=1` disables 2D interception cleanly.
+        {
+            let _g = EnvVarGuard::set("AMDA_DISABLE_RMS_NORM_2D", "1");
+            rec.dispatched.lock().unwrap().clear();
+            let exec_off = ctx.instantiate_graph_with_fusion(&g_rms, true).unwrap();
+            ctx.launch_graph(&exec_off, None).unwrap();
+            ctx.synchronize().unwrap();
+            let dispatched = rec.dispatched.lock().unwrap();
+            assert!(dispatched
+                .iter()
+                .all(|d| d.0 != amda_compiler::GGML_RMS_NORM_F32_W64_KERNEL_NAME));
+        }
+
+        // 4) Live `pp512` `unary_gated_op_kernel` (`grid=[1024,1,1]`) + `quantize_mmq_q8_1_d4`
+        // (`grid=[4096,1,1]`) fuses for exact-row (`n=512`), strided fused gate+up (`o0=o1=1024`),
+        // and flattened contiguous (`n=4096` and `n=2_097_152`) shapes, eliding dead F32 temp.
+        let gate = 0x4_0000_0000u64;
+        let up = 0x4_0400_0000u64;
+        let ug_dst = 0x4_0800_0000u64;
+        let vy = 0x4_0C00_0000u64;
+        let total = 512u64 * 4096u64;
+        let cases = [
+            (512u64, 512u64, 512u64),
+            (512u64, 1024u64, 1024u64),
+            (4096u64, 4096u64, 4096u64),
+            (total, total, total),
+        ];
+        for (n, o0, o1) in cases {
+            rec.dispatched.lock().unwrap().clear();
+            let mut ka_ug = vec![0u8; f_ug.metadata.kernarg_segment_size as usize];
+            write_field(&mut ka_ug, &f_ug.metadata, 0, &gate.to_le_bytes());
+            write_field(&mut ka_ug, &f_ug.metadata, 1, &up.to_le_bytes());
+            write_field(&mut ka_ug, &f_ug.metadata, 2, &ug_dst.to_le_bytes());
+            write_field(&mut ka_ug, &f_ug.metadata, 3, &total.to_le_bytes());
+            write_field(&mut ka_ug, &f_ug.metadata, 4, &n.to_le_bytes());
+            write_field(&mut ka_ug, &f_ug.metadata, 5, &o0.to_le_bytes());
+            write_field(&mut ka_ug, &f_ug.metadata, 6, &o1.to_le_bytes());
+
+            let mut ka_q = vec![0u8; f_qmmq.metadata.kernarg_segment_size as usize];
+            write_field(&mut ka_q, &f_qmmq.metadata, 0, &ug_dst.to_le_bytes());
+            write_field(&mut ka_q, &f_qmmq.metadata, 1, &0u64.to_le_bytes());
+            write_field(&mut ka_q, &f_qmmq.metadata, 2, &vy.to_le_bytes());
+            write_field(&mut ka_q, &f_qmmq.metadata, 3, &512u64.to_le_bytes());
+            write_field(&mut ka_q, &f_qmmq.metadata, 4, &512u64.to_le_bytes());
+            write_field(&mut ka_q, &f_qmmq.metadata, 5, &total.to_le_bytes());
+            write_field(&mut ka_q, &f_qmmq.metadata, 6, &0u64.to_le_bytes());
+            write_field(&mut ka_q, &f_qmmq.metadata, 7, &512u64.to_le_bytes());
+            write_field(&mut ka_q, &f_qmmq.metadata, 8, &4096u32.to_le_bytes());
+            write_field(&mut ka_q, &f_qmmq.metadata, 9, &1u32.to_le_bytes());
+            write_field(&mut ka_q, &f_qmmq.metadata, 10, &0u32.to_le_bytes());
+
+            let mut g_ug = ExecutionGraph::new();
+            let nu = g_ug
+                .add_kernel_node(&f_ug, [1024, 1, 1], [256, 1, 1], 0, ka_ug, &[])
+                .unwrap();
+            let _nq = g_ug
+                .add_kernel_node(&f_qmmq, [4096, 1, 1], [128, 1, 1], 0, ka_q, &[nu])
+                .unwrap();
+            let exec_ug = ctx.instantiate_graph_with_fusion(&g_ug, true).unwrap();
+            assert_eq!(exec_ug.fused_pairs(), 1, "failed to fuse for n={n}, o0={o0}, o1={o1}");
+            assert_eq!(exec_ug.step_count(), 1);
+            ctx.launch_graph(&exec_ug, None).unwrap();
+            ctx.synchronize().unwrap();
+            let dispatched = rec.dispatched.lock().unwrap();
+            assert_eq!(dispatched.len(), 1);
+            assert_eq!(dispatched[0].0, amda_compiler::GGML_UNARY_GATED_MMQ_D4_KERNEL_NAME);
+            // AQL `grid_size_x = 4096 * 128 = 524_288`.
+            assert_eq!(dispatched[0].1, [4096 * 128, 1, 1]);
+            assert_eq!(dispatched[0].2, [128, 1, 1]);
+            assert_eq!(
+                u64::from_le_bytes(dispatched[0].4[16..24].try_into().unwrap()),
+                0,
+                "dead F32 dst store must be elided"
+            );
+            let exp_o = if n == 512 { o0 as u32 } else { 512u32 };
+            assert_eq!(u32::from_le_bytes(dispatched[0].4[40..44].try_into().unwrap()), exp_o);
+            assert_eq!(u32::from_le_bytes(dispatched[0].4[44..48].try_into().unwrap()), exp_o);
+        }
 
         ctx.unload_module(module).unwrap();
     }

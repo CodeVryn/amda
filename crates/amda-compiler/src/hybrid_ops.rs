@@ -139,8 +139,15 @@ pub const GGML_RMS_NORM_F32_W64_KERNEL_NAME: &str = "amda_ggml_rms_norm_f32_w64"
 /// Kernarg byte size for [`GGML_RMS_NORM_F32_W64_KERNEL_NAME`] (`4` ptrs + `6` i64 + `8` scalars = `112` B).
 pub const GGML_RMS_NORM_F32_W64_KERNARG_BYTES: u32 = 112;
 
+/// Exported kernel symbol for fused 1-input `unary_op_kernel<op_silu, float>` + `quantize_q8_1`.
+pub const GGML_UNARY_SILU_Q8_1_KERNEL_NAME: &str = "amda_ggml_unary_silu_q8_1";
+/// Workgroup thread count for [`GGML_UNARY_SILU_Q8_1_KERNEL_NAME`] (`256` threads = `8` Q8_1 blocks).
+pub const GGML_UNARY_SILU_Q8_1_THREADS: u32 = 256;
+/// Kernarg byte size for [`GGML_UNARY_SILU_Q8_1_KERNEL_NAME`] (`3` ptrs + `6` u32 = `48` B).
+pub const GGML_UNARY_SILU_Q8_1_KERNARG_BYTES: u32 = 48;
+
 /// Number of kernels appended by `hybrid_ops` into `Q4_GEMV_MODULE`.
-pub const HYBRID_OPS_KERNEL_COUNT: usize = 19;
+pub const HYBRID_OPS_KERNEL_COUNT: usize = 20;
 
 /// Parsed upstream BF16 GEMV symbol (`mul_mat_vec_f_bf16_warp_rows` or `mul_mat_vec_f<__nv_bfloat16, ...>`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -987,6 +994,29 @@ pub(crate) fn unary_gated_q8_1_kernel_metadata(target: IsaTarget) -> KernelMetad
     }
 }
 
+pub(crate) fn unary_silu_q8_1_kernel_metadata(target: IsaTarget) -> KernelMetadata {
+    KernelMetadata {
+        symbol: format!("{GGML_UNARY_SILU_Q8_1_KERNEL_NAME}.kd"),
+        name: GGML_UNARY_SILU_Q8_1_KERNEL_NAME.to_owned(),
+        kernarg_segment_size: GGML_UNARY_SILU_Q8_1_KERNARG_BYTES,
+        group_segment_fixed_size: 0,
+        private_segment_fixed_size: 0,
+        wavefront_size: target.native_wave_size(),
+        max_flat_workgroup_size: GGML_UNARY_SILU_Q8_1_THREADS,
+        args: vec![
+            ptr_arg("x_ptr", 0),
+            ptr_arg("dst_f32_ptr", 8),
+            ptr_arg("dst_q8_1_ptr", 16),
+            val32_arg("n_cols", 24),
+            val32_arg("nrows", 28),
+            val32_arg("kx_padded", 32),
+            val32_arg("stride_row_q8_blocks", 36),
+            val32_arg("_pad0", 40),
+            val32_arg("_pad1", 44),
+        ],
+    }
+}
+
 /// Matches upstream `gated_delta_net_cuda<float?, 128, false, false, false, cpw, prologue>`.
 pub fn parse_ggml_gdn_symbol(name: &str, meta: &KernelMetadata) -> Option<ParsedGgmlGdnSymbol> {
     let info = parse_itanium_template(name)?;
@@ -1720,6 +1750,27 @@ pub fn pack_ggml_unary_gated_q8_1_kernargs(
     ka[44..48].copy_from_slice(&o1.to_le_bytes());
     ka[48..52].copy_from_slice(&kx_padded.to_le_bytes());
     ka[52..56].copy_from_slice(&stride_row_q8_blocks.to_le_bytes());
+    ka
+}
+
+/// Packs a `48`-byte kernarg buffer for [`GGML_UNARY_SILU_Q8_1_KERNEL_NAME`].
+pub fn pack_ggml_unary_silu_q8_1_kernargs(
+    x_ptr: u64,
+    dst_f32_ptr: u64,
+    dst_q8_1_ptr: u64,
+    n_cols: u32,
+    nrows: u32,
+    kx_padded: u32,
+    stride_row_q8_blocks: u32,
+) -> [u8; GGML_UNARY_SILU_Q8_1_KERNARG_BYTES as usize] {
+    let mut ka = [0u8; GGML_UNARY_SILU_Q8_1_KERNARG_BYTES as usize];
+    ka[0..8].copy_from_slice(&x_ptr.to_le_bytes());
+    ka[8..16].copy_from_slice(&dst_f32_ptr.to_le_bytes());
+    ka[16..24].copy_from_slice(&dst_q8_1_ptr.to_le_bytes());
+    ka[24..28].copy_from_slice(&n_cols.to_le_bytes());
+    ka[28..32].copy_from_slice(&nrows.to_le_bytes());
+    ka[32..36].copy_from_slice(&kx_padded.to_le_bytes());
+    ka[36..40].copy_from_slice(&stride_row_q8_blocks.to_le_bytes());
     ka
 }
 
@@ -2777,6 +2828,7 @@ pub(crate) fn append_hybrid_ops_metadata(target: IsaTarget, metas: &mut Vec<Kern
     metas.push(mm_ids_helper_8_kernel_metadata(target));
     metas.push(unary_gated_mmq_d4_kernel_metadata(target));
     metas.push(rms_norm_f32_w64_kernel_metadata(target));
+    metas.push(unary_silu_q8_1_kernel_metadata(target));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7379,6 +7431,121 @@ fn emit_rms_norm_f32_w64_kernel(out: &mut String, target: IsaTarget, attr_idx: u
     );
 }
 
+fn emit_unary_silu_q8_1_kernel(out: &mut String, attr_idx: u32) {
+    const LOG2E_F64: &str = "0x3FF7154760000000";
+    const INV_127_F64: &str = "0x3F80204080000000";
+    const SW32: [(u32, u32); 5] = [(16, 16415), (8, 8223), (4, 4127), (2, 2079), (1, 1055)];
+    let kname = GGML_UNARY_SILU_Q8_1_KERNEL_NAME;
+    let _ = writeln!(
+        out,
+        "define amdgpu_kernel void @{kname}(\
+         ptr addrspace(1) readonly %x_ptr, \
+         ptr addrspace(1) writeonly %dst_f32_ptr, ptr addrspace(1) noalias writeonly %dst_q8_1_ptr, \
+         i32 %n_cols, i32 %nrows, i32 %kx_padded, i32 %stride_row_q8_blocks, \
+         i32 %_pad0, i32 %_pad1) #{attr_idx} {{"
+    );
+    out.push_str(
+        "entry:\n\
+         \x20 %tid = call i32 @llvm.amdgcn.workitem.id.x()\n\
+         \x20 %wg_x = call i32 @llvm.amdgcn.workgroup.id.x()\n\
+         \x20 %wg_y = call i32 @llvm.amdgcn.workgroup.id.y()\n\
+         \x20 %row_ok = icmp ult i32 %wg_y, %nrows\n\
+         \x20 %grp = lshr i32 %tid, 5\n\
+         \x20 %lane32 = and i32 %tid, 31\n\
+         \x20 %blk_wg = shl i32 %wg_x, 3\n\
+         \x20 %blk = add i32 %blk_wg, %grp\n\
+         \x20 %n_blks = lshr i32 %kx_padded, 5\n\
+         \x20 %blk_ok = icmp ult i32 %blk, %n_blks\n\
+         \x20 %active = and i1 %row_ok, %blk_ok\n\
+         \x20 br i1 %active, label %calc, label %exit\n\n\
+         calc:\n\
+         \x20 %col0 = shl i32 %blk, 5\n\
+         \x20 %col = add i32 %col0, %lane32\n\
+         \x20 %col_ok = icmp ult i32 %col, %n_cols\n\
+         \x20 %row64 = zext i32 %wg_y to i64\n\
+         \x20 %col64 = zext i32 %col to i64\n\
+         \x20 br i1 %col_ok, label %do_silu, label %quant\n\n\
+         do_silu:\n\
+         \x20 %nc64 = zext i32 %n_cols to i64\n\
+         \x20 %xb = mul i64 %row64, %nc64\n\
+         \x20 %xi = add i64 %xb, %col64\n\
+         \x20 %xp = getelementptr inbounds float, ptr addrspace(1) %x_ptr, i64 %xi\n\
+         \x20 %xv = load float, ptr addrspace(1) %xp, align 4\n",
+    );
+    let _ = write!(
+        out,
+        "  %neg_x = fsub float 0.0, %xv\n\
+         \x20 %nx_l2 = fmul float %neg_x, {LOG2E_F64}\n\
+         \x20 %exp_nx = call float @llvm.exp2.f32(float %nx_l2)\n\
+         \x20 %sig_den = fadd float 1.0, %exp_nx\n\
+         \x20 %sig_rcp = call float @llvm.amdgcn.rcp.f32(float %sig_den)\n\
+         \x20 %sv_calc = fmul float %xv, %sig_rcp\n\
+         \x20 %has_f32 = icmp ne ptr addrspace(1) %dst_f32_ptr, null\n\
+         \x20 br i1 %has_f32, label %wr_f32, label %quant\n\n\
+         wr_f32:\n\
+         \x20 %fp = getelementptr inbounds float, ptr addrspace(1) %dst_f32_ptr, i64 %xi\n\
+         \x20 store float %sv_calc, ptr addrspace(1) %fp, align 4\n\
+         \x20 br label %quant\n\n\
+         quant:\n\
+         \x20 %sv = phi float [ 0.0, %calc ], [ %sv_calc, %do_silu ], [ %sv_calc, %wr_f32 ]\n\
+         \x20 %abs_sv = call float @llvm.fabs.f32(float %sv)\n"
+    );
+    let amax = emit_swizzle_reduce_f32(out, "us_mx", "%abs_sv", &SW32, true);
+    let _ = write!(
+        out,
+        "  %qd = fmul float {amax}, {INV_127_F64}\n\
+         \x20 %qnz = fcmp one float {amax}, 0.0\n\
+         \x20 %q_rcp = call float @llvm.amdgcn.rcp.f32(float {amax})\n\
+         \x20 %invd_r = fmul float %q_rcp, 127.0\n\
+         \x20 %qinv = select i1 %qnz, float %invd_r, float 0.0\n\
+         \x20 %qsc = fmul float %sv, %qinv\n\
+         \x20 %qrd = call float @llvm.round.f32(float %qsc)\n\
+         \x20 %qi32 = fptosi float %qrd to i32\n\
+         \x20 %qi8 = trunc i32 %qi32 to i8\n"
+    );
+    let mut scur = "%qi32".to_owned();
+    for (step, mask) in SW32 {
+        let _ = write!(
+            out,
+            "  %us_ssw_{step} = call i32 @llvm.amdgcn.ds.swizzle(i32 {scur}, i32 {mask})\n\
+             \x20 %us_ss_{step} = add i32 {scur}, %us_ssw_{step}\n"
+        );
+        scur = format!("%us_ss_{step}");
+    }
+    let _ = write!(
+        out,
+        "  %srq64 = zext i32 %stride_row_q8_blocks to i64\n\
+         \x20 %blk64 = zext i32 %blk to i64\n\
+         \x20 %qblk0 = mul i64 %row64, %srq64\n\
+         \x20 %qblk = add i64 %qblk0, %blk64\n\
+         \x20 %qbyte = mul i64 %qblk, 36\n\
+         \x20 %lane_off = add i32 %lane32, 4\n\
+         \x20 %lane_off64 = zext i32 %lane_off to i64\n\
+         \x20 %qoff = add i64 %qbyte, %lane_off64\n\
+         \x20 %qp = getelementptr inbounds i8, ptr addrspace(1) %dst_q8_1_ptr, i64 %qoff\n\
+         \x20 store i8 %qi8, ptr addrspace(1) %qp, align 1\n\
+         \x20 %is_l0 = icmp eq i32 %lane32, 0\n\
+         \x20 br i1 %is_l0, label %wr_ds, label %exit\n\n\
+         wr_ds:\n\
+         \x20 %dh = fptrunc float %qd to half\n\
+         \x20 %sumf = sitofp i32 {scur} to float\n\
+         \x20 %dsf = fmul float %qd, %sumf\n\
+         \x20 %sh = fptrunc float %dsf to half\n\
+         \x20 %d16 = bitcast half %dh to i16\n\
+         \x20 %s16 = bitcast half %sh to i16\n\
+         \x20 %d32 = zext i16 %d16 to i32\n\
+         \x20 %s32 = zext i16 %s16 to i32\n\
+         \x20 %s32hi = shl i32 %s32, 16\n\
+         \x20 %ds32 = or i32 %d32, %s32hi\n\
+         \x20 %dsp = getelementptr inbounds i8, ptr addrspace(1) %dst_q8_1_ptr, i64 %qbyte\n\
+         \x20 store i32 %ds32, ptr addrspace(1) %dsp, align 4\n\
+         \x20 br label %exit\n\n\
+         exit:\n\
+         \x20 ret void\n\
+         }}\n\n"
+    );
+}
+
 pub(crate) fn append_hybrid_ops_llvm_ir(out: &mut String, target: IsaTarget) {
     emit_bf16_gemv_w64_kernel(out, target, 4);
     emit_topk_moe_w64_kernel(out, target, 4);
@@ -7400,6 +7567,7 @@ pub(crate) fn append_hybrid_ops_llvm_ir(out: &mut String, target: IsaTarget) {
     emit_mm_ids_helper_8_kernel(out, target, mm_ids_attr);
     emit_unary_gated_mmq_q8_1_d4_kernel(out, 5);
     emit_rms_norm_f32_w64_kernel(out, target, mm_ids_attr);
+    emit_unary_silu_q8_1_kernel(out, 6);
 }
 
 #[cfg(test)]
@@ -9748,8 +9916,8 @@ mod tests {
 
     #[test]
     fn quantize_mmq_q8_1_d4_llvm_ir_validates_all_targets() {
-        assert_eq!(crate::q4_gemv::Q4_GEMV_AOT_TAG, b"; AMDA_Q4_GEMV_MODULE v27");
-        assert_eq!(HYBRID_OPS_KERNEL_COUNT, 19);
+        assert_eq!(crate::q4_gemv::Q4_GEMV_AOT_TAG, b"; AMDA_Q4_GEMV_MODULE v28");
+        assert_eq!(HYBRID_OPS_KERNEL_COUNT, 20);
 
         for target in [
             IsaTarget::Gfx942,
@@ -10672,6 +10840,51 @@ mod tests {
                     assert!((dr - ds).abs() <= 1e-5 + 1e-5 * dr.abs());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn unary_silu_q8_1_metadata_pack_and_ir_validate() {
+        let ka = pack_ggml_unary_silu_q8_1_kernargs(0x1000, 0x2000, 0x3000, 512, 4, 512, 16);
+        assert_eq!(ka.len(), GGML_UNARY_SILU_Q8_1_KERNARG_BYTES as usize);
+        assert_eq!(u64::from_le_bytes(ka[0..8].try_into().unwrap()), 0x1000);
+        assert_eq!(u64::from_le_bytes(ka[8..16].try_into().unwrap()), 0x2000);
+        assert_eq!(u64::from_le_bytes(ka[16..24].try_into().unwrap()), 0x3000);
+        assert_eq!(u32::from_le_bytes(ka[24..28].try_into().unwrap()), 512);
+        assert_eq!(u32::from_le_bytes(ka[28..32].try_into().unwrap()), 4);
+        assert_eq!(u32::from_le_bytes(ka[32..36].try_into().unwrap()), 512);
+        assert_eq!(u32::from_le_bytes(ka[36..40].try_into().unwrap()), 16);
+
+        for target in [
+            IsaTarget::Gfx942,
+            IsaTarget::Gfx950,
+            IsaTarget::Gfx1100,
+            IsaTarget::Gfx1200,
+        ] {
+            let meta = unary_silu_q8_1_kernel_metadata(target);
+            assert_eq!(meta.name, GGML_UNARY_SILU_Q8_1_KERNEL_NAME);
+            assert_eq!(meta.kernarg_segment_size, 48);
+            assert_eq!(meta.group_segment_fixed_size, 0);
+            assert_eq!(meta.max_flat_workgroup_size, 256);
+
+            let ir = crate::q4_gemv::emit_q4_gemv_module_llvm_ir(target);
+            let marker = format!("define amdgpu_kernel void @{GGML_UNARY_SILU_Q8_1_KERNEL_NAME}(");
+            let start = ir.find(&marker).expect("missing unary_silu_q8_1 def");
+            let rest = &ir[start..];
+            let end = rest.find("\n}\n").expect("closing brace");
+            let fn_ir = &rest[..end + 2];
+            assert!(fn_ir.contains(") #6 {"));
+            assert!(fn_ir.contains("@llvm.amdgcn.rcp.f32("));
+            assert!(fn_ir.contains("@llvm.exp2.f32("));
+            assert!(fn_ir.contains("@llvm.amdgcn.ds.swizzle("));
+            assert!(!fn_ir.contains("fdiv float"), "unary_silu_q8_1 must not use fdiv on {target}");
+            assert!(!fn_ir.contains("s.barrier"), "unary_silu_q8_1 must be barrier-free on {target}");
+            assert!(
+                !fn_ir.contains("noalias readonly %x_ptr"),
+                "x_ptr must allow in-place aliasing with dst_f32_ptr"
+            );
+            crate::ir::validate_llvm_ir(&ir)
+                .unwrap_or_else(|e| panic!("{target} IR invalid: {e}"));
         }
     }
 }

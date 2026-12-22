@@ -1347,6 +1347,7 @@ fn m7_native_mmq_module_compiles_zero_spill_on_gfx942_gfx1100_and_gfx1200() {
             matches!(
                 parsed.kernels.len(),
                 amda_compiler::MMQ_KERNEL_COUNT
+                    | amda_compiler::MMQ_V10_KERNEL_COUNT
                     | amda_compiler::MMQ_V9_KERNEL_COUNT
                     | amda_compiler::MMQ_LEGACY_KERNEL_COUNT
             ),

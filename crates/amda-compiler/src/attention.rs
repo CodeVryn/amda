@@ -19,7 +19,7 @@ use std::fmt::Write as _;
 /// Text sentinel passed to `cuModuleLoadData` to request the CDNA FlashAttention module.
 pub const FLASH_ATTN_MODULE_SENTINEL: &str = "; AMDA_FLASH_ATTN_MODULE";
 /// Versioned AOT / artifact-cache key tag for the FlashAttention module.
-pub const FLASH_ATTN_AOT_TAG: &[u8] = b"; AMDA_FLASH_ATTN_MODULE v16";
+pub const FLASH_ATTN_AOT_TAG: &[u8] = b"; AMDA_FLASH_ATTN_MODULE v17";
 /// CDNA MFMA prefill FlashAttention-2 kernel name (`grid = (ceil(seq_q / Br), num_heads_q, batch)`).
 pub const FLASH_ATTN_MFMA_F16: &str = "amda_flash_attn_mfma_f16";
 /// CDNA3/CDNA4 4-wave `Br=64` FlashAttention-2 kernel name (higher CU occupancy on moderate `seq_q`).

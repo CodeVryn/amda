@@ -923,6 +923,18 @@ mod tests {
         let sym_future = "_Z12rms_norm_f32IfLi256ELi1ELb1ELb0ELb0ELb0Ef10block_q8_1Lb1ELi8EEv...";
         let m28 = fingerprint_ggml_rms_norm_f32(sym_future, &meta28, None).expect("future must match");
         assert_eq!(m28.convert_dst_idx, Some(27));
+
+        // Exact live Qwen4-35B-A3B Q8_0 pp512 signatures from `prof_v27b.txt`.
+        let live_1 = "_Z12rms_norm_f32IfLi512ELi1ELb1ELb1ELb0ELb0EfEvPKT_PS0_iiilllfPKflll5uint3S6_S6_S6_PKT6_lllS6_S6_S6_S6_f";
+        let live_2 = "_Z12rms_norm_f32IfLi32ELi1ELb1ELb0ELb0ELb1EfEvPKT_PS0_iiilllfPKflll5uint3S6_S6_S6_PKT6_lllS6_S6_S6_S6_f";
+        let live_3 = "_Z12rms_norm_f32IfLi32ELi1ELb1ELb1ELb0ELb0EfEvPKT_PS0_iiilllfPKflll5uint3S6_S6_S6_PKT6_lllS6_S6_S6_S6_f";
+        let ml1 = fingerprint_ggml_rms_norm_f32(live_1, &meta26, None).expect("live #1 must match");
+        assert!(ml1.do_mul && !ml1.do_add && !ml1.do_scale && ml1.convert_dst_idx.is_none());
+        let ml2 = fingerprint_ggml_rms_norm_f32(live_2, &meta26, None).expect("live #2 must match");
+        assert!(!ml2.do_mul && !ml2.do_add && ml2.do_scale && ml2.convert_dst_idx.is_none());
+        let ml3 = fingerprint_ggml_rms_norm_f32(live_3, &meta26, None).expect("live #3 must match");
+        assert!(ml3.do_mul && !ml3.do_add && !ml3.do_scale && ml3.convert_dst_idx.is_none());
+        assert_eq!(ml2.scale_out_idx, 25);
     }
 
     #[test]

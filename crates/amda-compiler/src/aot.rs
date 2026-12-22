@@ -622,8 +622,12 @@ mod tests {
             let parsed_q4 = amda_elf::parse_hsaco(&q4_art.hsaco).expect("parse Q4 HSACO");
             assert_eq!(parsed_q4.isa, target);
             assert!(
-                parsed_q4.kernels.len() == crate::Q4_GEMV_KERNEL_COUNT
-                    || parsed_q4.kernels.len() == crate::Q4_GEMV_LEGACY_KERNEL_COUNT,
+                matches!(
+                    parsed_q4.kernels.len(),
+                    crate::Q4_GEMV_KERNEL_COUNT
+                        | crate::Q4_GEMV_V27_KERNEL_COUNT
+                        | crate::Q4_GEMV_LEGACY_KERNEL_COUNT
+                ),
                 "unexpected Q4 GEMV kernel count {} for {target}",
                 parsed_q4.kernels.len()
             );
@@ -638,6 +642,7 @@ mod tests {
                 matches!(
                     parsed_mmq.kernels.len(),
                     crate::MMQ_KERNEL_COUNT
+                        | crate::MMQ_V10_KERNEL_COUNT
                         | crate::MMQ_V9_KERNEL_COUNT
                         | crate::MMQ_LEGACY_KERNEL_COUNT
                 ),

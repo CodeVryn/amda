@@ -23,7 +23,8 @@ use amda_compiler::{
     pack_ggml_mmvq_glu_q8_1_kernargs, pack_ggml_mmvq_qkv3_kernargs,
     pack_ggml_rms_norm_q8_1_kernargs, pack_ggml_rope_qk_set_rows_v_kernargs,
     pack_ggml_rms_norm_f32_w64_kernargs, pack_ggml_unary_gated_mmq_d4_kernargs,
-    pack_ggml_unary_gated_q8_1_kernargs, patch_ggml_fattn_dst_ptr, CompileTier, Compiler,
+    pack_ggml_unary_gated_q8_1_kernargs, pack_ggml_unary_silu_q8_1_kernargs,
+    patch_ggml_fattn_dst_ptr, CompileTier, Compiler,
     DecodedGgmlBf16GemvLaunch, DecodedGgmlCvtV4Launch, DecodedGgmlDequantF16Launch,
     DecodedGgmlDsv4HcPostLaunch, DecodedGgmlDsv4HcPreLaunch, DecodedGgmlGdnMmaLaunch,
     DecodedGgmlMmqLaunch, DecodedGgmlMmvqLaunch, DecodedGgmlQuantizeMmqLaunch, FusionCandidate,
@@ -220,6 +221,7 @@ struct GraphFusionFlags {
     mmq_glu_fusion: bool,
     mmvq_qkv_fusion: bool,
     quantize_mmvq_fusion: bool,
+    w256_q8_1_fusion: bool,
     moe_q8_1_fusion: bool,
     max_fused_quantize_rows: u32,
     max_fused_quantize_ncols: u32,
@@ -248,6 +250,11 @@ impl GraphFusionFlags {
             mmvq_qkv_fusion: std::env::var("AMDA_DISABLE_MMVQ_QKV_FUSION").as_deref() != Ok("1"),
             quantize_mmvq_fusion: std::env::var("AMDA_DISABLE_QUANTIZE_MMVQ_FUSION").as_deref()
                 != Ok("1"),
+            // Live MI300X A/B (`v28`): `mmvq_w256_f32_q8_0` regressed `tg128` by ~2.9 tok/s
+            // on Q8_0 (106.47 vs 109.37 tok/s) and ~2.6 tok/s on UD-Q4_K_M (96.96 vs 99.60);
+            // keep it opt-in until the inline W256 quantize stage is reworked.
+            w256_q8_1_fusion: std::env::var("AMDA_ENABLE_W256_Q8_1_FUSION").as_deref() == Ok("1")
+                && std::env::var("AMDA_DISABLE_W256_Q8_1_FUSION").as_deref() != Ok("1"),
             moe_q8_1_fusion: std::env::var("AMDA_DISABLE_MOE_Q8_1_FUSION").as_deref() != Ok("1"),
             max_fused_quantize_rows,
             max_fused_quantize_ncols,
@@ -2697,6 +2704,68 @@ impl ExecutionGraph {
         ))
     }
 
+    /// Fuses 1-input `unary_op_kernel<op_silu, float>` + multi-row `quantize_q8_1` into a single
+    /// optional `amda_ggml_unary_silu_q8_1` dispatch, eliding the dead `F32` temp store when possible.
+    fn try_fuse_unary_silu_quantize_q8_1_staged(
+        &self,
+        topo: &[usize],
+        pos: usize,
+        mmvq_table: &MmvqNativeTable,
+        flags: &GraphFusionFlags,
+    ) -> Option<(StagedStep, usize, usize, DecodedQuantizeQ8_1)> {
+        if !flags.quantize_mmvq_fusion {
+            return None;
+        }
+        let entry = mmvq_table.unary_silu_q8_1.as_ref()?;
+        let us_idx = topo[pos];
+        if pos + 1 >= topo.len() || topo[pos + 1] != us_idx + 1 {
+            return None;
+        }
+        let q_idx = topo[pos + 1];
+        if !self.is_linear_span(us_idx, q_idx) {
+            return None;
+        }
+        let us = decode_ggml_unary_silu_node(&self.nodes[us_idx])?;
+        let q0 = decode_ggml_quantize_q8_1_multi_node(&self.nodes[q_idx])?;
+        if !validate_unary_silu_quantize_pair(&us, &q0) {
+            return None;
+        }
+        let dst_iv = us.dst_interval();
+        let skip_dst_f32 = self.is_f32_temp_dead_after(topo, pos + 2, dst_iv, &[]);
+        let ka = pack_ggml_unary_silu_q8_1_kernargs(
+            us.x_ptr,
+            if skip_dst_f32 { 0 } else { us.dst_ptr },
+            q0.vy_ptr,
+            q0.ne00,
+            q0.ne1,
+            q0.ne0 as u32,
+            (q0.ne0 / 32) as u32,
+        );
+        let access = unary_silu_q8_1_access_profile(&us, &q0, !skip_dst_f32);
+        Some((
+            StagedStep::Kernel {
+                kernel_handle: entry.handle,
+                metadata: entry.metadata.clone(),
+                grid_dim: [(q0.ne0 as u32).div_ceil(256), q0.ne1, 1],
+                block_dim: [amda_compiler::GGML_UNARY_SILU_Q8_1_THREADS, 1, 1],
+                shared_mem: 0,
+                kernarg_bytes: ka.to_vec(),
+                access,
+                recipe: Box::new(PacketRecipeKind::NativeUnarySiluQ8_1 {
+                    us_idx,
+                    us_orig_handle: us.orig_handle,
+                    quant_idx: q_idx,
+                    quant_orig_handle: q0.orig_handle,
+                    dst_dead_after_pos: pos + 2,
+                    native_meta: entry.metadata.clone(),
+                }),
+            },
+            2,
+            q_idx,
+            q0,
+        ))
+    }
+
     /// Fuses `unary_gated_op_kernel<op_silu, float>` + `quantize_mmq_q8_1<float, D4, scatter=false>`
     /// (`ids == NULL`) into a single `amda_ggml_unary_gated_mmq_q8_1_d4` dispatch, eliding the dead
     /// `F32` temp store when possible.
@@ -2724,20 +2793,12 @@ impl ExecutionGraph {
         let ug = decode_ggml_unary_gated_silu_node(&self.nodes[ug_idx])?;
         let (q_orig_handle, q_meta, q_dims) =
             decode_ggml_quantize_mmq_for_ug_fusion(&self.nodes[q_idx])?;
+        let (eff_o0, eff_o1) = unary_gated_mmq_effective_strides(&ug, &q_dims)?;
         if !validate_unary_gated_quantize_mmq_pair(&ug, &q_dims) {
             return None;
         }
         let dst_iv = ByteInterval::from_base_len(ug.dst_ptr, ug.k.saturating_mul(4));
         let skip_dst_f32 = self.is_f32_temp_dead_after(topo, pos + 2, dst_iv, &[]);
-        let flat_contiguous = q_dims.ne1 == 1
-            && u64::from(q_dims.ne00) == ug.k
-            && ug.o0 == ug.n
-            && ug.o1 == ug.n;
-        let (eff_o0, eff_o1) = if flat_contiguous {
-            (q_dims.ne00, q_dims.ne00)
-        } else {
-            (ug.o0 as u32, ug.o1 as u32)
-        };
         let ka = pack_ggml_unary_gated_mmq_d4_kernargs(
             ug.x_ptr,
             ug.g_ptr,
@@ -3221,10 +3282,16 @@ impl ExecutionGraph {
         {
             return None;
         }
-        let entry = mmvq_table.single.get(&(dec.width, dec.qtype))?;
-        if dec.width != MmvqWaveWidth::W64 {
-            return None;
-        }
+        let entry = match dec.width {
+            MmvqWaveWidth::W64 => mmvq_table.single.get(&(dec.width, dec.qtype))?,
+            MmvqWaveWidth::W256
+                if flags.w256_q8_1_fusion
+                    && dec.qtype == amda_compiler::GgmlMmQuantType::Q8_0 =>
+            {
+                mmvq_table.mmvq_w256_f32_q8_0.as_ref()?
+            }
+            MmvqWaveWidth::W256 => return None,
+        };
         let mut ka = dec.kernarg;
         ka[8..16].copy_from_slice(&q0.x_ptr.to_le_bytes());
         ka[108..112].copy_from_slice(&1u32.to_le_bytes());
@@ -4222,6 +4289,20 @@ impl ExecutionGraph {
                             staged_steps.push(fused_ug_d4);
                             fused_pairs += consumed - 1;
                             pos += consumed;
+                            continue;
+                        }
+                        if let Some((fused_us, consumed, q_src_idx, q0_live)) = self
+                            .try_fuse_unary_silu_quantize_q8_1_staged(
+                                &topo,
+                                pos,
+                                table,
+                                &fusion_flags,
+                            )
+                        {
+                            staged_steps.push(fused_us);
+                            fused_pairs += consumed - 1;
+                            pos += consumed;
+                            live_quant = Some((q_src_idx, pos, q0_live));
                             continue;
                         }
                     }
@@ -5643,6 +5724,14 @@ enum PacketRecipeKind {
         dst_dead_after_pos: usize,
         native_meta: KernelMetadata,
     },
+    NativeUnarySiluQ8_1 {
+        us_idx: usize,
+        us_orig_handle: KernelHandle,
+        quant_idx: usize,
+        quant_orig_handle: KernelHandle,
+        dst_dead_after_pos: usize,
+        native_meta: KernelMetadata,
+    },
     NativeUnaryGatedMmqD4 {
         ug_idx: usize,
         ug_orig_handle: KernelHandle,
@@ -6068,14 +6157,15 @@ fn repack_kernargs_if_needed(
 
 const MAX_FUSED_QUANTIZE_ROWS: u32 = 1_216;
 const MAX_FUSED_QUANTIZE_NCOLS: u32 = 5_120;
+const MAX_W256_FUSED_QUANTIZE_NCOLS: u32 = 2_048;
+const MAX_W256_FUSED_QUANTIZE_WGS: u64 = 4_096;
+const MAX_W256_FUSED_QUANTIZE_ELEMS: u64 = 8_388_608;
 const ALT_VY_SCRATCH_BYTES: usize = 32_768;
 const ALT_Q_SCRATCH_BYTES: usize = 32_768;
 
 const fn dyn_lds_vy_bytes(width: MmvqWaveWidth, ncols_x: u32) -> u32 {
-    match width {
-        MmvqWaveWidth::W64 => 16 + ncols_x.div_ceil(32) * 36,
-        MmvqWaveWidth::W256 => 0,
-    }
+    let _ = width;
+    16 + ncols_x.div_ceil(32) * 36
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -6330,6 +6420,11 @@ fn packet_recipe_unchanged(
         }
         | PacketRecipeKind::NativeUnaryGatedQ8_1 {
             ug_idx: rms_idx,
+            quant_idx,
+            ..
+        }
+        | PacketRecipeKind::NativeUnarySiluQ8_1 {
+            us_idx: rms_idx,
             quant_idx,
             ..
         }
@@ -7355,25 +7450,35 @@ fn decode_ggml_quantize_mmq_for_ug_fusion(
     ))
 }
 
+fn unary_gated_mmq_effective_strides(
+    ug: &DecodedUnaryGatedSilu,
+    q: &DecodedQuantizeMmqUgDims,
+) -> Option<(u32, u32)> {
+    let total_elems = u64::from(q.ne00).saturating_mul(u64::from(q.ne1));
+    if ug.k != total_elems || (q.ne1 != 1 && q.s01 != q.ne00) {
+        return None;
+    }
+    if u64::from(q.ne00) == ug.n {
+        return Some((u32::try_from(ug.o0).ok()?, u32::try_from(ug.o1).ok()?));
+    }
+    // Contiguous `unary_gated_op_kernel` (`o0 == n && o1 == n`) computes
+    // `dst[i] = silu(x[i]) * g[i]` flat across `0..k`, so any `ne1 >= 1`
+    // consumer with dense rows (`s01 == ne00`) reads with row stride `ne00`.
+    if ug.o0 == ug.n && ug.o1 == ug.n {
+        return Some((q.ne00, q.ne00));
+    }
+    None
+}
+
 fn validate_unary_gated_quantize_mmq_pair(
     ug: &DecodedUnaryGatedSilu,
     q: &DecodedQuantizeMmqUgDims,
 ) -> bool {
-    let exact_rows = u64::from(q.ne00) == ug.n
-        && ug.k == u64::from(q.ne00).saturating_mul(u64::from(q.ne1))
-        && (q.ne1 == 1 || q.s01 == q.ne00);
-    let flat_contiguous = q.ne1 == 1
-        && u64::from(q.ne00) == ug.k
-        && ug.o0 == ug.n
-        && ug.o1 == ug.n
-        && q.ne0 >= q.ne00;
     if q.x_ptr != ug.dst_ptr
-        || (!exact_rows && !flat_contiguous)
+        || unary_gated_mmq_effective_strides(ug, q).is_none()
         || q.ne0 < 128
         || (q.ne0 & 127) != 0
         || q.ne0 < q.ne00
-        || ug.o0 > u64::from(u32::MAX)
-        || ug.o1 > u64::from(u32::MAX)
     {
         return false;
     }
@@ -7405,7 +7510,9 @@ fn decode_ggml_rms_norm_f32_w64_launch(
     kernarg_bytes: &[u8],
     is_wave64: bool,
 ) -> Option<([u32; 3], [u32; 3], Vec<u8>, StepAccessProfile)> {
-    if grid_dim[0] == 0 || grid_dim[1] == 0 || grid_dim[2] != 1 {
+    // Restrict strictly to 2D launches (`grid_dim[1] > 1`, e.g. `pp512`): 1D decode launches
+    // (`grid_dim[1] == 1`) regressed `-2.2 tok/s` on `tg128` when routed to `rms_norm_f32_w64`.
+    if grid_dim[0] == 0 || grid_dim[1] <= 1 || grid_dim[2] != 1 {
         return None;
     }
     let map = amda_compiler::fingerprint_ggml_rms_norm_f32(&metadata.name, metadata, ir_kernel)?;
@@ -7893,8 +8000,9 @@ fn try_decode_simple_native_override(
             StepAccessProfile::unknown(),
         ));
     }
-    if metadata.name.starts_with("_Z12rms_norm_f32I")
-        && std::env::var("AMDA_ENABLE_RMS_NORM_2D").as_deref() == Ok("1")
+    if grid_dim[1] > 1
+        && metadata.name.starts_with("_Z12rms_norm_f32I")
+        && std::env::var("AMDA_DISABLE_RMS_NORM_2D").as_deref() != Ok("1")
     {
         if let Some(entry) = table.rms_norm_f32_w64.as_ref() {
             let wave64 = entry.metadata.wavefront_size == 64;
@@ -8319,6 +8427,97 @@ fn decode_ggml_unary_gated_silu_node(node: &GraphNode) -> Option<DecodedUnaryGat
     decode_ggml_unary_gated_silu_params(*kernel_handle, metadata, kernarg_bytes)
 }
 
+#[derive(Debug, Clone, Copy)]
+struct DecodedUnarySilu {
+    orig_handle: KernelHandle,
+    x_ptr: u64,
+    dst_ptr: u64,
+    k: u64,
+}
+
+impl DecodedUnarySilu {
+    fn x_interval(self) -> ByteInterval {
+        ByteInterval::from_base_len(self.x_ptr, self.k.saturating_mul(4))
+    }
+
+    fn dst_interval(self) -> ByteInterval {
+        ByteInterval::from_base_len(self.dst_ptr, self.k.saturating_mul(4))
+    }
+}
+
+fn decode_ggml_unary_silu_params(
+    kernel_handle: KernelHandle,
+    metadata: &KernelMetadata,
+    kernarg_bytes: &[u8],
+) -> Option<DecodedUnarySilu> {
+    if !metadata.name.starts_with("_Z15unary_op_kernelI")
+        || !metadata.name.contains("op_silu")
+        || metadata.name.contains("half")
+        || metadata.name.contains("bfloat")
+        || metadata.args.len() != 3
+        || metadata.args[0].size != 8
+        || metadata.args[1].size != 8
+    {
+        return None;
+    }
+    let a = &metadata.args;
+    let x_ptr = read_ka_u64(kernarg_bytes, a[0].offset as usize)?;
+    let dst_ptr = read_ka_u64(kernarg_bytes, a[1].offset as usize)?;
+    let k_i64 = match a[2].size {
+        4 => i64::from(read_ka_u32(kernarg_bytes, a[2].offset as usize)? as i32),
+        8 => read_ka_u64(kernarg_bytes, a[2].offset as usize)? as i64,
+        _ => return None,
+    };
+    if x_ptr == 0 || dst_ptr == 0 || k_i64 <= 0 {
+        return None;
+    }
+    Some(DecodedUnarySilu {
+        orig_handle: kernel_handle,
+        x_ptr,
+        dst_ptr,
+        k: k_i64 as u64,
+    })
+}
+
+fn decode_ggml_unary_silu_node(node: &GraphNode) -> Option<DecodedUnarySilu> {
+    let GraphNode::KernelLaunch {
+        kernel_handle,
+        metadata,
+        kernarg_bytes,
+        ..
+    } = node
+    else {
+        return None;
+    };
+    decode_ggml_unary_silu_params(*kernel_handle, metadata, kernarg_bytes)
+}
+
+fn validate_unary_silu_quantize_pair(us: &DecodedUnarySilu, q0: &DecodedQuantizeQ8_1) -> bool {
+    if q0.x_ptr != us.dst_ptr
+        || us.k != u64::from(q0.ne00).saturating_mul(u64::from(q0.ne1))
+        || !q0.ne0.is_multiple_of(32)
+        || q0.ne0 < u64::from(q0.ne00)
+        || q0.ne0 > u64::from(u32::MAX)
+    {
+        return false;
+    }
+    let vy_iv = q0.vy_interval();
+    !vy_iv.overlaps(us.x_interval()) && !vy_iv.overlaps(us.dst_interval())
+}
+
+fn unary_silu_q8_1_access_profile(
+    us: &DecodedUnarySilu,
+    q0: &DecodedQuantizeQ8_1,
+    write_dst_f32: bool,
+) -> StepAccessProfile {
+    let reads = vec![us.x_interval()];
+    let mut writes = vec![q0.vy_interval()];
+    if write_dst_f32 {
+        writes.push(us.dst_interval());
+    }
+    StepAccessProfile::exact(reads, writes)
+}
+
 fn decode_graph_node_mmq(
     node: &GraphNode,
     compute_units: u32,
@@ -8673,25 +8872,40 @@ fn validate_single_quantize_mmvq_pair(
     dec: &DecodedGgmlMmvqLaunch,
     flags: &GraphFusionFlags,
 ) -> bool {
-    if dec.grid_dim[2] != 1
-        || dec.vy_ptr != q0.vy_ptr
-        || dec.ncols_x != q0.ne00
-        || dec.nrows_dst > flags.max_fused_quantize_rows
-        || q0.ne00 > flags.max_fused_quantize_ncols
-    {
+    if dec.grid_dim[2] != 1 || dec.vy_ptr != q0.vy_ptr || dec.ncols_x != q0.ne00 {
         return false;
+    }
+    match dec.width {
+        MmvqWaveWidth::W64 => {
+            if dec.nrows_dst > flags.max_fused_quantize_rows
+                || q0.ne00 > flags.max_fused_quantize_ncols
+            {
+                return false;
+            }
+        }
+        MmvqWaveWidth::W256 => {
+            let max_ncols = MAX_W256_FUSED_QUANTIZE_NCOLS.min(flags.max_fused_quantize_ncols);
+            let total_wgs = u64::from(dec.grid_dim[0]).saturating_mul(u64::from(dec.grid_dim[1]));
+            if !flags.w256_q8_1_fusion
+                || dec.qtype != amda_compiler::GgmlMmQuantType::Q8_0
+                || q0.ne00 > max_ncols
+                || total_wgs > MAX_W256_FUSED_QUANTIZE_WGS
+                || total_wgs.saturating_mul(u64::from(q0.ne00)) > MAX_W256_FUSED_QUANTIZE_ELEMS
+            {
+                return false;
+            }
+        }
     }
     let x_iv = q0.x_interval();
     if x_iv.overlaps(q0.vy_interval()) {
         return false;
     }
     if dec.is_moe {
-        if !flags.moe_q8_1_fusion || dec.ids_ptr == 0 || dec.width != MmvqWaveWidth::W64 {
+        if !flags.moe_q8_1_fusion || dec.ids_ptr == 0 {
             return false;
         }
-        // In `amda_ggml_mmvq_w64_*` (`flags = 1`), `%y_row_ptr` uses Q8_1 stride (`36 B/blk`),
-        // so inline `F32 -> Q8_1` staging is only valid when every expert reads offset `0`
-        // (`nchannels_y == 1` and `grid_dim[2] == 1`).
+        // In inline `F32 -> Q8_1` staging, every expert reads offset `0` (`nchannels_y == 1` and
+        // `grid_dim[2] == 1`).
         let nchannels_y = read_ka_u32(&dec.kernarg, 144).unwrap_or(0);
         if nchannels_y != 1 {
             return false;
@@ -10675,6 +10889,69 @@ impl ExecutableGraph {
                                     !skip_dst_f32,
                                 ));
                             }
+                            PacketRecipeKind::NativeUnarySiluQ8_1 {
+                                us_idx,
+                                us_orig_handle,
+                                quant_idx,
+                                quant_orig_handle,
+                                dst_dead_after_pos,
+                                native_meta,
+                            } => {
+                                let Some(us) =
+                                    nodes.get(*us_idx).and_then(decode_ggml_unary_silu_node)
+                                else {
+                                    return Ok(Some(false));
+                                };
+                                let Some(q0) = nodes
+                                    .get(*quant_idx)
+                                    .and_then(decode_ggml_quantize_q8_1_multi_node)
+                                else {
+                                    return Ok(Some(false));
+                                };
+                                if us.orig_handle != *us_orig_handle
+                                    || q0.orig_handle != *quant_orig_handle
+                                    || !validate_unary_silu_quantize_pair(&us, &q0)
+                                {
+                                    return Ok(Some(false));
+                                }
+                                let dst_iv = us.dst_interval();
+                                let skip_dst_f32 = new_graph.is_f32_temp_dead_after(
+                                    &self.expected_topo,
+                                    *dst_dead_after_pos,
+                                    dst_iv,
+                                    &[],
+                                );
+                                let ka = pack_ggml_unary_silu_q8_1_kernargs(
+                                    us.x_ptr,
+                                    if skip_dst_f32 { 0 } else { us.dst_ptr },
+                                    q0.vy_ptr,
+                                    q0.ne00,
+                                    q0.ne1,
+                                    q0.ne0 as u32,
+                                    (q0.ne0 / 32) as u32,
+                                );
+                                if !write_ka(&ka) {
+                                    return Ok(Some(false));
+                                }
+                                let cur_handle = KernelHandle(u64::from_le_bytes([
+                                    pkt[32], pkt[33], pkt[34], pkt[35], pkt[36], pkt[37], pkt[38],
+                                    pkt[39],
+                                ]));
+                                patch_packet_geometry_and_ka(
+                                    pkt,
+                                    cur_handle,
+                                    native_meta,
+                                    [(q0.ne0 as u32).div_ceil(256), q0.ne1, 1],
+                                    [amda_compiler::GGML_UNARY_SILU_Q8_1_THREADS, 1, 1],
+                                    0,
+                                    ka_va,
+                                )?;
+                                set_access(unary_silu_q8_1_access_profile(
+                                    &us,
+                                    &q0,
+                                    !skip_dst_f32,
+                                ));
+                            }
                             PacketRecipeKind::NativeUnaryGatedMmqD4 {
                                 ug_idx,
                                 ug_orig_handle,
@@ -10710,14 +10987,10 @@ impl ExecutableGraph {
                                     dst_iv,
                                     &[],
                                 );
-                                let flat_contiguous = q_dims.ne1 == 1
-                                    && u64::from(q_dims.ne00) == ug.k
-                                    && ug.o0 == ug.n
-                                    && ug.o1 == ug.n;
-                                let (eff_o0, eff_o1) = if flat_contiguous {
-                                    (q_dims.ne00, q_dims.ne00)
-                                } else {
-                                    (ug.o0 as u32, ug.o1 as u32)
+                                let Some((eff_o0, eff_o1)) =
+                                    unary_gated_mmq_effective_strides(&ug, &q_dims)
+                                else {
+                                    return Ok(Some(false));
                                 };
                                 let ka = pack_ggml_unary_gated_mmq_d4_kernargs(
                                     ug.x_ptr,
@@ -11853,7 +12126,11 @@ impl ExecutableGraph {
                                 let mut fused_x_src = None;
                                 let mut single_smem = 0u32;
                                 if let Some((q_idx, q_orig_h, after_pos)) = *fused_quantize {
-                                    if dec.width != MmvqWaveWidth::W64 {
+                                    let width_ok = dec.width == MmvqWaveWidth::W64
+                                        || (dec.width == MmvqWaveWidth::W256
+                                            && dec.qtype == amda_compiler::GgmlMmQuantType::Q8_0
+                                            && fusion_flags.w256_q8_1_fusion);
+                                    if !width_ok {
                                         return Ok(Some(false));
                                     }
                                     let Some(q0) =
@@ -12749,6 +13026,7 @@ impl ExecutableGraph {
                 Some(
                     PacketRecipeKind::NativeRmsNormQ8_1 { native_meta, .. }
                     | PacketRecipeKind::NativeUnaryGatedQ8_1 { native_meta, .. }
+                    | PacketRecipeKind::NativeUnarySiluQ8_1 { native_meta, .. }
                     | PacketRecipeKind::NativeUnaryGatedMmqD4 { native_meta, .. }
                     | PacketRecipeKind::NativeRmsNormQ8_1Direct { native_meta, .. }
                     | PacketRecipeKind::NativeFattnCombineQ8_1 { native_meta, .. }
@@ -12833,5 +13111,201 @@ impl Drop for ExecutableGraph {
             let _ = self.backend.unload_code_object(obj);
         }
         let _ = self.captured_allocs.take();
+    }
+}
+
+#[cfg(test)]
+mod tg128_q8_1_fusion_tests {
+    use super::*;
+    use amda_compiler::GgmlMmQuantType;
+    use amda_elf::{KernelArgMetadata, ValueKind};
+
+    fn arg(name: &str, offset: u32, size: u32) -> KernelArgMetadata {
+        KernelArgMetadata {
+            name: name.to_owned(),
+            offset,
+            size,
+            value_kind: ValueKind::ByValue,
+        }
+    }
+
+    #[test]
+    fn unary_silu_q8_1_decoder_and_validator() {
+        let meta_i64 = KernelMetadata {
+            symbol: "s.kd".to_owned(),
+            name: "_Z15unary_op_kernelIL_ZL7op_silufEfEvPKT_PS0_l".to_owned(),
+            kernarg_segment_size: 24,
+            group_segment_fixed_size: 0,
+            private_segment_fixed_size: 0,
+            wavefront_size: 64,
+            max_flat_workgroup_size: 256,
+            args: vec![arg("x", 0, 8), arg("dst", 8, 8), arg("k", 16, 8)],
+        };
+        let mut ka64 = [0u8; 24];
+        ka64[0..8].copy_from_slice(&0x10_0000u64.to_le_bytes());
+        ka64[8..16].copy_from_slice(&0x10_0000u64.to_le_bytes()); // in-place
+        ka64[16..24].copy_from_slice(&8192u64.to_le_bytes());
+        let us_inplace = decode_ggml_unary_silu_params(KernelHandle(1), &meta_i64, &ka64)
+            .expect("decode i64 in-place unary_silu");
+        let q_ok = DecodedQuantizeQ8_1 {
+            orig_handle: KernelHandle(2),
+            x_ptr: 0x10_0000,
+            vy_ptr: 0x20_0000,
+            ne00: 8192,
+            ne1: 1,
+            s01: 8192,
+            ne0: 8192,
+        };
+        assert!(validate_unary_silu_quantize_pair(&us_inplace, &q_ok));
+
+        // Overlap between vy and x/dst must be rejected.
+        let mut q_ov = q_ok;
+        q_ov.vy_ptr = 0x10_1000;
+        assert!(!validate_unary_silu_quantize_pair(&us_inplace, &q_ov));
+
+        // Mismatched element count must be rejected.
+        let mut q_bad = q_ok;
+        q_bad.ne00 = 4096;
+        assert!(!validate_unary_silu_quantize_pair(&us_inplace, &q_bad));
+
+        // 4-byte `int k` variant also decodes.
+        let meta_i32 = KernelMetadata {
+            symbol: "s.kd".to_owned(),
+            name: "_Z15unary_op_kernelIL_ZL7op_silufEfEvPKT_PS0_i".to_owned(),
+            kernarg_segment_size: 20,
+            group_segment_fixed_size: 0,
+            private_segment_fixed_size: 0,
+            wavefront_size: 64,
+            max_flat_workgroup_size: 256,
+            args: vec![arg("x", 0, 8), arg("dst", 8, 8), arg("k", 16, 4)],
+        };
+        let mut ka32 = [0u8; 20];
+        ka32[0..8].copy_from_slice(&0x10_0000u64.to_le_bytes());
+        ka32[8..16].copy_from_slice(&0x11_0000u64.to_le_bytes());
+        ka32[16..20].copy_from_slice(&512u32.to_le_bytes());
+        let us32 = decode_ggml_unary_silu_params(KernelHandle(3), &meta_i32, &ka32)
+            .expect("decode i32 unary_silu");
+        assert_eq!(us32.k, 512);
+
+        // half / bfloat variants must be rejected.
+        let mut meta_half = meta_i64.clone();
+        meta_half.name = "_Z15unary_op_kernelIL_ZL7op_silu6__halfES0_EvPKT_PS0_l".to_owned();
+        assert!(decode_ggml_unary_silu_params(KernelHandle(4), &meta_half, &ka64).is_none());
+    }
+
+    #[test]
+    fn w256_q8_0_quantize_fusion_bounds_and_kill_switch() {
+        assert_eq!(dyn_lds_vy_bytes(MmvqWaveWidth::W256, 512), 592);
+        assert_eq!(dyn_lds_vy_bytes(MmvqWaveWidth::W256, 2048), 2320);
+
+        let base_flags = GraphFusionFlags {
+            dup_quant_elision: true,
+            mmq_glu_fusion: true,
+            mmvq_qkv_fusion: true,
+            quantize_mmvq_fusion: true,
+            w256_q8_1_fusion: true,
+            moe_q8_1_fusion: true,
+            max_fused_quantize_rows: MAX_FUSED_QUANTIZE_ROWS,
+            max_fused_quantize_ncols: MAX_FUSED_QUANTIZE_NCOLS,
+            rope_qk_set_rows_fusion: true,
+            tp_collective_fusion: true,
+        };
+        let make_dec = |qtype: GgmlMmQuantType,
+                        ncols: u32,
+                        nrows: u32,
+                        grid: [u32; 3],
+                        is_moe: bool,
+                        nch_y: u32| {
+            let mut ka = [0u8; amda_compiler::GGML_MMVQ_KERNARG_BYTES as usize];
+            ka[0..8].copy_from_slice(&0x30_0000u64.to_le_bytes());
+            ka[8..16].copy_from_slice(&0x20_0000u64.to_le_bytes());
+            ka[16..24].copy_from_slice(&0x40_0000u64.to_le_bytes());
+            ka[48..52].copy_from_slice(&ncols.to_le_bytes());
+            ka[52..56].copy_from_slice(&nrows.to_le_bytes());
+            ka[56..60].copy_from_slice(&(ncols / qtype.qk()).to_le_bytes());
+            ka[60..64].copy_from_slice(&(ncols / 32).to_le_bytes());
+            ka[64..68].copy_from_slice(&nrows.to_le_bytes());
+            if is_moe {
+                ka[112..120].copy_from_slice(&0x50_0000u64.to_le_bytes());
+                ka[144..148].copy_from_slice(&nch_y.to_le_bytes());
+            }
+            DecodedGgmlMmvqLaunch {
+                qtype,
+                width: MmvqWaveWidth::W256,
+                kernarg: ka,
+                grid_dim: grid,
+                block_dim: [128, 1, 1],
+                vx_ptr: 0x30_0000,
+                vy_ptr: 0x20_0000,
+                dst_ptr: 0x40_0000,
+                x_bias_ptr: 0,
+                gate_ptr: 0,
+                gate_bias_ptr: 0,
+                ids_ptr: if is_moe { 0x50_0000 } else { 0 },
+                shared_up_ptr: 0,
+                ncols_x: ncols,
+                nrows_dst: nrows,
+                stride_row_x: ncols / qtype.qk(),
+                glu_op: 0,
+                glu_limit: 0.0,
+                is_moe,
+                is_simple_1d: !is_moe,
+            }
+        };
+        let make_q = |ncols: u32| DecodedQuantizeQ8_1 {
+            orig_handle: KernelHandle(10),
+            x_ptr: 0x10_0000,
+            vy_ptr: 0x20_0000,
+            ne00: ncols,
+            ne1: 1,
+            s01: i64::from(ncols),
+            ne0: u64::from(ncols),
+        };
+
+        // Allowed: MoE [128,9,1] K=2048, MoE [512,8,1] K=512, dense [2048,1,1] K=2048.
+        assert!(validate_single_quantize_mmvq_pair(
+            &make_q(2048),
+            &make_dec(GgmlMmQuantType::Q8_0, 2048, 512, [128, 9, 1], true, 1),
+            &base_flags
+        ));
+        assert!(validate_single_quantize_mmvq_pair(
+            &make_q(512),
+            &make_dec(GgmlMmQuantType::Q8_0, 512, 2048, [512, 8, 1], true, 1),
+            &base_flags
+        ));
+        assert!(validate_single_quantize_mmvq_pair(
+            &make_q(2048),
+            &make_dec(GgmlMmQuantType::Q8_0, 2048, 8192, [2048, 1, 1], false, 1),
+            &base_flags
+        ));
+
+        // Rejected: K=4096 (>2048), kill switch off, nchannels_y=8, non-Q8_0, too many WGs.
+        assert!(!validate_single_quantize_mmvq_pair(
+            &make_q(4096),
+            &make_dec(GgmlMmQuantType::Q8_0, 4096, 512, [128, 9, 1], true, 1),
+            &base_flags
+        ));
+        let mut disabled = base_flags;
+        disabled.w256_q8_1_fusion = false;
+        assert!(!validate_single_quantize_mmvq_pair(
+            &make_q(512),
+            &make_dec(GgmlMmQuantType::Q8_0, 512, 2048, [512, 8, 1], true, 1),
+            &disabled
+        ));
+        assert!(!validate_single_quantize_mmvq_pair(
+            &make_q(512),
+            &make_dec(GgmlMmQuantType::Q8_0, 512, 2048, [512, 8, 1], true, 8),
+            &base_flags
+        ));
+        assert!(!validate_single_quantize_mmvq_pair(
+            &make_q(2048),
+            &make_dec(GgmlMmQuantType::Q4_0, 2048, 512, [128, 9, 1], true, 1),
+            &base_flags
+        ));
+        assert!(!validate_single_quantize_mmvq_pair(
+            &make_q(2048),
+            &make_dec(GgmlMmQuantType::Q8_0, 2048, 2048, [512, 9, 1], true, 1),
+            &base_flags
+        ));
     }
 }

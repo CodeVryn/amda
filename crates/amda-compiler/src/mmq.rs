@@ -1,10 +1,10 @@
 //! Native AMDGPU Matrix-Core (`v_mfma_i32_16x16x32_i8` / `v_wmma_i32_16x16x16_iu8`) Quantized
 //! Prefill `MMQ` (`mul_mat_q`) LLVM IR emitter and `llama.cpp` ABI interceptor.
 //!
-//! Emits a single multi-entry `amdgcn-amd-amdhsa` HSACO module containing 63 matrix-core MMQ
+//! Emits a single multi-entry `amdgcn-amd-amdhsa` HSACO module containing 70 matrix-core MMQ
 //! kernels across all 7 supported quantized formats (`Q4_0`, `Q4_1`, `Q8_0`, `Q4_K`, `Q5_K`,
-//! `Q6_K`, `IQ4_XS`) and 9 tile geometries (`t64x32`, `t64x64`, `t128x64`, `t128x64_sb`,
-//! `glu_t64x64`, `id_t64x32`, `id_t64x64`, `id_glu_t64x32`, `id_glu_t64x32_sb`).
+//! `Q6_K`, `IQ4_XS`) and 10 tile geometries (`t64x32`, `t64x64`, `t128x64`, `t128x64_sb`,
+//! `glu_t64x64`, `id_t64x32`, `id_t64x32_sb`, `id_t64x64`, `id_glu_t64x32`, `id_glu_t64x32_sb`).
 
 use crate::error::CompileError;
 use crate::q4_gemv::GgmlMmQuantType;
@@ -14,7 +14,7 @@ use std::fmt::Write as _;
 /// Sentinel string passed to `cuModuleLoadData` to request the native matrix-core MMQ module.
 pub const MMQ_MODULE_SENTINEL: &str = "; AMDA_MMQ_MODULE";
 /// Versioned AOT / artifact-cache key tag for the multi-kernel matrix-core MMQ module.
-pub const MMQ_AOT_TAG: &[u8] = b"; AMDA_MMQ_MODULE v10";
+pub const MMQ_AOT_TAG: &[u8] = b"; AMDA_MMQ_MODULE v11";
 /// Workgroup thread count shared across all native `amda_ggml_mmq_*` kernels (`256` threads).
 pub const GGML_MMQ_THREADS: u32 = 256;
 /// Kernarg segment byte size for `amda_ggml_mmq_*` (`6` pointers + `20` scalars = `128` B).
@@ -23,8 +23,10 @@ pub const GGML_MMQ_KERNARG_BYTES: u32 = 128;
 pub const MMQ_LEGACY_KERNEL_COUNT: usize = 49;
 /// Number of kernels exported by `v9` AOT bundles (`8` tile variants × `7` quant types).
 pub const MMQ_V9_KERNEL_COUNT: usize = 56;
-/// Number of kernels exported by [`emit_mmq_module_llvm_ir`] (`9` tile variants × `7` quant types).
-pub const MMQ_KERNEL_COUNT: usize = 63;
+/// Number of kernels exported by `v10` AOT bundles (`9` tile variants × `7` quant types).
+pub const MMQ_V10_KERNEL_COUNT: usize = 63;
+/// Number of kernels exported by [`emit_mmq_module_llvm_ir`] (`10` tile variants × `7` quant types).
+pub const MMQ_KERNEL_COUNT: usize = 70;
 
 const LDS_ROW_STRIDE_I32: u32 = 36;
 
@@ -96,6 +98,8 @@ pub enum MmqTileVariant {
     GluT64x64,
     /// `64×32×128` MoE-indexed tile (`ids_dst` + `tile_spec`) for grouped expert GEMM (`J <= 32`).
     IdT64x32,
+    /// Single-buffered `64×32×128` MoE-indexed tile (`15,488 B` LDS on `Q8_0`/`Q4_0`/`IQ4_XS`).
+    IdT64x32Sb,
     /// `64×64×128` MoE-indexed tile (`ids_dst` + `tile_spec`) for grouped expert GEMM (`J > 32`).
     IdT64x64,
     /// `64×32×128` MoE-indexed fused `Up + Gate + GLU` tile (`ids_dst` + `tile_spec`).
@@ -105,14 +109,15 @@ pub enum MmqTileVariant {
 }
 
 impl MmqTileVariant {
-    /// All tile variants emitted per quantization format (`9 * 7 = 63` kernels total).
-    pub const ALL: [Self; 9] = [
+    /// All tile variants emitted per quantization format (`10 * 7 = 70` kernels total).
+    pub const ALL: [Self; 10] = [
         Self::T64x32,
         Self::T64x64,
         Self::T128x64,
         Self::T128x64Sb,
         Self::GluT64x64,
         Self::IdT64x32,
+        Self::IdT64x32Sb,
         Self::IdT64x64,
         Self::IdGluT64x32,
         Self::IdGluT64x32Sb,
@@ -127,6 +132,7 @@ impl MmqTileVariant {
             Self::T128x64Sb => "t128x64_sb",
             Self::GluT64x64 => "glu_t64x64",
             Self::IdT64x32 => "id_t64x32",
+            Self::IdT64x32Sb => "id_t64x32_sb",
             Self::IdT64x64 => "id_t64x64",
             Self::IdGluT64x32 => "id_glu_t64x32",
             Self::IdGluT64x32Sb => "id_glu_t64x32_sb",
@@ -140,6 +146,7 @@ impl MmqTileVariant {
             | Self::T64x64
             | Self::GluT64x64
             | Self::IdT64x32
+            | Self::IdT64x32Sb
             | Self::IdT64x64
             | Self::IdGluT64x32
             | Self::IdGluT64x32Sb => 64,
@@ -150,7 +157,11 @@ impl MmqTileVariant {
     /// Output column tile width `BN`.
     pub const fn bn(self) -> u32 {
         match self {
-            Self::T64x32 | Self::IdT64x32 | Self::IdGluT64x32 | Self::IdGluT64x32Sb => 32,
+            Self::T64x32
+            | Self::IdT64x32
+            | Self::IdT64x32Sb
+            | Self::IdGluT64x32
+            | Self::IdGluT64x32Sb => 32,
             Self::T64x64 | Self::T128x64 | Self::T128x64Sb | Self::GluT64x64 | Self::IdT64x64 => 64,
         }
     }
@@ -167,18 +178,30 @@ impl MmqTileVariant {
     pub const fn is_moe(self) -> bool {
         matches!(
             self,
-            Self::IdT64x32 | Self::IdT64x64 | Self::IdGluT64x32 | Self::IdGluT64x32Sb
+            Self::IdT64x32
+                | Self::IdT64x32Sb
+                | Self::IdT64x64
+                | Self::IdGluT64x32
+                | Self::IdGluT64x32Sb
         )
     }
 
     const fn sub_mn(self, arch: MmqArch) -> (u32, u32) {
         match (self, arch) {
             (
-                Self::T64x32 | Self::IdT64x32 | Self::IdGluT64x32 | Self::IdGluT64x32Sb,
+                Self::T64x32
+                | Self::IdT64x32
+                | Self::IdT64x32Sb
+                | Self::IdGluT64x32
+                | Self::IdGluT64x32Sb,
                 MmqArch::CdnaMfma,
             ) => (2, 1),
             (
-                Self::T64x32 | Self::IdT64x32 | Self::IdGluT64x32 | Self::IdGluT64x32Sb,
+                Self::T64x32
+                | Self::IdT64x32
+                | Self::IdT64x32Sb
+                | Self::IdGluT64x32
+                | Self::IdGluT64x32Sb,
                 MmqArch::Gfx11Wmma | MmqArch::Gfx12Wmma,
             ) => (1, 1),
             (Self::T64x64 | Self::GluT64x64 | Self::IdT64x64, MmqArch::CdnaMfma) => (2, 2),
@@ -246,7 +269,7 @@ impl MmqTileVariant {
 
     const fn uses_double_buffer(self, arch: MmqArch, qtype: GgmlMmQuantType) -> bool {
         matches!(arch, MmqArch::CdnaMfma)
-            && !matches!(self, Self::IdGluT64x32Sb | Self::T128x64Sb)
+            && !matches!(self, Self::IdT64x32Sb | Self::IdGluT64x32Sb | Self::T128x64Sb)
             && !((self.has_glu() || matches!(self, Self::T128x64))
                 && matches!(qtype, GgmlMmQuantType::Q6K))
             && self.lds_bytes(qtype) * 2 + self.ids_lds_bytes() <= 65536
@@ -467,7 +490,11 @@ pub fn decode_ggml_mmq_launch_for_target(
                 MmqTileVariant::IdGluT64x32
             }
         } else if parsed.upstream_j <= 32 {
-            MmqTileVariant::IdT64x32
+            if is_cdna && std::env::var("AMDA_MMQ_MOE_ID_DB").as_deref() != Ok("1") {
+                MmqTileVariant::IdT64x32Sb
+            } else {
+                MmqTileVariant::IdT64x32
+            }
         } else {
             MmqTileVariant::IdT64x64
         }
@@ -517,6 +544,10 @@ pub fn decode_ggml_mmq_launch_for_target(
     let base_ctas = n_tiles_m.saturating_mul(n_tiles_n);
     let sk_cutoff = ((cu_count.saturating_mul(3)) / 4).max(1);
     let cu_target = cu_count.saturating_mul(2);
+    let sk_min_chunks = std::env::var("AMDA_MMQ_SPLITK_MIN_CHUNKS")
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(16);
     let split_k = if !is_moe
         && is_cdna
         && cu_count > 0
@@ -524,14 +555,23 @@ pub fn decode_ggml_mmq_launch_for_target(
         && nchannels_y == 1
         && nsamples_y == 1
         && base_ctas < sk_cutoff
-        && n_chunks >= 64
+        && n_chunks >= sk_min_chunks
         && std::env::var("AMDA_MMQ_DISABLE_SPLIT_K").as_deref() != Ok("1")
     {
-        cu_target
+        let chunk_cap = if n_chunks < 64 {
+            (n_chunks / 8).min(8)
+        } else {
+            (n_chunks / 32).min(8)
+        };
+        let sk = cu_target
             .div_ceil(base_ctas.max(1))
             .clamp(2, 8)
-            .min((n_chunks / 32).min(8))
-            .max(1)
+            .min(chunk_cap);
+        if sk >= 2 && n_chunks >= sk * 2 {
+            sk
+        } else {
+            1
+        }
     } else {
         1
     };
@@ -902,9 +942,11 @@ fn emit_mmq_kernel(
         && qtype == GgmlMmQuantType::Q6K
     {
         "#3"
-    } else if (variant == MmqTileVariant::IdGluT64x32Sb
-        || (variant == MmqTileVariant::T128x64Sb
-            && variant.total_lds_bytes(arch, qtype) <= 32_768))
+    } else if (matches!(
+        variant,
+        MmqTileVariant::IdT64x32Sb | MmqTileVariant::IdGluT64x32Sb
+    ) || (variant == MmqTileVariant::T128x64Sb
+        && variant.total_lds_bytes(arch, qtype) <= 32_768))
         && arch == MmqArch::CdnaMfma
     {
         "#4"
@@ -4028,12 +4070,69 @@ mod tests {
         assert_eq!(dec.split_k, 1);
         assert_eq!(dec.tmp_fixup_ptr, 0x4000_0000);
 
+        let prev_sk_min = std::env::var("AMDA_MMQ_SPLITK_MIN_CHUNKS").ok();
+        std::env::remove_var("AMDA_MMQ_SPLITK_MIN_CHUNKS");
+        // With default `AMDA_MMQ_SPLITK_MIN_CHUNKS=16`, `n_chunks = 28` (`base_ctas = 112 < 228`) splits 3-way.
         let dec_cdna =
             decode_ggml_mmq_launch_for_target(parsed, &meta, &ka, 304, true).expect("decode cdna pp128");
         assert_eq!(dec_cdna.variant, MmqTileVariant::T64x64);
-        assert_eq!(dec_cdna.split_k, 1);
-        assert_eq!(dec_cdna.grid_dim, [56, 2, 1]);
-        assert_eq!(dec_cdna.dst_clear_words, 0);
+        assert_eq!(dec_cdna.split_k, 3);
+        assert_eq!(dec_cdna.grid_dim, [56, 2, 3]);
+        assert_eq!(dec_cdna.dst_clear_words, 3584 * 128);
+
+        // `AMDA_MMQ_SPLITK_MIN_CHUNKS=64` restores legacy Split-K floor (`split_k = 1` for `n_chunks = 28`).
+        std::env::set_var("AMDA_MMQ_SPLITK_MIN_CHUNKS", "64");
+        let dec_cdna_old_floor =
+            decode_ggml_mmq_launch_for_target(parsed, &meta, &ka, 304, true).expect("decode cdna pp128 old floor");
+        assert_eq!(dec_cdna_old_floor.variant, MmqTileVariant::T64x64);
+        assert_eq!(dec_cdna_old_floor.split_k, 1);
+        assert_eq!(dec_cdna_old_floor.grid_dim, [56, 2, 1]);
+        assert_eq!(dec_cdna_old_floor.dst_clear_words, 0);
+        std::env::remove_var("AMDA_MMQ_SPLITK_MIN_CHUNKS");
+
+        // Underfilled Qwen4-35B-A3B pp512 dense shapes (`[8,8,1]` and `[1,16,1]`) now trigger Split-K.
+        let mut sk_ka = ka.clone();
+        wr_u32(&mut sk_ka, 13, 512);
+        wr_u32(&mut sk_ka, 17, 512);
+        wr_u32(&mut sk_ka, 14, 512);
+        wr_u32(&mut sk_ka, 16, 512);
+        wr_u3(&mut sk_ka, 12, 64); // n_chunks = 16 -> cap = 16/8 = 2
+        wr_u32(&mut sk_ka, 15, 64);
+        let dec_8x8_16 =
+            decode_ggml_mmq_launch_for_target(parsed, &meta, &sk_ka, 304, true).expect("decode [8,8] nch=16");
+        assert_eq!(dec_8x8_16.variant, MmqTileVariant::T64x64);
+        assert_eq!(dec_8x8_16.split_k, 2);
+        assert_eq!(dec_8x8_16.grid_dim, [8, 8, 2]);
+        assert_eq!(dec_8x8_16.dst_clear_words, 512 * 512);
+
+        wr_u3(&mut sk_ka, 12, 128); // n_chunks = 32 -> cap = 32/8 = 4
+        wr_u32(&mut sk_ka, 15, 128);
+        let dec_8x8_32 =
+            decode_ggml_mmq_launch_for_target(parsed, &meta, &sk_ka, 304, true).expect("decode [8,8] nch=32");
+        assert_eq!(dec_8x8_32.variant, MmqTileVariant::T64x64);
+        assert_eq!(dec_8x8_32.split_k, 4);
+        assert_eq!(dec_8x8_32.grid_dim, [8, 8, 4]);
+
+        wr_u32(&mut sk_ka, 13, 64);
+        wr_u32(&mut sk_ka, 17, 64);
+        let dec_1x16_32 =
+            decode_ggml_mmq_launch_for_target(parsed, &meta, &sk_ka, 304, true).expect("decode [1,16] nch=32");
+        assert_eq!(dec_1x16_32.variant, MmqTileVariant::T64x32);
+        assert_eq!(dec_1x16_32.split_k, 4);
+        assert_eq!(dec_1x16_32.grid_dim, [1, 16, 4]);
+        assert_eq!(dec_1x16_32.dst_clear_words, 512 * 64);
+
+        // Very small K (`n_chunks = 12`) stays `split_k = 1` even when override is lowered.
+        wr_u3(&mut sk_ka, 12, 48); // n_chunks = 12 -> 12/8 = 1
+        wr_u32(&mut sk_ka, 15, 48);
+        std::env::set_var("AMDA_MMQ_SPLITK_MIN_CHUNKS", "8");
+        let dec_1x16_12 =
+            decode_ggml_mmq_launch_for_target(parsed, &meta, &sk_ka, 304, true).expect("decode [1,16] nch=12");
+        assert_eq!(dec_1x16_12.split_k, 1);
+        match prev_sk_min {
+            Some(v) => std::env::set_var("AMDA_MMQ_SPLITK_MIN_CHUNKS", v),
+            None => std::env::remove_var("AMDA_MMQ_SPLITK_MIN_CHUNKS"),
+        }
 
         // Deep K projection (Down: 3584 x 128 x 18944 -> k_blocks_x = 592) triggers Split-K on CDNA (`112 < 228`).
         wr_u3(&mut ka, 12, 592);
@@ -4111,7 +4210,7 @@ mod tests {
         );
         assert!(!MmqTileVariant::T128x64Sb.uses_double_buffer(MmqArch::CdnaMfma, GgmlMmQuantType::Q8_0));
 
-        // MoE `mul_mat_q` (`ids_dst != 0 && tile_spec != 0`, Q8_0, upstream_j = 16) selects `IdT64x32`.
+        // MoE `mul_mat_q` (`ids_dst != 0 && tile_spec != 0`, Q8_0, upstream_j = 16) selects `IdT64x32Sb` by default on CDNA.
         let moe_name = "_Z9mul_mat_qIL9ggml_type8ELi16ELb0EL9ggml_prec30ELb0ELb0EL14mmq_iter_order0EEvPKcS3_PKiS6_PK25ggml_cuda_mm_id_tile_specPfSB_PKf11ggml_glu_opfff";
         let moe_parsed = parse_ggml_mmq_symbol(moe_name, &meta).expect("parse moe mmq");
         let mut moe_ka = ka.clone();
@@ -4121,11 +4220,28 @@ mod tests {
         wr_u32(&mut moe_ka, 13, 2048);
         wr_u32(&mut moe_ka, 17, 2048);
         wr_u3(&mut moe_ka, 28, 12);
+        let prev_id_db = std::env::var("AMDA_MMQ_MOE_ID_DB").ok();
+        std::env::remove_var("AMDA_MMQ_MOE_ID_DB");
         let dec_moe = decode_ggml_mmq_launch_for_target(moe_parsed, &meta, &moe_ka, 304, true)
             .expect("decode moe mmq");
         assert!(dec_moe.is_moe);
-        assert_eq!(dec_moe.variant, MmqTileVariant::IdT64x32);
+        assert_eq!(dec_moe.variant, MmqTileVariant::IdT64x32Sb);
         assert_eq!(dec_moe.grid_dim, [32, 12, 1]);
+        std::env::set_var("AMDA_MMQ_MOE_ID_DB", "1");
+        let dec_moe_db = decode_ggml_mmq_launch_for_target(moe_parsed, &meta, &moe_ka, 304, true)
+            .expect("decode moe mmq db");
+        assert_eq!(dec_moe_db.variant, MmqTileVariant::IdT64x32);
+        std::env::set_var("AMDA_MMQ_MOE_ID_DB", "0");
+        let dec_moe_sb = decode_ggml_mmq_launch_for_target(moe_parsed, &meta, &moe_ka, 304, true)
+            .expect("decode moe mmq sb");
+        assert_eq!(dec_moe_sb.variant, MmqTileVariant::IdT64x32Sb);
+        let dec_moe_rdna = decode_ggml_mmq_launch_for_target(moe_parsed, &meta, &moe_ka, 64, false)
+            .expect("decode moe mmq rdna");
+        assert_eq!(dec_moe_rdna.variant, MmqTileVariant::IdT64x32);
+        match prev_id_db {
+            Some(v) => std::env::set_var("AMDA_MMQ_MOE_ID_DB", v),
+            None => std::env::remove_var("AMDA_MMQ_MOE_ID_DB"),
+        }
         assert_eq!(
             u64::from_le_bytes(dec_moe.kernarg[104..112].try_into().unwrap()),
             0xCAFE_0000
@@ -4324,6 +4440,30 @@ mod tests {
             MmqTileVariant::IdGluT64x32Sb.total_lds_bytes(MmqArch::CdnaMfma, GgmlMmQuantType::Q8_0),
             25_728
         );
+        // Verify single-buffered `IdT64x32Sb` fits 3-4 WGs/CU (`15,488 B` on Q8_0/Q4_0/IQ4_XS, <= 17,024 B on all 7).
+        for qt in GgmlMmQuantType::MMQ_ALL {
+            let total = MmqTileVariant::IdT64x32Sb.total_lds_bytes(MmqArch::CdnaMfma, qt);
+            assert!(
+                !MmqTileVariant::IdT64x32Sb.uses_double_buffer(MmqArch::CdnaMfma, qt),
+                "expected single buffer for IdT64x32Sb {qt:?}"
+            );
+            assert!(
+                total <= 32_768,
+                "IdT64x32Sb {qt:?} LDS {total} exceeds 32 KiB"
+            );
+        }
+        assert_eq!(
+            MmqTileVariant::IdT64x32Sb.total_lds_bytes(MmqArch::CdnaMfma, GgmlMmQuantType::Q8_0),
+            15_488
+        );
+        assert_eq!(
+            MmqTileVariant::IdT64x32Sb.total_lds_bytes(MmqArch::CdnaMfma, GgmlMmQuantType::Q4_0),
+            15_488
+        );
+        assert_eq!(
+            MmqTileVariant::IdT64x32Sb.total_lds_bytes(MmqArch::CdnaMfma, GgmlMmQuantType::Iq4Xs),
+            15_488
+        );
     }
 
     #[test]
@@ -4346,10 +4486,16 @@ mod tests {
         };
         assert_eq!(count_lds_id_loads("amda_ggml_mmq_id_glu_t64x32_sb_q8_0"), 1);
         assert_eq!(count_lds_id_loads("amda_ggml_mmq_id_glu_t64x32_q8_0"), 1);
+        assert_eq!(count_lds_id_loads("amda_ggml_mmq_id_t64x32_sb_q8_0"), 1);
         assert_eq!(count_lds_id_loads("amda_ggml_mmq_id_t64x32_q8_0"), 1);
         assert_eq!(count_lds_id_loads("amda_ggml_mmq_id_t64x64_q8_0"), 2);
-        // Verify `IdGluT64x32Sb` and `T128x64Sb` Q8_0 use attribute `#4` (`waves-per-eu=2,4`),
+        // Verify `IdT64x32Sb`, `IdGluT64x32Sb` and `T128x64Sb` Q8_0 use attribute `#4` (`waves-per-eu=2,4`),
         // while `T128x64Sb` Q6K keeps `#3` (`waves-per-eu=1,2`).
+        let id_sb_sig = ir
+            .lines()
+            .find(|l| l.starts_with("define amdgpu_kernel void @amda_ggml_mmq_id_t64x32_sb_q8_0("))
+            .expect("id sb sig");
+        assert!(id_sb_sig.ends_with("#4 {"), "unexpected id sb attr: {id_sb_sig}");
         let sb_sig = ir
             .lines()
             .find(|l| l.starts_with("define amdgpu_kernel void @amda_ggml_mmq_id_glu_t64x32_sb_q8_0("))
@@ -4427,10 +4573,36 @@ mod tests {
             "T128x64Sb prefetches ({last_d_pf}) must all precede LDS stores ({first_d_st})"
         );
 
+        let id_sb_body = fn_body("amda_ggml_mmq_id_t64x32_sb_q8_0");
+        let last_id_pf = [
+            "%sb_ys_lv =",
+            "%sb_yq_lv_0 =",
+            "%sb_u_0_wv0 =",
+            "%sb_u_0_w8 =",
+        ]
+        .iter()
+        .map(|s| id_sb_body.find(s).unwrap_or_else(|| panic!("missing {s}")))
+        .max()
+        .unwrap();
+        let first_id_st = [
+            "%sb_ys_ys_dp =",
+            "%sb_ys_yqi_0 =",
+            "%sb_us_0_ast =",
+        ]
+        .iter()
+        .map(|s| id_sb_body.find(s).unwrap_or_else(|| panic!("missing {s}")))
+        .min()
+        .unwrap();
+        assert!(
+            last_id_pf < first_id_st,
+            "IdT64x32Sb prefetches ({last_id_pf}) must all precede LDS stores ({first_id_st})"
+        );
+
         // Verify Option B coalescing IR is emitted on `bn == 32` MoE kernels and omitted on `IdT64x64`.
         for kname in [
             "amda_ggml_mmq_id_glu_t64x32_sb_q8_0",
             "amda_ggml_mmq_id_glu_t64x32_q8_0",
+            "amda_ggml_mmq_id_t64x32_sb_q8_0",
             "amda_ggml_mmq_id_t64x32_q8_0",
         ] {
             let b = fn_body(kname);
