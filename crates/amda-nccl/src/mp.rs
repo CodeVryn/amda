@@ -1859,12 +1859,58 @@ fn f32_to_f16(v: f32) -> u16 {
     if e16 >= 31 {
         return sign | 0x7C00;
     }
-    if e16 <= 0 {
-        if e16 < -10 {
-            return sign;
-        }
-        let m = (mant | 0x0080_0000) >> (14 - e16);
-        return sign | (m as u16);
+    if e16 < -10 {
+        return sign;
     }
-    sign | ((e16 as u16) << 10) | ((mant >> 13) as u16)
+
+    // Round once after the FP32 reduction. For subnormals the implicit
+    // leading bit participates in rounding. Adding to the packed magnitude
+    // carries across both the subnormal boundary and powers of two.
+    let (magnitude, shift) = if e16 <= 0 {
+        (mant | 0x0080_0000, 14 - e16)
+    } else {
+        (((e16 as u32) << 23) | mant, 13)
+    };
+    let halfway = 1u32 << (shift - 1);
+    let truncated = magnitude >> shift;
+    let remainder = magnitude & ((halfway << 1) - 1);
+    let up = remainder > halfway || (remainder == halfway && truncated & 1 != 0);
+    sign | (truncated as u16 + u16::from(up))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn half_rounding_including_ties_and_exponent_carries() {
+        for lo in 0u16..0x7bff {
+            let a = f16_to_f32(lo);
+            let b = f16_to_f32(lo + 1);
+            let mid = (a + b) * 0.5;
+            for sign in [0, 0x8000] {
+                let signed = |x: f32| if sign == 0 { x } else { -x };
+                let round = |x| f32_to_f16(signed(x));
+                assert_eq!(round(a), sign | lo);
+                assert_eq!(round(f32::from_bits(mid.to_bits() - 1)), sign | lo);
+                assert_eq!(round(mid), sign | (lo + (lo & 1)));
+                assert_eq!(round(f32::from_bits(mid.to_bits() + 1)), sign | (lo + 1));
+            }
+        }
+        assert_eq!(f32_to_f16(65504.0), 0x7bff);
+        assert_eq!(f32_to_f16(65520.0), 0x7c00);
+        assert_eq!(f32_to_f16(f32::NEG_INFINITY), 0xfc00);
+        assert!(f16_to_f32(f32_to_f16(f32::NAN)).is_nan());
+    }
+
+    #[test]
+    fn host_fp16_sum_and_average_round_once() {
+        let inputs = [0x3c00u16, 0x1200].map(|v| v.to_le_bytes().to_vec());
+        for (op, expected) in [(NcclRedOpT::ncclSum, 0x3c01u16), (NcclRedOpT::ncclAvg, 0x3801)] {
+            assert_eq!(
+                reduce_host_slices(&inputs, 1, NcclDataTypeT::ncclFloat16, op),
+                expected.to_le_bytes()
+            );
+        }
+    }
 }
