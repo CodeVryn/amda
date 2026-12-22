@@ -6374,7 +6374,7 @@ fn emit_dsv4_hc_pre_w64_kernel(out: &mut String, attr_id: u32) {
                  \x20 %we{h}_{c} = fmul float %wn{h}_{c}, %log2e\n\
                  \x20 %wx{h}_{c} = call float @llvm.exp2.f32(float %we{h}_{c})\n\
                  \x20 %wd{h}_{c} = fadd float 1.0, %wx{h}_{c}\n\
-                 \x20 %ws{h}_{c} = fdiv float 1.0, %wd{h}_{c}\n\
+                 \x20 %ws{h}_{c} = call float @llvm.amdgcn.rcp.f32(float %wd{h}_{c})\n\
                  \x20 %p{h}_{c} = fmul float %x{h}_{c}, %ws{h}_{c}\n"
             );
             if h == 0 {
@@ -6439,7 +6439,7 @@ fn emit_dsv4_hc_post_w64_kernel(out: &mut String, attr_id: u32) {
              \x20 %ge{h} = fmul float %gn{h}, %log2e\n\
              \x20 %gx{h} = call float @llvm.exp2.f32(float %ge{h})\n\
              \x20 %gd{h} = fadd float 1.0, %gx{h}\n\
-             \x20 %gs{h} = fdiv float 1.0, %gd{h}\n\
+             \x20 %gs{h} = call float @llvm.amdgcn.rcp.f32(float %gd{h})\n\
              \x20 %g{h} = fmul float %gate_scale_out, %gs{h}\n"
         );
     }
@@ -7351,15 +7351,22 @@ fn emit_unary_gated_mmq_q8_1_d4_kernel(out: &mut String, attr_idx: u32) {
          \x20 %q_i32_off = add i64 %blk_i32_off, %q_w_off\n\
          \x20 %qp = getelementptr inbounds i32, ptr addrspace(1) %vy_ptr, i64 %q_i32_off\n\
          \x20 store i32 %qpak, ptr addrspace(1) %qp, align 4\n\
-         \x20 %lane8 = and i32 %tid, 7\n\
-         \x20 %is_s0 = icmp eq i32 %lane8, 0\n\
-         \x20 br i1 %is_s0, label %wr_d, label %exit\n\n\
+         \x20 %qd_i32 = bitcast float %qd to i32\n\
+         \x20 %d_sw8 = call i32 @llvm.amdgcn.ds.swizzle(i32 %qd_i32, i32 8223)\n\
+         \x20 %d_sw16_0 = call i32 @llvm.amdgcn.ds.swizzle(i32 %qd_i32, i32 16415)\n\
+         \x20 %d_sw16_1 = call i32 @llvm.amdgcn.ds.swizzle(i32 %d_sw8, i32 16415)\n\
+         \x20 %is_l0 = icmp eq i32 %lane32, 0\n\
+         \x20 br i1 %is_l0, label %wr_d, label %exit\n\n\
          wr_d:\n\
-         \x20 %s_idx = lshr i32 %lane32, 3\n\
-         \x20 %s_idx64 = zext i32 %s_idx to i64\n\
-         \x20 %d_i32_off = add i64 %blk_i32_off, %s_idx64\n\
-         \x20 %dp = getelementptr inbounds i32, ptr addrspace(1) %vy_ptr, i64 %d_i32_off\n\
-         \x20 store float %qd, ptr addrspace(1) %dp, align 4\n\
+         \x20 %d1_f = bitcast i32 %d_sw8 to float\n\
+         \x20 %d2_f = bitcast i32 %d_sw16_0 to float\n\
+         \x20 %d3_f = bitcast i32 %d_sw16_1 to float\n\
+         \x20 %dv0 = insertelement <4 x float> poison, float %qd, i32 0\n\
+         \x20 %dv1 = insertelement <4 x float> %dv0, float %d1_f, i32 1\n\
+         \x20 %dv2 = insertelement <4 x float> %dv1, float %d2_f, i32 2\n\
+         \x20 %dv3 = insertelement <4 x float> %dv2, float %d3_f, i32 3\n\
+         \x20 %dp = getelementptr inbounds i32, ptr addrspace(1) %vy_ptr, i64 %blk_i32_off\n\
+         \x20 store <4 x float> %dv3, ptr addrspace(1) %dp, align 16\n\
          \x20 br label %exit\n\n\
          exit:\n\
          \x20 ret void\n\
@@ -9319,7 +9326,19 @@ mod tests {
                 8,
                 "dsv4_hc_pre must issue 8 vec4 loads up front"
             );
-            assert!(pre_fn.find("store <4 x float>").unwrap() > pre_fn.rfind("load <4 x float>").unwrap());
+            assert!(
+                pre_fn.find("store <4 x float>").unwrap()
+                    > pre_fn.rfind("load <4 x float>").unwrap()
+            );
+            assert!(
+                !pre_fn.contains("fdiv float"),
+                "dsv4_hc_pre must not emit software fdiv on {target}"
+            );
+            assert_eq!(
+                pre_fn.matches("@llvm.amdgcn.rcp.f32(").count(),
+                16,
+                "dsv4_hc_pre must use 16 rcp.f32 calls on {target}"
+            );
 
             let post_start = ir
                 .find(&post_hdr)
@@ -9341,7 +9360,19 @@ mod tests {
                 5,
                 "dsv4_hc_post must issue 5 vec4 loads up front"
             );
-            assert!(post_fn.find("store <4 x float>").unwrap() > post_fn.rfind("load <4 x float>").unwrap());
+            assert!(
+                post_fn.find("store <4 x float>").unwrap()
+                    > post_fn.rfind("load <4 x float>").unwrap()
+            );
+            assert!(
+                !post_fn.contains("fdiv float"),
+                "dsv4_hc_post must not emit software fdiv on {target}"
+            );
+            assert_eq!(
+                post_fn.matches("@llvm.amdgcn.rcp.f32(").count(),
+                4,
+                "dsv4_hc_post must use 4 rcp.f32 calls on {target}"
+            );
             assert!(post_fn.contains("i32 %_pad) #4"));
             if let Ok(dir) = std::env::var("AMDA_DUMP_DSV4_IR_DIR") {
                 std::fs::create_dir_all(&dir).expect("create dump dir");
@@ -10703,7 +10734,7 @@ mod tests {
 
     #[test]
     fn quantize_mmq_q8_1_d4_llvm_ir_validates_all_targets() {
-        assert_eq!(crate::q4_gemv::Q4_GEMV_AOT_TAG, b"; AMDA_Q4_GEMV_MODULE v32");
+        assert_eq!(crate::q4_gemv::Q4_GEMV_AOT_TAG, b"; AMDA_Q4_GEMV_MODULE v33");
         assert_eq!(HYBRID_OPS_KERNEL_COUNT, 23);
 
         for target in [
@@ -11575,6 +11606,13 @@ mod tests {
             let ug_fn = extract_fn(&ir, GGML_UNARY_GATED_MMQ_D4_KERNEL_NAME);
             assert!(!ug_fn.contains("fdiv float"), "unary_gated_mmq_d4 must have 0 fdiv on {target}");
             assert!(ug_fn.contains("@llvm.exp2.f32") && ug_fn.contains("@llvm.amdgcn.rcp.f32"));
+            assert!(
+                ug_fn.contains("@llvm.amdgcn.ds.swizzle(i32 %qd_i32, i32 8223)")
+                    && ug_fn.contains("@llvm.amdgcn.ds.swizzle(i32 %qd_i32, i32 16415)")
+                    && ug_fn.contains("@llvm.amdgcn.ds.swizzle(i32 %d_sw8, i32 16415)")
+                    && ug_fn.contains("store <4 x float> %dv3, ptr addrspace(1) %dp, align 16"),
+                "unary_gated_mmq_d4 must coalesce d4 stores via 3-swizzle vec4 on {target}"
+            );
 
             let rn_meta = rms_norm_f32_w64_kernel_metadata(target);
             assert_eq!(rn_meta.kernarg_segment_size, 112);

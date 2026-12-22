@@ -15,7 +15,7 @@ use std::fmt::Write as _;
 /// Sentinel string passed to `cuModuleLoadData` to request the native quantized GEMV module.
 pub const Q4_GEMV_MODULE_SENTINEL: &str = "; AMDA_Q4_GEMV_MODULE";
 /// Versioned AOT / artifact-cache key tag for the multi-kernel quantized GEMV module.
-pub const Q4_GEMV_AOT_TAG: &[u8] = b"; AMDA_Q4_GEMV_MODULE v32";
+pub const Q4_GEMV_AOT_TAG: &[u8] = b"; AMDA_Q4_GEMV_MODULE v33";
 /// Maximum contraction width `K` (`ncols_x`) supported by native `mmvq` (`909 * 32 = 29,088`).
 pub const GGML_MMVQ_MAX_LDS_NCOLS: u32 = 29_088;
 /// Exported kernel symbol name for native `Q4_0 × F32 -> F32` GEMV.
@@ -1334,7 +1334,8 @@ fn emit_sdot4_call(out: &mut String, target: IsaTarget, dst: &str, a: &str, b: &
 }
 
 /// Stages `F32 -> Q8_1` into `@{kname}.lds_vy` (`[576 x i32]`, `K <= 2,048`) for `W64` when
-/// `(flags & 1) != 0`, branching to `lds_loop_label` on completion.
+/// `(flags & 1) != 0` using `rcp.f32` (zero `fdiv`s) and 4-lane packed `i32` LDS stores,
+/// branching to `lds_loop_label` on completion.
 #[allow(clippy::too_many_arguments)]
 fn emit_w64_lds_vy_quantize_stage(
     out: &mut String,
@@ -1344,6 +1345,7 @@ fn emit_w64_lds_vy_quantize_stage(
     nyblocks: &str,
     lds_loop_label: &str,
 ) {
+    const INV_127_F64: &str = "0x3F80204080000000";
     let q_groups = MmvqWaveWidth::W64.threads() / 32;
     let _ = write!(
         out,
@@ -1377,10 +1379,12 @@ fn emit_w64_lds_vy_quantize_stage(
     }
     let _ = write!(
         out,
-        "  %vy_d = fdiv float {mcur}, 127.0\n\
+        "  %vy_d = fmul float {mcur}, {INV_127_F64}\n\
          \x20 %vy_nz = fcmp one float {mcur}, 0.0\n\
-         \x20 %vy_dsafe = select i1 %vy_nz, float %vy_d, float 1.0\n\
-         \x20 %vy_scaled = fdiv float %vy_xi, %vy_dsafe\n\
+         \x20 %vy_rcp = call float @llvm.amdgcn.rcp.f32(float {mcur})\n\
+         \x20 %vy_invd_r = fmul float %vy_rcp, 127.0\n\
+         \x20 %vy_invd = select i1 %vy_nz, float %vy_invd_r, float 0.0\n\
+         \x20 %vy_scaled = fmul float %vy_xi, %vy_invd\n\
          \x20 %vy_rnd = call float @llvm.round.f32(float %vy_scaled)\n\
          \x20 %vy_qraw = fptosi float %vy_rnd to i32\n\
          \x20 %vy_qi0 = select i1 %vy_nz, i32 %vy_qraw, i32 0\n"
@@ -1396,12 +1400,23 @@ fn emit_w64_lds_vy_quantize_stage(
     }
     let _ = write!(
         out,
-        "  %vy_qb8 = trunc i32 %vy_qi0 to i8\n\
-         \x20 %vy_bbyte = mul i32 %vy_ib, 36\n\
-         \x20 %vy_qoff0 = add i32 %vy_bbyte, 4\n\
-         \x20 %vy_qoff = add i32 %vy_qoff0, %vy_qlane\n\
-         \x20 %vy_qlds = getelementptr inbounds i8, ptr addrspace(3) {lds_vy_sym}, i32 %vy_qoff\n\
-         \x20 store i8 %vy_qb8, ptr addrspace(3) %vy_qlds, align 1\n\
+        "  %vy_bu8 = and i32 %vy_qi0, 255\n\
+         \x20 %vy_bx1 = call i32 @llvm.amdgcn.ds.swizzle(i32 %vy_bu8, i32 1055)\n\
+         \x20 %vy_bs8 = shl i32 %vy_bx1, 8\n\
+         \x20 %vy_p01 = or i32 %vy_bu8, %vy_bs8\n\
+         \x20 %vy_px2 = call i32 @llvm.amdgcn.ds.swizzle(i32 %vy_p01, i32 2079)\n\
+         \x20 %vy_ps16 = shl i32 %vy_px2, 16\n\
+         \x20 %vy_p0123 = or i32 %vy_p01, %vy_ps16\n\
+         \x20 %vy_lm4 = and i32 %vy_qlane, 3\n\
+         \x20 %vy_isl4 = icmp eq i32 %vy_lm4, 0\n\
+         \x20 br i1 %vy_isl4, label %vy_wr_q4, label %vy_q_latch\n\n\
+         vy_wr_q4:\n\
+         \x20 %vy_widx = mul i32 %vy_ib, 9\n\
+         \x20 %vy_qlane4 = lshr i32 %vy_qlane, 2\n\
+         \x20 %vy_qoff0 = add i32 %vy_widx, 1\n\
+         \x20 %vy_qoff = add i32 %vy_qoff0, %vy_qlane4\n\
+         \x20 %vy_qlds = getelementptr inbounds i32, ptr addrspace(3) {lds_vy_sym}, i32 %vy_qoff\n\
+         \x20 store i32 %vy_p0123, ptr addrspace(3) %vy_qlds, align 4\n\
          \x20 %vy_isl0 = icmp eq i32 %vy_qlane, 0\n\
          \x20 br i1 %vy_isl0, label %vy_q_ds, label %vy_q_latch\n\n\
          vy_q_ds:\n\
@@ -1415,7 +1430,6 @@ fn emit_w64_lds_vy_quantize_stage(
          \x20 %vy_s32 = zext i16 %vy_s16 to i32\n\
          \x20 %vy_s32hi = shl i32 %vy_s32, 16\n\
          \x20 %vy_ds32 = or i32 %vy_d32, %vy_s32hi\n\
-         \x20 %vy_widx = mul i32 %vy_ib, 9\n\
          \x20 %vy_dslds = getelementptr inbounds i32, ptr addrspace(3) {lds_vy_sym}, i32 %vy_widx\n\
          \x20 store i32 %vy_ds32, ptr addrspace(3) %vy_dslds, align 4\n\
          \x20 br label %vy_q_latch\n\n\
@@ -2732,7 +2746,9 @@ fn emit_unrolled_dot_subgraph(
     (done_lbl, finals)
 }
 
-/// Emits a compact 1-row `addrspace(3)` loop for `W64` `flags = 1` (`F32` staged in `lds_vy`).
+/// Emits a 1-row `addrspace(3)` loop for `W64` `flags = 1` (`F32` staged in `lds_vy`):
+/// non-gated calls use a branch-free `u2` main loop + `s1` full step + single-shot `tl` tail
+/// (matching `emit_unrolled_dot_subgraph` without dead `u4`); gated calls stay compact.
 #[allow(clippy::too_many_arguments)]
 fn emit_compact_lds_dot_subgraph(
     out: &mut String,
@@ -2750,6 +2766,135 @@ fn emit_compact_lds_dot_subgraph(
     exit_target: &str,
 ) -> (String, String, Option<String>) {
     let has_gate = gate_ptr.is_some();
+    if !has_gate {
+        let step2 = step_blocks * 2;
+        let _ = write!(
+            out,
+            "{pfx}_entry:\n\
+             \x20 %{pfx}_can_u2 = icmp uge i32 {nblocks}, {step2}\n\
+             \x20 br i1 %{pfx}_can_u2, label %{pfx}_u2, label %{pfx}_after_u2\n\n\
+             {pfx}_u2:\n\
+             \x20 %{pfx}_b2 = phi i32 [ 0, %{pfx}_entry ], [ %{pfx}_b2_next, %{pfx}_u2 ]\n\
+             \x20 %{pfx}_u2_acc = phi float [ 0.0, %{pfx}_entry ], [ %{pfx}_u2_out, %{pfx}_u2 ]\n\
+             \x20 %{pfx}_kbx2_0 = add i32 %{pfx}_b2, {b_in_step}\n\
+             \x20 %{pfx}_b2_mid = add i32 %{pfx}_b2, {step_blocks}\n\
+             \x20 %{pfx}_kbx2_1 = add i32 %{pfx}_b2_mid, {b_in_step}\n"
+        );
+        let u2_in = format!("%{pfx}_u2_acc");
+        let out_a = emit_quant_block_dot_multi(
+            out,
+            target,
+            qtype,
+            &format!("{pfx}_a"),
+            "ptr addrspace(3)",
+            lds_vy_sym,
+            &format!("%{pfx}_kbx2_0"),
+            tid,
+            &[RowDotSpec {
+                tag_suffix: "r0",
+                w_ptr,
+                gate_ptr: None,
+                x_row_blk,
+                acc_in: &u2_in,
+                gate_acc_in: None,
+            }],
+        );
+        let out_b = emit_quant_block_dot_multi(
+            out,
+            target,
+            qtype,
+            &format!("{pfx}_b"),
+            "ptr addrspace(3)",
+            lds_vy_sym,
+            &format!("%{pfx}_kbx2_1"),
+            tid,
+            &[RowDotSpec {
+                tag_suffix: "r0",
+                w_ptr,
+                gate_ptr: None,
+                x_row_blk,
+                acc_in: &out_a[0].0,
+                gate_acc_in: None,
+            }],
+        );
+        let _ = write!(
+            out,
+            "  %{pfx}_u2_out = fadd float {}, 0.0\n\
+             \x20 %{pfx}_b2_next = add i32 %{pfx}_b2, {step2}\n\
+             \x20 %{pfx}_b2_end = add i32 %{pfx}_b2_next, {step2}\n\
+             \x20 %{pfx}_more2 = icmp ule i32 %{pfx}_b2_end, {nblocks}\n\
+             \x20 br i1 %{pfx}_more2, label %{pfx}_u2, label %{pfx}_after_u2\n\n\
+             {pfx}_after_u2:\n\
+             \x20 %{pfx}_bs1 = phi i32 [ 0, %{pfx}_entry ], [ %{pfx}_b2_next, %{pfx}_u2 ]\n\
+             \x20 %{pfx}_s1_acc = phi float [ 0.0, %{pfx}_entry ], [ %{pfx}_u2_out, %{pfx}_u2 ]\n\
+             \x20 %{pfx}_bs1_end = add i32 %{pfx}_bs1, {step_blocks}\n\
+             \x20 %{pfx}_can_s1 = icmp ule i32 %{pfx}_bs1_end, {nblocks}\n\
+             \x20 br i1 %{pfx}_can_s1, label %{pfx}_s1_body, label %{pfx}_after_s1\n\n\
+             {pfx}_s1_body:\n\
+             \x20 %{pfx}_kbx_s1 = add i32 %{pfx}_bs1, {b_in_step}\n",
+            out_b[0].0
+        );
+        let s1_in = format!("%{pfx}_s1_acc");
+        let out_s1 = emit_quant_block_dot_multi(
+            out,
+            target,
+            qtype,
+            &format!("{pfx}_s1"),
+            "ptr addrspace(3)",
+            lds_vy_sym,
+            &format!("%{pfx}_kbx_s1"),
+            tid,
+            &[RowDotSpec {
+                tag_suffix: "r0",
+                w_ptr,
+                gate_ptr: None,
+                x_row_blk,
+                acc_in: &s1_in,
+                gate_acc_in: None,
+            }],
+        );
+        let _ = write!(
+            out,
+            "  br label %{pfx}_after_s1\n\n\
+             {pfx}_after_s1:\n\
+             \x20 %{pfx}_btl = phi i32 [ %{pfx}_bs1, %{pfx}_after_u2 ], [ %{pfx}_bs1_end, %{pfx}_s1_body ]\n\
+             \x20 %{pfx}_tl_acc = phi float [ %{pfx}_s1_acc, %{pfx}_after_u2 ], [ {}, %{pfx}_s1_body ]\n\
+             \x20 %{pfx}_kbx_tl = add i32 %{pfx}_btl, {b_in_step}\n\
+             \x20 %{pfx}_ok_tl = icmp ult i32 %{pfx}_kbx_tl, {nblocks}\n\
+             \x20 br i1 %{pfx}_ok_tl, label %{pfx}_tl_body, label %{pfx}_done\n\n\
+             {pfx}_tl_body:\n",
+            out_s1[0].0
+        );
+        let tl_in = format!("%{pfx}_tl_acc");
+        let out_tl = emit_quant_block_dot_multi(
+            out,
+            target,
+            qtype,
+            &format!("{pfx}_tl"),
+            "ptr addrspace(3)",
+            lds_vy_sym,
+            &format!("%{pfx}_kbx_tl"),
+            tid,
+            &[RowDotSpec {
+                tag_suffix: "r0",
+                w_ptr,
+                gate_ptr: None,
+                x_row_blk,
+                acc_in: &tl_in,
+                gate_acc_in: None,
+            }],
+        );
+        let done_lbl = format!("{pfx}_done");
+        let _ = write!(
+            out,
+            "  br label %{done_lbl}\n\n\
+             {done_lbl}:\n\
+             \x20 %{pfx}_fin = phi float [ %{pfx}_tl_acc, %{pfx}_after_s1 ], [ {}, %{pfx}_tl_body ]\n\
+             \x20 br label %{exit_target}\n\n",
+            out_tl[0].0
+        );
+        return (done_lbl, format!("%{pfx}_fin"), None);
+    }
     let _ = write!(
         out,
         "{pfx}_entry:\n\
@@ -6458,6 +6603,68 @@ mod tests {
             let q_ir = &fn_ir[q_start..q_end];
             assert!(!q_ir.contains("fdiv float"), "w256_f32_q8_0 quantize stage must not use fdiv on {target}");
             assert!(fn_ir.contains("@llvm.amdgcn.s.barrier()"));
+            validate_llvm_ir(&ir).unwrap_or_else(|e| panic!("{target} IR invalid: {e}"));
+        }
+    }
+
+    #[test]
+    fn w64_lds_quantize_and_dot_optimize_all_targets() {
+        let mmvq_name = ggml_mmvq_kernel_name(MmvqWaveWidth::W64, GgmlMmQuantType::Q8_0);
+        let qkv3_name = ggml_mmvq_qkv3_kernel_name(MmvqWaveWidth::W64, GgmlMmQuantType::Q8_0);
+        for target in [
+            IsaTarget::Gfx942,
+            IsaTarget::Gfx950,
+            IsaTarget::Gfx1100,
+            IsaTarget::Gfx1200,
+        ] {
+            let ir = emit_q4_gemv_module_llvm_ir(target);
+            for (kname, dot_pfx) in [(&mmvq_name, "ldsng"), (&qkv3_name, "ldsqkv")] {
+                let marker = format!("define amdgpu_kernel void @{kname}(");
+                let start = ir.find(&marker).unwrap_or_else(|| panic!("missing {kname} on {target}"));
+                let rest = &ir[start..];
+                let end = rest.find("\n}\n").expect("closing brace");
+                let fn_ir = &rest[..end + 2];
+                let q_start = fn_ir.find("vy_q_init:").expect("missing vy_q_init");
+                let q_end =
+                    fn_ir[q_start..].find("lds_dispatch:").expect("missing lds_dispatch") + q_start;
+                let q_ir = &fn_ir[q_start..q_end];
+                assert!(
+                    !q_ir.contains("fdiv float"),
+                    "{kname} vy quantize stage must not use fdiv on {target}"
+                );
+                assert!(
+                    q_ir.contains("@llvm.amdgcn.rcp.f32("),
+                    "{kname} vy quantize stage must use rcp.f32 on {target}"
+                );
+                assert!(
+                    q_ir.contains("store i32 %vy_p0123, ptr addrspace(3) %vy_qlds, align 4"),
+                    "{kname} vy quantize stage must use packed i32 LDS store on {target}"
+                );
+                assert!(
+                    !q_ir.contains("store i8 %vy_qb8"),
+                    "{kname} vy quantize stage must not emit byte-wise store i8 on {target}"
+                );
+                assert!(
+                    fn_ir.contains(&format!("{dot_pfx}_u2:")),
+                    "{kname} must emit u2 branch-free LDS dot loop on {target}"
+                );
+                assert!(
+                    fn_ir.contains(&format!("{dot_pfx}_s1_body:")),
+                    "{kname} must emit s1 full-step LDS dot body on {target}"
+                );
+                assert!(
+                    fn_ir.contains(&format!("{dot_pfx}_tl_body:")),
+                    "{kname} must emit tl scalar tail LDS dot body on {target}"
+                );
+                assert!(
+                    !fn_ir.contains(&format!("%{dot_pfx}_ok = icmp")),
+                    "{kname} must not emit per-block branch inside LDS dot loop on {target}"
+                );
+                assert!(
+                    !fn_ir.contains("_is_odd, label"),
+                    "{kname} must not branch on inner per-block odd flag in LDS dot on {target}"
+                );
+            }
             validate_llvm_ir(&ir).unwrap_or_else(|e| panic!("{target} IR invalid: {e}"));
         }
     }

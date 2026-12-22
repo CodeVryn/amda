@@ -2,8 +2,8 @@
 
 use crate::error::RuntimeError;
 use crate::graph::{
-    decode_ggml_rms_norm_f32_w64_eager, rms_norm_2d_trace_enabled, CapturedAllocsGuard,
-    ExecutableGraph, ExecutionGraph, PromotedKernelMap,
+    decode_ggml_rms_norm_f32_w64_eager, rms_norm_2d_trace_enabled, rms_norm_w64_grid_eligible,
+    CapturedAllocsGuard, ExecutableGraph, ExecutionGraph, PromotedKernelMap,
 };
 use crate::launch::{
     alloc_kernarg_ring, async_launch_enabled, compute_dtod_min_bytes, KernargRing,
@@ -2167,7 +2167,7 @@ impl Context {
 
         let disable_hybrid = std::env::var("AMDA_DISABLE_HYBRID_NATIVE").as_deref() == Ok("1");
         let is_rms_norm_2d =
-            grid_dim[1] > 1 && active_meta.name.starts_with("_Z12rms_norm_f32I");
+            rms_norm_w64_grid_eligible(grid_dim) && active_meta.name.starts_with("_Z12rms_norm_f32I");
         let disable_rms_norm_2d = is_rms_norm_2d
             && std::env::var("AMDA_DISABLE_RMS_NORM_2D").as_deref() == Ok("1");
         let rms_norm_2d_cand = is_rms_norm_2d && !disable_rms_norm_2d;
