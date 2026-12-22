@@ -393,7 +393,8 @@ pub fn compile_llvm_ir_to_hsaco(llvm_ir: &str, target: IsaTarget) -> Result<Vec<
 }
 
 /// Disassembles an HSACO binary with `llvm-objdump` if installed on the host.
-/// Returns `Ok(None)` when `llvm-objdump` is not present.
+/// Returns `Ok(None)` when `llvm-objdump` is not present, or when it cannot decode an HSACO
+/// linked by a newer LLVM major version.
 pub fn disassemble_hsaco_with_objdump(
     hsaco: &[u8],
     target: IsaTarget,
@@ -412,6 +413,7 @@ pub fn disassemble_hsaco_with_objdump(
     if disassembly_is_valid(&text) {
         return Ok(Some(text));
     }
+    let mut failure = text;
     if target.is_gfx11_family() || target.is_gfx12_family() {
         if let Ok(true16_text) =
             run_objdump(&objdump, &hsaco_path, target, &["--mattr=+real-true16"])
@@ -419,15 +421,43 @@ pub fn disassemble_hsaco_with_objdump(
             if disassembly_is_valid(&true16_text) {
                 return Ok(Some(true16_text));
             }
-            return Err(CompileError::LoweringError(format_objdump_failure(
-                target,
-                &true16_text,
-            )));
+            failure = true16_text;
+        }
+    }
+    if let (Some(tool), Some(producer)) = (
+        objdump_llvm_major(&objdump),
+        newest_llvm_major(&String::from_utf8_lossy(hsaco), &["LLD ", "clang version "]),
+    ) {
+        // An older decoder can reject valid newer encodings, e.g. LLVM 23's src2 = 0x80.
+        if tool < producer {
+            return Ok(None);
         }
     }
     Err(CompileError::LoweringError(format_objdump_failure(
-        target, &text,
+        target, &failure,
     )))
+}
+
+fn objdump_llvm_major(objdump: &Path) -> Option<u32> {
+    let out = Command::new(objdump).arg("--version").output().ok()?;
+    newest_llvm_major(&String::from_utf8_lossy(&out.stdout), &["LLVM version "])
+}
+
+fn newest_llvm_major(text: &str, markers: &[&str]) -> Option<u32> {
+    markers
+        .iter()
+        .flat_map(|marker| {
+            text.match_indices(marker)
+                .map(move |(i, _)| i + marker.len())
+        })
+        .filter_map(|start| {
+            let digits = &text[start..];
+            let end = digits
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(digits.len());
+            digits[..end].parse().ok()
+        })
+        .max()
 }
 
 fn run_objdump(
@@ -730,6 +760,25 @@ mod tests {
         assert!(invalid_msg.contains("missing_text=false"));
         assert!(invalid_msg.contains(".long 0xdeadbeef"));
         assert!(invalid_msg.contains("v_illegal"));
+    }
+
+    #[test]
+    fn llvm_major_parsing_picks_newest_producer_and_objdump_version() {
+        let comment = "\0AMD clang version 22.0.0git (https://github.com/ROCm/llvm-project)\0\
+                       Linker: LLD 23.1.8 (https://github.com/llvm/llvm-project 8bd1f7f)\0";
+        assert_eq!(
+            newest_llvm_major(comment, &["LLD ", "clang version "]),
+            Some(23)
+        );
+        assert_eq!(
+            newest_llvm_major(
+                "LLVM (http://llvm.org/):\n  LLVM version 22.0.0git\n",
+                &["LLVM version "]
+            ),
+            Some(22)
+        );
+        assert_eq!(newest_llvm_major("LLD ", &["LLD "]), None);
+        assert_eq!(newest_llvm_major("no producer", &["LLD "]), None);
     }
 
     #[test]

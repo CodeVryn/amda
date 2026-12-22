@@ -1625,28 +1625,31 @@ fn m10b_aten_compute_120_and_triton_sm89_fp8_compile_and_reject_hopper() {
 }
 "#;
     let parsed_fp8 = parse_ptx(triton_fp8_ptx).expect("parse Triton sm_89 FP8 PTX");
-    let llvm_fp8 = {
-        let ir = amda_compiler::IrModule {
-            target: IsaTarget::Gfx942,
-            ..lower_ptx_to_ir(&parsed_fp8, IsaTarget::Gfx942).expect("lower Triton sm_89 FP8")
+    // FP8 m16n8k32 mma.sync is kept as a hardware MFMA only when external LLVM codegen exists.
+    if std::env::var("AMDA_DISABLE_EXTERNAL_LLVM").as_deref() != Ok("1")
+        && LlvmToolchain::discover().has_codegen_tools()
+    {
+        let llvm_fp8 = {
+            let ir = amda_compiler::IrModule {
+                target: IsaTarget::Gfx942,
+                ..lower_ptx_to_ir(&parsed_fp8, IsaTarget::Gfx942).expect("lower Triton sm_89 FP8")
+            };
+            amda_compiler::emit_llvm_ir(&ir, IsaTarget::Gfx942)
         };
-        amda_compiler::emit_llvm_ir(&ir, IsaTarget::Gfx942)
-    };
-    validate_llvm_ir(&llvm_fp8).expect("validate Triton sm_89 FP8 LLVM IR");
-    for pat in [
-        "@__amda_f32_to_e4m3",
-        "@__amda_f32_to_e5m2",
-        "@__amda_e4m3_to_f16",
-        "@__amda_fp8_sanitize_negzero_i64",
-        "@llvm.amdgcn.mfma.f32.16x16x32.fp8.fp8",
-        "@llvm.amdgcn.mfma.f32.16x16x32.fp8.bf8",
-        "@llvm.amdgcn.mfma.f32.16x16x32.bf8.fp8",
-        "@llvm.amdgcn.mfma.f32.16x16x32.bf8.bf8",
-    ] {
-        assert!(llvm_fp8.contains(pat), "missing {pat} in Triton sm_89 LLVM IR");
-    }
+        validate_llvm_ir(&llvm_fp8).expect("validate Triton sm_89 FP8 LLVM IR");
+        for pat in [
+            "@__amda_f32_to_e4m3",
+            "@__amda_f32_to_e5m2",
+            "@__amda_e4m3_to_f16",
+            "@__amda_fp8_sanitize_negzero_i64",
+            "@llvm.amdgcn.mfma.f32.16x16x32.fp8.fp8",
+            "@llvm.amdgcn.mfma.f32.16x16x32.fp8.bf8",
+            "@llvm.amdgcn.mfma.f32.16x16x32.bf8.fp8",
+            "@llvm.amdgcn.mfma.f32.16x16x32.bf8.bf8",
+        ] {
+            assert!(llvm_fp8.contains(pat), "missing {pat} in Triton sm_89 LLVM IR");
+        }
 
-    if LlvmToolchain::discover().has_codegen_tools() {
         let compiler = Compiler::with_cache_dir(None);
         let art = compiler
             .compile_ptx_with_policy(triton_fp8_ptx, IsaTarget::Gfx942, TierPolicy::Auto)
