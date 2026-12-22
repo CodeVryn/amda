@@ -1,6 +1,7 @@
 // Device pointer-array cuBLAS regression and synchronized microbenchmark.
 // g++ -std=c++17 -O3 -Icrates/amda-{cuda,cublas}/include examples/c_batched_indirect.cpp -Ltarget/release -lamda_cublas -lamda_cuda -o /tmp/batched
-// LD_LIBRARY_PATH=target/release AMDA_BACKEND=kfd /tmp/batched [--large]
+// LD_LIBRARY_PATH=target/release AMDA_BACKEND=kfd /tmp/batched [--large | --small-n]
+// --small-n reports microseconds per call in groups of 64 to amortize synchronization.
 #include "amda_cublas.h"
 #include <algorithm>
 #include <chrono>
@@ -54,7 +55,8 @@ static int factor(int head, int row, int parity) {
     return (head * 13 + row * (parity ? 7 : 3) + parity * 5) % 17 - 8;
 }
 
-static void run(cublasHandle_t h, cudaStream_t stream, Shape s, bool bf, bool narrow) {
+static void run(cublasHandle_t h, cudaStream_t stream, Shape s, bool bf, bool narrow,
+                int repeats = 1) {
     const auto [m, n, k, ta, tb, cache] = s;
     const int batch = cache ? 16 : 3;
     const int lda = cache ? (bf ? 1024 : cache) : (ta ? k : m) + 3;
@@ -158,10 +160,11 @@ static void run(cublasHandle_t h, cudaStream_t stream, Shape s, bool bf, bool na
     std::vector<double> us;
     for (int i = 0; i < 9; ++i) {
         auto start = std::chrono::steady_clock::now();
-        multiply();
+        for (int j = 0; j < repeats; ++j)
+            multiply();
         CHECK(cudaStreamSynchronize(stream));
         us.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start)
-                         .count());
+                         .count() / repeats);
     }
     std::sort(us.begin(), us.end());
     std::printf("%s,%d,%d,%d,%d,%d,%d,%d,%d,%.3f,%.3f,%.3f\n", bf ? "bf16" : "f16", m, n, k, ta, tb,
@@ -177,6 +180,19 @@ int main(int argc, char **argv) {
     CHECK(cublasSetStream(handle, stream));
     std::puts("dtype,m,n,k,ta,tb,narrow,batch,cache,median_us,min_us,max_us");
     for (bool bf : {false, true}) {
+        if (argc == 2 && !std::strcmp(argv[1], "--small-n")) {
+            for (bool narrow : {false, true}) {
+                for (int n : {1, 4, 8, 15})
+                    for (int k : {128, 512, 2048})
+                        run(handle, stream, {128, n, k, true, false}, bf, narrow, 64);
+                for (int n : {1, 8, 15}) {
+                    run(handle, stream, {512, n, 2048, true, false}, bf, narrow, 64);
+                    run(handle, stream, {2048, n, 128, true, false}, bf, narrow, 64);
+                }
+                run(handle, stream, {16, 16, 16, true, false}, bf, narrow, 64);
+            }
+            continue;
+        }
         for (bool narrow : {false, true})
             for (Shape s : {Shape{7, 9, 5, false, false},
                             {33, 65, 17, false, true},

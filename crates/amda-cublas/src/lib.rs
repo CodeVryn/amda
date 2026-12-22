@@ -4674,11 +4674,24 @@ fn resolve_gemm_ex_precision_and_scalars(
     Ok((alpha_f32, beta_f32, prec))
 }
 
-/// Minimum `(m, n, k)` routed to the 64x64 MFMA batched-indirect GEMM kernel; smaller or
-/// degenerate shapes fall back to the 16x16 PTX kernel.
-const MFMA_BATCHED_INDIRECT_MIN_DIM: u32 = 16;
+/// The generic kernel wins on tiny TN cubes. On 64-CU gfx1201 a long
+/// reduction can amortize an incomplete N tile even for one output column.
+fn use_indirect_tile(m: u32, n: u32, k: u32, r9700_tn: bool) -> bool {
+    if r9700_tn {
+        if (m, n, k) == (16, 16, 16) {
+            return false;
+        }
+        if (1..16).contains(&n) && m >= 128 && k >= 128
+            && m.is_multiple_of(128) && k.is_multiple_of(128)
+        {
+            return true;
+        }
+    }
+    m >= 16 && n >= 16 && k >= 16
+}
 
-fn select_mfma_batched_indirect_kernel(
+#[allow(clippy::too_many_arguments)]
+fn select_batched_indirect_kernel(
     prec: GemmPrecision,
     m: u32,
     n: u32,
@@ -4686,12 +4699,9 @@ fn select_mfma_batched_indirect_kernel(
     tile_f16_fn: usize,
     tile_bf16_fn: usize,
     disabled: bool,
+    r9700_tn: bool,
 ) -> Option<(usize, u32, u32)> {
-    if disabled
-        || m < MFMA_BATCHED_INDIRECT_MIN_DIM
-        || n < MFMA_BATCHED_INDIRECT_MIN_DIM
-        || k < MFMA_BATCHED_INDIRECT_MIN_DIM
-    {
+    if disabled || !use_indirect_tile(m, n, k, r9700_tn) {
         return None;
     }
     let fn_addr = match prec {
@@ -4746,19 +4756,20 @@ fn dispatch_indirect_batched_gemm(
         GemmPrecision::F32 => 1,
     };
 
-    let disable_mfma_bi =
+    let disable_indirect_tile =
         std::env::var("AMDA_DISABLE_MFMA_BATCHED_INDIRECT").as_deref() == Ok("1");
-    let (func, use_out_flag, gx, gy, bx, by) = if let Some((mfma_fn, mgx, mgy)) =
-        select_mfma_batched_indirect_kernel(
+    let (func, use_out_flag, gx, gy, bx, by) = if let Some((tile_fn, mgx, mgy)) =
+        select_batched_indirect_kernel(
             prec,
             arg_m,
             arg_n,
             arg_k,
             kernels.fast.tile_f16_batched_indirect,
             kernels.fast.tile_bf16_batched_indirect,
-            disable_mfma_bi,
+            disable_indirect_tile,
+            kernels.r9700 && ta_flag == 1 && tb_flag == 0,
         ) {
-        (mfma_fn as CUfunction, true, mgx, mgy, 256u32, 1u32)
+        (tile_fn as CUfunction, true, mgx, mgy, 256u32, 1u32)
     } else {
         let (ptx_fn, out_flag) = match prec {
             GemmPrecision::F32 => (kernels.fn_f32_batched_indirect as CUfunction, false),
@@ -11043,13 +11054,37 @@ mod tests {
     }
 
     #[test]
+    fn r9700_tn_indirect_tile_dispatch() {
+        for n in 1..16 {
+            assert!(use_indirect_tile(128, n, 2048, true));
+            assert!(!use_indirect_tile(128, n, 2048, false));
+            assert!(!use_indirect_tile(128, n, 127, true));
+            assert!(!use_indirect_tile(129, n, 512, true));
+            assert!(!use_indirect_tile(128, n, 129, true));
+            assert!(!use_indirect_tile(0, n, 128, true));
+            assert!(!use_indirect_tile(128, n, 0, true));
+        }
+        assert!(!use_indirect_tile(128, 0, 128, true));
+        assert!(!use_indirect_tile(16, 16, 16, true));
+        assert!(use_indirect_tile(16, 16, 16, false));
+        assert!(use_indirect_tile(128, 128, 256, true));
+        let f16 = GemmPrecision::F16 { out_is_f32: 1 };
+        assert_eq!(select_batched_indirect_kernel(f16, 128, 1, 128, 0, 1, false, true), None);
+        assert_eq!(select_batched_indirect_kernel(f16, 128, 1, 128, 1, 1, true, true), None);
+        assert_eq!(select_batched_indirect_kernel(f16, 128, 1, 128, 1, 2, false, true), Some((1, 2, 1)));
+        let bf16 = GemmPrecision::Bf16 { out_is_f32: 0 };
+        assert_eq!(select_batched_indirect_kernel(bf16, 128, 1, 128, 1, 0, false, true), None);
+        assert_eq!(select_batched_indirect_kernel(bf16, 512, 15, 128, 1, 2, false, true), Some((2, 8, 1)));
+    }
+
+    #[test]
     fn batched_indirect_mfma_dispatch_selection_and_fallbacks() {
         let f16_fn = 0x1111usize;
         let bf16_fn = 0x2222usize;
 
         // Exact MI300X pp512 shapes: 256x512 -> 4x8 tiles (512 WGs @ batch=16), 512x512 -> 8x8 (1024 WGs).
         assert_eq!(
-            select_mfma_batched_indirect_kernel(
+            select_batched_indirect_kernel(
                 GemmPrecision::F16 { out_is_f32: 0 },
                 256,
                 512,
@@ -11057,11 +11092,12 @@ mod tests {
                 f16_fn,
                 bf16_fn,
                 false,
+                false,
             ),
             Some((f16_fn, 4, 8))
         );
         assert_eq!(
-            select_mfma_batched_indirect_kernel(
+            select_batched_indirect_kernel(
                 GemmPrecision::F16 { out_is_f32: 1 },
                 256,
                 512,
@@ -11069,11 +11105,12 @@ mod tests {
                 f16_fn,
                 bf16_fn,
                 false,
+                false,
             ),
             Some((f16_fn, 4, 8))
         );
         assert_eq!(
-            select_mfma_batched_indirect_kernel(
+            select_batched_indirect_kernel(
                 GemmPrecision::Bf16 { out_is_f32: 0 },
                 512,
                 512,
@@ -11081,11 +11118,12 @@ mod tests {
                 f16_fn,
                 bf16_fn,
                 false,
+                false,
             ),
             Some((bf16_fn, 8, 8))
         );
         assert_eq!(
-            select_mfma_batched_indirect_kernel(
+            select_batched_indirect_kernel(
                 GemmPrecision::Bf16 { out_is_f32: 1 },
                 500,
                 500,
@@ -11093,17 +11131,18 @@ mod tests {
                 f16_fn,
                 bf16_fn,
                 false,
+                false,
             ),
             Some((bf16_fn, 8, 8))
         );
 
         // Fallbacks: F32, disabled env flag, unavailable kernel handle, tiny/zero shapes.
         assert_eq!(
-            select_mfma_batched_indirect_kernel(GemmPrecision::F32, 512, 512, 256, f16_fn, bf16_fn, false),
+            select_batched_indirect_kernel(GemmPrecision::F32, 512, 512, 256, f16_fn, bf16_fn, false, false),
             None
         );
         assert_eq!(
-            select_mfma_batched_indirect_kernel(
+            select_batched_indirect_kernel(
                 GemmPrecision::F16 { out_is_f32: 0 },
                 256,
                 512,
@@ -11111,11 +11150,12 @@ mod tests {
                 f16_fn,
                 bf16_fn,
                 true,
+                false,
             ),
             None
         );
         assert_eq!(
-            select_mfma_batched_indirect_kernel(
+            select_batched_indirect_kernel(
                 GemmPrecision::Bf16 { out_is_f32: 0 },
                 512,
                 512,
@@ -11123,11 +11163,12 @@ mod tests {
                 f16_fn,
                 0,
                 false,
+                false,
             ),
             None
         );
         assert_eq!(
-            select_mfma_batched_indirect_kernel(
+            select_batched_indirect_kernel(
                 GemmPrecision::F16 { out_is_f32: 0 },
                 8,
                 512,
@@ -11135,17 +11176,19 @@ mod tests {
                 f16_fn,
                 bf16_fn,
                 false,
+                false,
             ),
             None
         );
         assert_eq!(
-            select_mfma_batched_indirect_kernel(
+            select_batched_indirect_kernel(
                 GemmPrecision::F16 { out_is_f32: 0 },
                 256,
                 512,
                 0,
                 f16_fn,
                 bf16_fn,
+                false,
                 false,
             ),
             None
