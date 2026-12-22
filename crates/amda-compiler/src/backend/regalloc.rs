@@ -66,6 +66,8 @@ pub struct RegAllocSummary {
 pub struct KernelAllocation {
     pub divergence: Vec<Divergence>,
     pub reg_map: Vec<PhysReg>,
+    /// Entry EXEC for each divergent loop, live from its header through its back edge.
+    pub loop_masks: HashMap<String, u8>,
     pub sgpr_count: u32,
     pub vgpr_count: u32,
     pub uniform_ir_regs: usize,
@@ -361,7 +363,14 @@ pub fn allocate_registers(
         }
     }
 
+    let mut loop_ends = HashMap::new();
     for (target_pc, branch_pc) in back_edges {
+        if let Some(pg) = kernel.insts[branch_pc].pred {
+            if divergence[pg.reg as usize] == Divergence::Divergent {
+                // Edges arrive in program order. Keep the last use of each mask.
+                loop_ends.insert(target_pc, branch_pc);
+            }
+        }
         for idx in 0..n_regs {
             if first_use[idx] <= branch_pc && last_use[idx] >= target_pc {
                 last_use[idx] = last_use[idx].max(branch_pc);
@@ -381,6 +390,12 @@ pub fn allocate_registers(
             (s, e, idx)
         })
         .collect();
+    // Allocate saved EXEC like a predicate. Nested loops need distinct masks,
+    // and a surrounding forward branch may already own s[8:9].
+    for (start, end) in loop_ends {
+        intervals.push((start, end, n_regs));
+    }
+    let mut loop_masks = HashMap::new();
     intervals.sort_by_key(|&(s, e, idx)| (s, e, idx));
 
     // ABI reservations:
@@ -399,24 +414,33 @@ pub fn allocate_registers(
     let mut max_vgpr_used: u8 = (FIRST_ALLOC_VGPR - 1) as u8;
 
     for (start, end, vreg) in intervals {
-        let ir_ty = kernel.reg_types[vreg];
-        let is_64 = matches!(ir_ty, IrType::U64 | IrType::I64 | IrType::F64);
-        let is_pred = ir_ty == IrType::Pred;
-        let is_divergent = divergence[vreg] == Divergence::Divergent;
-
-        if is_pred {
-            // Every predicate (uniform or divergent) stores a full wavefront lane mask copied
-            // to/from VCC (`s[106:107]` on Wave64, `vcc_lo` on Wave32).
-            if target.native_wave_size() == 64 {
+        let is_loop = vreg == n_regs;
+        if is_loop || kernel.reg_types[vreg] == IrType::Pred {
+            // Both predicates and saved EXEC need a full wavefront lane mask.
+            let mask = if target.native_wave_size() == 64 {
                 let s = alloc_pair(&mut sgpr_free_until, FIRST_ALLOC_SGPR, start, end + 1)?;
                 max_sgpr_used = max_sgpr_used.max(s + 1);
-                reg_map[vreg] = PhysReg::SgprPair(s);
+                s
             } else {
                 let s = alloc_single(&mut sgpr_free_until, FIRST_ALLOC_SGPR, start, end + 1)?;
                 max_sgpr_used = max_sgpr_used.max(s);
-                reg_map[vreg] = PhysReg::Sgpr(s);
+                s
+            };
+            if is_loop {
+                let IrOp::Label(label) = &kernel.insts[start].op else {
+                    unreachable!("loop header must be a label");
+                };
+                loop_masks.insert(label.clone(), mask);
+            } else if target.native_wave_size() == 64 {
+                reg_map[vreg] = PhysReg::SgprPair(mask);
+            } else {
+                reg_map[vreg] = PhysReg::Sgpr(mask);
             }
-        } else if !is_divergent {
+            continue;
+        }
+
+        let is_64 = matches!(kernel.reg_types[vreg], IrType::U64 | IrType::I64 | IrType::F64);
+        if divergence[vreg] == Divergence::Uniform {
             if is_64 {
                 let s = alloc_pair(&mut sgpr_free_until, FIRST_ALLOC_SGPR, start, end + 1)?;
                 max_sgpr_used = max_sgpr_used.max(s + 1);
@@ -457,6 +481,7 @@ pub fn allocate_registers(
     Ok(KernelAllocation {
         divergence,
         reg_map,
+        loop_masks,
         sgpr_count,
         vgpr_count,
         uniform_ir_regs,

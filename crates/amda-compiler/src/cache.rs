@@ -13,6 +13,8 @@ use std::sync::RwLock;
 /// Cache namespace epoch bumped whenever HSACO ABI or IR serialization layout changes.
 pub const COMPILER_CACHE_EPOCH: &str = "amda-compiler-v0.9.0-m9";
 
+pub(crate) const NATIVE_CACHE_SALT: &[u8] = b"native-exec-v3\0";
+
 pub(crate) fn tier1_has_external_llvm() -> bool {
     std::env::var("AMDA_DISABLE_EXTERNAL_LLVM").as_deref() != Ok("1")
         && LlvmToolchain::discover().has_codegen_tools()
@@ -154,21 +156,27 @@ impl ArtifactCache {
         buf.push(0);
         buf.push(tier.as_tag());
         buf.push(0);
+        let external = tier == CompileTier::Tier1Optimizing && tier1_has_external_llvm();
         if tier == CompileTier::Tier1Optimizing {
-            buf.push(u8::from(tier1_has_external_llvm()));
+            buf.push(u8::from(external));
             buf.push(0);
         }
         if target == IsaTarget::Gfx1030 {
-            if tier == CompileTier::Tier0Fast || !tier1_has_external_llvm() {
+            if tier == CompileTier::Tier0Fast || !external {
                 buf.extend_from_slice(b"gfx1030-isa-v2\0");
             } else {
                 buf.extend_from_slice(b"gfx1030-llvm-v4\0");
             }
         }
         if target.is_gfx12_family()
-            && (tier == CompileTier::Tier0Fast || !tier1_has_external_llvm())
+            && (tier == CompileTier::Tier0Fast || !external)
         {
             buf.extend_from_slice(b"gfx12-isa-v2\0");
+        }
+        // Invalidate native code with the old divergent back-edge lowering,
+        // including Tier 1 fallback, without changing embedded LLVM AOT keys.
+        if !external {
+            buf.extend_from_slice(NATIVE_CACHE_SALT);
         }
         buf.extend_from_slice(source);
         sha256(&buf)

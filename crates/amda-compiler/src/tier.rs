@@ -387,40 +387,71 @@ fn kernel_requires_tier1(kernel: &IrKernel, target: IsaTarget) -> bool {
     false
 }
 
-/// Returns `true` when `kernel` contains a backward divergent branch (loop back-edge).
-/// Tier 0 only implements forward structured `EXEC` save/mask skips, so a backward divergent
-/// branch zeroes `EXEC` and spins forever when all active lanes take the back-edge (#38).
-pub(crate) fn has_backward_divergent_branch(kernel: &IrKernel) -> bool {
-    let mut has_any_branch = false;
-    let mut label_pcs = HashMap::new();
-    for (pc, inst) in kernel.insts.iter().enumerate() {
-        match &inst.op {
-            IrOp::Label(lbl) => {
-                label_pcs.insert(lbl.as_str(), pc);
-            }
-            IrOp::Branch(_) => {
-                has_any_branch = true;
-            }
-            _ => {}
-        }
-    }
-    if !has_any_branch {
+/// A divergent back edge needs a single entry save and a single fallthrough
+/// restore. An enclosing forward skip has its own save in s[8:9] (#38, #40).
+pub(crate) fn has_unsupported_divergent_loop(kernel: &IrKernel) -> bool {
+    if !kernel.insts.iter().any(|inst| matches!(inst.op, IrOp::Branch(_))) {
         return false;
     }
 
-    let div = analyze_divergence(kernel);
+    let mut labels = HashMap::new();
     for (pc, inst) in kernel.insts.iter().enumerate() {
-        if let IrOp::Branch(lbl) = &inst.op {
-            let br_div = inst
-                .pred
-                .and_then(|pg| div.get(pg.reg as usize).copied())
-                .unwrap_or(Divergence::Uniform);
-            if br_div == Divergence::Divergent {
-                match label_pcs.get(lbl.as_str()) {
-                    Some(&target_pc) if target_pc <= pc => return true,
-                    None => return true,
-                    _ => {}
+        if let IrOp::Label(label) = &inst.op {
+            labels.insert(label.as_str(), pc);
+        }
+    }
+
+    let div = analyze_divergence(kernel);
+    let mut edges = Vec::new();
+    for (pc, inst) in kernel.insts.iter().enumerate() {
+        if let IrOp::Branch(label) = &inst.op {
+            let divergent = inst.pred.is_some_and(|pg| {
+                div.get(pg.reg as usize) == Some(&Divergence::Divergent)
+            });
+            let Some(&target) = labels.get(label.as_str()) else {
+                if divergent {
+                    return true;
                 }
+                continue;
+            };
+            // The emitter resolves the back edge to a private label past
+            // the entry save. A PTX label must not redirect that fixup.
+            if divergent && target <= pc && labels.contains_key(format!("__amda_loop_{label}").as_str()) {
+                return true;
+            }
+            edges.push((pc, target, divergent));
+        }
+    }
+
+    for &(back, header, divergent) in &edges {
+        if !divergent || header > back {
+            continue;
+        }
+        // Only one forward mask can be live across the loop. Check the
+        // entire guarded region so no other path can bypass either save,
+        // overwrite the guard mask, or enter at its restore.
+        let mut guards = edges
+            .iter()
+            .filter(|&&(from, to, div)| div && from < header && to > back);
+        let guard = guards.next();
+        if guards.next().is_some() {
+            return true;
+        }
+        let (start, end) = guard.map_or((header, back), |&(from, to, _)| (from + 1, to));
+        if edges.iter().any(|edge| {
+            let (from, to, _) = *edge;
+            from != back && Some(edge) != guard && (start..=end).contains(&to)
+        }) {
+            return true;
+        }
+
+        // Returning lanes would be resurrected on restore. A barrier
+        // cannot assume that all waves execute the same iteration count.
+        for pc in start..=end {
+            match kernel.insts[pc].op {
+                IrOp::Branch(_) if pc != back => return true,
+                IrOp::Return | IrOp::Barrier => return true,
+                _ => {}
             }
         }
     }
@@ -458,7 +489,7 @@ fn has_complex_divergent_cfg(kernel: &IrKernel) -> bool {
                 let Some(&target_pc) = label_pcs.get(lbl.as_str()) else {
                     return true;
                 };
-                // Backward divergent branch (divergent loop back-edge) requires full SIMT reconvergence.
+                // Prefer Tier 1 for divergent loops even when forced Tier 0 supports them.
                 if target_pc <= pc {
                     return true;
                 }

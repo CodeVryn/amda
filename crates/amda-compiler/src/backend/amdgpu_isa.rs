@@ -979,50 +979,56 @@ impl Emitter {
         self.emit_vop3b(op, mnem, vdst, 0x6A, s0, src1_enc, 0x6A, desc);
     }
 
-    fn emit_exec_save_and_mask(&mut self, target_label: &str, negated: bool) {
-        let gfx11 = is_gfx11_plus(self.isa);
+    fn emit_save_exec(&mut self, mask: u8) {
         if self.isa.native_wave_size() == 32 {
-            // s_mov_b32 s9, exec_lo (0x7E)
-            self.emit_s_mov_b32(BRANCH_EXEC_SAVE_HI, 0x7E, false, "exec_lo");
-            let (op, mnem) = if negated {
-                (self.sop2_and_b32_op(), "s_and_b32")
-            } else {
-                (self.sop2_andn2_b32_op(), "s_andn2_b32")
-            };
-            let w0 = 0x8000_0000
-                | (op << 23)
-                | (0x7Eu32 << 16)
-                | (0x6Au32 << 8)
-                | 0x7Eu32;
-            self.emit1(w0, format!("{mnem} exec_lo, exec_lo, vcc_lo"));
-            let cbr_op = if gfx11 { 0xBFA5_0000 } else { 0xBF88_0000 };
-            self.emit_s_branch("s_cbranch_execz", cbr_op, target_label);
+            self.emit_s_mov_b32(mask, 0x7E, false, "exec_lo");
         } else {
-            // Wave64 CDNA (gfx942): s_mov_b64 s[8:9], exec (op=1, ssrc0=0x7E)
-            let mov64 = 0xBE80_0100 | (u32::from(BRANCH_EXEC_SAVE_LO) << 16) | 0x7Eu32;
-            self.emit1(
-                mov64,
-                format!(
-                    "s_mov_b64 s[{BRANCH_EXEC_SAVE_LO}:{}], exec",
-                    BRANCH_EXEC_SAVE_LO + 1
-                ),
-            );
-            let (op, mnem) = if negated {
-                (if gfx11 { 0x17 } else { 0x0D }, "s_and_b64")
-            } else {
-                (if gfx11 { 0x23 } else { 0x13 }, "s_andn2_b64")
-            };
-            let w0 = 0x8000_0000
-                | (op << 23)
-                | (0x7Eu32 << 16)
-                | (0x6Au32 << 8)
-                | 0x7Eu32;
-            self.emit1(w0, format!("{mnem} exec, exec, vcc"));
-            let cbr_op = if gfx11 { 0xBFA5_0000 } else { 0xBF88_0000 };
-            self.emit_s_branch("s_cbranch_execz", cbr_op, target_label);
+            let word = 0xBE80_0100 | (u32::from(mask) << 16) | 0x7E;
+            self.emit1(word, format!("s_mov_b64 s[{mask}:{}], exec", mask + 1));
         }
-        self.pending_exec_restores
-            .insert(target_label.to_owned(), true);
+    }
+
+    fn emit_mask_exec(&mut self, negated: bool) {
+        let gfx11 = is_gfx11_plus(self.isa);
+        let (op, mnem, operands) = if self.isa.native_wave_size() == 32 {
+            let (op, mnem) = if negated {
+                (self.sop2_andn2_b32_op(), "s_andn2_b32")
+            } else {
+                (self.sop2_and_b32_op(), "s_and_b32")
+            };
+            (op, mnem, "exec_lo, exec_lo, vcc_lo")
+        } else if negated {
+            (if gfx11 { 0x23 } else { 0x13 }, "s_andn2_b64", "exec, exec, vcc")
+        } else {
+            (if gfx11 { 0x17 } else { 0x0D }, "s_and_b64", "exec, exec, vcc")
+        };
+        self.emit1(0x807E_6A7E | (op << 23), format!("{mnem} {operands}"));
+    }
+
+    fn emit_restore_exec(&mut self, mask: u8) {
+        if self.isa.native_wave_size() == 32 {
+            let op = if self.isa == IsaTarget::Gfx1030 { 0x0300 } else { 0 };
+            self.emit1(0xBEFE_0000 | op | u32::from(mask), format!("s_mov_b32 exec_lo, s{mask}"));
+        } else {
+            self.emit1(
+                0xBEFE_0100 | u32::from(mask),
+                format!("s_mov_b64 exec, s[{mask}:{}]", mask + 1),
+            );
+        }
+    }
+
+    fn emit_exec_save_and_mask(&mut self, target_label: &str, negated: bool) {
+        let save = if self.isa.native_wave_size() == 32 {
+            BRANCH_EXEC_SAVE_HI
+        } else {
+            BRANCH_EXEC_SAVE_LO
+        };
+        self.emit_save_exec(save);
+        // Only lanes that did not take the forward branch execute the fallthrough.
+        self.emit_mask_exec(!negated);
+        let op = if is_gfx11_plus(self.isa) { 0xBFA5_0000 } else { 0xBF88_0000 };
+        self.emit_s_branch("s_cbranch_execz", op, target_label);
+        self.pending_exec_restores.insert(target_label.to_owned(), true);
     }
 
     fn maybe_emit_exec_restore(&mut self, label: &str) {
@@ -1297,7 +1303,7 @@ pub fn compile_tier0_native(
                 kernel.name
             )));
         }
-        if crate::tier::has_backward_divergent_branch(kernel) {
+        if crate::tier::has_unsupported_divergent_loop(kernel) {
             return Err(CompileError::LoweringError(format!(
                 "kernel '{}' uses a backward divergent branch (loop back-edge), which is not supported by Tier 0 native codegen; install LLVM (llc + ld.lld) for Tier 1 (AMDA_TIER=1)",
                 kernel.name
@@ -1720,23 +1726,7 @@ fn emit_ir_inst(
     }
 
     if matches!(inst.op, IrOp::Return) {
-        if e.isa.native_wave_size() == 32 {
-            let (op, mnem) = if pg.negated {
-                (e.sop2_and_b32_op(), "s_and_b32")
-            } else {
-                (e.sop2_andn2_b32_op(), "s_andn2_b32")
-            };
-            let w0 = 0x8000_0000 | (op << 23) | (0x7Eu32 << 16) | (0x6Au32 << 8) | 0x7Eu32;
-            e.emit1(w0, format!("{mnem} exec_lo, exec_lo, vcc_lo"));
-        } else {
-            let (op, mnem) = if pg.negated {
-                (if gfx11 { 0x17 } else { 0x0D }, "s_and_b64")
-            } else {
-                (if gfx11 { 0x23 } else { 0x13 }, "s_andn2_b64")
-            };
-            let w0 = 0x8000_0000 | (op << 23) | (0x7Eu32 << 16) | (0x6Au32 << 8) | 0x7Eu32;
-            e.emit1(w0, format!("{mnem} exec, exec, vcc"));
-        }
+        e.emit_mask_exec(!pg.negated);
         let execnz_op = if gfx11 { 0xBFA6_0000 } else { 0xBF89_0000 };
         e.emit_s_branch("s_cbranch_execnz", execnz_op, &skip_lbl);
         e.emit_s_endpgm();
@@ -1744,33 +1734,8 @@ fn emit_ir_inst(
         return Ok(());
     }
 
-    if e.isa.native_wave_size() == 32 {
-        e.emit_s_mov_b32(PRED_EXEC_SAVE_LO, 0x7E, false, "exec_lo");
-        let (op, mnem) = if pg.negated {
-            (e.sop2_andn2_b32_op(), "s_andn2_b32")
-        } else {
-            (e.sop2_and_b32_op(), "s_and_b32")
-        };
-        let w0 = 0x8000_0000 | (op << 23) | (0x7Eu32 << 16) | (0x6Au32 << 8) | 0x7Eu32;
-        e.emit1(w0, format!("{mnem} exec_lo, exec_lo, vcc_lo"));
-    } else {
-        let save64 = 0xBE80_0100 | (u32::from(PRED_EXEC_SAVE_LO) << 16) | 0x7Eu32;
-        e.emit1(
-            save64,
-            format!(
-                "s_mov_b64 s[{PRED_EXEC_SAVE_LO}:{}], exec",
-                PRED_EXEC_SAVE_LO + 1
-            ),
-        );
-        let (op, mnem) = if pg.negated {
-            (if gfx11 { 0x23 } else { 0x13 }, "s_andn2_b64")
-        } else {
-            (if gfx11 { 0x17 } else { 0x0D }, "s_and_b64")
-        };
-        let w0 = 0x8000_0000 | (op << 23) | (0x7Eu32 << 16) | (0x6Au32 << 8) | 0x7Eu32;
-        e.emit1(w0, format!("{mnem} exec, exec, vcc"));
-    }
-
+    e.emit_save_exec(PRED_EXEC_SAVE_LO);
+    e.emit_mask_exec(pg.negated);
     let execz_op = if gfx11 { 0xBFA5_0000 } else { 0xBF88_0000 };
     e.emit_s_branch("s_cbranch_execz", execz_op, &skip_lbl);
     emit_ir_inst_body(e, kernel, alloc, inst)?;
@@ -1778,28 +1743,7 @@ fn emit_ir_inst(
     e.emit_waitcnt_lgkm();
     e.record_label(&skip_lbl);
 
-    if e.isa.native_wave_size() == 32 {
-        let sop1_op = if e.isa == IsaTarget::Gfx1030 {
-            0x0300u32
-        } else {
-            0x0000u32
-        };
-        let restore32 =
-            0xBE80_0000 | sop1_op | (0x7Eu32 << 16) | u32::from(PRED_EXEC_SAVE_LO);
-        e.emit1(
-            restore32,
-            format!("s_mov_b32 exec_lo, s{PRED_EXEC_SAVE_LO}"),
-        );
-    } else {
-        let restore64 = 0xBE80_0100 | (0x7Eu32 << 16) | u32::from(PRED_EXEC_SAVE_LO);
-        e.emit1(
-            restore64,
-            format!(
-                "s_mov_b64 exec, s[{PRED_EXEC_SAVE_LO}:{}]",
-                PRED_EXEC_SAVE_LO + 1
-            ),
-        );
-    }
+    e.emit_restore_exec(PRED_EXEC_SAVE_LO);
     Ok(())
 }
 
@@ -1813,6 +1757,11 @@ fn emit_ir_inst_body(
         IrOp::Label(lbl) => {
             e.record_label(lbl);
             e.maybe_emit_exec_restore(lbl);
+            if let Some(&mask) = alloc.loop_masks.get(lbl) {
+                // The back edge must skip the initial save and any forward join.
+                e.emit_save_exec(mask);
+                e.record_label(&format!("__amda_loop_{lbl}"));
+            }
         }
         IrOp::LoadParam {
             dst,
@@ -2943,7 +2892,17 @@ fn emit_ir_inst_body(
                         .copied()
                         .unwrap_or(Divergence::Uniform);
                     if pred_div == Divergence::Divergent {
-                        e.emit_exec_save_and_mask(lbl, pg.negated);
+                        if let Some(&mask) = alloc.loop_masks.get(lbl).filter(|_| e.labels.contains_key(lbl))
+                        {
+                            // Keep continuing lanes active. Exiting lanes wait until
+                            // the last iteration, then rejoin before the next instruction.
+                            e.emit_mask_exec(pg.negated);
+                            let op = if gfx11 { 0xBFA6_0000 } else { 0xBF89_0000 };
+                            e.emit_s_branch("s_cbranch_execnz", op, &format!("__amda_loop_{lbl}"));
+                            e.emit_restore_exec(mask);
+                        } else {
+                            e.emit_exec_save_and_mask(lbl, pg.negated);
+                        }
                     } else if pg.negated {
                         let op = if gfx11 { 0xBFA3_0000 } else { 0xBF86_0000 };
                         e.emit_s_branch("s_cbranch_vccz", op, lbl);
@@ -5465,6 +5424,67 @@ mod tests {
     }
 
     #[test]
+    fn tier0_divergent_back_edge_preserves_loop_and_outer_exec() {
+        let src = r#"
+.version 8.0
+.target sm_80
+.address_size 64
+.visible .entry counter(.param .u32 n) {
+    .reg .u32 %i, %limit;
+    .reg .pred %p;
+    ld.param.u32 %limit, [n];
+    mov.u32 %i, %tid.x;
+    setp.ge.u32 %p, %i, %limit;
+    @%p bra done;
+again:
+    add.u32 %i, %i, 32;
+    setp.lt.u32 %p, %i, %limit;
+    @%p bra again;
+done:
+    bar.sync 0;
+    ret;
+}
+"#;
+        for (branch, mask_op) in [("@%p", 0x877E_6A7E), ("@!%p", 0x8A7E_6A7E)] {
+            let src = src.replace("@%p bra again", &format!("{branch} bra again"));
+            let src = if branch == "@!%p" {
+                src.replace("setp.lt", "setp.ge")
+            } else {
+                src
+            };
+            let ptx = parse_ptx(&src).unwrap();
+            for target in [IsaTarget::Gfx1030, IsaTarget::Gfx1100, IsaTarget::Gfx942] {
+                let ir = lower_ptx_to_ir(&ptx, target).unwrap();
+                let native = compile_tier0_native(&ir, target).unwrap();
+                let k = &native.kernels[0];
+                assert!(k.disasm.contains("s_cbranch_execz done"));
+                assert!(k.disasm.contains("s_cbranch_execnz __amda_loop_again"));
+                if target != IsaTarget::Gfx1030 {
+                    continue;
+                }
+                let words: Vec<_> = k
+                    .machine_code
+                    .chunks_exact(4)
+                    .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+                    .collect();
+                let pc = words.iter().position(|w| w >> 16 == 0xBF89).unwrap();
+                assert_eq!(words[pc - 1], mask_op);
+                let rel = words[pc] as i16;
+                assert!(rel < 0);
+                let header = (pc + 1).checked_add_signed(rel as isize).unwrap();
+                // Branch past the save, restore the same SGPR on loop exit,
+                // then rejoin the lanes that skipped the loop via s9.
+                let save = words[header - 1];
+                assert_eq!(save & 0xFF80_FFFF, 0xBE80_037E);
+                let mask = (save >> 16) & 0x7f;
+                assert!(mask >= 16);
+                assert_eq!(words[pc + 1], 0xBEFE_0300 | mask);
+                assert_eq!(words[pc + 2], 0x887E_097E);
+            }
+        }
+    }
+
+    #[test]
     fn tier0_predicated_ops_neg_abs_div_tanh_and_atomics_verify_on_gfx942_and_gfx1100() {
         let ptx = parse_ptx(PREDICATED_ALU_MATH_ATOMICS_PTX).expect("parse suite PTX");
         let compiler = Compiler::with_cache_dir(None);
@@ -6179,6 +6199,79 @@ mod tests {
             if let Some(objdump_txt) = run_objdump_if_available(&art.hsaco, IsaTarget::Gfx1030) {
                 assert!(objdump_txt.contains("Disassembly of section .text:"));
             }
+        }
+    }
+
+    const GUARDED_ROW_SUM: &str = r#"
+.version 8.0
+.target sm_80
+.address_size 64
+.visible .entry sum(.param .u32 n, .param .u64 input, .param .u64 output) {
+    .reg .u32 %i, %limit, %stride;
+    .reg .u64 %base, %ptr, %offset, %out;
+    .reg .f32 %sum, %value;
+    .reg .pred %skip, %more;
+    ld.param.u32 %limit, [n];
+    ld.param.u64 %base, [input];
+    ld.param.u64 %out, [output];
+    mov.u32 %i, %tid.x;
+    mov.f32 %sum, 0f00000000;
+    setp.ge.u32 %skip, %i, %limit;
+    @%skip bra done;
+    mov.u32 %stride, %ntid.x;
+again:
+    mul.wide.u32 %offset, %i, 4;
+    add.u64 %ptr, %base, %offset;
+    ld.global.f32 %value, [%ptr];
+    add.f32 %sum, %sum, %value;
+    add.u32 %i, %i, %stride;
+    setp.lt.u32 %more, %i, %limit;
+    @%more bra again;
+done:
+    mul.wide.u32 %offset, %tid.x, 4;
+    add.u64 %ptr, %out, %offset;
+    st.global.f32 [%ptr], %sum;
+    bar.sync 0;
+    ret;
+}
+"#;
+
+    #[test]
+    fn tier0_guarded_row_sum_restores_exec_before_store() {
+        let target = IsaTarget::Gfx1030;
+        let ir = lower_ptx_to_ir(&parse_ptx(GUARDED_ROW_SUM).unwrap(), target).unwrap();
+        let native = compile_tier0_native(&ir, target).unwrap();
+        let asm = &native.kernels[0].disasm;
+        let (before, after) = asm.split_once("s_cbranch_execnz __amda_loop_again").unwrap();
+        assert!(before.contains("s_cbranch_execz done"));
+        assert!(before.contains("global_load_dword"));
+        let (restore, _) = after.split_once("global_store_dword").unwrap();
+        let (loop_exit, _) = restore.split_once("s_or_b32 exec_lo, exec_lo, s9").unwrap();
+        assert!(loop_exit.contains("s_mov_b32 exec_lo, s"));
+    }
+
+    #[test]
+    fn tier0_rejects_extra_loop_entries_exits_and_nested_control_flow() {
+        let target = IsaTarget::Gfx1030;
+        for (original, replacement) in [
+            ("again:", "again:\n @%skip bra done;"),
+            ("again:", "again:\n bra done;"),
+            ("again:", "@%skip bra body;\n again:\n body:"),
+            ("done:", "done:\n __amda_loop_again:"),
+            ("again:", "again:\n @%skip ret;"),
+            ("again:", "again:\n exit;"),
+            ("again:", "again:\n bar.sync 0;"),
+            ("again:", "again:\n @%skip bra again;"),
+            ("again:", "again:\n inner:\n @%skip bra inner;"),
+            ("@%skip bra done;", "@%skip bra again;"),
+            ("@%skip bra done;", "bra again;"),
+            ("@%skip bra done;", "@%skip bra done;\n @%skip bra done;"),
+            ("@%more bra again;", "@%more bra again;\n @%more bra again;"),
+        ] {
+            let src = GUARDED_ROW_SUM.replace(original, replacement);
+            let ir = lower_ptx_to_ir(&parse_ptx(&src).unwrap(), target).unwrap();
+            let err = compile_tier0_native(&ir, target).expect_err(replacement);
+            assert!(err.to_string().contains("backward divergent branch"), "{err}");
         }
     }
 
