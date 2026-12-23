@@ -39,7 +39,7 @@ pub use clang::{
 pub use attention::{
     decode_ggml_fattn_combine_ptrs, decode_ggml_fattn_stream_k_fixup_ptrs,
     decode_ggml_fattn_tile_launch, emit_flash_attn_module_llvm_ir,
-    emit_flash_attn_module_llvm_ir_for_abi, flash_attn_kernel_args,
+    emit_flash_attn_module_llvm_ir_for_abi, flash_attn_fallback_aot_tags, flash_attn_kernel_args,
     flash_attn_module_kernel_metadata_list, flash_attn_module_kernel_metadata_list_for_target,
     flash_attn_paged_kernel_args, flash_attn_splitkv_kernel_args,
     flash_attn_splitkv_reduce_kernel_args, ggml_fattn_kernel_args, is_flash_attn_module_request,
@@ -52,10 +52,15 @@ pub use attention::{
     FLASH_ATTN_MFMA_BR, FLASH_ATTN_MFMA_BR128, FLASH_ATTN_MFMA_BR64, FLASH_ATTN_MFMA_F16,
     FLASH_ATTN_MFMA_F16_BR64, FLASH_ATTN_MFMA_F16_SPLITKV, FLASH_ATTN_MFMA_LDS_BYTES,
     FLASH_ATTN_MFMA_THREADS, FLASH_ATTN_MODULE_SENTINEL, FLASH_ATTN_PAGED_F16,
-    FLASH_ATTN_PAGED_KERNARG_BYTES, FLASH_ATTN_SPLITKV_KERNARG_BYTES, FLASH_ATTN_SPLITKV_REDUCE,
-    FLASH_ATTN_SPLITKV_REDUCE_KERNARG_BYTES, FLASH_ATTN_WMMA_LDS_BYTES, GGML_FATTN_KERNARG_BYTES,
-    GGML_FATTN_MFMA_D256_BR, GGML_FATTN_MFMA_D256_LDS_BYTES, GGML_FATTN_MFMA_F16,
-    GGML_FATTN_MFMA_F16_D256, GGML_FATTN_MFMA_LDS_BYTES,
+    FLASH_ATTN_PAGED_KERNARG_BYTES, FLASH_ATTN_PREV_AOT_TAG_V17, FLASH_ATTN_PREV_AOT_TAG_V18,
+    FLASH_ATTN_SPLITKV_KERNARG_BYTES, FLASH_ATTN_SPLITKV_REDUCE,
+    FLASH_ATTN_SPLITKV_REDUCE_KERNARG_BYTES, FLASH_ATTN_WMMA_LDS_BYTES, GGML_FATTN_F16,
+    GGML_FATTN_F16_LDS_BYTES, GGML_FATTN_F16_THREADS, GGML_FATTN_KERNARG_BYTES,
+    GGML_FATTN_LEGACY_KERNARG_BYTES, GGML_FATTN_MFMA_BR, GGML_FATTN_MFMA_D256_BR,
+    GGML_FATTN_MFMA_D256_LDS_BYTES,
+    GGML_FATTN_MFMA_F16, GGML_FATTN_MFMA_F16_D256, GGML_FATTN_MFMA_LDS_BYTES, GGML_FATTN_WMMA_BR,
+    GGML_FATTN_WMMA_D256_LDS_BYTES, GGML_FATTN_WMMA_D256_THREADS, GGML_FATTN_WMMA_F16,
+    GGML_FATTN_WMMA_F16_D256, GGML_FATTN_WMMA_LDS_BYTES, GGML_FATTN_WMMA_THREADS,
 };
 pub use backend::{
     allocate_registers, analyze_divergence, compile_tier0_native, verify_encoded_machine_code,
@@ -94,9 +99,10 @@ pub use fusion::{
     GemmEpilogueMatch,
 };
 pub use ggml_fingerprint::{
-    fingerprint_ggml_fattn_tile, fingerprint_ggml_mmq, fingerprint_ggml_mmvq,
-    fingerprint_ggml_quantize_q8_1, fingerprint_ggml_rms_norm_f32, parse_itanium_template,
-    ItaniumTemplateArg, ItaniumTemplateInfo, QuantizeQ8ArgMap, RmsNormArgMap,
+    fingerprint_ggml_fattn_tile, fingerprint_ggml_mmq, fingerprint_ggml_mmq_few,
+    fingerprint_ggml_mmvq, fingerprint_ggml_quantize_q8_1, fingerprint_ggml_rms_norm_f32,
+    parse_itanium_template, ItaniumTemplateArg, ItaniumTemplateInfo, ParsedGgmlMmqFewSymbol,
+    QuantizeQ8ArgMap, RmsNormArgMap,
 };
 pub use hybrid_ops::{
     decode_ggml_bf16_gemv_launch, decode_ggml_concat_non_cont_u32_launch,
@@ -189,13 +195,14 @@ pub use llvm_toolchain::{
     disassemble_hsaco_with_objdump, LlvmToolchain,
 };
 pub use mmq::{
-    decode_ggml_mmq_fixup_ptrs, decode_ggml_mmq_launch, decode_ggml_mmq_launch_for_target,
-    emit_mmq_module_llvm_ir, ggml_mmq_kernel_metadata, ggml_mmq_kernel_name,
-    is_ggml_mmq_fixup_symbol, mmq_matrix_supported, mmq_module_kernel_metadata_list,
-    pack_ggml_mmq_kernargs, parse_ggml_mmq_symbol, DecodedGgmlMmqLaunch, MmqTileVariant,
-    ParsedGgmlMmqSymbol, GGML_MMQ_KERNARG_BYTES, GGML_MMQ_THREADS, MMQ_AOT_TAG,
-    MMQ_KERNEL_COUNT, MMQ_LEGACY_KERNEL_COUNT, MMQ_MODULE_SENTINEL, MMQ_V10_KERNEL_COUNT,
-    MMQ_V11_KERNEL_COUNT, MMQ_V9_KERNEL_COUNT,
+    decode_ggml_mmq_few_launch, decode_ggml_mmq_few_launch_for_target, decode_ggml_mmq_fixup_ptrs,
+    decode_ggml_mmq_launch, decode_ggml_mmq_launch_for_target, emit_mmq_module_llvm_ir,
+    ggml_mmq_kernel_metadata, ggml_mmq_kernel_name, is_ggml_mmq_fixup_symbol, mmq_matrix_supported,
+    mmq_module_kernel_metadata_list, pack_ggml_mmq_kernargs, parse_ggml_mmq_symbol,
+    DecodedGgmlMmqLaunch, MmqTileVariant, ParsedGgmlMmqSymbol, GGML_MMQ_KERNARG_BYTES,
+    GGML_MMQ_THREADS, MMQ_AOT_TAG, MMQ_KERNEL_COUNT, MMQ_LEGACY_KERNEL_COUNT, MMQ_MODULE_SENTINEL,
+    MMQ_PREV_AOT_TAG, MMQ_V10_KERNEL_COUNT, MMQ_V11_KERNEL_COUNT, MMQ_V13_KERNEL_COUNT,
+    MMQ_V9_KERNEL_COUNT,
 };
 pub use nccl_xgmi::{
     emit_nccl_xgmi_llvm_ir, is_nccl_xgmi_module_request, nccl_xgmi_kernel_metadata,
@@ -1164,29 +1171,37 @@ impl Compiler {
             target,
             kernels: Vec::new(),
         };
-        let aot_key = ArtifactCache::compute_aot_key(target, CompileTier::Tier1Optimizing, src_tag);
-        if let Some(hsaco) = lookup_aot_hsaco(&aot_key) {
-            if parse_hsaco(&hsaco).is_ok_and(|img| {
-                img.isa == target
-                    && matches!(
-                        img.kernels.len(),
-                        MMQ_KERNEL_COUNT
-                            | MMQ_V11_KERNEL_COUNT
-                            | MMQ_V10_KERNEL_COUNT
-                            | MMQ_V9_KERNEL_COUNT
-                            | MMQ_LEGACY_KERNEL_COUNT
-                    )
-            }) {
-                self.cache.record_hit();
-                return Ok(CompiledArtifact {
-                    tier: CompileTier::Tier1Optimizing,
-                    hsaco,
-                    llvm_ir: None,
-                    native_asm: None,
-                    regalloc: Vec::new(),
-                    ir: empty_ir(),
-                    cache_hit: true,
-                });
+        let aot_tags: &[&[u8]] = if !crate::cache::tier1_has_external_llvm() {
+            &[MMQ_AOT_TAG, MMQ_PREV_AOT_TAG]
+        } else {
+            &[MMQ_AOT_TAG]
+        };
+        for &tag in aot_tags {
+            let aot_key = ArtifactCache::compute_aot_key(target, CompileTier::Tier1Optimizing, tag);
+            if let Some(hsaco) = lookup_aot_hsaco(&aot_key) {
+                if parse_hsaco(&hsaco).is_ok_and(|img| {
+                    img.isa == target
+                        && matches!(
+                            img.kernels.len(),
+                            MMQ_KERNEL_COUNT
+                                | MMQ_V13_KERNEL_COUNT
+                                | MMQ_V11_KERNEL_COUNT
+                                | MMQ_V10_KERNEL_COUNT
+                                | MMQ_V9_KERNEL_COUNT
+                                | MMQ_LEGACY_KERNEL_COUNT
+                        )
+                }) {
+                    self.cache.record_hit();
+                    return Ok(CompiledArtifact {
+                        tier: CompileTier::Tier1Optimizing,
+                        hsaco,
+                        llvm_ir: None,
+                        native_asm: None,
+                        regalloc: Vec::new(),
+                        ir: empty_ir(),
+                        cache_hit: true,
+                    });
+                }
             }
         }
         let key = ArtifactCache::compute_key(target, CompileTier::Tier1Optimizing, src_tag);
@@ -1196,6 +1211,7 @@ impl Compiler {
                     && matches!(
                         img.kernels.len(),
                         MMQ_KERNEL_COUNT
+                            | MMQ_V13_KERNEL_COUNT
                             | MMQ_V11_KERNEL_COUNT
                             | MMQ_V10_KERNEL_COUNT
                             | MMQ_V9_KERNEL_COUNT
@@ -1532,9 +1548,9 @@ impl Compiler {
         &self,
         target: IsaTarget,
     ) -> Result<CompiledArtifact, CompileError> {
-        if !tile_matrix_core_supported(target) {
+        if !tile_matrix_core_supported(target) && target != IsaTarget::Gfx1030 {
             return Err(CompileError::LoweringError(format!(
-                "FlashAttention Matrix-Core module requires CDNA MFMA or RDNA3/4 WMMA (target {target})"
+                "FlashAttention module requires CDNA MFMA, RDNA3/4 WMMA, or RDNA2 (target {target})"
             )));
         }
         let src_tag = attention::flash_attn_aot_tag(target);
@@ -1542,19 +1558,27 @@ impl Compiler {
             target,
             kernels: Vec::new(),
         };
-        let aot_key = ArtifactCache::compute_aot_key(target, CompileTier::Tier1Optimizing, src_tag);
-        if let Some(hsaco) = lookup_aot_hsaco(&aot_key) {
-            if parse_hsaco(&hsaco).is_ok_and(|img| img.isa == target && !img.kernels.is_empty()) {
-                self.cache.record_hit();
-                return Ok(CompiledArtifact {
-                    tier: CompileTier::Tier1Optimizing,
-                    hsaco,
-                    llvm_ir: None,
-                    native_asm: None,
-                    regalloc: Vec::new(),
-                    ir: empty_ir(),
-                    cache_hit: true,
-                });
+        let aot_tags: &[&[u8]] = if !crate::cache::tier1_has_external_llvm() {
+            attention::flash_attn_fallback_aot_tags(target)
+        } else {
+            &[src_tag]
+        };
+        for &tag in aot_tags {
+            let aot_key = ArtifactCache::compute_aot_key(target, CompileTier::Tier1Optimizing, tag);
+            if let Some(hsaco) = lookup_aot_hsaco(&aot_key) {
+                if parse_hsaco(&hsaco).is_ok_and(|img| img.isa == target && !img.kernels.is_empty())
+                {
+                    self.cache.record_hit();
+                    return Ok(CompiledArtifact {
+                        tier: CompileTier::Tier1Optimizing,
+                        hsaco,
+                        llvm_ir: None,
+                        native_asm: None,
+                        regalloc: Vec::new(),
+                        ir: empty_ir(),
+                        cache_hit: true,
+                    });
+                }
             }
         }
         let key = ArtifactCache::compute_key(target, CompileTier::Tier1Optimizing, src_tag);

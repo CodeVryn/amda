@@ -109,6 +109,7 @@ struct StoredFunction {
     ptx_arch: Option<c_int>,
     ctx_id: usize,
     func: Arc<KernelFunction>,
+    opted_in_dyn_smem: Option<usize>,
 }
 
 struct StoredModule {
@@ -3585,6 +3586,7 @@ pub extern "C" fn cuModuleGetFunction(
                 ptx_arch: mod_arc.ptx_arch,
                 ctx_id,
                 func: Arc::new(func),
+                opted_in_dyn_smem: None,
             },
         );
         if let Some(m) = g.modules.get_mut(&mod_id) {
@@ -4877,6 +4879,8 @@ pub(crate) struct FunctionInfo {
     pub static_smem: u32,
     pub local_bytes: u32,
     pub lds_limit: usize,
+    pub native_max_dyn_smem: Option<usize>,
+    pub opted_in_dyn_smem: Option<usize>,
     pub ptx_arch: Option<c_int>,
 }
 
@@ -4884,24 +4888,49 @@ pub(crate) fn driver_func_info(hfunc: CUfunction) -> Result<FunctionInfo, CUresu
     if hfunc.is_null() {
         return Err(CUresult::CUDA_ERROR_INVALID_HANDLE);
     }
-    let g = global().lock().expect("global lock");
-    let sf = g
-        .functions
-        .get(&(hfunc as usize))
-        .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
-    let lds = g
-        .contexts
-        .get(&sf.ctx_id)
+    let (ctx, func, ptx_arch, opted_in_dyn_smem) = {
+        let g = global().lock().expect("global lock");
+        let sf = g
+            .functions
+            .get(&(hfunc as usize))
+            .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+        (
+            g.contexts.get(&sf.ctx_id).cloned(),
+            sf.func.clone(),
+            sf.ptx_arch,
+            sf.opted_in_dyn_smem,
+        )
+    };
+    let lds = ctx
+        .as_ref()
         .map_or(65_536usize, |c| c.device_info().features.lds_bytes_per_cu as usize);
-    let meta = &sf.func.metadata;
+    let native_max_dyn_smem = ctx
+        .as_ref()
+        .and_then(|c| c.native_max_dynamic_shared_bytes(&func));
+    let meta = &func.metadata;
     Ok(FunctionInfo {
         name: meta.name.clone(),
         max_thr: meta.max_flat_workgroup_size,
         static_smem: meta.group_segment_fixed_size,
         local_bytes: meta.private_segment_fixed_size,
         lds_limit: lds,
-        ptx_arch: sf.ptx_arch,
+        native_max_dyn_smem,
+        opted_in_dyn_smem,
+        ptx_arch,
     })
+}
+
+pub(crate) fn driver_set_opted_in_dyn_smem(hfunc: CUfunction, value: usize) -> Result<(), CUresult> {
+    if hfunc.is_null() {
+        return Err(CUresult::CUDA_ERROR_INVALID_HANDLE);
+    }
+    let mut g = global().lock().expect("global lock");
+    let sf = g
+        .functions
+        .get_mut(&(hfunc as usize))
+        .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+    sf.opted_in_dyn_smem = Some(value);
+    Ok(())
 }
 
 #[no_mangle]
@@ -4915,8 +4944,18 @@ pub extern "C" fn cuFuncGetAttribute(
             return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
         }
         let FunctionInfo {
-            max_thr, static_smem, local_bytes, lds_limit, ptx_arch, ..
+            max_thr,
+            static_smem,
+            local_bytes,
+            lds_limit,
+            native_max_dyn_smem,
+            opted_in_dyn_smem,
+            ptx_arch,
+            ..
         } = driver_func_info(hfunc)?;
+        let hw_max_dyn = lds_limit.saturating_sub(static_smem as usize);
+        let max_dyn = opted_in_dyn_smem
+            .unwrap_or_else(|| native_max_dyn_smem.map_or(hw_max_dyn, |n| n.max(hw_max_dyn)));
         let val = match attrib {
             CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK => max_thr as c_int,
             CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES => static_smem as c_int,
@@ -4926,9 +4965,7 @@ pub extern "C" fn cuFuncGetAttribute(
             CU_FUNC_ATTRIBUTE_PTX_VERSION => ptx_arch.unwrap_or(90),
             CU_FUNC_ATTRIBUTE_BINARY_VERSION => 90,
             CU_FUNC_ATTRIBUTE_CACHE_MODE_CA => 0,
-            CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES => {
-                (lds_limit as c_int).saturating_sub(static_smem as c_int)
-            }
+            CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES => max_dyn as c_int,
             CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT => -1,
             _ => return Err(CUresult::CUDA_ERROR_INVALID_VALUE),
         };
@@ -4946,21 +4983,29 @@ pub extern "C" fn cuFuncSetAttribute(
     value: c_int,
 ) -> CUresult {
     ffi_try(|| {
-        let FunctionInfo { name, static_smem, lds_limit, .. } = driver_func_info(hfunc)?;
-        let max_dyn = lds_limit.saturating_sub(static_smem as usize);
+        let FunctionInfo {
+            name,
+            static_smem,
+            lds_limit,
+            native_max_dyn_smem,
+            ..
+        } = driver_func_info(hfunc)?;
+        let hw_max_dyn = lds_limit.saturating_sub(static_smem as usize);
+        let allowed_max = native_max_dyn_smem.map_or(hw_max_dyn, |n| n.max(hw_max_dyn));
         match attrib {
             CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES => {
-                if value < 0 || (value as usize) > max_dyn {
+                if value < 0 || (value as usize) > allowed_max {
                     if trace_enabled() {
                         trace_log(
                             "cuda",
                             &format!(
-                                "cuFuncSetAttribute rejected MaxDynamicSharedMemorySize={value} for {name} (static_smem={static_smem}, max_dyn={max_dyn}, lds_limit={lds_limit})"
+                                "cuFuncSetAttribute rejected MaxDynamicSharedMemorySize={value} for {name} (static_smem={static_smem}, max_dyn={allowed_max}, lds_limit={lds_limit})"
                             ),
                         );
                     }
                     return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
                 }
+                driver_set_opted_in_dyn_smem(hfunc, value as usize)?;
             }
             CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT => {
                 if !(-1..=100).contains(&value) {
@@ -4978,23 +5023,32 @@ pub extern "C" fn cuFuncSetAttribute(
     })
 }
 
-fn driver_occupancy_context_and_static_smem(
+pub(crate) fn driver_occupancy_context_and_static_smem(
     func: CUfunction,
-) -> Result<(Arc<Context>, usize), CUresult> {
+) -> Result<(Arc<Context>, usize, Option<usize>), CUresult> {
     if !func.is_null() {
-        let g = global().lock().expect("global lock");
-        if let Some(sf) = g.functions.get(&(func as usize)) {
-            let ctx = g
-                .contexts
-                .get(&sf.ctx_id)
-                .cloned()
-                .ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?;
-            return Ok((ctx, sf.func.metadata.group_segment_fixed_size as usize));
-        }
-        return Err(CUresult::CUDA_ERROR_INVALID_HANDLE);
+        let (ctx, kf) = {
+            let g = global().lock().expect("global lock");
+            if let Some(sf) = g.functions.get(&(func as usize)) {
+                let ctx = g
+                    .contexts
+                    .get(&sf.ctx_id)
+                    .cloned()
+                    .ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?;
+                (ctx, sf.func.clone())
+            } else {
+                return Err(CUresult::CUDA_ERROR_INVALID_HANDLE);
+            }
+        };
+        let native_max = ctx.native_max_dynamic_shared_bytes(&kf);
+        return Ok((
+            ctx,
+            kf.metadata.group_segment_fixed_size as usize,
+            native_max,
+        ));
     }
     let (_, ctx) = current_context()?;
-    Ok((ctx, 0))
+    Ok((ctx, 0, None))
 }
 
 #[no_mangle]
@@ -5013,12 +5067,17 @@ pub extern "C" fn cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(
         {
             return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
         }
-        let (ctx, static_smem) = driver_occupancy_context_and_static_smem(func)?;
+        let (ctx, static_smem, native_max_dyn) = driver_occupancy_context_and_static_smem(func)?;
         let lds_per_cu = ctx.device_info().features.lds_bytes_per_cu as usize;
         let total_smem = static_smem.saturating_add(dynamicSMemSize);
         if total_smem > lds_per_cu {
+            let active = if dynamicSMemSize <= native_max_dyn.unwrap_or(0) {
+                1
+            } else {
+                0
+            };
             unsafe {
-                *numBlocks = 0;
+                *numBlocks = active;
             }
             return Ok(());
         }
@@ -5069,7 +5128,7 @@ pub extern "C" fn cuOccupancyMaxPotentialBlockSizeWithFlags(
         {
             return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
         }
-        let (ctx, static_smem) = driver_occupancy_context_and_static_smem(func)?;
+        let (ctx, static_smem, _) = driver_occupancy_context_and_static_smem(func)?;
         let info = ctx.device_info();
         let wave = info.isa.native_wave_size() as c_int;
         let cap = if blockSizeLimit > 0 {

@@ -609,11 +609,11 @@ mod tests {
             assert_eq!(parsed_fa.isa, target);
             let expected_fa_kernels: &[usize] = if target == IsaTarget::Gfx1201 {
                 assert!(parsed_fa.kernels.iter().any(|k| k.name == "amda_flash_attn_decode_bf16"));
-                &[4]
+                &[4, 7]
             } else if target == IsaTarget::Gfx942 {
-                &[10]
+                &[10, 11]
             } else {
-                &[2, 3]
+                &[2, 3, 5, 6]
             };
             assert!(
                 expected_fa_kernels.contains(&parsed_fa.kernels.len()),
@@ -651,6 +651,7 @@ mod tests {
                 matches!(
                     parsed_mmq.kernels.len(),
                     crate::MMQ_KERNEL_COUNT
+                        | crate::MMQ_V13_KERNEL_COUNT
                         | crate::MMQ_V11_KERNEL_COUNT
                         | crate::MMQ_V10_KERNEL_COUNT
                         | crate::MMQ_V9_KERNEL_COUNT

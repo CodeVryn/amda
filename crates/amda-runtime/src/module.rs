@@ -2,28 +2,31 @@
 
 use crate::error::RuntimeError;
 use amda_compiler::{
-    fingerprint_ggml_fattn_tile, fingerprint_ggml_mmq, fingerprint_ggml_mmvq,
-    ggml_mmq_kernel_name, ggml_mmvq_glu_q8_1_kernel_name, ggml_mmvq_kernel_name,
-    ggml_mmvq_qkv3_kernel_name, inspect_module_bytes_for_target, is_ggml_concat_non_cont_u32_symbol,
-    is_ggml_cvt_f16_to_f32_v4_symbol, is_ggml_cvt_f32_to_f16_v4_symbol,
-    is_ggml_dequant_iq4_xs_f16_symbol, is_ggml_dequant_q4_k_f16_symbol,
-    is_ggml_dequant_q5_k_f16_symbol, is_ggml_fattn_combine_symbol,
-    is_ggml_fattn_stream_k_fixup_symbol, is_ggml_fattn_stream_k_symbol, is_ggml_mmq_fixup_symbol,
-    parse_ggml_bf16_gemv_symbol, parse_ggml_dsv4_hc_post_symbol, parse_ggml_dsv4_hc_pre_symbol,
-    parse_ggml_gdn_mma_symbol, parse_ggml_gdn_symbol, parse_ggml_mm_ids_helper_symbol,
-    parse_ggml_quantize_mmq_symbol, parse_ggml_topk_moe_symbol, scan_ptx_entries_fast, sha256,
-    CompileTier, Compiler, ExtractedInput, GgmlMmQuantType, IrKernel, IrModule, MmqTileVariant,
+    fingerprint_ggml_fattn_tile, fingerprint_ggml_mmq, fingerprint_ggml_mmq_few,
+    fingerprint_ggml_mmvq, ggml_mmq_kernel_name, ggml_mmvq_glu_q8_1_kernel_name,
+    ggml_mmvq_kernel_name, ggml_mmvq_qkv3_kernel_name, inspect_module_bytes_for_target,
+    is_ggml_concat_non_cont_u32_symbol, is_ggml_cvt_f16_to_f32_v4_symbol,
+    is_ggml_cvt_f32_to_f16_v4_symbol, is_ggml_dequant_iq4_xs_f16_symbol,
+    is_ggml_dequant_q4_k_f16_symbol, is_ggml_dequant_q5_k_f16_symbol,
+    is_ggml_fattn_combine_symbol, is_ggml_fattn_stream_k_fixup_symbol,
+    is_ggml_fattn_stream_k_symbol, is_ggml_mmq_fixup_symbol, parse_ggml_bf16_gemv_symbol,
+    parse_ggml_dsv4_hc_post_symbol, parse_ggml_dsv4_hc_pre_symbol, parse_ggml_gdn_mma_symbol,
+    parse_ggml_gdn_symbol, parse_ggml_mm_ids_helper_symbol, parse_ggml_quantize_mmq_symbol,
+    parse_ggml_topk_moe_symbol, scan_ptx_entries_fast, sha256, CompileTier, Compiler,
+    DecodedGgmlFattnLaunch, ExtractedInput, GgmlMmQuantType, IrKernel, IrModule, MmqTileVariant,
     MmvqWaveWidth, ParsedGgmlBf16GemvSymbol, ParsedGgmlDsv4HcPostSymbol, ParsedGgmlDsv4HcPreSymbol,
     ParsedGgmlFattnTileSymbol, ParsedGgmlGdnMmaSymbol, ParsedGgmlGdnSymbol,
-    ParsedGgmlMmIdsHelperSymbol, ParsedGgmlMmqSymbol, ParsedGgmlMmvqSymbol,
+    ParsedGgmlMmIdsHelperSymbol, ParsedGgmlMmqFewSymbol, ParsedGgmlMmqSymbol, ParsedGgmlMmvqSymbol,
     ParsedGgmlQuantizeMmqSymbol, ParsedGgmlTopkMoeSymbol, PtxModule, RegAllocSummary, TierPolicy,
     GGML_BF16_GEMV_W64_KERNEL_NAME, GGML_CONCAT_NON_CONT_U32_KERNEL_NAME,
     GGML_CONCAT_NON_CONT_U32_T0_KERNEL_NAME, GGML_CVT_F16_TO_F32_V4_KERNEL_NAME,
     GGML_CVT_F32_TO_F16_V4_KERNEL_NAME, GGML_DEQUANT_IQ4_XS_F16_KERNEL_NAME,
     GGML_DEQUANT_Q4_K_F16_KERNEL_NAME, GGML_DEQUANT_Q5_K_F16_KERNEL_NAME,
     GGML_DSV4_HC_POST_W64_KERNEL_NAME, GGML_DSV4_HC_PRE_W64_KERNEL_NAME,
-    GGML_FATTN_COMBINE_Q8_1_KERNEL_NAME, GGML_FATTN_MFMA_F16, GGML_FATTN_MFMA_F16_D256,
-    GGML_GDN_F32_D128_KERNEL_NAME, GGML_GDN_MMA_D128_KERNEL_NAME,
+    GGML_FATTN_COMBINE_Q8_1_KERNEL_NAME, GGML_FATTN_F16, GGML_FATTN_KERNARG_BYTES,
+    GGML_FATTN_LEGACY_KERNARG_BYTES, GGML_FATTN_MFMA_BR, GGML_FATTN_MFMA_D256_BR,
+    GGML_FATTN_MFMA_F16, GGML_FATTN_MFMA_F16_D256, GGML_FATTN_WMMA_BR, GGML_FATTN_WMMA_F16,
+    GGML_FATTN_WMMA_F16_D256, GGML_GDN_F32_D128_KERNEL_NAME, GGML_GDN_MMA_D128_KERNEL_NAME,
     GGML_MM_IDS_HELPER_8_KERNEL_NAME, GGML_MMVQ_W256_F32_Q8_0_KERNEL_NAME,
     GGML_QUANTIZE_MMQ_Q8_1_D4_FANOUT_KERNEL_NAME,
     GGML_QUANTIZE_MMQ_Q8_1_D4_KERNEL_NAME, GGML_QUANTIZE_Q8_1_F32_KERNEL_NAME,
@@ -241,6 +244,8 @@ impl MmqNativeTable {
                     | MmqTileVariant::IdT64x32Sb
                     | MmqTileVariant::IdGluT64x32Sb
                     | MmqTileVariant::T128x64Sb
+                    | MmqTileVariant::FewT64x32Sb
+                    | MmqTileVariant::FewIdT64x32Sb
             );
             for qtype in GgmlMmQuantType::MMQ_ALL {
                 let kname = ggml_mmq_kernel_name(variant, qtype);
@@ -287,16 +292,18 @@ impl MmqNativeTable {
     }
 }
 
-/// Device-loaded native `FLASH_ATTN_MODULE` entry for `llama.cpp` `flash_attn_tile`.
+/// Device-loaded native `FLASH_ATTN_MODULE` entries for `llama.cpp` `flash_attn_tile` / `flash_attn_ext_f16`.
 #[derive(Debug)]
 pub struct FattnNativeTable {
     pub code_object: CodeObjectId,
-    pub prefill: MmvqNativeEntry,
+    pub prefill: Option<MmvqNativeEntry>,
+    pub prefill_bf16_br: u32,
     pub prefill_d256: Option<MmvqNativeEntry>,
+    pub short_query: Option<MmvqNativeEntry>,
 }
 
 impl FattnNativeTable {
-    /// Compiles (or hits embedded AOT) and loads `amda_ggml_fattn_mfma_f16` (`+ D=256` on CDNA) onto `device`.
+    /// Compiles (or hits embedded AOT) and loads available `amda_ggml_fattn_*` kernels onto `device`.
     pub fn load(
         backend: &dyn DeviceBackend,
         compiler: &Compiler,
@@ -305,26 +312,95 @@ impl FattnNativeTable {
     ) -> Result<Self, RuntimeError> {
         let art = compiler.compile_flash_attn_module(isa)?;
         let code_object = backend.load_code_object(device, &art.hsaco)?;
-        match backend.get_kernel(code_object, GGML_FATTN_MFMA_F16) {
-            Ok((handle, metadata)) => {
-                let prefill_d256 = backend
-                    .get_kernel(code_object, GGML_FATTN_MFMA_F16_D256)
-                    .ok()
-                    .map(|(h, m)| MmvqNativeEntry {
-                        handle: h,
-                        metadata: m,
-                    });
-                Ok(Self {
-                    code_object,
-                    prefill: MmvqNativeEntry { handle, metadata },
-                    prefill_d256,
-                })
-            }
-            Err(e) => {
-                let _ = backend.unload_code_object(code_object);
-                Err(e.into())
-            }
+        let load_opt = |name: &str| {
+            backend
+                .get_kernel(code_object, name)
+                .ok()
+                .map(|(handle, metadata)| MmvqNativeEntry { handle, metadata })
+        };
+        let (prefill, prefill_bf16_br, prefill_d256) = if isa.is_cdna() {
+            (
+                load_opt(GGML_FATTN_MFMA_F16),
+                GGML_FATTN_MFMA_BR,
+                load_opt(GGML_FATTN_MFMA_F16_D256),
+            )
+        } else if amda_compiler::tile_wmma_supported(isa) {
+            (
+                load_opt(GGML_FATTN_WMMA_F16),
+                GGML_FATTN_WMMA_BR,
+                load_opt(GGML_FATTN_WMMA_F16_D256),
+            )
+        } else {
+            (None, 1, None)
+        };
+        let short_query = load_opt(GGML_FATTN_F16);
+        if prefill.is_none() && prefill_d256.is_none() && short_query.is_none() {
+            let _ = backend.unload_code_object(code_object);
+            return Err(RuntimeError::InvalidArgument(format!(
+                "FlashAttention module for {isa} exports no ggml_fattn kernels"
+            )));
         }
+        Ok(Self {
+            code_object,
+            prefill,
+            prefill_bf16_br,
+            prefill_d256,
+            short_query,
+        })
+    }
+
+    /// Returns `true` if this table has at least one native kernel capable of running `head_dim`.
+    pub fn supports_head_dim(&self, head_dim: u32) -> bool {
+        if self.short_query.is_some() {
+            return true;
+        }
+        if head_dim == 256 {
+            self.prefill_d256.is_some()
+        } else {
+            self.prefill.is_some()
+        }
+    }
+
+    /// Selects the best loaded native kernel, launch geometry, and kernarg byte length (`144` or legacy `136`).
+    pub fn select_for_launch(
+        &self,
+        dec: &DecodedGgmlFattnLaunch,
+    ) -> Option<(&MmvqNativeEntry, [u32; 3], [u32; 3], usize)> {
+        let (entry, br) = if dec.seq_q < 16 {
+            if let Some(sq) = self.short_query.as_ref() {
+                (sq, 1u32)
+            } else if !dec.has_sinks {
+                if dec.head_dim == 256 {
+                    (self.prefill_d256.as_ref()?, GGML_FATTN_MFMA_D256_BR)
+                } else {
+                    (self.prefill.as_ref()?, self.prefill_bf16_br)
+                }
+            } else {
+                return None;
+            }
+        } else if dec.head_dim == 256 {
+            if let Some(p) = self.prefill_d256.as_ref() {
+                (p, GGML_FATTN_MFMA_D256_BR)
+            } else {
+                (self.short_query.as_ref()?, 1u32)
+            }
+        } else if let Some(p) = self.prefill.as_ref() {
+            (p, self.prefill_bf16_br)
+        } else {
+            (self.short_query.as_ref()?, 1u32)
+        };
+        let supports_sinks = entry.metadata.kernarg_segment_size >= GGML_FATTN_KERNARG_BYTES;
+        if dec.has_sinks && !supports_sinks {
+            return None;
+        }
+        let ka_len = if supports_sinks {
+            dec.kernarg.len()
+        } else {
+            GGML_FATTN_LEGACY_KERNARG_BYTES as usize
+        };
+        let grid_dim = [dec.seq_q.div_ceil(br), dec.grid_dim[1], dec.grid_dim[2]];
+        let block_dim = [entry.metadata.max_flat_workgroup_size, 1, 1];
+        Some((entry, grid_dim, block_dim, ka_len))
     }
 }
 
@@ -337,6 +413,7 @@ pub struct KernelFunction {
     pub warp_packed_lds_bytes: u32,
     pub mmvq_symbol: Option<ParsedGgmlMmvqSymbol>,
     pub mmq_symbol: Option<ParsedGgmlMmqSymbol>,
+    pub mmq_few_symbol: Option<ParsedGgmlMmqFewSymbol>,
     pub is_mmq_fixup: bool,
     pub fattn_tile_symbol: Option<ParsedGgmlFattnTileSymbol>,
     pub is_fattn_stream_k: bool,
@@ -547,6 +624,7 @@ impl LoadedModule {
                 &resolved_meta,
                 ir_kernel.as_deref(),
             );
+            let mmq_few_symbol = fingerprint_ggml_mmq_few(&resolved_meta.name, &resolved_meta);
             let is_mmq_fixup = is_ggml_mmq_fixup_symbol(&resolved_meta.name, &resolved_meta);
             let fattn_tile_symbol = fingerprint_ggml_fattn_tile(
                 &resolved_meta.name,
@@ -591,6 +669,7 @@ impl LoadedModule {
                     warp_packed_lds_bytes,
                     mmvq_symbol,
                     mmq_symbol,
+                    mmq_few_symbol,
                     is_mmq_fixup,
                     fattn_tile_symbol,
                     is_fattn_stream_k,
@@ -720,6 +799,7 @@ impl LoadedModule {
             &resolved_meta,
             ir_kernel.as_deref(),
         );
+        let mmq_few_symbol = fingerprint_ggml_mmq_few(&resolved_meta.name, &resolved_meta);
         let is_mmq_fixup = is_ggml_mmq_fixup_symbol(&resolved_meta.name, &resolved_meta);
         let fattn_tile_symbol = fingerprint_ggml_fattn_tile(
             &resolved_meta.name,
@@ -762,6 +842,7 @@ impl LoadedModule {
             warp_packed_lds_bytes,
             mmvq_symbol,
             mmq_symbol,
+            mmq_few_symbol,
             is_mmq_fixup,
             fattn_tile_symbol,
             is_fattn_stream_k,

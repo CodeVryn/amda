@@ -919,7 +919,22 @@ fn m3b_perm_bfe_dpp_swizzle_and_maxntid_codegen() {
 #[test]
 fn m3b_flash_attention_module_compiles_with_zero_spilling() {
     let compiler = amda_compiler::Compiler::with_cache_dir(None);
-    assert!(compiler.compile_flash_attn_module(IsaTarget::Gfx1030).is_err());
+    let art_1030 = compiler
+        .compile_flash_attn_module(IsaTarget::Gfx1030)
+        .expect("gfx1030 flash attn module compiles with amda_ggml_fattn_f16");
+    let img_1030 = amda_elf::parse_hsaco(&art_1030.hsaco).expect("parse gfx1030 fa hsaco");
+    assert_eq!(img_1030.isa, IsaTarget::Gfx1030);
+    assert!(img_1030
+        .kernels
+        .iter()
+        .any(|k| k.name == amda_compiler::GGML_FATTN_F16));
+    for k in &img_1030.kernels {
+        assert_eq!(
+            k.private_segment_fixed_size, 0,
+            "gfx1030 flash attn kernel {} spilled",
+            k.name
+        );
+    }
 
     let tc = LlvmToolchain::discover();
     if std::env::var("AMDA_DISABLE_EXTERNAL_LLVM").as_deref() != Ok("1") {
@@ -991,14 +1006,28 @@ fn m3b_flash_attention_module_compiles_with_zero_spilling() {
             .compile_module_artifact(b"; AMDA_FLASH_ATTN_MODULE v5\0", IsaTarget::Gfx942)
             .expect("flash attn hsaco");
         let image = amda_elf::parse_hsaco(&art.hsaco).expect("parse flash attn hsaco");
-        assert_eq!(image.kernels.len(), 10);
+        assert_eq!(image.kernels.len(), 11);
         for meta in &image.kernels {
             assert_eq!(meta.private_segment_fixed_size, 0, "FA kernel {} spilled on gfx942", meta.name);
-            let expected_ka = if meta.name == amda_compiler::GGML_FATTN_MFMA_F16
+            let is_ggml_fattn = meta.name == amda_compiler::GGML_FATTN_MFMA_F16
                 || meta.name == amda_compiler::GGML_FATTN_MFMA_F16_D256
-            {
-                amda_compiler::GGML_FATTN_KERNARG_BYTES
-            } else if meta.name == amda_compiler::FLASH_ATTN_PAGED_F16 {
+                || meta.name == amda_compiler::GGML_FATTN_F16
+                || meta.name == amda_compiler::GGML_FATTN_WMMA_F16
+                || meta.name == amda_compiler::GGML_FATTN_WMMA_F16_D256;
+            if is_ggml_fattn {
+                assert!(
+                    matches!(
+                        meta.kernarg_segment_size,
+                        amda_compiler::GGML_FATTN_KERNARG_BYTES
+                            | amda_compiler::GGML_FATTN_LEGACY_KERNARG_BYTES
+                    ),
+                    "unexpected kernarg size {} for {}",
+                    meta.kernarg_segment_size,
+                    meta.name
+                );
+                continue;
+            }
+            let expected_ka = if meta.name == amda_compiler::FLASH_ATTN_PAGED_F16 {
                 amda_compiler::FLASH_ATTN_PAGED_KERNARG_BYTES
             } else if meta.name == amda_compiler::FLASH_ATTN_MFMA_F16_SPLITKV
                 || meta.name == amda_compiler::FLASH_ATTN_MFMA_BF16_SPLITKV
@@ -1111,11 +1140,11 @@ fn m4_rdna3_strix_halo_and_rdna4_wmma_tile_and_flash_attn_compile_zero_spill() {
         assert_eq!(fa_img.isa, target);
         let expected_fa_kernels: &[usize] = if target == IsaTarget::Gfx1201 {
             assert!(fa_img.kernels.iter().any(|k| k.name == "amda_flash_attn_decode_bf16"));
-            &[4]
+            &[4, 7]
         } else if target == IsaTarget::Gfx950 {
-            &[10]
+            &[10, 11]
         } else {
-            &[2, 3]
+            &[2, 3, 5, 6]
         };
         assert!(
             expected_fa_kernels.contains(&fa_img.kernels.len()),
@@ -1357,6 +1386,7 @@ fn m7_native_mmq_module_compiles_zero_spill_on_gfx942_gfx1100_and_gfx1200() {
             matches!(
                 parsed.kernels.len(),
                 amda_compiler::MMQ_KERNEL_COUNT
+                    | amda_compiler::MMQ_V13_KERNEL_COUNT
                     | amda_compiler::MMQ_V11_KERNEL_COUNT
                     | amda_compiler::MMQ_V10_KERNEL_COUNT
                     | amda_compiler::MMQ_V9_KERNEL_COUNT

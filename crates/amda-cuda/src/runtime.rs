@@ -2174,7 +2174,7 @@ pub extern "C" fn cudaEventElapsedTime(
 #[no_mangle]
 pub extern "C" fn cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(
     numBlocks: *mut c_int,
-    _func: *const c_void,
+    func: *const c_void,
     blockSize: c_int,
     dynamicSMemSize: usize,
     flags: c_uint,
@@ -2191,18 +2191,36 @@ pub extern "C" fn cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(
             Ok(c) => c,
             Err(e) => return e,
         };
+        let (static_smem, native_max_dyn) = if !func.is_null() {
+            if let Ok(hfunc) = resolve_runtime_function(func, ctx.device_index()) {
+                match crate::driver::driver_occupancy_context_and_static_smem(hfunc) {
+                    Ok((_, st, nm)) => (st, nm),
+                    Err(_) => (0, None),
+                }
+            } else {
+                (0, None)
+            }
+        } else {
+            (0, None)
+        };
         let info = ctx.device_info();
         let lds_per_cu = info.features.lds_bytes_per_cu as usize;
-        if dynamicSMemSize > lds_per_cu {
+        let total_smem = static_smem.saturating_add(dynamicSMemSize);
+        if total_smem > lds_per_cu {
+            let active = if dynamicSMemSize <= native_max_dyn.unwrap_or(0) {
+                1
+            } else {
+                0
+            };
             unsafe {
-                *numBlocks = 0;
+                *numBlocks = active;
             }
             return CudaErrorT::CudaSuccess;
         }
         let max_threads_per_cu = 2048usize;
         let by_threads = (max_threads_per_cu / (blockSize as usize)).max(1);
-        let by_lds = if dynamicSMemSize > 0 {
-            lds_per_cu / dynamicSMemSize
+        let by_lds = if total_smem > 0 {
+            lds_per_cu / total_smem
         } else {
             32
         };
@@ -3007,25 +3025,31 @@ pub extern "C" fn cudaFuncSetAttribute(
             name,
             static_smem,
             lds_limit,
+            native_max_dyn_smem,
             ..
         } = match driver_func_info(hfunc) {
             Ok(info) => info,
             Err(rc) => return map_cu_result(rc),
         };
-        let max_dyn = lds_limit.saturating_sub(static_smem as usize);
+        let hw_max_dyn = lds_limit.saturating_sub(static_smem as usize);
+        let allowed_max = native_max_dyn_smem.map_or(hw_max_dyn, |n| n.max(hw_max_dyn));
         match attr {
             CudaFuncAttribute::cudaFuncAttributeMaxDynamicSharedMemorySize => {
-                if value < 0 || (value as usize) > max_dyn {
+                if value < 0 || (value as usize) > allowed_max {
                     if trace_enabled() {
                         trace_log(
                             "cuda",
                             &format!(
-                                "cudaFuncSetAttribute rejected MaxDynamicSharedMemorySize={value} for {name} (static_smem={static_smem}, max_dyn={max_dyn}, lds_limit={lds_limit}, isa={})",
+                                "cudaFuncSetAttribute rejected MaxDynamicSharedMemorySize={value} for {name} (static_smem={static_smem}, max_dyn={allowed_max}, lds_limit={lds_limit}, isa={})",
                                 ctx.device_info().isa
                             ),
                         );
                     }
                     return CudaErrorT::CudaErrorInvalidValue;
+                }
+                if let Err(rc) = crate::driver::driver_set_opted_in_dyn_smem(hfunc, value as usize)
+                {
+                    return map_cu_result(rc);
                 }
             }
             CudaFuncAttribute::cudaFuncAttributePreferredSharedMemoryCarveout => {
@@ -3092,12 +3116,17 @@ pub extern "C" fn cudaFuncGetAttributes(
             static_smem,
             local_bytes,
             lds_limit,
+            native_max_dyn_smem,
+            opted_in_dyn_smem,
             ptx_arch,
             ..
         } = match driver_func_info(hfunc) {
             Ok(info) => info,
             Err(rc) => return map_cu_result(rc),
         };
+        let hw_max_dyn = lds_limit.saturating_sub(static_smem as usize);
+        let max_dyn = opted_in_dyn_smem
+            .unwrap_or_else(|| native_max_dyn_smem.map_or(hw_max_dyn, |n| n.max(hw_max_dyn)));
         let out = CudaFuncAttributes {
             sharedSizeBytes: static_smem as usize,
             localSizeBytes: local_bytes as usize,
@@ -3105,7 +3134,7 @@ pub extern "C" fn cudaFuncGetAttributes(
             numRegs: 32,
             ptxVersion: ptx_arch.unwrap_or(80),
             binaryVersion: 80,
-            maxDynamicSharedSizeBytes: (lds_limit as c_int).saturating_sub(static_smem as c_int),
+            maxDynamicSharedSizeBytes: max_dyn as c_int,
             ..Default::default()
         };
         unsafe {
@@ -4818,6 +4847,82 @@ mod tests {
             cuMemAlloc_v2(&mut dptr, 0),
             CUresult::CUDA_ERROR_INVALID_VALUE
         );
+    }
+
+    #[test]
+    fn track2_smem_attribute_and_occupancy_reject_uncovered_over_64k() {
+        use crate::driver::{
+            cuCtxCreate_v2, cuCtxDestroy_v2, cuDeviceGet, cuFuncGetAttribute, cuFuncSetAttribute,
+            cuInit, cuModuleGetFunction, cuModuleLoadData, cuModuleUnload,
+            cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags,
+        };
+        use crate::types::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES;
+        let _guard = crate::CUDA_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(cuInit(0), CUresult::CUDA_SUCCESS);
+        let mut dev: crate::types::CUdevice = 0;
+        assert_eq!(cuDeviceGet(&mut dev, 0), CUresult::CUDA_SUCCESS);
+        let mut ctx: crate::types::CUcontext = core::ptr::null_mut();
+        assert_eq!(cuCtxCreate_v2(&mut ctx, 0, dev), CUresult::CUDA_SUCCESS);
+        let ptx = CString::new(
+            ".version 8.0\n.target sm_80\n.address_size 64\n.visible .entry plain_k(.param .u64 p) { ret; }\n",
+        )
+        .unwrap();
+        let mut hmod: CUmodule = core::ptr::null_mut();
+        assert_eq!(
+            cuModuleLoadData(&mut hmod, ptx.as_ptr() as *const c_void),
+            CUresult::CUDA_SUCCESS
+        );
+        let kname = CString::new("plain_k").unwrap();
+        let mut hfunc: CUfunction = core::ptr::null_mut();
+        assert_eq!(
+            cuModuleGetFunction(&mut hfunc, hmod, kname.as_ptr()),
+            CUresult::CUDA_SUCCESS
+        );
+        // Uncovered kernel must reject > 64 KiB dynamic smem and report 0 occupancy.
+        let over = 96 * 1024;
+        assert_eq!(
+            cuFuncSetAttribute(
+                hfunc,
+                CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                over as c_int
+            ),
+            CUresult::CUDA_ERROR_INVALID_VALUE
+        );
+        let mut blocks: c_int = -1;
+        assert_eq!(
+            cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(
+                &mut blocks,
+                hfunc,
+                256,
+                over,
+                0
+            ),
+            CUresult::CUDA_SUCCESS
+        );
+        assert_eq!(blocks, 0);
+
+        // Within hardware limit must succeed and persist opted_in_dyn_smem.
+        let ok_smem = 32 * 1024;
+        assert_eq!(
+            cuFuncSetAttribute(
+                hfunc,
+                CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                ok_smem
+            ),
+            CUresult::CUDA_SUCCESS
+        );
+        let mut queried: c_int = 0;
+        assert_eq!(
+            cuFuncGetAttribute(
+                &mut queried,
+                CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                hfunc
+            ),
+            CUresult::CUDA_SUCCESS
+        );
+        assert_eq!(queried, ok_smem);
+        assert_eq!(cuModuleUnload(hmod), CUresult::CUDA_SUCCESS);
+        assert_eq!(cuCtxDestroy_v2(ctx), CUresult::CUDA_SUCCESS);
     }
 }
 

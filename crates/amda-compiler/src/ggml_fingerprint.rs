@@ -45,6 +45,16 @@ impl ItaniumTemplateArg {
             _ => None,
         }
     }
+
+    /// Returns `Some(i64)` when this token is an enum or integer literal (excluding `Bool`).
+    pub const fn as_enum_val(&self) -> Option<i64> {
+        match self {
+            Self::EnumLiteral { val, .. } | Self::SubstLiteral { val, .. } | Self::Int(val) => {
+                Some(*val)
+            }
+            Self::Bool(_) | Self::TypeName(_) => None,
+        }
+    }
 }
 
 /// Decoded Itanium C++ mangled template function header (`_Z<len><base_name>I<args>E...`).
@@ -565,6 +575,68 @@ fn classify_mmvq_master_abi(
     None
 }
 
+/// Parsed template specialization metadata for `ggml-cuda` `mul_mat_q_few`
+/// (`mmq-few.cu:735`, `<ggml_type type, int ncg, int nmt, bool has_ids, bool fp4>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParsedGgmlMmqFewSymbol {
+    pub qtype: GgmlMmQuantType,
+    pub ncg: u32,
+    pub nmt: u32,
+    pub has_ids: bool,
+}
+
+/// Fingerprinter for `ggml-cuda` `mul_mat_q_few<type, ncg, nmt, has_ids, fp4>` (`19` args, `120` B).
+pub fn fingerprint_ggml_mmq_few(
+    name: &str,
+    meta: &KernelMetadata,
+) -> Option<ParsedGgmlMmqFewSymbol> {
+    const EXPECTED_SIZES: [u32; 19] = [
+        8, 8, 8, 8, 8, 4, 4, 4, 8, 4, 4, 8, 4, 4, 8, 4, 1, 8, 4,
+    ];
+    if meta.args.len() != EXPECTED_SIZES.len()
+        || !meta
+            .args
+            .iter()
+            .zip(EXPECTED_SIZES)
+            .all(|(arg, sz)| arg.size == sz)
+    {
+        return None;
+    }
+    let info = parse_itanium_template(name)?;
+    if info.base_name != "mul_mat_q_few" || info.template_args.len() < 5 {
+        return None;
+    }
+    let t = &info.template_args;
+    let type_id = u32::try_from(t[0].as_enum_val()?).ok()?;
+    let qtype = GgmlMmQuantType::from_ggml_type_id(type_id)?;
+    if !matches!(
+        qtype,
+        GgmlMmQuantType::Q8_0
+            | GgmlMmQuantType::Q4K
+            | GgmlMmQuantType::Q5K
+            | GgmlMmQuantType::Q6K
+            | GgmlMmQuantType::Iq4Xs
+    ) {
+        return None;
+    }
+    let ncg = u32::try_from(t[1].as_i64()?).ok()?;
+    let nmt = u32::try_from(t[2].as_i64()?).ok()?;
+    if !(1..=3).contains(&ncg) || !(1..=2).contains(&nmt) {
+        return None;
+    }
+    let has_ids = t[3].as_bool()?;
+    let fp4 = t[4].as_bool()?;
+    if fp4 || (has_ids && (ncg != 1 || nmt != 1)) {
+        return None;
+    }
+    Some(ParsedGgmlMmqFewSymbol {
+        qtype,
+        ncg,
+        nmt,
+        has_ids,
+    })
+}
+
 /// Structural + generic Itanium fingerprinter for `mul_mat_q`.
 pub fn fingerprint_ggml_mmq(
     name: &str,
@@ -683,20 +755,37 @@ pub fn fingerprint_ggml_fattn_tile(
                 ncols2,
             });
         }
-        // `flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, use_sparse, type_K, type_V>`
+        // `flash_attn_ext_f16`:
+        // - 9-arg (`b13146`–`b13603`): `<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, use_sparse, type_K, type_V>`
+        // - 10-arg (`master`):         `<DKQ, DV, ncols1, ncols2, use_logit_softcap, bias_indexed, V_is_K_view, use_sparse, type_K, type_V>`
         if info.base_name == "flash_attn_ext_f16" && info.template_args.len() >= 9 {
             let dkq = u32::try_from(info.template_args[0].as_i64()?).ok()?;
             let dv = u32::try_from(info.template_args[1].as_i64()?).ok()?;
             let ncols1 = u32::try_from(info.template_args[2].as_i64()?).ok()?;
             let ncols2 = u32::try_from(info.template_args[3].as_i64()?).ok()?;
             let softcap = info.template_args[4].as_bool()?;
-            let v_is_k_view = info.template_args[5].as_bool()?;
-            let sparse = info.template_args[6].as_bool()?;
-            let tk = info.template_args[7].as_i64()?;
-            let tv = info.template_args[8].as_i64()?;
+            let (bias_idx, v_is_k_view, sparse, tk, tv) =
+                if info.template_args.len() >= 10 && info.template_args[7].as_bool().is_some() {
+                    (
+                        info.template_args[5].as_bool()?,
+                        info.template_args[6].as_bool()?,
+                        info.template_args[7].as_bool()?,
+                        info.template_args[8].as_enum_val()?,
+                        info.template_args[9].as_enum_val()?,
+                    )
+                } else {
+                    (
+                        false,
+                        info.template_args[5].as_bool()?,
+                        info.template_args[6].as_bool()?,
+                        info.template_args[7].as_enum_val()?,
+                        info.template_args[8].as_enum_val()?,
+                    )
+                };
             if dkq != dv
                 || !matches!(dkq, 64 | 128 | 256)
                 || softcap
+                || bias_idx
                 || v_is_k_view
                 || sparse
                 || tk != 1
@@ -1145,6 +1234,86 @@ mod tests {
         ] {
             assert!(
                 fingerprint_ggml_fattn_tile(bad, &meta, None).is_none(),
+                "must reject {bad}"
+            );
+        }
+
+        // 10-arg master symbol (`bias_indexed` at template arg index 5): accept false, reject true.
+        let sym_10_ok = "_Z18flash_attn_ext_f16ILi128ELi128ELi8ELi4ELb0ELb0ELb0ELb0EL9ggml_type1ELS0_1EEv";
+        assert_eq!(
+            fingerprint_ggml_fattn_tile(sym_10_ok, &meta, None),
+            Some(ParsedGgmlFattnTileSymbol {
+                dkq: 128,
+                dv: 128,
+                ncols1: 8,
+                ncols2: 4,
+            })
+        );
+        let sym_10_bias = "_Z18flash_attn_ext_f16ILi128ELi128ELi8ELi4ELb0ELb1ELb0ELb0EL9ggml_type1ELS0_1EEv";
+        assert!(fingerprint_ggml_fattn_tile(sym_10_bias, &meta, None).is_none());
+    }
+
+    #[test]
+    fn mmq_few_fingerprint_matches_supported_types_and_rejects_invalid() {
+        const SIZES: [u32; 19] = [8, 8, 8, 8, 8, 4, 4, 4, 8, 4, 4, 8, 4, 4, 8, 4, 1, 8, 4];
+        let mut off = 0u32;
+        let args: Vec<KernelArgMetadata> = SIZES
+            .iter()
+            .map(|&sz| {
+                let a = arg(sz, off, sz == 8);
+                off += sz;
+                a
+            })
+            .collect();
+        let meta = KernelMetadata {
+            name: String::new(),
+            symbol: "few.kd".to_owned(),
+            kernarg_segment_size: off,
+            group_segment_fixed_size: 69_632,
+            private_segment_fixed_size: 0,
+            wavefront_size: 32,
+            max_flat_workgroup_size: 128,
+            args,
+        };
+        // Q8_0=8, Q4_K=12, Q5_K=13, Q6_K=14, IQ4_XS=23
+        for (tid, expected_qt) in [
+            (8, GgmlMmQuantType::Q8_0),
+            (12, GgmlMmQuantType::Q4K),
+            (13, GgmlMmQuantType::Q5K),
+            (14, GgmlMmQuantType::Q6K),
+            (23, GgmlMmQuantType::Iq4Xs),
+        ] {
+            let sym = format!("_Z13mul_mat_q_fewIL9ggml_type{tid}ELi2ELi1ELb0ELb0EEv");
+            assert_eq!(
+                fingerprint_ggml_mmq_few(&sym, &meta),
+                Some(ParsedGgmlMmqFewSymbol {
+                    qtype: expected_qt,
+                    ncg: 2,
+                    nmt: 1,
+                    has_ids: false,
+                })
+            );
+        }
+        // MoE has_ids=true, ncg=1, nmt=1
+        assert_eq!(
+            fingerprint_ggml_mmq_few("_Z13mul_mat_q_fewIL9ggml_type8ELi1ELi1ELb1ELb0EEv", &meta),
+            Some(ParsedGgmlMmqFewSymbol {
+                qtype: GgmlMmQuantType::Q8_0,
+                ncg: 1,
+                nmt: 1,
+                has_ids: true,
+            })
+        );
+        // Reject fp4=true, unsupported Q4_0=2, has_ids with ncg=2, ncg=4, wrong nmt=3.
+        for bad in [
+            "_Z13mul_mat_q_fewIL9ggml_type8ELi1ELi1ELb0ELb1EEv",
+            "_Z13mul_mat_q_fewIL9ggml_type2ELi1ELi1ELb0ELb0EEv",
+            "_Z13mul_mat_q_fewIL9ggml_type8ELi2ELi1ELb1ELb0EEv",
+            "_Z13mul_mat_q_fewIL9ggml_type8ELi4ELi1ELb0ELb0EEv",
+            "_Z13mul_mat_q_fewIL9ggml_type8ELi1ELi3ELb0ELb0EEv",
+        ] {
+            assert!(
+                fingerprint_ggml_mmq_few(bad, &meta).is_none(),
                 "must reject {bad}"
             );
         }

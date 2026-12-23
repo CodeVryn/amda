@@ -33,12 +33,13 @@ use amda_compiler::{
     decode_ggml_dequant_f16_launch, decode_ggml_dsv4_hc_post_launch, decode_ggml_dsv4_hc_pre_launch,
     decode_ggml_fattn_combine_ptrs, decode_ggml_fattn_stream_k_fixup_ptrs,
     decode_ggml_fattn_tile_launch, decode_ggml_gdn_launch, decode_ggml_gdn_mma_launch,
-    decode_ggml_mm_ids_helper_launch, decode_ggml_mmq_fixup_ptrs,
-    decode_ggml_mmq_launch_for_target, decode_ggml_mmvq_launch, decode_ggml_quantize_mmq_launch,
-    decode_ggml_topk_moe_launch, fingerprint_ggml_quantize_q8_1, mmq_matrix_supported,
-    pack_ggml_quantize_q8_1_f32_kernargs, patch_ggml_fattn_dst_ptr, promote_threshold_from_env,
-    tile_mfma_supported, CompileTier, Compiler, DecodedGgmlFattnLaunch, IrKernel, IrModule,
-    GGML_QUANTIZE_Q8_1_F32_THREADS, WARP_PACK64_SUFFIX,
+    decode_ggml_mm_ids_helper_launch, decode_ggml_mmq_few_launch_for_target,
+    decode_ggml_mmq_fixup_ptrs, decode_ggml_mmq_launch_for_target, decode_ggml_mmvq_launch,
+    decode_ggml_quantize_mmq_launch, decode_ggml_topk_moe_launch, fingerprint_ggml_quantize_q8_1,
+    mmq_matrix_supported, pack_ggml_quantize_q8_1_f32_kernargs, patch_ggml_fattn_dst_ptr,
+    promote_threshold_from_env, tile_mfma_supported, tile_wmma_supported, CompileTier, Compiler,
+    DecodedGgmlFattnLaunch, IrKernel, IrModule, MmqTileVariant, GGML_QUANTIZE_Q8_1_F32_THREADS,
+    WARP_PACK64_SUFFIX,
 };
 use amda_elf::KernelMetadata;
 use amda_hal::{
@@ -469,6 +470,10 @@ fn disable_native_fattn_env() -> bool {
 
 impl Context {
     /// Device index this context targets.
+    pub fn memory_pool(&self) -> Arc<MemoryPool> {
+        Arc::clone(&self.memory)
+    }
+
     pub fn device_index(&self) -> usize {
         self.device_index
     }
@@ -612,6 +617,29 @@ impl Context {
     }
 
     /// Forces native Matrix-Core `mul_mat_q` interception table loading on custom non-KFD test backends.
+    /// Returns `Some(99 KiB)` only when an active native fast-path on this device covers `func`
+    /// (`mul_mat_q_few` via [`MmqNativeTable`] or `flash_attn_tile`/`flash_attn_ext_f16` via [`FattnNativeTable`]).
+    pub fn native_max_dynamic_shared_bytes(&self, func: &KernelFunction) -> Option<usize> {
+        if let Some(parsed) = func.mmq_few_symbol {
+            let table = self.mmq_native_table()?;
+            let variant = if parsed.has_ids {
+                MmqTileVariant::FewIdT64x32Sb
+            } else {
+                MmqTileVariant::FewT64x32Sb
+            };
+            if table.kernels.contains_key(&(variant, parsed.qtype)) {
+                return Some(99 * 1024);
+            }
+        }
+        if let Some(parsed) = func.fattn_tile_symbol {
+            let table = self.fattn_native_table()?;
+            if table.supports_head_dim(parsed.dkq) {
+                return Some(99 * 1024);
+            }
+        }
+        None
+    }
+
     pub fn set_force_mmq_fastpath(&self, force: bool) {
         self.force_mmq_fastpath.store(force, Ordering::Relaxed);
     }
@@ -649,7 +677,12 @@ impl Context {
     }
 
     fn fattn_native_table(&self) -> Option<Arc<FattnNativeTable>> {
-        if !tile_mfma_supported(self.device_info.isa) || disable_native_fattn_env() {
+        let isa = self.device_info.isa;
+        if !(tile_mfma_supported(isa)
+            || tile_wmma_supported(isa)
+            || isa == amda_elf::IsaTarget::Gfx1030)
+            || disable_native_fattn_env()
+        {
             return None;
         }
         let enabled = self.device_info.backend_name == "kfd"
@@ -2085,7 +2118,7 @@ impl Context {
                 }
             }
         }
-        let mmq_table = if func.mmq_symbol.is_some() {
+        let mmq_table = if func.mmq_symbol.is_some() || func.mmq_few_symbol.is_some() {
             self.mmq_native_table()
         } else {
             None
@@ -2104,7 +2137,23 @@ impl Context {
                     .map(|entry| (entry, dec))
             }),
             _ => None,
-        };
+        }
+        .or_else(|| match (func.mmq_few_symbol, mmq_table.as_deref()) {
+            (Some(parsed), Some(table)) => decode_ggml_mmq_few_launch_for_target(
+                parsed,
+                active_meta,
+                grid_dim,
+                raw_kernarg_bytes,
+                self.device_info.features.compute_units,
+                self.device_info.isa.is_cdna(),
+            )
+            .and_then(|dec| {
+                table
+                    .get_with_fallback(dec.variant, dec.qtype)
+                    .map(|entry| (entry, dec))
+            }),
+            _ => None,
+        });
         if let Some((_, ref dec)) = mmq_override {
             if dec.split_k > 1 && dec.dst_clear_words > 0 {
                 self.memset_d32_on_stream(
@@ -2164,13 +2213,9 @@ impl Context {
                         .remove(&(target_stream.queue_id, parts_ptr, meta_ptr))
                     {
                         patch_ggml_fattn_dst_ptr(&mut dec.kernarg, real_dst_ptr);
-                        let entry = if dec.head_dim == 256 {
-                            table.prefill_d256.as_ref()
-                        } else {
-                            Some(&table.prefill)
-                        };
-                        if let Some(entry) = entry {
-                            fattn_override = Some((entry, dec));
+                        if let Some((entry, ng, nb, ka_len)) = table.select_for_launch(&dec) {
+                            let ka_vec = dec.kernarg[..ka_len].to_vec();
+                            fattn_override = Some((entry, ng, nb, ka_vec));
                         }
                     }
                 }
@@ -2178,12 +2223,8 @@ impl Context {
                 if let Some(dec) =
                     decode_ggml_fattn_tile_launch(parsed, active_meta, raw_kernarg_bytes)
                 {
-                    let entry = if dec.head_dim == 256 {
-                        table.prefill_d256.as_ref()
-                    } else {
-                        Some(&table.prefill)
-                    };
-                    if let Some(entry) = entry {
+                    if let Some((entry, ng, nb, ka_len)) = table.select_for_launch(&dec) {
+                        let ka_vec = dec.kernarg[..ka_len].to_vec();
                         if !func.is_fattn_stream_k && grid_dim[1] > 1 && dec.dst_meta_ptr != 0 {
                             self.pending_fattn_combines
                                 .lock()
@@ -2197,7 +2238,7 @@ impl Context {
                                 .expect("elided fattn fixups lock")
                                 .insert((target_stream.queue_id, dec.dst_ptr, dec.dst_meta_ptr));
                         }
-                        fattn_override = Some((entry, dec));
+                        fattn_override = Some((entry, ng, nb, ka_vec));
                     }
                 }
             }
@@ -2500,15 +2541,15 @@ impl Context {
                 false,
                 &dec.kernarg,
             )
-        } else if let Some((entry, ref dec)) = fattn_override {
+        } else if let Some((entry, ng, nb, ref ka_vec)) = fattn_override {
             (
                 entry.handle,
                 &entry.metadata,
-                dec.grid_dim,
-                dec.block_dim,
+                ng,
+                nb,
                 0,
                 false,
-                &dec.kernarg,
+                ka_vec.as_slice(),
             )
         } else if let Some((entry, sg, sb, ref sk)) = simple_override {
             (
@@ -2630,10 +2671,21 @@ impl Context {
                 .checked_mul(block_dim[2])
                 .ok_or_else(|| RuntimeError::InvalidArgument("grid_size_z overflow".to_owned()))?,
             private_segment_size: active_meta.private_segment_fixed_size,
-            group_segment_size: crate::module::effective_group_segment_size(
-                active_meta.group_segment_fixed_size,
-                shared_mem,
-            ),
+            group_segment_size: {
+                let eff_lds = crate::module::effective_group_segment_size(
+                    active_meta.group_segment_fixed_size,
+                    shared_mem,
+                );
+                let lds_limit = self.device_info.features.lds_bytes_per_cu;
+                if eff_lds > lds_limit {
+                    release_pooled_signal(&*self.backend, Some(&self.signal_pool), sig);
+                    return Err(RuntimeError::InvalidArgument(format!(
+                        "effective LDS {eff_lds} B exceeds device lds_bytes_per_cu {lds_limit} B for {}",
+                        active_meta.name
+                    )));
+                }
+                eff_lds
+            },
             kernel_object: active_handle.0,
             kernarg_address: kernarg_ptr,
             reserved2: 0,
@@ -2771,10 +2823,20 @@ impl Context {
             grid_size_y: grid_size(grid_dim[1], block_dim[1], "y")?,
             grid_size_z: grid_size(grid_dim[2], block_dim[2], "z")?,
             private_segment_size: active_meta.private_segment_fixed_size,
-            group_segment_size: crate::module::effective_group_segment_size(
-                active_meta.group_segment_fixed_size,
-                shared_mem,
-            ),
+            group_segment_size: {
+                let eff_lds = crate::module::effective_group_segment_size(
+                    active_meta.group_segment_fixed_size,
+                    shared_mem,
+                );
+                let lds_limit = self.device_info.features.lds_bytes_per_cu;
+                if eff_lds > lds_limit {
+                    return Err(RuntimeError::InvalidArgument(format!(
+                        "effective LDS {eff_lds} B exceeds device lds_bytes_per_cu {lds_limit} B for {}",
+                        active_meta.name
+                    )));
+                }
+                eff_lds
+            },
             kernel_object: active_handle.0,
             kernarg_address: 0,
             reserved2: 0,

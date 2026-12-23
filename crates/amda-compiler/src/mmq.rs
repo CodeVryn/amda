@@ -8,6 +8,7 @@
 //! `id_glu_t64x32`, `id_glu_t64x32_sb`).
 
 use crate::error::CompileError;
+use crate::ggml_fingerprint::ParsedGgmlMmqFewSymbol;
 use crate::q4_gemv::GgmlMmQuantType;
 use amda_elf::{IsaTarget, KernelArgMetadata, KernelMetadata, ValueKind};
 use std::fmt::Write as _;
@@ -15,7 +16,9 @@ use std::fmt::Write as _;
 /// Sentinel string passed to `cuModuleLoadData` to request the native matrix-core MMQ module.
 pub const MMQ_MODULE_SENTINEL: &str = "; AMDA_MMQ_MODULE";
 /// Versioned AOT / artifact-cache key tag for the multi-kernel matrix-core MMQ module.
-pub const MMQ_AOT_TAG: &[u8] = b"; AMDA_MMQ_MODULE v13";
+pub const MMQ_AOT_TAG: &[u8] = b"; AMDA_MMQ_MODULE v14";
+/// Previous embedded AOT tag (`v13`, 84 kernels) retained as fallback when external LLVM is unavailable.
+pub const MMQ_PREV_AOT_TAG: &[u8] = b"; AMDA_MMQ_MODULE v13";
 /// Workgroup thread count shared across all native `amda_ggml_mmq_*` kernels (`256` threads).
 pub const GGML_MMQ_THREADS: u32 = 256;
 /// Kernarg segment byte size for `amda_ggml_mmq_*` (`6` pointers + `20` scalars = `128` B).
@@ -28,8 +31,10 @@ pub const MMQ_V9_KERNEL_COUNT: usize = 56;
 pub const MMQ_V10_KERNEL_COUNT: usize = 63;
 /// Number of kernels exported by `v11` AOT bundles (`10` tile variants × `7` quant types).
 pub const MMQ_V11_KERNEL_COUNT: usize = 70;
-/// Number of kernels exported by [`emit_mmq_module_llvm_ir`] (`12` tile variants × `7` quant types).
-pub const MMQ_KERNEL_COUNT: usize = 84;
+/// Number of kernels exported by `v13` AOT bundles (`12` tile variants × `7` quant types).
+pub const MMQ_V13_KERNEL_COUNT: usize = 84;
+/// Number of kernels exported by [`emit_mmq_module_llvm_ir`] (`14` tile variants × `7` quant types).
+pub const MMQ_KERNEL_COUNT: usize = 98;
 
 const LDS_ROW_STRIDE_I32: u32 = 36;
 
@@ -113,11 +118,15 @@ pub enum MmqTileVariant {
     IdGluT64x32,
     /// Single-buffered `64×32×128` MoE-indexed fused `Up + Gate + GLU` tile (`2` WGs/CU on CDNA3).
     IdGluT64x32Sb,
+    /// Single-buffered `64×32×128` dense `mul_mat_q_few` tile (`mmq_few_y_frag`, `F32`/`BF16` dst).
+    FewT64x32Sb,
+    /// Single-buffered `64×32×128` MoE `mul_mat_q_few` tile (`pairs` `[expert, j_sup, e0..e7]`).
+    FewIdT64x32Sb,
 }
 
 impl MmqTileVariant {
-    /// All tile variants emitted per quantization format (`12 * 7 = 84` kernels total).
-    pub const ALL: [Self; 12] = [
+    /// All tile variants emitted per quantization format (`14 * 7 = 98` kernels total).
+    pub const ALL: [Self; 14] = [
         Self::T64x32,
         Self::T64x32Sb,
         Self::T64x64,
@@ -130,6 +139,8 @@ impl MmqTileVariant {
         Self::IdT64x64,
         Self::IdGluT64x32,
         Self::IdGluT64x32Sb,
+        Self::FewT64x32Sb,
+        Self::FewIdT64x32Sb,
     ];
 
     /// Short symbol suffix used in exported kernel names.
@@ -147,6 +158,8 @@ impl MmqTileVariant {
             Self::IdT64x64 => "id_t64x64",
             Self::IdGluT64x32 => "id_glu_t64x32",
             Self::IdGluT64x32Sb => "id_glu_t64x32_sb",
+            Self::FewT64x32Sb => "few_t64x32_sb",
+            Self::FewIdT64x32Sb => "few_id_t64x32_sb",
         }
     }
 
@@ -162,7 +175,9 @@ impl MmqTileVariant {
             | Self::IdT64x32Sb
             | Self::IdT64x64
             | Self::IdGluT64x32
-            | Self::IdGluT64x32Sb => 64,
+            | Self::IdGluT64x32Sb
+            | Self::FewT64x32Sb
+            | Self::FewIdT64x32Sb => 64,
             Self::T128x64 | Self::T128x64Sb => 128,
         }
     }
@@ -175,7 +190,9 @@ impl MmqTileVariant {
             | Self::IdT64x32
             | Self::IdT64x32Sb
             | Self::IdGluT64x32
-            | Self::IdGluT64x32Sb => 32,
+            | Self::IdGluT64x32Sb
+            | Self::FewT64x32Sb
+            | Self::FewIdT64x32Sb => 32,
             Self::T64x64
             | Self::T64x64Sb
             | Self::T128x64
@@ -193,7 +210,7 @@ impl MmqTileVariant {
         )
     }
 
-    /// Whether this variant routes columns via MoE `ids_dst` + `tile_spec`.
+    /// Whether this variant routes columns via MoE (`ids_dst` + `tile_spec`, or `pairs`).
     pub const fn is_moe(self) -> bool {
         matches!(
             self,
@@ -202,7 +219,13 @@ impl MmqTileVariant {
                 | Self::IdT64x64
                 | Self::IdGluT64x32
                 | Self::IdGluT64x32Sb
+                | Self::FewIdT64x32Sb
         )
+    }
+
+    /// Whether this variant reads `mmq_few_y_frag` (`mul_mat_q_few`) layout from `y_ptr`.
+    pub const fn is_few(self) -> bool {
+        matches!(self, Self::FewT64x32Sb | Self::FewIdT64x32Sb)
     }
 
     const fn sub_mn(self, arch: MmqArch) -> (u32, u32) {
@@ -213,7 +236,9 @@ impl MmqTileVariant {
                 | Self::IdT64x32
                 | Self::IdT64x32Sb
                 | Self::IdGluT64x32
-                | Self::IdGluT64x32Sb,
+                | Self::IdGluT64x32Sb
+                | Self::FewT64x32Sb
+                | Self::FewIdT64x32Sb,
                 MmqArch::CdnaMfma,
             ) => (2, 1),
             (
@@ -222,7 +247,9 @@ impl MmqTileVariant {
                 | Self::IdT64x32
                 | Self::IdT64x32Sb
                 | Self::IdGluT64x32
-                | Self::IdGluT64x32Sb,
+                | Self::IdGluT64x32Sb
+                | Self::FewT64x32Sb
+                | Self::FewIdT64x32Sb,
                 MmqArch::Gfx11Wmma | MmqArch::Gfx12Wmma,
             ) => (1, 1),
             (
@@ -250,11 +277,23 @@ impl MmqTileVariant {
         matches!(qtype, GgmlMmQuantType::Q4_1 | GgmlMmQuantType::Q4K | GgmlMmQuantType::Q5K)
     }
 
-    const fn y_has_half2_ds4(qtype: GgmlMmQuantType) -> bool {
-        matches!(
-            qtype,
-            GgmlMmQuantType::Q4_0 | GgmlMmQuantType::Q4_1 | GgmlMmQuantType::Q4K | GgmlMmQuantType::Q5K
-        )
+    const fn y_has_half2_ds4(self, qtype: GgmlMmQuantType) -> bool {
+        if self.is_few() {
+            // `mmq-few.cu:54`: `mmq_few_ds_layout` uses `DS4` (`half2(d, sum)`) only for `Q4_K`/`Q5_K`
+            // (keep `Q4_1` paired with `y_uses_ds4` so all `MMQ_ALL` modules emit valid SSA).
+            matches!(
+                qtype,
+                GgmlMmQuantType::Q4_1 | GgmlMmQuantType::Q4K | GgmlMmQuantType::Q5K
+            )
+        } else {
+            matches!(
+                qtype,
+                GgmlMmQuantType::Q4_0
+                    | GgmlMmQuantType::Q4_1
+                    | GgmlMmQuantType::Q4K
+                    | GgmlMmQuantType::Q5K
+            )
+        }
     }
 
     const fn y_uses_ds4(qtype: GgmlMmQuantType) -> bool {
@@ -300,6 +339,8 @@ impl MmqTileVariant {
                     | Self::IdT64x32Sb
                     | Self::IdGluT64x32Sb
                     | Self::T128x64Sb
+                    | Self::FewT64x32Sb
+                    | Self::FewIdT64x32Sb
             )
             && !((self.has_glu() || matches!(self, Self::T128x64))
                 && matches!(qtype, GgmlMmQuantType::Q6K))
@@ -375,8 +416,10 @@ pub struct DecodedGgmlMmqLaunch {
     pub split_k: u32,
     /// Number of `f32` elements to zero in `dst` before launching Split-K (`split_k > 1`).
     pub dst_clear_words: usize,
-    /// `true` when MoE routing (`ids_dst != 0 && tile_spec != 0`) is active.
+    /// `true` when MoE routing (`ids_dst != 0 && tile_spec != 0` or `pairs != 0`) is active.
     pub is_moe: bool,
+    /// `true` when `mul_mat_q_few` outputs `GGML_TYPE_BF16 (30)` rather than `GGML_TYPE_F32 (0)`.
+    pub is_bf16_dst: bool,
     /// Packed `128`-byte native kernarg buffer for [`ggml_mmq_kernel_name`].
     pub kernarg: [u8; GGML_MMQ_KERNARG_BYTES as usize],
 }
@@ -705,6 +748,281 @@ pub fn decode_ggml_mmq_launch_for_target(
         split_k,
         dst_clear_words,
         is_moe,
+        is_bf16_dst: false,
+        kernarg: ka,
+    })
+}
+
+fn read_le_i32(buf: &[u8], off: usize) -> Option<i32> {
+    Some(read_le_u32(buf, off)? as i32)
+}
+
+fn read_le_i64(buf: &[u8], off: usize) -> Option<i64> {
+    Some(read_le_u64(buf, off)? as i64)
+}
+
+fn byte_stride_to_blocks(byte_stride: i64, block_bytes: u32) -> Option<u32> {
+    let bb = i64::from(block_bytes);
+    if bb <= 0 || byte_stride < 0 || byte_stride % bb != 0 {
+        return None;
+    }
+    u32::try_from(byte_stride / bb).ok()
+}
+
+/// Decodes and validates an upstream `mul_mat_q_few` (`19`-arg `mmq-few.cu` ABI) launch.
+pub fn decode_ggml_mmq_few_launch(
+    parsed: ParsedGgmlMmqFewSymbol,
+    meta: &KernelMetadata,
+    grid_dim: [u32; 3],
+    ptx_kernargs: &[u8],
+) -> Option<DecodedGgmlMmqLaunch> {
+    decode_ggml_mmq_few_launch_for_target(parsed, meta, grid_dim, ptx_kernargs, 0, false)
+}
+
+/// Target-aware decoder for upstream `mul_mat_q_few` (`mmq-few.cu:735`, `19` args, `120` B).
+pub fn decode_ggml_mmq_few_launch_for_target(
+    parsed: ParsedGgmlMmqFewSymbol,
+    meta: &KernelMetadata,
+    grid_dim: [u32; 3],
+    ptx_kernargs: &[u8],
+    cu_count: u32,
+    is_cdna: bool,
+) -> Option<DecodedGgmlMmqLaunch> {
+    const EXPECTED_SIZES: [u32; 19] = [
+        8, 8, 8, 8, 8, 4, 4, 4, 8, 4, 4, 8, 4, 4, 8, 4, 1, 8, 4,
+    ];
+    let a = &meta.args;
+    if a.len() != EXPECTED_SIZES.len()
+        || !a.iter().zip(EXPECTED_SIZES).all(|(arg, sz)| arg.size == sz)
+        || !matches!(
+            parsed.qtype,
+            GgmlMmQuantType::Q8_0
+                | GgmlMmQuantType::Q4K
+                | GgmlMmQuantType::Q5K
+                | GgmlMmQuantType::Q6K
+                | GgmlMmQuantType::Iq4Xs
+        )
+    {
+        return None;
+    }
+    let x_ptr = read_le_u64(ptx_kernargs, a[0].offset as usize)?;
+    let y_ptr = read_le_u64(ptx_kernargs, a[1].offset as usize)?;
+    let y_scale = read_le_u64(ptx_kernargs, a[2].offset as usize)?;
+    let x_scale = read_le_u64(ptx_kernargs, a[3].offset as usize)?;
+    let dst_ptr = read_le_u64(ptx_kernargs, a[4].offset as usize)?;
+    let nunits_i32 = read_le_i32(ptx_kernargs, a[5].offset as usize)?;
+    let nrows_x_i32 = read_le_i32(ptx_kernargs, a[6].offset as usize)?;
+    let ncols_dst_i32 = read_le_i32(ptx_kernargs, a[7].offset as usize)?;
+    let stride_row_x_bytes = read_le_i64(ptx_kernargs, a[8].offset as usize)?;
+    let stride_col_dst_i32 = read_le_i32(ptx_kernargs, a[9].offset as usize)?;
+    let channel_ratio_i32 = read_le_i32(ptx_kernargs, a[10].offset as usize)?;
+    let stride_channel_x_bytes = read_le_i64(ptx_kernargs, a[11].offset as usize)?;
+    let stride_channel_dst_i32 = read_le_i32(ptx_kernargs, a[12].offset as usize)?;
+    let sample_ratio_i32 = read_le_i32(ptx_kernargs, a[13].offset as usize)?;
+    let stride_sample_x_bytes = read_le_i64(ptx_kernargs, a[14].offset as usize)?;
+    let stride_sample_dst_i32 = read_le_i32(ptx_kernargs, a[15].offset as usize)?;
+    let _x_is_constant = *ptx_kernargs.get(a[16].offset as usize)?;
+    let pairs_ptr = read_le_u64(ptx_kernargs, a[17].offset as usize)?;
+    let type_dst = read_le_u32(ptx_kernargs, a[18].offset as usize)?;
+
+    if x_ptr == 0
+        || y_ptr == 0
+        || dst_ptr == 0
+        || y_scale != 0
+        || x_scale != 0
+        || nunits_i32 <= 0
+        || nrows_x_i32 <= 0
+        || ncols_dst_i32 <= 0
+        || stride_col_dst_i32 < 0
+        || stride_channel_dst_i32 < 0
+        || stride_sample_dst_i32 < 0
+        || !matches!(type_dst, 0 | 30)
+    {
+        return None;
+    }
+    let is_bf16_dst = type_dst == 30;
+    let dst_align = if is_bf16_dst { 2u64 } else { 4u64 };
+    if !dst_ptr.is_multiple_of(dst_align) || !y_ptr.is_multiple_of(16) {
+        return None;
+    }
+
+    let nunits = nunits_i32 as u32;
+    let nrows_x = nrows_x_i32 as u32;
+    let ncols_dst = ncols_dst_i32 as u32;
+    let stride_col_dst = stride_col_dst_i32 as u32;
+    let stride_channel_dst = stride_channel_dst_i32 as u32;
+    let stride_sample_dst = stride_sample_dst_i32 as u32;
+
+    let block_bytes = parsed.qtype.block_bytes();
+    let stride_row_x = byte_stride_to_blocks(stride_row_x_bytes, block_bytes)?;
+    let stride_channel_x = byte_stride_to_blocks(stride_channel_x_bytes, block_bytes)?;
+    let stride_sample_x = byte_stride_to_blocks(stride_sample_x_bytes, block_bytes)?;
+
+    let ncols_x = nunits.checked_mul(256)?;
+    let qk = parsed.qtype.qk();
+    if qk == 0 || !ncols_x.is_multiple_of(qk) {
+        return None;
+    }
+    let k_blocks_x = ncols_x / qk;
+    let n_chunks = nunits.checked_mul(2)?;
+
+    let (variant, n_tiles_m, n_tiles_n, nchannels_y, nsamples_y, channel_ratio, sample_ratio, ncols_y) =
+        if parsed.has_ids {
+            if pairs_ptr == 0
+                || !pairs_ptr.is_multiple_of(4)
+                || parsed.ncg != 1
+                || parsed.nmt != 1
+                || grid_dim[1] == 0
+                || grid_dim[2] != 1
+            {
+                return None;
+            }
+            let n_tiles_m = nrows_x.div_ceil(MmqTileVariant::FewIdT64x32Sb.bm());
+            if n_tiles_m > 0xFFFF {
+                return None;
+            }
+            (
+                MmqTileVariant::FewIdT64x32Sb,
+                n_tiles_m,
+                grid_dim[1],
+                1u32,
+                1u32,
+                1u32,
+                1u32,
+                8u32,
+            )
+        } else {
+            if pairs_ptr != 0
+                || !(1..=3).contains(&parsed.ncg)
+                || ncols_dst > 24
+                || ncols_dst.div_ceil(8) != parsed.ncg
+                || channel_ratio_i32 <= 0
+                || sample_ratio_i32 <= 0
+                || grid_dim[1] == 0
+                || grid_dim[2] == 0
+            {
+                return None;
+            }
+            let n_tiles_m = nrows_x.div_ceil(MmqTileVariant::FewT64x32Sb.bm());
+            if n_tiles_m > 0xFFFF {
+                return None;
+            }
+            (
+                MmqTileVariant::FewT64x32Sb,
+                n_tiles_m,
+                1u32,
+                grid_dim[1],
+                grid_dim[2],
+                channel_ratio_i32 as u32,
+                sample_ratio_i32 as u32,
+                parsed.ncg * 8,
+            )
+        };
+
+    let base_ctas = n_tiles_m.saturating_mul(n_tiles_n);
+    let sk_cutoff = ((cu_count.saturating_mul(3)) / 4).max(1);
+    let cu_target = cu_count.saturating_mul(2);
+    let sk_min_chunks = std::env::var("AMDA_MMQ_SPLITK_MIN_CHUNKS")
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(16);
+    let split_k = if !parsed.has_ids
+        && !is_bf16_dst
+        && is_cdna
+        && cu_count > 0
+        && nchannels_y == 1
+        && nsamples_y == 1
+        && stride_col_dst >= nrows_x
+        && dst_ptr.is_multiple_of(4)
+        && base_ctas < sk_cutoff
+        && n_chunks >= sk_min_chunks
+        && std::env::var("AMDA_MMQ_DISABLE_SPLIT_K").as_deref() != Ok("1")
+    {
+        let chunk_cap = if n_chunks < 64 {
+            (n_chunks / 8).min(8)
+        } else {
+            (n_chunks / 32).min(8)
+        };
+        let sk = cu_target
+            .div_ceil(base_ctas.max(1))
+            .clamp(2, 8)
+            .min(chunk_cap);
+        if sk >= 2 && n_chunks >= sk * 2 {
+            sk
+        } else {
+            1
+        }
+    } else {
+        1
+    };
+    let dst_clear_words = if split_k > 1 {
+        ncols_dst
+            .saturating_sub(1)
+            .checked_mul(stride_col_dst)?
+            .checked_add(nrows_x)? as usize
+    } else {
+        0
+    };
+    let grid_z = if parsed.has_ids {
+        1
+    } else {
+        nchannels_y.checked_mul(nsamples_y)?.checked_mul(split_k)?
+    };
+    let ka_glu_op = if split_k > 1 { split_k << 16 } else { 0 };
+    let mut ka = pack_ggml_mmq_kernargs(
+        x_ptr,
+        0,
+        y_ptr,
+        dst_ptr,
+        k_blocks_x,
+        nrows_x,
+        ncols_dst,
+        stride_row_x,
+        ncols_y,
+        stride_col_dst,
+        channel_ratio,
+        nchannels_y,
+        stride_channel_x,
+        0,
+        stride_channel_dst,
+        sample_ratio,
+        stride_sample_x,
+        0,
+        stride_sample_dst,
+        n_tiles_m,
+        if parsed.has_ids { 1 } else { n_tiles_n },
+        ka_glu_op,
+        0.0,
+    );
+    if parsed.has_ids {
+        ka[104..112].copy_from_slice(&pairs_ptr.to_le_bytes());
+    }
+    ka[124..128].copy_from_slice(&u32::from(is_bf16_dst).to_le_bytes());
+
+    Some(DecodedGgmlMmqLaunch {
+        variant,
+        qtype: parsed.qtype,
+        grid_dim: [n_tiles_m, n_tiles_n, grid_z],
+        block_dim: [GGML_MMQ_THREADS, 1, 1],
+        dst_ptr,
+        tmp_fixup_ptr: 0,
+        x_ptr,
+        x_gate_ptr: 0,
+        y_ptr,
+        ncols_x,
+        nrows_x,
+        ncols_dst,
+        stride_row_x,
+        stride_col_dst,
+        nchannels_y,
+        nsamples_y,
+        stride_sample_y: 0,
+        stride_channel_y: 0,
+        ncols_y,
+        split_k,
+        dst_clear_words,
+        is_moe: parsed.has_ids,
+        is_bf16_dst,
         kernarg: ka,
     })
 }
@@ -985,6 +1303,8 @@ fn emit_mmq_kernel(
             | MmqTileVariant::T64x64Sb
             | MmqTileVariant::IdT64x32Sb
             | MmqTileVariant::IdGluT64x32Sb
+            | MmqTileVariant::FewT64x32Sb
+            | MmqTileVariant::FewIdT64x32Sb
     ) || (variant == MmqTileVariant::T128x64Sb
         && variant.total_lds_bytes(arch, qtype) <= 32_768))
         && arch == MmqArch::CdnaMfma
@@ -1020,8 +1340,55 @@ fn emit_mmq_kernel(
             || matches!(variant, MmqTileVariant::T128x64 | MmqTileVariant::T128x64Sb))
             && qtype == GgmlMmQuantType::Q6K);
 
-    // Entry: guard empty M/N so row-0/col-0 are valid for branchless loads, then WGM=8 swizzle or MoE tile_spec
-    if variant.is_moe() {
+    // Entry: guard empty M/N so row-0/col-0 are valid for branchless loads, then WGM=8 swizzle or MoE tile_spec / pairs
+    let mut few_batch_z_var: Option<&'static str> = None;
+    if variant == MmqTileVariant::FewIdT64x32Sb {
+        let _ = write!(
+            out,
+            "entry:\n\
+             \x20 %m_zero = icmp eq i32 %nrows_x, 0\n\
+             \x20 %n_zero = icmp eq i32 %ncols_dst, 0\n\
+             \x20 %empty_mn = or i1 %m_zero, %n_zero\n\
+             \x20 br i1 %empty_mn, label %exit_ret, label %entry_ok\n\n\
+             entry_ok:\n\
+             \x20 %tid = call i32 @llvm.amdgcn.workitem.id.x()\n\
+             \x20 %bidx = call i32 @llvm.amdgcn.workgroup.id.x()\n\
+             \x20 %bidy = call i32 @llvm.amdgcn.workgroup.id.y()\n\
+             \x20 %bidy64 = zext i32 %bidy to i64\n\
+             \x20 %pair_off = mul i64 %bidy64, 10\n\
+             \x20 %pair_p = getelementptr inbounds i32, ptr addrspace(1) %ids_dst_ptr, i64 %pair_off\n\
+             \x20 %expert = load i32, ptr addrspace(1) %pair_p, align 4\n\
+             \x20 %jsup_p = getelementptr inbounds i32, ptr addrspace(1) %pair_p, i64 1\n\
+             \x20 %j_sup = load i32, ptr addrspace(1) %jsup_p, align 4\n\
+             \x20 %has_cols = icmp sgt i32 %j_sup, 0\n\
+             \x20 br i1 %has_cols, label %moe_active, label %exit_ret\n\n\
+             moe_active:\n\
+             \x20 %tid_in_bn = icmp ult i32 %tid, %j_sup\n\
+             \x20 br i1 %tid_in_bn, label %moe_load_id, label %moe_after_id\n\n\
+             moe_load_id:\n\
+             \x20 %tid64 = zext i32 %tid to i64\n\
+             \x20 %e_off = add i64 %tid64, 2\n\
+             \x20 %id_gp = getelementptr inbounds i32, ptr addrspace(1) %pair_p, i64 %e_off\n\
+             \x20 %id_val = load i32, ptr addrspace(1) %id_gp, align 4\n\
+             \x20 %id_lp = getelementptr inbounds i32, ptr addrspace(3) @{kname}.lds_ids, i32 %tid\n\
+             \x20 store i32 %id_val, ptr addrspace(3) %id_lp, align 4\n\
+             \x20 br label %moe_after_id\n\n\
+             moe_after_id:\n\
+             \x20 fence syncscope(\"workgroup\") release\n\
+             \x20 call void @llvm.amdgcn.s.barrier()\n\
+             \x20 fence syncscope(\"workgroup\") acquire\n\
+             \x20 %row_base = mul i32 %bidx, {bm}\n\
+             \x20 %col_base = add i32 0, 0\n\
+             \x20 %sub_high = add i32 %j_sup, 0\n\
+             \x20 %exp64 = sext i32 %expert to i64\n\
+             \x20 %srx64 = zext i32 %stride_row_x to i64\n\
+             \x20 %scx64 = zext i32 %stride_channel_x to i64\n\
+             \x20 %x_batch_blk = mul i64 %exp64, %scx64\n\
+             \x20 %scd64 = zext i32 %stride_col_dst to i64\n\
+             \x20 %scdst64 = zext i32 %stride_channel_dst to i64\n\
+             \x20 %dst_batch = add i64 0, 0\n"
+        );
+    } else if variant.is_moe() {
         let _ = write!(
             out,
             "entry:\n\
@@ -1277,6 +1644,9 @@ fn emit_mmq_kernel(
         } else {
             "%bidz"
         };
+        if variant.is_few() {
+            few_batch_z_var = Some(batch_z_var);
+        }
         let _ = write!(
             out,
             "  %wt = udiv i32 {batch_z_var}, %nchannels_y\n\
@@ -1297,7 +1667,7 @@ fn emit_mmq_kernel(
              \x20 %ssy64 = zext i32 %stride_sample_y to i64\n\
              \x20 %yo_w = mul i64 %wt64, %ssy64\n\
              \x20 %yo_z = mul i64 %zt64, %scy64\n\
-             \x20 %y_batch_i32 = add i64 %yo_w, %yo_z\n\
+             \x20 %y_batch_i32_std = add i64 %yo_w, %yo_z\n\
              \x20 %scd64 = zext i32 %stride_col_dst to i64\n\
              \x20 %scdst64 = zext i32 %stride_channel_dst to i64\n\
              \x20 %ssdst64 = zext i32 %stride_sample_dst to i64\n\
@@ -1305,6 +1675,9 @@ fn emit_mmq_kernel(
              \x20 %do_z = mul i64 %zt64, %scdst64\n\
              \x20 %dst_batch = add i64 %do_w, %do_z\n"
         );
+        if !variant.is_few() {
+            out.push_str("  %y_batch_i32 = add i64 %y_batch_i32_std, 0\n");
+        }
     }
 
     let kchunks_expr = match qtype {
@@ -1316,6 +1689,30 @@ fn emit_mmq_kernel(
         }
     };
     out.push_str(kchunks_expr);
+    if variant.is_few() {
+        out.push_str(
+            "  %nunits = lshr i32 %nchunks, 1\n\
+             \x20 %nunits64 = zext i32 %nunits to i64\n",
+        );
+        if variant == MmqTileVariant::FewIdT64x32Sb {
+            out.push_str(
+                "  %ncg64 = add i64 1, 0\n\
+                 \x20 %y_bu = mul i64 %bidy64, %nunits64\n\
+                 \x20 %y_batch_i32 = mul i64 %y_bu, 576\n",
+            );
+        } else {
+            let bz = few_batch_z_var.unwrap_or("%bidz");
+            let _ = write!(
+                out,
+                "  %ncg = lshr i32 %ncols_y, 3\n\
+                 \x20 %ncg64 = zext i32 %ncg to i64\n\
+                 \x20 %fbz64 = zext i32 {bz} to i64\n\
+                 \x20 %y_bu0 = mul i64 %fbz64, %nunits64\n\
+                 \x20 %y_bu1 = mul i64 %y_bu0, %ncg64\n\
+                 \x20 %y_batch_i32 = mul i64 %y_bu1, 576\n"
+            );
+        }
+    }
 
     // Wave / lane mapping (matches `tile.rs` exact hardware MFMA/WMMA operand layouts)
     match arch {
@@ -1404,7 +1801,7 @@ fn emit_mmq_kernel(
             entry_zero_pred
         };
         // Prologue: prefetch first chunk (`kb_init_var`) and commit to stage `0`
-        let yf_pre = emit_prefetch_y_tile(out, "pre", kb_init_var, bn, col_limit_var);
+        let yf_pre = emit_prefetch_y_tile(out, "pre", variant, kb_init_var, bn, col_limit_var);
         let xf_pre_up = emit_prefetch_x_tile(out, "pre_u", qtype, bm, "%x_ptr", kb_init_var);
         let xf_pre_gt = if variant.has_glu() {
             Some(emit_prefetch_x_tile(
@@ -1418,7 +1815,7 @@ fn emit_mmq_kernel(
         } else {
             None
         };
-        emit_store_y_tile(out, &kname, "pre_ys", qtype, bn, "0", "0", &yf_pre);
+        emit_store_y_tile(out, &kname, "pre_ys", variant, qtype, bn, "0", "0", &yf_pre);
         emit_store_x_tile(out, &kname, "pre_us", qtype, bm, "", "0", "0", "0", &xf_pre_up);
         if let Some(ref xf_gt) = xf_pre_gt {
             emit_store_x_tile(out, &kname, "pre_gs", qtype, bm, "_g", "0", "0", "0", xf_gt);
@@ -1461,7 +1858,7 @@ fn emit_mmq_kernel(
              \x20 br i1 %has_next, label %kloop_pf, label %kloop_cmp\n\n\
              kloop_pf:\n"
         );
-        let yf_pf = emit_prefetch_y_tile(out, "pf", "%kb_next", bn, col_limit_var);
+        let yf_pf = emit_prefetch_y_tile(out, "pf", variant, "%kb_next", bn, col_limit_var);
         let xf_pf_up = emit_prefetch_x_tile(out, "pf_u", qtype, bm, "%x_ptr", "%kb_next");
         let xf_pf_gt = if variant.has_glu() {
             Some(emit_prefetch_x_tile(
@@ -1534,7 +1931,7 @@ fn emit_mmq_kernel(
              \x20 %w_b = select i1 %stg_w, i32 {lds_b_sz}, i32 0\n\
              \x20 %w_db = select i1 %stg_w, i32 {lds_db_sz}, i32 0\n"
         );
-        emit_store_y_tile(out, &kname, "pf_ys", qtype, bn, "%w_db", "%w_b", &yf_cmp);
+        emit_store_y_tile(out, &kname, "pf_ys", variant, qtype, bn, "%w_db", "%w_b", &yf_cmp);
         emit_store_x_tile(
             out, &kname, "pf_us", qtype, bm, "", "%w_a", "%w_da", "%w_ma", &xf_cmp_up,
         );
@@ -1581,7 +1978,7 @@ fn emit_mmq_kernel(
             entry_zero_pred
         };
         // Prologue: prefetch first chunk (`kb_init_var`) into VGPRs and commit to stage `0`
-        let yf = emit_prefetch_y_tile(out, "sb", kb_init_var, bn, col_limit_var);
+        let yf = emit_prefetch_y_tile(out, "sb", variant, kb_init_var, bn, col_limit_var);
         let xf_up = emit_prefetch_x_tile(out, "sb_u", qtype, bm, "%x_ptr", kb_init_var);
         let xf_gt = if variant.has_glu() {
             Some(emit_prefetch_x_tile(
@@ -1595,7 +1992,7 @@ fn emit_mmq_kernel(
         } else {
             None
         };
-        emit_store_y_tile(out, &kname, "sb_ys", qtype, bn, "0", "0", &yf);
+        emit_store_y_tile(out, &kname, "sb_ys", variant, qtype, bn, "0", "0", &yf);
         emit_store_x_tile(out, &kname, "sb_us", qtype, bm, "", "0", "0", "0", &xf_up);
         if let Some(ref xf_g) = xf_gt {
             emit_store_x_tile(out, &kname, "sb_gs", qtype, bm, "_g", "0", "0", "0", xf_g);
@@ -1632,7 +2029,7 @@ fn emit_mmq_kernel(
              \x20 br i1 %has_next, label %kloop_pf, label %kloop_cmp\n\n\
              kloop_pf:\n"
         );
-        let yf_pf = emit_prefetch_y_tile(out, "pf", "%kb_next", bn, col_limit_var);
+        let yf_pf = emit_prefetch_y_tile(out, "pf", variant, "%kb_next", bn, col_limit_var);
         let xf_pf_up = emit_prefetch_x_tile(out, "pf_u", qtype, bm, "%x_ptr", "%kb_next");
         let xf_pf_gt = if variant.has_glu() {
             Some(emit_prefetch_x_tile(
@@ -1797,7 +2194,7 @@ fn emit_mmq_kernel(
              \x20 call void @llvm.amdgcn.s.barrier()\n\
              \x20 fence syncscope(\"workgroup\") acquire\n",
         );
-        emit_store_y_tile(out, &kname, "pf_ys", qtype, bn, "0", "0", &yf_cmp);
+        emit_store_y_tile(out, &kname, "pf_ys", variant, qtype, bn, "0", "0", &yf_cmp);
         emit_store_x_tile(
             out, &kname, "pf_us", qtype, bm, "", "0", "0", "0", &xf_cmp_up,
         );
@@ -1846,16 +2243,21 @@ struct YPrefetch {
     ys_raw: String,
     ys_li: String,
     ys_guard: bool,
+    scatter_few: bool,
     yq: Vec<(String, String)>,
 }
 
 fn emit_prefetch_y_tile(
     out: &mut String,
     pfx: &str,
+    variant: MmqTileVariant,
     kb_var: &str,
     bn: u32,
     col_limit_var: &str,
 ) -> YPrefetch {
+    if variant.is_few() {
+        return emit_prefetch_y_tile_few(out, pfx, kb_var, bn, col_limit_var);
+    }
     let n_sc = bn * 4;
     let ys_guard = n_sc < GGML_MMQ_THREADS;
     let _ = write!(
@@ -1922,7 +2324,91 @@ fn emit_prefetch_y_tile(
         ys_raw: format!("%{pfx}_ys_raw"),
         ys_li: format!("%{pfx}_ys_li"),
         ys_guard,
+        scatter_few: false,
         yq,
+    }
+}
+
+fn emit_prefetch_y_tile_few(
+    out: &mut String,
+    pfx: &str,
+    kb_var: &str,
+    bn: u32,
+    col_limit_var: &str,
+) -> YPrefetch {
+    debug_assert_eq!(bn, 32);
+    let _ = write!(
+        out,
+        "  %{pfx}_iu = lshr i32 {kb_var}, 1\n\
+         \x20 %{pfx}_hu = and i32 {kb_var}, 1\n\
+         \x20 %{pfx}_iu64 = zext i32 %{pfx}_iu to i64\n\
+         \x20 %{pfx}_iu_ncg = mul i64 %{pfx}_iu64, %ncg64\n\
+         \x20 %{pfx}_ys_col = lshr i32 %tid, 2\n\
+         \x20 %{pfx}_ys_ks = and i32 %tid, 3\n\
+         \x20 %{pfx}_ys_in = icmp ult i32 %tid, 128\n\
+         \x20 %{pfx}_ys_c_ok = icmp ult i32 %{pfx}_ys_col, {col_limit_var}\n\
+         \x20 %{pfx}_ys_ok = and i1 %{pfx}_ys_in, %{pfx}_ys_c_ok\n\
+         \x20 %{pfx}_ys_li0 = mul i32 %{pfx}_ys_ks, {bn}\n\
+         \x20 %{pfx}_ys_li = add i32 %{pfx}_ys_li0, %{pfx}_ys_col\n\
+         \x20 %{pfx}_ys_hu4 = shl i32 %{pfx}_hu, 2\n\
+         \x20 %{pfx}_ys_s = or i32 %{pfx}_ys_hu4, %{pfx}_ys_ks\n\
+         \x20 %{pfx}_ys_cg = lshr i32 %{pfx}_ys_col, 3\n\
+         \x20 %{pfx}_ys_g = and i32 %{pfx}_ys_col, 7\n\
+         \x20 %{pfx}_ys_cg_s = select i1 %{pfx}_ys_ok, i32 %{pfx}_ys_cg, i32 0\n\
+         \x20 %{pfx}_ys_g_s = select i1 %{pfx}_ys_ok, i32 %{pfx}_ys_g, i32 0\n\
+         \x20 %{pfx}_ys_s_s = select i1 %{pfx}_ys_ok, i32 %{pfx}_ys_s, i32 0\n\
+         \x20 %{pfx}_ys_cg64 = zext i32 %{pfx}_ys_cg_s to i64\n\
+         \x20 %{pfx}_ys_fidx = add i64 %{pfx}_iu_ncg, %{pfx}_ys_cg64\n\
+         \x20 %{pfx}_ys_fbase = mul i64 %{pfx}_ys_fidx, 576\n\
+         \x20 %{pfx}_ys_gh = lshr i32 %{pfx}_ys_g_s, 1\n\
+         \x20 %{pfx}_ys_gh16 = shl i32 %{pfx}_ys_gh, 4\n\
+         \x20 %{pfx}_ys_s2 = shl i32 %{pfx}_ys_s_s, 1\n\
+         \x20 %{pfx}_ys_go = and i32 %{pfx}_ys_g_s, 1\n\
+         \x20 %{pfx}_ys_so0 = add i32 %{pfx}_ys_gh16, %{pfx}_ys_s2\n\
+         \x20 %{pfx}_ys_so1 = add i32 %{pfx}_ys_so0, %{pfx}_ys_go\n\
+         \x20 %{pfx}_ys_so = add i32 %{pfx}_ys_so1, 512\n\
+         \x20 %{pfx}_ys_so64 = zext i32 %{pfx}_ys_so to i64\n\
+         \x20 %{pfx}_ys_gi = add i64 %{pfx}_ys_fbase, %{pfx}_ys_so64\n\
+         \x20 %{pfx}_ys_gp = getelementptr inbounds i32, ptr addrspace(1) %y_base_p, i64 %{pfx}_ys_gi\n\
+         \x20 %{pfx}_ys_lv = load i32, ptr addrspace(1) %{pfx}_ys_gp, align 4\n\
+         \x20 %{pfx}_ys_raw = select i1 %{pfx}_ys_ok, i32 %{pfx}_ys_lv, i32 0\n\
+         \x20 %{pfx}_yq_col = lshr i32 %tid, 3\n\
+         \x20 %{pfx}_yq_cg = lshr i32 %{pfx}_yq_col, 3\n\
+         \x20 %{pfx}_yq_g = and i32 %{pfx}_yq_col, 7\n\
+         \x20 %{pfx}_yq_ikl0 = lshr i32 %tid, 2\n\
+         \x20 %{pfx}_yq_ikl = and i32 %{pfx}_yq_ikl0, 1\n\
+         \x20 %{pfx}_yq_t4 = and i32 %tid, 3\n\
+         \x20 %{pfx}_yq_hu2 = shl i32 %{pfx}_hu, 1\n\
+         \x20 %{pfx}_yq_ik = or i32 %{pfx}_yq_hu2, %{pfx}_yq_ikl\n\
+         \x20 %{pfx}_yq_ok = icmp ult i32 %{pfx}_yq_col, {col_limit_var}\n\
+         \x20 %{pfx}_yq_cg_s = select i1 %{pfx}_yq_ok, i32 %{pfx}_yq_cg, i32 0\n\
+         \x20 %{pfx}_yq_g_s = select i1 %{pfx}_yq_ok, i32 %{pfx}_yq_g, i32 0\n\
+         \x20 %{pfx}_yq_ik_s = select i1 %{pfx}_yq_ok, i32 %{pfx}_yq_ik, i32 0\n\
+         \x20 %{pfx}_yq_t4_s = select i1 %{pfx}_yq_ok, i32 %{pfx}_yq_t4, i32 0\n\
+         \x20 %{pfx}_yq_cg64 = zext i32 %{pfx}_yq_cg_s to i64\n\
+         \x20 %{pfx}_yq_fidx = add i64 %{pfx}_iu_ncg, %{pfx}_yq_cg64\n\
+         \x20 %{pfx}_yq_fbase = mul i64 %{pfx}_yq_fidx, 576\n\
+         \x20 %{pfx}_yq_ik128 = shl i32 %{pfx}_yq_ik_s, 7\n\
+         \x20 %{pfx}_yq_g16 = shl i32 %{pfx}_yq_g_s, 4\n\
+         \x20 %{pfx}_yq_t4_4 = shl i32 %{pfx}_yq_t4_s, 2\n\
+         \x20 %{pfx}_yq_qo0 = add i32 %{pfx}_yq_ik128, %{pfx}_yq_g16\n\
+         \x20 %{pfx}_yq_qo = add i32 %{pfx}_yq_qo0, %{pfx}_yq_t4_4\n\
+         \x20 %{pfx}_yq_qo64 = zext i32 %{pfx}_yq_qo to i64\n\
+         \x20 %{pfx}_yq_gi = add i64 %{pfx}_yq_fbase, %{pfx}_yq_qo64\n\
+         \x20 %{pfx}_yq_gp = getelementptr inbounds i32, ptr addrspace(1) %y_base_p, i64 %{pfx}_yq_gi\n\
+         \x20 %{pfx}_yq_lv = load <4 x i32>, ptr addrspace(1) %{pfx}_yq_gp, align 16\n\
+         \x20 %{pfx}_yq_v = select i1 %{pfx}_yq_ok, <4 x i32> %{pfx}_yq_lv, <4 x i32> zeroinitializer\n\
+         \x20 %{pfx}_yq_cs = mul i32 %{pfx}_yq_col, {LDS_ROW_STRIDE_I32}\n\
+         \x20 %{pfx}_yq_ikl16 = shl i32 %{pfx}_yq_ikl, 4\n\
+         \x20 %{pfx}_yq_li0 = add i32 %{pfx}_yq_cs, %{pfx}_yq_ikl16\n\
+         \x20 %{pfx}_yq_li = add i32 %{pfx}_yq_li0, %{pfx}_yq_t4\n"
+    );
+    YPrefetch {
+        ys_raw: format!("%{pfx}_ys_raw"),
+        ys_li: format!("%{pfx}_ys_li"),
+        ys_guard: true,
+        scatter_few: true,
+        yq: vec![(format!("%{pfx}_yq_li"), format!("%{pfx}_yq_v"))],
     }
 }
 
@@ -1952,6 +2438,7 @@ fn emit_y_prefetch_phis(
         ys_raw: format!("%{pfx}_ys_raw"),
         ys_li: format!("%{pfx}_ys_li"),
         ys_guard: pf.ys_guard,
+        scatter_few: pf.scatter_few,
         yq,
     }
 }
@@ -1961,6 +2448,7 @@ fn emit_store_y_tile(
     out: &mut String,
     kname: &str,
     pfx: &str,
+    variant: MmqTileVariant,
     qtype: GgmlMmQuantType,
     bn: u32,
     db_off_var: &str,
@@ -1977,7 +2465,7 @@ fn emit_store_y_tile(
         );
     }
     let _ = writeln!(out, "  %{pfx}_ys_idx = add i32 {}, {db_off_var}", yf.ys_li);
-    if MmqTileVariant::y_has_half2_ds4(qtype) {
+    if variant.y_has_half2_ds4(qtype) {
         let _ = write!(
             out,
             "  %{pfx}_ys_lo16 = trunc i32 {} to i16\n\
@@ -2011,13 +2499,29 @@ fn emit_store_y_tile(
     if yf.ys_guard {
         let _ = write!(out, "  br label %{pfx}_yst_done\n\n{pfx}_yst_done:\n");
     }
-    for (i, (li, val)) in yf.yq.iter().enumerate() {
-        let _ = write!(
-            out,
-            "  %{pfx}_yqi_{i} = add i32 {li}, {b_off_var}\n\
-             \x20 %{pfx}_yqp_{i} = getelementptr inbounds i32, ptr addrspace(3) @{kname}.lds_b, i32 %{pfx}_yqi_{i}\n\
-             \x20 store <4 x i32> {val}, ptr addrspace(3) %{pfx}_yqp_{i}, align 16\n"
-        );
+    if yf.scatter_few {
+        for (i, (li, val)) in yf.yq.iter().enumerate() {
+            let _ = writeln!(out, "  %{pfx}_yqb_{i} = add i32 {li}, {b_off_var}");
+            for e in 0..4u32 {
+                let off = e * 4;
+                let _ = write!(
+                    out,
+                    "  %{pfx}_yqv_{i}_{e} = extractelement <4 x i32> {val}, i32 {e}\n\
+                     \x20 %{pfx}_yqi_{i}_{e} = add i32 %{pfx}_yqb_{i}, {off}\n\
+                     \x20 %{pfx}_yqp_{i}_{e} = getelementptr inbounds i32, ptr addrspace(3) @{kname}.lds_b, i32 %{pfx}_yqi_{i}_{e}\n\
+                     \x20 store i32 %{pfx}_yqv_{i}_{e}, ptr addrspace(3) %{pfx}_yqp_{i}_{e}, align 4\n"
+                );
+            }
+        }
+    } else {
+        for (i, (li, val)) in yf.yq.iter().enumerate() {
+            let _ = write!(
+                out,
+                "  %{pfx}_yqi_{i} = add i32 {li}, {b_off_var}\n\
+                 \x20 %{pfx}_yqp_{i} = getelementptr inbounds i32, ptr addrspace(3) @{kname}.lds_b, i32 %{pfx}_yqi_{i}\n\
+                 \x20 store <4 x i32> {val}, ptr addrspace(3) %{pfx}_yqp_{i}, align 16\n"
+            );
+        }
     }
 }
 
@@ -3644,6 +4148,13 @@ fn emit_epilogue(
 
     let can_vec4 = matches!(arch, MmqArch::CdnaMfma | MmqArch::Gfx12Wmma)
         && acc_lanes.is_multiple_of(4);
+    if variant.is_few() {
+        out.push_str(
+            "  %ep_bf16_bit = and i32 %_moe_pad, 1\n\
+             \x20 %ep_is_bf16 = icmp ne i32 %ep_bf16_bit, 0\n\
+             \x20 %ep_not_bf16 = icmp eq i32 %ep_bf16_bit, 0\n",
+        );
+    }
     if can_vec4 {
         let _ = write!(
             out,
@@ -3665,6 +4176,10 @@ fn emit_epilogue(
                  \x20 %ep_vec4_2 = and i1 %ep_vec4_1, %ep_db_aok\n",
             );
             cur_cond = "%ep_vec4_2";
+        }
+        if variant.is_few() {
+            let _ = writeln!(out, "  %ep_vec4_nb = and i1 {cur_cond}, %ep_not_bf16");
+            cur_cond = "%ep_vec4_nb";
         }
         if supports_split_k {
             let _ = write!(
@@ -3706,12 +4221,25 @@ fn emit_epilogue(
                  epc_{ni}_body:\n"
             );
         }
-        let _ = write!(
-            out,
-            "  %epc_{ni}_c64 = zext i32 %epc_{ni}_c to i64\n\
-             \x20 %epc_{ni}_co = mul i64 %epc_{ni}_c64, %scd64\n\
-             \x20 %epc_{ni}_col_base = add i64 %dst_batch, %epc_{ni}_co\n"
-        );
+        if variant == MmqTileVariant::FewIdT64x32Sb {
+            let _ = write!(
+                out,
+                "  %epc_{ni}_tok = udiv i32 %epc_{ni}_c, %ncols_dst\n\
+                 \x20 %epc_{ni}_slot = urem i32 %epc_{ni}_c, %ncols_dst\n\
+                 \x20 %epc_{ni}_tok64 = zext i32 %epc_{ni}_tok to i64\n\
+                 \x20 %epc_{ni}_slot64 = zext i32 %epc_{ni}_slot to i64\n\
+                 \x20 %epc_{ni}_to = mul i64 %epc_{ni}_tok64, %scdst64\n\
+                 \x20 %epc_{ni}_so = mul i64 %epc_{ni}_slot64, %scd64\n\
+                 \x20 %epc_{ni}_col_base = add i64 %epc_{ni}_to, %epc_{ni}_so\n"
+            );
+        } else {
+            let _ = write!(
+                out,
+                "  %epc_{ni}_c64 = zext i32 %epc_{ni}_c to i64\n\
+                 \x20 %epc_{ni}_co = mul i64 %epc_{ni}_c64, %scd64\n\
+                 \x20 %epc_{ni}_col_base = add i64 %dst_batch, %epc_{ni}_co\n"
+            );
+        }
 
         for mi in 0..sub_m {
             let tm = mi * 16;
@@ -3789,8 +4317,31 @@ fn emit_epilogue(
                         let _ = write!(
                             out,
                             "  %{p}_r64 = zext i32 %{p}_r to i64\n\
-                             \x20 %{p}_di = add i64 %epc_{ni}_col_base, %{p}_r64\n\
-                             \x20 %{p}_dp = getelementptr inbounds float, ptr addrspace(1) %dst_ptr, i64 %{p}_di\n"
+                             \x20 %{p}_di = add i64 %epc_{ni}_col_base, %{p}_r64\n"
+                        );
+                        if variant.is_few() {
+                            let _ = write!(
+                                out,
+                                "  br i1 %ep_is_bf16, label %{p}_bf16_st, label %{p}_f32_st\n\n\
+                                 {p}_bf16_st:\n\
+                                 \x20 %{p}_bfb = bitcast float {out_val} to i32\n\
+                                 \x20 %{p}_bfla = lshr i32 %{p}_bfb, 16\n\
+                                 \x20 %{p}_bflsb = and i32 %{p}_bfla, 1\n\
+                                 \x20 %{p}_bfra = add i32 %{p}_bfb, 32767\n\
+                                 \x20 %{p}_bfr = add i32 %{p}_bfra, %{p}_bflsb\n\
+                                 \x20 %{p}_bfnan = fcmp uno float {out_val}, 0.0\n\
+                                 \x20 %{p}_bfq = select i1 %{p}_bfnan, i32 2143289344, i32 %{p}_bfr\n\
+                                 \x20 %{p}_bfs = lshr i32 %{p}_bfq, 16\n\
+                                 \x20 %{p}_bf16 = trunc i32 %{p}_bfs to i16\n\
+                                 \x20 %{p}_bfdp = getelementptr inbounds i16, ptr addrspace(1) %dst_ptr, i64 %{p}_di\n\
+                                 \x20 store i16 %{p}_bf16, ptr addrspace(1) %{p}_bfdp, align 2\n\
+                                 \x20 br label %{p}_nx\n\n\
+                                 {p}_f32_st:\n"
+                            );
+                        }
+                        let _ = writeln!(
+                            out,
+                            "  %{p}_dp = getelementptr inbounds float, ptr addrspace(1) %dst_ptr, i64 %{p}_di"
                         );
                         if supports_split_k {
                             let _ = write!(
@@ -3845,8 +4396,31 @@ fn emit_epilogue(
                     let _ = write!(
                         out,
                         "  %{p}_r64 = zext i32 %{p}_r to i64\n\
-                         \x20 %{p}_di = add i64 %epc_{ni}_col_base, %{p}_r64\n\
-                         \x20 %{p}_dp = getelementptr inbounds float, ptr addrspace(1) %dst_ptr, i64 %{p}_di\n\
+                         \x20 %{p}_di = add i64 %epc_{ni}_col_base, %{p}_r64\n"
+                    );
+                    if variant.is_few() {
+                        let _ = write!(
+                            out,
+                            "  br i1 %ep_is_bf16, label %{p}_bf16_st, label %{p}_f32_st\n\n\
+                             {p}_bf16_st:\n\
+                             \x20 %{p}_bfb = bitcast float {out_val} to i32\n\
+                             \x20 %{p}_bfla = lshr i32 %{p}_bfb, 16\n\
+                             \x20 %{p}_bflsb = and i32 %{p}_bfla, 1\n\
+                             \x20 %{p}_bfra = add i32 %{p}_bfb, 32767\n\
+                             \x20 %{p}_bfr = add i32 %{p}_bfra, %{p}_bflsb\n\
+                             \x20 %{p}_bfnan = fcmp uno float {out_val}, 0.0\n\
+                             \x20 %{p}_bfq = select i1 %{p}_bfnan, i32 2143289344, i32 %{p}_bfr\n\
+                             \x20 %{p}_bfs = lshr i32 %{p}_bfq, 16\n\
+                             \x20 %{p}_bf16 = trunc i32 %{p}_bfs to i16\n\
+                             \x20 %{p}_bfdp = getelementptr inbounds i16, ptr addrspace(1) %dst_ptr, i64 %{p}_di\n\
+                             \x20 store i16 %{p}_bf16, ptr addrspace(1) %{p}_bfdp, align 2\n\
+                             \x20 br label %{p}_nx\n\n\
+                             {p}_f32_st:\n"
+                        );
+                    }
+                    let _ = write!(
+                        out,
+                        "  %{p}_dp = getelementptr inbounds float, ptr addrspace(1) %dst_ptr, i64 %{p}_di\n\
                          \x20 store float {out_val}, ptr addrspace(1) %{p}_dp, align 4\n\
                          \x20 br label %{p}_nx\n\n\
                          {p}_nx:\n"
@@ -5279,5 +5853,197 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn mmq_few_y_frag_swizzle_matches_quantize_mmq_few_store_cpu_ref() {
+        // Simulate `quantize_mmq_few_store` (`quantize.cu:794`) into one 576-i32 unit (`144 int4`s),
+        // then simulate `emit_prefetch_y_tile_few` + `scatter_few` LDS writes (`kb = 0, 1`),
+        // verifying every `(col, sub-block, word)` and every `ds` word lands at the exact `lds_b`/`lds_db` index.
+        let mut yg = vec![0u32; 576];
+        for g in 0..8usize {
+            for s in 0..8usize {
+                for w in 0..8usize {
+                    let k = w * 4;
+                    let q_val = ((g as u32) << 16) | ((s as u32) << 8) | (w as u32);
+                    let int4_idx = (s / 2) * 32 + 4 * g + (k % 16) / 4;
+                    let sub_i32 = 2 * (s % 2) + k / 16;
+                    yg[int4_idx * 4 + sub_i32] = q_val;
+                }
+                let ds_int4 = 4 * 32 + 4 * (g / 2) + s / 2;
+                let ds_sub = 2 * (s % 2) + (g % 2);
+                yg[ds_int4 * 4 + ds_sub] = 0xD000_0000 | ((g as u32) << 8) | (s as u32);
+            }
+        }
+
+        for hu in 0..2usize {
+            let mut lds_b = vec![u32::MAX; 32 * LDS_ROW_STRIDE_I32 as usize];
+            let mut lds_db = vec![u32::MAX; 4 * 32];
+            for tid in 0..256usize {
+                // Scales (`tid < 128`, `col < 8`)
+                let ys_col = tid >> 2;
+                let ys_ks = tid & 3;
+                if tid < 128 && ys_col < 8 {
+                    let ys_li = ys_ks * 32 + ys_col;
+                    let s = (hu << 2) | ys_ks;
+                    let g = ys_col & 7;
+                    let so = 512 + ((g >> 1) << 4) + (s << 1) + (g & 1);
+                    lds_db[ys_li] = yg[so];
+                }
+                // Quants (`col < 8`)
+                let yq_col = tid >> 3;
+                let yq_ikl = (tid >> 2) & 1;
+                let yq_t4 = tid & 3;
+                if yq_col < 8 {
+                    let g = yq_col & 7;
+                    let ik = (hu << 1) | yq_ikl;
+                    let qo = (ik << 7) + (g << 4) + (yq_t4 << 2);
+                    let li_base = yq_col * LDS_ROW_STRIDE_I32 as usize + (yq_ikl << 4) + yq_t4;
+                    for e in 0..4usize {
+                        lds_b[li_base + e * 4] = yg[qo + e];
+                    }
+                }
+            }
+            // Verify every sub-block and word in `lds_b` and `lds_db`.
+            for g in 0..8usize {
+                for ks in 0..4usize {
+                    let s = hu * 4 + ks;
+                    assert_eq!(
+                        lds_db[ks * 32 + g],
+                        0xD000_0000 | ((g as u32) << 8) | (s as u32),
+                        "ds mismatch hu={hu} g={g} ks={ks}"
+                    );
+                    for w in 0..8usize {
+                        let expected = ((g as u32) << 16) | ((s as u32) << 8) | (w as u32);
+                        assert_eq!(
+                            lds_b[g * LDS_ROW_STRIDE_I32 as usize + ks * 8 + w],
+                            expected,
+                            "q mismatch hu={hu} g={g} ks={ks} w={w}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mmq_few_lds_budget_and_decoder_bf16_split_k_and_moe() {
+        assert_eq!(MMQ_KERNEL_COUNT, 98);
+        assert_eq!(MmqTileVariant::ALL.len(), 14);
+        for qt in [
+            GgmlMmQuantType::Q8_0,
+            GgmlMmQuantType::Q4K,
+            GgmlMmQuantType::Q5K,
+            GgmlMmQuantType::Q6K,
+            GgmlMmQuantType::Iq4Xs,
+        ] {
+            for v in [MmqTileVariant::FewT64x32Sb, MmqTileVariant::FewIdT64x32Sb] {
+                let lds = v.total_lds_bytes(MmqArch::CdnaMfma, qt);
+                assert!(
+                    lds <= 20_480,
+                    "{v:?} {qt:?} used {lds} B > 20 KiB LDS"
+                );
+            }
+        }
+
+        const SIZES: [u32; 19] = [8, 8, 8, 8, 8, 4, 4, 4, 8, 4, 4, 8, 4, 4, 8, 4, 1, 8, 4];
+        let mut off = 0u32;
+        let args: Vec<KernelArgMetadata> = SIZES
+            .iter()
+            .map(|&sz| {
+                let a = KernelArgMetadata {
+                    name: format!("a_{off}"),
+                    offset: off,
+                    size: sz,
+                    value_kind: if sz == 8 {
+                        ValueKind::GlobalBuffer
+                    } else {
+                        ValueKind::ByValue
+                    },
+                };
+                off += sz;
+                a
+            })
+            .collect();
+        let meta = KernelMetadata {
+            name: "_Z13mul_mat_q_fewIL9ggml_type8ELi2ELi1ELb0ELb0EEv".to_owned(),
+            symbol: "few.kd".to_owned(),
+            kernarg_segment_size: off,
+            group_segment_fixed_size: 69_632,
+            private_segment_fixed_size: 0,
+            wavefront_size: 64,
+            max_flat_workgroup_size: 128,
+            args: args.clone(),
+        };
+        let mut ka = vec![0u8; off as usize];
+        let wr_u64 = |b: &mut [u8], i: usize, v: u64| {
+            let o = args[i].offset as usize;
+            b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+        };
+        let wr_u32 = |b: &mut [u8], i: usize, v: u32| {
+            let o = args[i].offset as usize;
+            b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        wr_u64(&mut ka, 0, 0x1000_0000);
+        wr_u64(&mut ka, 1, 0x2000_0000);
+        wr_u64(&mut ka, 4, 0x3000_0000);
+        wr_u32(&mut ka, 5, 16); // nunits (4096 elems = 128 Q8_0 blocks)
+        wr_u32(&mut ka, 6, 256); // nrows_x
+        wr_u32(&mut ka, 7, 12); // ncols_dst (ncg=2)
+        wr_u64(&mut ka, 8, (128 * 34) as u64); // stride_row_x bytes
+        wr_u32(&mut ka, 9, 256); // stride_col_dst
+        wr_u32(&mut ka, 10, 1); // channel_ratio
+        wr_u64(&mut ka, 11, (256 * 128 * 34) as u64); // stride_channel_x bytes
+        wr_u32(&mut ka, 12, 256 * 12); // stride_channel_dst
+        wr_u32(&mut ka, 13, 1); // sample_ratio
+        wr_u32(&mut ka, 18, 30); // GGML_TYPE_BF16
+
+        let parsed = ParsedGgmlMmqFewSymbol {
+            qtype: GgmlMmQuantType::Q8_0,
+            ncg: 2,
+            nmt: 1,
+            has_ids: false,
+        };
+        let dec_bf16 =
+            decode_ggml_mmq_few_launch_for_target(parsed, &meta, [16, 1, 1], &ka, 304, true)
+                .expect("decode bf16");
+        assert_eq!(dec_bf16.variant, MmqTileVariant::FewT64x32Sb);
+        assert!(dec_bf16.is_bf16_dst);
+        assert_eq!(dec_bf16.split_k, 1, "BF16 output must force split_k = 1");
+        assert_eq!(dec_bf16.stride_row_x, 128);
+        assert_eq!(
+            u32::from_le_bytes(dec_bf16.kernarg[124..128].try_into().unwrap()),
+            1
+        );
+
+        // F32 dense on CDNA with low CTA count enables Split-K.
+        wr_u32(&mut ka, 18, 0);
+        let dec_f32 =
+            decode_ggml_mmq_few_launch_for_target(parsed, &meta, [16, 1, 1], &ka, 304, true)
+                .expect("decode f32");
+        assert!(!dec_f32.is_bf16_dst);
+        assert!(dec_f32.split_k > 1);
+        assert_eq!(dec_f32.dst_clear_words, 11 * 256 + 256);
+
+        // MoE pairs variant.
+        wr_u32(&mut ka, 7, 4);
+        wr_u64(&mut ka, 17, 0x4000_0000);
+        let parsed_moe = ParsedGgmlMmqFewSymbol {
+            qtype: GgmlMmQuantType::Q8_0,
+            ncg: 1,
+            nmt: 1,
+            has_ids: true,
+        };
+        let dec_moe =
+            decode_ggml_mmq_few_launch_for_target(parsed_moe, &meta, [16, 6, 1], &ka, 304, true)
+                .expect("decode moe");
+        assert_eq!(dec_moe.variant, MmqTileVariant::FewIdT64x32Sb);
+        assert!(dec_moe.is_moe);
+        assert_eq!(dec_moe.split_k, 1);
+        assert_eq!(dec_moe.grid_dim, [4, 6, 1]);
+        assert_eq!(
+            u64::from_le_bytes(dec_moe.kernarg[104..112].try_into().unwrap()),
+            0x4000_0000
+        );
     }
 }

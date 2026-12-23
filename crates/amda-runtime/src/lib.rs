@@ -7314,4 +7314,349 @@ mod tests {
 
         ctx.unload_module(module).unwrap();
     }
+
+    #[test]
+    fn track2_mmq_few_no_fallback_fattn_select_and_lds_failsafe() {
+        use amda_compiler::{
+            decode_ggml_fattn_tile_launch, parse_ggml_fattn_tile_symbol, GgmlMmQuantType,
+            MmqTileVariant, GGML_FATTN_KERNARG_BYTES, GGML_FATTN_LEGACY_KERNARG_BYTES,
+            GGML_FATTN_MFMA_BR,
+        };
+        use amda_elf::{KernelArgMetadata, KernelMetadata};
+        use amda_hal::{CodeObjectId, KernelHandle};
+
+        let empty_mmq = crate::module::MmqNativeTable {
+            code_object: CodeObjectId(1),
+            kernels: std::collections::HashMap::new(),
+        };
+        assert!(empty_mmq
+            .get_with_fallback(MmqTileVariant::FewT64x32Sb, GgmlMmQuantType::Q8_0)
+            .is_none());
+        assert!(empty_mmq
+            .get_with_fallback(MmqTileVariant::FewIdT64x32Sb, GgmlMmQuantType::Q8_0)
+            .is_none());
+
+        let mk_entry = |h: u64, name: &str, ka_sz: u32, threads: u32| crate::module::MmvqNativeEntry {
+            handle: KernelHandle(h),
+            metadata: KernelMetadata {
+                name: name.to_owned(),
+                symbol: format!("{name}.kd"),
+                kernarg_segment_size: ka_sz,
+                group_segment_fixed_size: 8256,
+                private_segment_fixed_size: 0,
+                wavefront_size: 64,
+                max_flat_workgroup_size: threads,
+                args: Vec::new(),
+            },
+        };
+        let mut sizes = [4u32; 39];
+        for s in sizes.iter_mut().take(9) {
+            *s = 8;
+        }
+        sizes[16] = 12;
+        sizes[28] = 8;
+        sizes[31] = 8;
+        sizes[36] = 8;
+        sizes[37] = 8;
+        sizes[38] = 40;
+        let mut off = 0u32;
+        let args: Vec<KernelArgMetadata> = sizes
+            .iter()
+            .map(|&sz| {
+                let a = KernelArgMetadata {
+                    name: format!("a_{off}"),
+                    offset: off,
+                    size: sz,
+                    value_kind: if sz == 8 {
+                        amda_elf::ValueKind::GlobalBuffer
+                    } else {
+                        amda_elf::ValueKind::ByValue
+                    },
+                };
+                off += sz;
+                a
+            })
+            .collect();
+        let sym = "_Z18flash_attn_ext_f16ILi256ELi256ELi8ELi8ELb0ELb0ELb0EL9ggml_type1ELS0_1EEvPK6float2PKcS5_PK6__halfPKfPKiSC_PfPS1_ffffjfi5uint3iiiiiiiiiiiliiliiiill18fattn_bias_indexed";
+        let fa_meta = KernelMetadata {
+            name: sym.to_owned(),
+            symbol: "fa.kd".to_owned(),
+            kernarg_segment_size: off,
+            group_segment_fixed_size: 69_632,
+            private_segment_fixed_size: 0,
+            wavefront_size: 64,
+            max_flat_workgroup_size: 256,
+            args: args.clone(),
+        };
+        let parsed = parse_ggml_fattn_tile_symbol(sym, &fa_meta).expect("parse ext_f16");
+        let mut ka = vec![0u8; off as usize];
+        let wr_u64 = |b: &mut [u8], i: usize, v: u64| {
+            let o = args[i].offset as usize;
+            b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+        };
+        let wr_u32 = |b: &mut [u8], i: usize, v: u32| {
+            let o = args[i].offset as usize;
+            b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        wr_u64(&mut ka, 0, 0x1000);
+        wr_u64(&mut ka, 1, 0x2000);
+        wr_u64(&mut ka, 2, 0x3000);
+        wr_u64(&mut ka, 7, 0x4000);
+        wr_u32(&mut ka, 15, 256);
+        let sq_off = args[16].offset as usize + 8;
+        ka[sq_off..sq_off + 4].copy_from_slice(&1u32.to_le_bytes());
+        wr_u32(&mut ka, 17, 16);
+        wr_u32(&mut ka, 18, 1);
+        wr_u32(&mut ka, 22, 256);
+        wr_u32(&mut ka, 23, 32);
+        wr_u32(&mut ka, 24, 4);
+        let dec_nosink = decode_ggml_fattn_tile_launch(parsed, &fa_meta, &ka).expect("decode sq=1");
+        wr_u64(&mut ka, 4, 0x5555_0000);
+        let dec_sink = decode_ggml_fattn_tile_launch(parsed, &fa_meta, &ka).expect("decode sink");
+
+        let tbl_v19 = crate::module::FattnNativeTable {
+            code_object: CodeObjectId(2),
+            prefill: Some(mk_entry(1, "prefill", GGML_FATTN_KERNARG_BYTES, 256)),
+            prefill_bf16_br: GGML_FATTN_MFMA_BR,
+            prefill_d256: Some(mk_entry(2, "d256", GGML_FATTN_KERNARG_BYTES, 256)),
+            short_query: Some(mk_entry(3, "short", GGML_FATTN_KERNARG_BYTES, 256)),
+        };
+        let (e, g, b, ka_len) = tbl_v19.select_for_launch(&dec_nosink).expect("select short");
+        assert_eq!(e.handle.0, 3);
+        assert_eq!(g, [1, 16, 1]);
+        assert_eq!(b, [256, 1, 1]);
+        assert_eq!(ka_len, GGML_FATTN_KERNARG_BYTES as usize);
+
+        let tbl_v17 = crate::module::FattnNativeTable {
+            code_object: CodeObjectId(3),
+            prefill: Some(mk_entry(10, "prefill", GGML_FATTN_LEGACY_KERNARG_BYTES, 256)),
+            prefill_bf16_br: GGML_FATTN_MFMA_BR,
+            prefill_d256: Some(mk_entry(11, "d256", GGML_FATTN_LEGACY_KERNARG_BYTES, 256)),
+            short_query: None,
+        };
+        let (e, _, _, ka_len) = tbl_v17.select_for_launch(&dec_nosink).expect("legacy fallback");
+        assert_eq!(e.handle.0, 11);
+        assert_eq!(ka_len, GGML_FATTN_LEGACY_KERNARG_BYTES as usize);
+        assert!(tbl_v17.select_for_launch(&dec_sink).is_none());
+
+        let rt = Runtime::with_backend(Arc::new(MockBackend::with_isa(IsaTarget::Gfx942)));
+        let ctx = rt.create_context(0).expect("mock ctx");
+        let ptx = ".version 8.0\n.target sm_80\n.address_size 64\n.visible .entry big_lds(.param .u64 p) { ret; }\n";
+        let module = ctx.load_module(ptx.as_bytes()).expect("load ptx");
+        let func = module.get_function("big_lds").expect("get func");
+        let buf = ctx.alloc(64).expect("malloc");
+        let err = ctx
+            .launch_kernel(&func, [1, 1, 1], [32, 1, 1], 128 * 1024, None, &[&buf.to_le_bytes()])
+            .expect_err("must reject > lds_bytes_per_cu");
+        assert!(matches!(err, RuntimeError::InvalidArgument(_)));
+        ctx.free(buf).expect("free");
+        ctx.unload_module(module).expect("unload");
+    }
+
+    #[test]
+    fn track2_stream_k_fattn_graph_uniform_to_general_inplace_update() {
+        use amda_compiler::{GGML_FATTN_F16, GGML_FATTN_KERNARG_BYTES, GGML_FATTN_MFMA_BR};
+        use amda_elf::{KernelArgMetadata, KernelMetadata};
+        use amda_hal::{CodeObjectId, KernelHandle};
+
+        let rt = Runtime::with_backend(Arc::new(MockBackend::with_isa(IsaTarget::Gfx942)));
+        let ctx = rt.create_context(0).expect("mock ctx");
+        let mk_args = |sizes: &[u32]| {
+            let mut o = 0u32;
+            sizes
+                .iter()
+                .map(|&sz| {
+                    let a = KernelArgMetadata {
+                        name: format!("a_{o}"),
+                        offset: o,
+                        size: sz,
+                        value_kind: if sz == 8 {
+                            amda_elf::ValueKind::GlobalBuffer
+                        } else {
+                            amda_elf::ValueKind::ByValue
+                        },
+                    };
+                    o += sz;
+                    a
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut fa_sizes = [4u32; 39];
+        for s in fa_sizes.iter_mut().take(9) {
+            *s = 8;
+        }
+        fa_sizes[16] = 12;
+        fa_sizes[28] = 8;
+        fa_sizes[31] = 8;
+        fa_sizes[36] = 8;
+        fa_sizes[37] = 8;
+        fa_sizes[38] = 40;
+        let fa_args = mk_args(&fa_sizes);
+        let fa_ka_sz: u32 = fa_sizes.iter().sum();
+        let sym = "_Z18flash_attn_ext_f16ILi256ELi256ELi8ELi8ELb0ELb0ELb0EL9ggml_type1ELS0_1EEvPK6float2PKcS5_PK6__halfPKfPKiSC_PfPS1_ffffjfi5uint3iiiiiiiiiiiliiliiiill18fattn_bias_indexed";
+        let fa_meta = KernelMetadata {
+            name: sym.to_owned(),
+            symbol: "fa.kd".to_owned(),
+            kernarg_segment_size: fa_ka_sz,
+            group_segment_fixed_size: 69_632,
+            private_segment_fixed_size: 0,
+            wavefront_size: 64,
+            max_flat_workgroup_size: 256,
+            args: fa_args.clone(),
+        };
+        let parsed = amda_compiler::parse_ggml_fattn_tile_symbol(sym, &fa_meta).unwrap();
+        let fa_func = crate::module::KernelFunction {
+            name: sym.to_owned(),
+            handle: KernelHandle(0x1001),
+            warp_packed_handle: None,
+            warp_packed_lds_bytes: 0,
+            mmvq_symbol: None,
+            mmq_symbol: None,
+            mmq_few_symbol: None,
+            is_mmq_fixup: false,
+            fattn_tile_symbol: Some(parsed),
+            is_fattn_stream_k: true,
+            is_fattn_stream_k_fixup: false,
+            is_fattn_combine: false,
+            bf16_gemv_symbol: None,
+            topk_moe_symbol: None,
+            gdn_symbol: None,
+            gdn_mma_symbol: None,
+            is_concat_non_cont_u32: false,
+            is_dequant_q4_k_f16: false,
+            is_dequant_q5_k_f16: false,
+            is_dequant_iq4_xs_f16: false,
+            is_cvt_f32_to_f16_v4: false,
+            is_cvt_f16_to_f32_v4: false,
+            dsv4_hc_pre_symbol: None,
+            dsv4_hc_post_symbol: None,
+            quantize_mmq_symbol: None,
+            mm_ids_helper_symbol: None,
+            metadata: fa_meta,
+            ir_kernel: None,
+            tier: amda_compiler::CompileTier::Tier1Optimizing,
+            regalloc: None,
+        };
+        let mk_fixup = |h: u64, name: &str, sizes: &[u32]| crate::module::KernelFunction {
+            name: name.to_owned(),
+            handle: KernelHandle(h),
+            is_fattn_stream_k: false,
+            is_fattn_stream_k_fixup: true,
+            fattn_tile_symbol: None,
+            metadata: KernelMetadata {
+                name: name.to_owned(),
+                symbol: format!("{name}.kd"),
+                kernarg_segment_size: sizes.iter().sum(),
+                group_segment_fixed_size: 0,
+                private_segment_fixed_size: 0,
+                wavefront_size: 64,
+                max_flat_workgroup_size: 256,
+                args: mk_args(sizes),
+            },
+            ..fa_func.clone()
+        };
+        let fix_u = mk_fixup(
+            0x2001,
+            "_Z33flash_attn_stream_k_fixup_uniformILi256ELi8ELi8EEvPfPK6float2iiiiii5uint3S4_S4_",
+            &[8, 8, 4, 4, 4, 4, 4, 4, 12, 12, 12],
+        );
+        let fix_g = mk_fixup(
+            0x2002,
+            "_Z33flash_attn_stream_k_fixup_generalILi256ELi8ELi8EEvPfPK6float2iiii5uint3S4_S4_S4_",
+            &[8, 8, 4, 4, 4, 4, 12, 12, 12, 12],
+        );
+
+        let dst_buf = ctx.alloc(4096).unwrap();
+        let meta_buf = ctx.alloc(4096).unwrap();
+        let mut fa_ka = vec![0u8; fa_ka_sz as usize];
+        let wr_u64 = |b: &mut [u8], i: usize, v: u64| {
+            let o = fa_args[i].offset as usize;
+            b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+        };
+        let wr_u32 = |b: &mut [u8], i: usize, v: u32| {
+            let o = fa_args[i].offset as usize;
+            b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        wr_u64(&mut fa_ka, 0, dst_buf);
+        wr_u64(&mut fa_ka, 1, dst_buf);
+        wr_u64(&mut fa_ka, 2, dst_buf);
+        wr_u64(&mut fa_ka, 7, dst_buf);
+        wr_u64(&mut fa_ka, 8, meta_buf);
+        wr_u32(&mut fa_ka, 15, 256);
+        let sq_off = fa_args[16].offset as usize + 8;
+        fa_ka[sq_off..sq_off + 4].copy_from_slice(&1u32.to_le_bytes());
+        wr_u32(&mut fa_ka, 17, 16);
+        wr_u32(&mut fa_ka, 18, 1);
+        wr_u32(&mut fa_ka, 22, 256);
+        wr_u32(&mut fa_ka, 23, 64);
+        wr_u32(&mut fa_ka, 24, 4);
+
+        let mut fix_ka = vec![0u8; fix_u.metadata.kernarg_segment_size as usize];
+        fix_ka[0..8].copy_from_slice(&dst_buf.to_le_bytes());
+        fix_ka[8..16].copy_from_slice(&meta_buf.to_le_bytes());
+
+        let native_tbl = Arc::new(crate::module::FattnNativeTable {
+            code_object: CodeObjectId(99),
+            prefill: None,
+            prefill_bf16_br: GGML_FATTN_MFMA_BR,
+            prefill_d256: None,
+            short_query: Some(crate::module::MmvqNativeEntry {
+                handle: KernelHandle(0xB000_0001),
+                metadata: KernelMetadata {
+                    name: GGML_FATTN_F16.to_owned(),
+                    symbol: format!("{GGML_FATTN_F16}.kd"),
+                    kernarg_segment_size: GGML_FATTN_KERNARG_BYTES,
+                    group_segment_fixed_size: 8256,
+                    private_segment_fixed_size: 0,
+                    wavefront_size: 64,
+                    max_flat_workgroup_size: 256,
+                    args: amda_compiler::ggml_fattn_kernel_args(),
+                },
+            }),
+        });
+
+        let mut g1 = ExecutionGraph::new();
+        let n0 = g1
+            .add_kernel_node(&fa_func, [4, 1, 1], [256, 1, 1], 0, fa_ka.clone(), &[])
+            .unwrap();
+        g1.add_kernel_node(&fix_u, [4, 1, 1], [256, 1, 1], 0, fix_ka.clone(), &[n0])
+            .unwrap();
+        let compiler = amda_compiler::Compiler::with_cache_dir(None);
+        let promoted = std::collections::HashMap::new();
+        let exec = g1
+            .instantiate_from_context(
+                ctx.backend().clone(),
+                ctx.memory_pool(),
+                &compiler,
+                ctx.device_info().isa,
+                ctx.device_index(),
+                ctx.device_info().features.compute_units,
+                false,
+                &promoted,
+                None,
+                None,
+                Some(native_tbl),
+                Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+                Arc::new(std::sync::Mutex::new(Vec::new())),
+            )
+            .expect("instantiate stream-k fattn graph");
+        assert_eq!(exec.step_count(), 1, "stream-k fixup must be elided");
+
+        let mut g2 = ExecutionGraph::new();
+        let m0 = g2
+            .add_kernel_node(&fa_func, [4, 1, 1], [256, 1, 1], 0, fa_ka, &[])
+            .unwrap();
+        let mut fix_g_ka = vec![0u8; fix_g.metadata.kernarg_segment_size as usize];
+        fix_g_ka[0..8].copy_from_slice(&dst_buf.to_le_bytes());
+        fix_g_ka[8..16].copy_from_slice(&meta_buf.to_le_bytes());
+        g2.add_kernel_node(&fix_g, [4, 1, 1], [256, 1, 1], 0, fix_g_ka, &[m0])
+            .unwrap();
+        let updated = exec
+            .try_update_in_place(&g2)
+            .expect("in-place update across uniform->general");
+        assert!(updated);
+
+        ctx.free(dst_buf).unwrap();
+        ctx.free(meta_buf).unwrap();
+    }
 }
