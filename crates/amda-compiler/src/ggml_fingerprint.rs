@@ -1020,6 +1020,7 @@ mod tests {
             const_data: Vec::new(),
             llvm_spans: Vec::new(),
             vec4_global_pcs: Vec::new(),
+            atomic_modes: Vec::new(),
         };
         let matched = fingerprint_ggml_rms_norm_f32("completely_renamed_norm_q8", &meta, Some(&k))
             .expect("IR structural match must succeed on renamed kernel");

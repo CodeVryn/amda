@@ -91,7 +91,44 @@ fn find_or_push_wg_attr(custom_wg_sizes: &mut Vec<(u32, u32)>, min_wg: u32, max_
     idx
 }
 
-const IR_BINARY_MAGIC: [u8; 8] = *b"AMDAIR04";
+const IR_BINARY_MAGIC: [u8; 8] = *b"AMDAIR05";
+
+// Packed PTX atomic scope/ordering byte stored per `IrOp::Atomic` PC in `IrKernel::atomic_modes`:
+// - bits [1:0]: scope (0 = workgroup/.cta, 1 = agent/.gpu, 2 = system/.sys)
+// - bits [3:2]: ordering (0 = monotonic/.weak/.relaxed, 1 = acquire, 2 = release, 3 = acq_rel)
+const ATOMIC_SCOPE_WORKGROUP: u8 = 0;
+const ATOMIC_SCOPE_AGENT: u8 = 1;
+const ATOMIC_SCOPE_SYSTEM: u8 = 2;
+const ATOMIC_ORD_MONOTONIC: u8 = 0;
+const ATOMIC_ORD_ACQUIRE: u8 = 1;
+const ATOMIC_ORD_RELEASE: u8 = 2;
+const ATOMIC_ORD_ACQ_REL: u8 = 3;
+
+fn encode_ptx_atomic_mode(modifiers: &[String], space: AddressSpace) -> u8 {
+    let scope = if modifiers.iter().any(|m| m == "sys") {
+        ATOMIC_SCOPE_SYSTEM
+    } else if modifiers.iter().any(|m| m == "cta") {
+        ATOMIC_SCOPE_WORKGROUP
+    } else if modifiers.iter().any(|m| m == "gpu") {
+        ATOMIC_SCOPE_AGENT
+    } else if space == AddressSpace::Shared {
+        ATOMIC_SCOPE_WORKGROUP
+    } else {
+        // PTX default scope for global/generic atomics is device (.gpu -> agent), not system.
+        ATOMIC_SCOPE_AGENT
+    };
+    let ord = if modifiers.iter().any(|m| m == "acq_rel") {
+        ATOMIC_ORD_ACQ_REL
+    } else if modifiers.iter().any(|m| m == "acquire") {
+        ATOMIC_ORD_ACQUIRE
+    } else if modifiers.iter().any(|m| m == "release") {
+        ATOMIC_ORD_RELEASE
+    } else {
+        // PTX default ordering for `atom`/`red` without ordering modifiers is relaxed/weak.
+        ATOMIC_ORD_MONOTONIC
+    };
+    scope | (ord << 2)
+}
 
 /// Strongly typed scalar values in AMDA IR.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -947,6 +984,10 @@ pub struct IrKernel {
     /// Consumed by Tier 0 to emit native `B128` (`dwordx4`) global loads/stores without
     /// altering Tier 1 LLVM IR emission.
     pub(crate) vec4_global_pcs: Vec<u32>,
+    /// Sorted `(pc, mode)` hints capturing PTX scope/ordering for `IrOp::Atomic` instructions
+    /// so Tier 1 avoids forcing system-scope `acq_rel` on device-scope relaxed atomics (e.g.
+    /// `atom.global.add.f64` -> `global_atomic_add_f64` on `gfx942`).
+    pub(crate) atomic_modes: Vec<(u32, u8)>,
 }
 
 /// Lowered AMDA IR module containing one or more kernels.
@@ -1244,6 +1285,7 @@ fn lower_kernel(
     let mut insts = Vec::with_capacity(ptx_k.statements.len());
     let mut llvm_spans = Vec::new();
     let mut vec4_global_pcs = Vec::new();
+    let mut atomic_modes = Vec::new();
     let mut carry_reg: Option<u32> = None;
 
     // Spill any address-taken kernel parameters (`mov.u64 %rd, param_struct`) into `.local`
@@ -1310,6 +1352,7 @@ fn lower_kernel(
         carry_reg: &mut carry_reg,
         llvm_spans: &mut llvm_spans,
         vec4_global_pcs: &mut vec4_global_pcs,
+        atomic_modes: &mut atomic_modes,
         bar_red_shared_offset,
         inline_counter: 0,
     };
@@ -1371,6 +1414,7 @@ fn lower_kernel(
         const_data,
         llvm_spans,
         vec4_global_pcs,
+        atomic_modes,
     })
 }
 
@@ -1404,6 +1448,7 @@ struct LowerCtx<'a> {
     carry_reg: &'a mut Option<u32>,
     llvm_spans: &'a mut Vec<LlvmSpan>,
     vec4_global_pcs: &'a mut Vec<u32>,
+    atomic_modes: &'a mut Vec<(u32, u8)>,
     bar_red_shared_offset: Option<u32>,
     inline_counter: u32,
 }
@@ -2718,6 +2763,8 @@ fn lower_instruction(
                 (lower_op_ctx(val_raw, pred, ctx, out, inst_ty)?, None)
             };
 
+            ctx.atomic_modes
+                .push((out.len() as u32, encode_ptx_atomic_mode(&inst.modifiers, space)));
             IrOp::Atomic {
                 op: aop,
                 dst,
@@ -3439,6 +3486,7 @@ fn inline_ptx_call(
         carry_reg: &mut callee_carry,
         llvm_spans: ctx.llvm_spans,
         vec4_global_pcs: ctx.vec4_global_pcs,
+        atomic_modes: ctx.atomic_modes,
         bar_red_shared_offset: ctx.bar_red_shared_offset,
         inline_counter: ctx.inline_counter,
     };
@@ -7911,15 +7959,18 @@ pub(crate) fn emit_llvm_ir_with_bf16(
     emit_llvm_math_helpers(&mut out);
 
     let mut custom_wg_sizes: Vec<(u32, u32)> = Vec::new();
+    let mut used_no_fine_grained_md = false;
     for kernel in &module.kernels {
         let max_wg = kernel.metadata.max_flat_workgroup_size.clamp(1, 1024);
         let attr_idx = find_or_push_wg_attr(&mut custom_wg_sizes, 1, max_wg);
-        emit_llvm_kernel_with_attr(&mut out, kernel, target, attr_idx, false, bf16_abi);
+        used_no_fine_grained_md |=
+            emit_llvm_kernel_with_attr(&mut out, kernel, target, attr_idx, false, bf16_abi);
     }
     for kernel in &module.kernels {
         if is_wave64_warp_pack_eligible(kernel, target) {
             let wp_attr = find_or_push_wg_attr(&mut custom_wg_sizes, 64, 64);
-            emit_llvm_kernel_with_attr(&mut out, kernel, target, wp_attr, true, bf16_abi);
+            used_no_fine_grained_md |=
+                emit_llvm_kernel_with_attr(&mut out, kernel, target, wp_attr, true, bf16_abi);
         }
     }
 
@@ -7953,6 +8004,9 @@ pub(crate) fn emit_llvm_ir_with_bf16(
             wave_feat
         );
     }
+    if used_no_fine_grained_md {
+        let _ = writeln!(out, "\n!0 = !{{}}");
+    }
 
     out
 }
@@ -7966,6 +8020,8 @@ struct LlvmEmitter<'a> {
     tmp_id: usize,
     bb_id: usize,
     block_terminated: bool,
+    current_pc: u32,
+    used_no_fine_grained_md: bool,
 }
 
 impl<'a> LlvmEmitter<'a> {
@@ -7985,6 +8041,8 @@ impl<'a> LlvmEmitter<'a> {
             tmp_id: 0,
             bb_id: 0,
             block_terminated: false,
+            current_pc: 0,
+            used_no_fine_grained_md: false,
         }
     }
 
@@ -9333,15 +9391,44 @@ impl<'a> LlvmEmitter<'a> {
                 let lt = ty.llvm_ty();
                 let v = self.eval_operand(val, *ty);
                 let res = self.next_tmp();
+                let mode = self
+                    .kernel
+                    .atomic_modes
+                    .binary_search_by_key(&self.current_pc, |&(pc, _)| pc)
+                    .ok()
+                    .map(|idx| self.kernel.atomic_modes[idx].1);
+                let (scope, ord) = match mode {
+                    Some(m) => (m & 0x3, (m >> 2) & 0x3),
+                    None if *space == AddressSpace::Shared => {
+                        (ATOMIC_SCOPE_WORKGROUP, ATOMIC_ORD_ACQ_REL)
+                    }
+                    None => (ATOMIC_SCOPE_SYSTEM, ATOMIC_ORD_ACQ_REL),
+                };
+                let syncscope = match scope {
+                    ATOMIC_SCOPE_WORKGROUP => "syncscope(\"workgroup\") ",
+                    ATOMIC_SCOPE_AGENT => "syncscope(\"agent\") ",
+                    _ => "",
+                };
+                let ordering = match ord {
+                    ATOMIC_ORD_MONOTONIC => "monotonic",
+                    ATOMIC_ORD_ACQUIRE => "acquire",
+                    ATOMIC_ORD_RELEASE => "release",
+                    _ => "acq_rel",
+                };
                 if *op == AtomicOp::Cas {
                     let cval = cmp
                         .as_ref()
                         .map(|c| self.eval_operand(c, *ty))
                         .unwrap_or_else(|| zero_literal(*ty));
+                    let fail_ordering = if matches!(ordering, "release" | "acq_rel") {
+                        "monotonic"
+                    } else {
+                        ordering
+                    };
                     let pair = self.next_tmp();
                     let _ = writeln!(
                         self.out,
-                        "  {pair} = cmpxchg {ptr_ty_str} {ptr_val}, {lt} {cval}, {lt} {v} acq_rel monotonic"
+                        "  {pair} = cmpxchg {ptr_ty_str} {ptr_val}, {lt} {cval}, {lt} {v} {syncscope}{ordering} {fail_ordering}"
                     );
                     let _ = writeln!(self.out, "  {res} = extractvalue {{ {lt}, i1 }} {pair}, 0");
                 } else {
@@ -9360,9 +9447,25 @@ impl<'a> LlvmEmitter<'a> {
                         (AtomicOp::Exch, _, _) => "xchg",
                         _ => "add",
                     };
+                    let cdna_fast_fp = *op == AtomicOp::Add
+                        && matches!(ty, IrType::F64 | IrType::F32)
+                        && *space == AddressSpace::Global
+                        && scope <= ATOMIC_SCOPE_AGENT
+                        && ord == ATOMIC_ORD_MONOTONIC
+                        && matches!(
+                            self.target,
+                            IsaTarget::Gfx90a | IsaTarget::Gfx942 | IsaTarget::Gfx950
+                        )
+                        && std::env::var("AMDA_DISABLE_FAST_FP_ATOMICS").as_deref() != Ok("1");
+                    let md_suffix = if cdna_fast_fp {
+                        self.used_no_fine_grained_md = true;
+                        ", !amdgpu.no.fine.grained.memory !0"
+                    } else {
+                        ""
+                    };
                     let _ = writeln!(
                         self.out,
-                        "  {res} = atomicrmw {rmw} {ptr_ty_str} {ptr_val}, {lt} {v} acq_rel"
+                        "  {res} = atomicrmw {rmw} {ptr_ty_str} {ptr_val}, {lt} {v} {syncscope}{ordering}{md_suffix}"
                     );
                 }
                 if let Some(d) = dst {
@@ -11559,7 +11662,7 @@ fn emit_llvm_kernel_with_attr(
     attr_idx: usize,
     warp_pack64: bool,
     bf16_abi: Bf16OperandAbi,
-) {
+) -> bool {
     let subwarp_stride = warp_pack64_subwarp_lds_stride(kernel);
     if subwarp_stride > 0 {
         if warp_pack64 {
@@ -11718,6 +11821,7 @@ fn emit_llvm_kernel_with_attr(
             emitter.emit_predicated(pred, |e| e.emit_custom_op(&span.op));
             pc = (span.end_pc as usize) + 1;
         } else {
+            emitter.current_pc = pc as u32;
             emitter.emit_inst(&kernel.insts[pc]);
             pc += 1;
         }
@@ -11726,8 +11830,10 @@ fn emit_llvm_kernel_with_attr(
         let _ = writeln!(emitter.out, "  ret void");
     }
 
+    let used_md = emitter.used_no_fine_grained_md;
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
+    used_md
 }
 
 /// Validates emitted LLVM IR for structural & SSA invariants:
@@ -11923,7 +12029,8 @@ impl IrModule {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, CompileError> {
         let mut r = BinReader::new(bytes);
         let magic = r.exact(8)?;
-        let has_vec4_hints = magic == IR_BINARY_MAGIC;
+        let has_atomic_modes = magic == IR_BINARY_MAGIC;
+        let has_vec4_hints = has_atomic_modes || magic == b"AMDAIR04";
         if !has_vec4_hints && magic != b"AMDAIR03" {
             return Err(CompileError::InvalidIrPayload(
                 "invalid AMDA IR binary magic".to_owned(),
@@ -11935,7 +12042,7 @@ impl IrModule {
         let k_count = r.u32()? as usize;
         let mut kernels = Vec::with_capacity(k_count.min(256));
         for _ in 0..k_count {
-            kernels.push(read_kernel(&mut r, target, has_vec4_hints)?);
+            kernels.push(read_kernel(&mut r, target, has_vec4_hints, has_atomic_modes)?);
         }
         Ok(Self { target, kernels })
     }
@@ -11990,12 +12097,19 @@ fn write_kernel(w: &mut BinWriter, k: &IrKernel) {
     for &pc in &k.vec4_global_pcs {
         w.u32(pc);
     }
+
+    w.u32(k.atomic_modes.len() as u32);
+    for &(pc, mode) in &k.atomic_modes {
+        w.u32(pc);
+        w.u8(mode);
+    }
 }
 
 fn read_kernel(
     r: &mut BinReader<'_>,
     target: IsaTarget,
     has_vec4_hints: bool,
+    has_atomic_modes: bool,
 ) -> Result<IrKernel, CompileError> {
     let name = r.str()?;
     let shared_bytes = r.u32()?;
@@ -12079,6 +12193,14 @@ fn read_kernel(
         vec4_global_pcs.push(r.u32()?);
     }
 
+    let atomic_count = if has_atomic_modes { r.u32()? as usize } else { 0 };
+    let mut atomic_modes = Vec::with_capacity(atomic_count.min(16384));
+    for _ in 0..atomic_count {
+        let pc = r.u32()?;
+        let mode = r.u8()?;
+        atomic_modes.push((pc, mode));
+    }
+
     let metadata = KernelMetadata {
         name: name.clone(),
         symbol: format!("{name}.kd"),
@@ -12102,6 +12224,7 @@ fn read_kernel(
         const_data,
         llvm_spans,
         vec4_global_pcs,
+        atomic_modes,
     })
 }
 

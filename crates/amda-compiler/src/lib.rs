@@ -1972,8 +1972,16 @@ mod tests {
         let ptx = parse_ptx(VECTOR_ADD_PTX).unwrap();
         let ir = lower_ptx_to_ir(&ptx, IsaTarget::Gfx1030).unwrap();
         let mut bytes = ir.to_bytes();
-        assert_eq!(&bytes[..8], b"AMDAIR04");
+        assert_eq!(&bytes[..8], b"AMDAIR05");
         assert!(ir.kernels[0].vec4_global_pcs.is_empty());
+        assert!(ir.kernels[0].atomic_modes.is_empty());
+
+        // IR04 ended each kernel before the IR05 atomic_modes count.
+        bytes.truncate(bytes.len() - 4);
+        assert!(IrModule::from_bytes(&bytes).is_err());
+        bytes[..8].copy_from_slice(b"AMDAIR04");
+        let decoded_04 = IrModule::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded_04.to_bytes(), ir.to_bytes());
 
         // IR03 ended each kernel before the IR04 vec4 count.
         bytes.truncate(bytes.len() - 4);
@@ -1984,6 +1992,43 @@ mod tests {
 
         bytes[..8].copy_from_slice(b"AMDAIR99");
         assert!(IrModule::from_bytes(&bytes).is_err());
+    }
+
+    #[test]
+    fn atomic_scope_and_fp64_fast_metadata_on_gfx942() {
+        let ptx = parse_ptx(r#"
+.version 7.8
+.target sm_80
+.address_size 64
+.visible .entry atom_test(.param .u64 ptr, .param .f64 val) {
+    .reg .b64 %rd;
+    .reg .f64 %fd<2>;
+    ld.param.u64 %rd, [ptr];
+    ld.param.f64 %fd0, [val];
+    atom.global.add.f64 %fd1, [%rd], %fd0;
+    atom.global.sys.acq_rel.add.f64 %fd1, [%rd], %fd0;
+    red.global.relaxed.cta.add.f64 [%rd], %fd0;
+    ret;
+}
+"#).unwrap();
+        let ir = lower_ptx_to_ir(&ptx, IsaTarget::Gfx942).unwrap();
+        let roundtrip = IrModule::from_bytes(&ir.to_bytes()).unwrap();
+        let llvm = emit_llvm_ir(&roundtrip, IsaTarget::Gfx942);
+        validate_llvm_ir(&llvm).unwrap();
+        assert!(
+            llvm.contains("atomicrmw fadd ptr addrspace(1)")
+                && llvm.contains("syncscope(\"agent\") monotonic, !amdgpu.no.fine.grained.memory !0"),
+            "missing agent/monotonic fast f64 atomic:\n{llvm}"
+        );
+        assert!(
+            llvm.contains("double %") && llvm.contains(") acq_rel") || llvm.contains(" acq_rel\n"),
+            "missing system-scope acq_rel atomic:\n{llvm}"
+        );
+        assert!(
+            llvm.contains("syncscope(\"workgroup\") monotonic, !amdgpu.no.fine.grained.memory !0"),
+            "missing workgroup/monotonic fast f64 atomic:\n{llvm}"
+        );
+        assert!(llvm.contains("\n!0 = !{}\n"), "missing !0 metadata node:\n{llvm}");
     }
 
     #[test]
