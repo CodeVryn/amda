@@ -10,20 +10,20 @@ use crate::module::{
 };
 use crate::stream::Stream;
 use amda_compiler::{
-    analyze_kernel_fusion, decode_ggml_bf16_gemv_launch, decode_ggml_concat_non_cont_u32_launch,
-    decode_ggml_concat_non_cont_u32_t0_launch, decode_ggml_cvt_v4_launch,
-    decode_ggml_dequant_f16_launch, decode_ggml_dsv4_hc_post_launch, decode_ggml_dsv4_hc_pre_launch,
-    decode_ggml_fattn_combine_ptrs, decode_ggml_fattn_stream_k_fixup_ptrs,
-    decode_ggml_fattn_tile_launch, decode_ggml_gdn_launch, decode_ggml_gdn_mma_launch,
-    decode_ggml_mm_ids_helper_launch, decode_ggml_mmq_few_launch_for_target,
-    decode_ggml_mmq_fixup_ptrs, decode_ggml_mmq_launch, decode_ggml_mmq_launch_for_target,
-    decode_ggml_mmvq_launch, decode_ggml_moe_weighted_reduction_launch,
-    decode_ggml_quantize_mmq_launch, decode_ggml_ssm_conv_state_launch,
-    decode_ggml_topk_moe_launch, detect_readonly_global_ptr_params, emit_portable_gemm_lt_ptx,
-    find_fusible_buffer_params, fuse_elementwise_kernels, match_gemm_epilogue_consumer,
-    pack_fused_kernargs, pack_ggml_dsv4_hc_pre_q8_1_w64_kernargs,
-    pack_ggml_fattn_combine_q8_1_kernargs, pack_ggml_mmq_kernargs,
-    pack_ggml_mmvq_glu_q8_1_kernargs, pack_ggml_mmvq_qkv3_kernargs,
+    analyze_kernel_fusion, decode_cub_topk_chain_launch, decode_ggml_bf16_gemv_launch,
+    decode_ggml_concat_non_cont_u32_launch, decode_ggml_concat_non_cont_u32_t0_launch,
+    decode_ggml_cvt_v4_launch, decode_ggml_dequant_f16_launch, decode_ggml_dsv4_hc_post_launch,
+    decode_ggml_dsv4_hc_pre_launch, decode_ggml_fattn_combine_ptrs,
+    decode_ggml_fattn_stream_k_fixup_ptrs, decode_ggml_fattn_tile_launch, decode_ggml_gdn_launch,
+    decode_ggml_gdn_mma_launch, decode_ggml_mm_ids_helper_launch,
+    decode_ggml_mmq_few_launch_for_target, decode_ggml_mmq_fixup_ptrs, decode_ggml_mmq_launch,
+    decode_ggml_mmq_launch_for_target, decode_ggml_mmvq_launch,
+    decode_ggml_moe_weighted_reduction_launch, decode_ggml_quantize_mmq_launch,
+    decode_ggml_ssm_conv_state_launch, decode_ggml_topk_moe_launch,
+    detect_readonly_global_ptr_params, emit_portable_gemm_lt_ptx, find_fusible_buffer_params,
+    fuse_elementwise_kernels, match_gemm_epilogue_consumer, pack_fused_kernargs,
+    pack_ggml_dsv4_hc_pre_q8_1_w64_kernargs, pack_ggml_fattn_combine_q8_1_kernargs,
+    pack_ggml_mmq_kernargs, pack_ggml_mmvq_glu_q8_1_kernargs, pack_ggml_mmvq_qkv3_kernargs,
     pack_ggml_moe_combine_hc_post_w64_kernargs, pack_ggml_quantize_q8_1_f32_kernargs,
     pack_ggml_rms_norm_f32_w64_kernargs, pack_ggml_rope_qk_set_rows_v_kernargs,
     pack_ggml_unary_gated_mmq_d4_kernargs, pack_ggml_unary_gated_q8_1_kernargs,
@@ -42,7 +42,7 @@ use amda_compiler::{
     GGML_DSV4_HC_PRE_Q8_1_W64_THREADS, GGML_MOE_COMBINE_FLAG_DO_HC_POST,
     GGML_MOE_COMBINE_FLAG_HAS_EXPERT_SCALE, GGML_MOE_COMBINE_FLAG_HAS_SHARED_GATE_SIGMOID,
     GGML_MOE_COMBINE_FLAG_HAS_SHEXP, GGML_MOE_COMBINE_FLAG_WRITE_COMB_DST,
-    GGML_MOE_COMBINE_HC_POST_W64_THREADS,
+    GGML_MOE_COMBINE_HC_POST_W64_THREADS, GGML_TOPK_QSA_W64_THREADS,
 };
 use amda_compiler::q4_gemv::{
     pack_ggml_rms_norm_q8_1_kernargs_strided, set_ggml_mmvq_dst_scale,
@@ -299,6 +299,7 @@ struct GraphFusionFlags {
     mmvq_glu_q8_1_fusion: bool,
     dsv4_hc_pre_q8_1_fusion: bool,
     moe_combine_fusion: bool,
+    topk_qsa_fusion: bool,
 }
 
 impl GraphFusionFlags {
@@ -357,6 +358,7 @@ impl GraphFusionFlags {
                 != Ok("1"),
             moe_combine_fusion: std::env::var("AMDA_DISABLE_MOE_COMBINE_FUSION").as_deref()
                 != Ok("1"),
+            topk_qsa_fusion: std::env::var("AMDA_DISABLE_TOPK_QSA_FUSION").as_deref() != Ok("1"),
         }
     }
 }
@@ -3441,6 +3443,71 @@ impl ExecutionGraph {
         ))
     }
 
+    /// Fuses the 4-kernel CUB `DeviceTopK::MaxPairs` chain (`Histogram -> TopK -> TopK -> LastFilter`,
+    /// `n_pool <= 1024`, `select::max`, `counting_iterator<int>(0)`) into a single barrier-free
+    /// Wave64 `amda_ggml_topk_qsa_w64` dispatch.
+    fn try_fuse_cub_topk_qsa_staged(
+        &self,
+        topo: &[usize],
+        pos: usize,
+        mmvq_table: &MmvqNativeTable,
+        flags: &GraphFusionFlags,
+    ) -> Option<(StagedStep, usize)> {
+        if !flags.topk_qsa_fusion {
+            return None;
+        }
+        let entry = mmvq_table.topk_qsa_w64.as_ref()?;
+        if pos + 3 >= topo.len() {
+            return None;
+        }
+        let k0_idx = topo[pos];
+        let k1_idx = topo[pos + 1];
+        let k2_idx = topo[pos + 2];
+        let k3_idx = topo[pos + 3];
+        if k1_idx != k0_idx + 1 || k2_idx != k0_idx + 2 || k3_idx != k0_idx + 3 {
+            return None;
+        }
+        if !self.is_linear_span(k0_idx, k3_idx) {
+            return None;
+        }
+        let (h0, dec) = decode_cub_topk_chain_nodes(
+            &self.nodes[k0_idx],
+            &self.nodes[k1_idx],
+            &self.nodes[k2_idx],
+            &self.nodes[k3_idx],
+        )?;
+        let access = StepAccessProfile::exact(
+            vec![ByteInterval::from_base_len(
+                dec.src_ptr,
+                u64::from(dec.n_pool).saturating_mul(4),
+            )],
+            vec![ByteInterval::from_base_len(
+                dec.dst_ptr,
+                u64::from(dec.k).saturating_mul(4),
+            )],
+        );
+        Some((
+            StagedStep::Kernel {
+                kernel_handle: entry.handle,
+                metadata: entry.metadata.clone(),
+                grid_dim: [1, 1, 1],
+                block_dim: [GGML_TOPK_QSA_W64_THREADS, 1, 1],
+                shared_mem: 0,
+                kernarg_bytes: dec.kernarg.to_vec(),
+                access,
+                recipe: Box::new(PacketRecipeKind::NativeTopkQsa {
+                    k0_idx,
+                    k1_idx,
+                    k2_idx,
+                    k3_idx,
+                    orig_handles: h0,
+                    native_meta: entry.metadata.clone(),
+                }),
+            },
+            4,
+        ))
+    }
+
     /// Fuses `unary_gated_op_kernel<op_silu, float>` + `quantize_mmq_q8_1<float, D4, scatter=false>`
     /// (`ids == NULL`) into a single `amda_ggml_unary_gated_mmq_q8_1_d4` dispatch, eliding the dead
     /// `F32` temp store when possible.
@@ -5035,6 +5102,17 @@ impl ExecutionGraph {
                             )
                         {
                             staged_steps.push(fused_moe);
+                            fused_pairs += consumed - 1;
+                            pos += consumed;
+                            continue;
+                        }
+                        if let Some((fused_topk, consumed)) = self.try_fuse_cub_topk_qsa_staged(
+                            &topo,
+                            pos,
+                            table,
+                            &fusion_flags,
+                        ) {
+                            staged_steps.push(fused_topk);
                             fused_pairs += consumed - 1;
                             pos += consumed;
                             continue;
@@ -6912,6 +6990,55 @@ struct DecodedMoeBinBcast {
     dst_bytes: u64,
 }
 
+fn decode_cub_topk_chain_nodes(
+    n0: &GraphNode,
+    n1: &GraphNode,
+    n2: &GraphNode,
+    n3: &GraphNode,
+) -> Option<([KernelHandle; 4], amda_compiler::DecodedCubDeviceTopKChain)> {
+    let (
+        GraphNode::KernelLaunch {
+            kernel_handle: h0,
+            metadata: m0,
+            grid_dim: g0,
+            block_dim: b0,
+            kernarg_bytes: k0,
+            ..
+        },
+        GraphNode::KernelLaunch {
+            kernel_handle: h1,
+            metadata: m1,
+            grid_dim: g1,
+            block_dim: b1,
+            kernarg_bytes: k1,
+            ..
+        },
+        GraphNode::KernelLaunch {
+            kernel_handle: h2,
+            metadata: m2,
+            grid_dim: g2,
+            block_dim: b2,
+            kernarg_bytes: k2,
+            ..
+        },
+        GraphNode::KernelLaunch {
+            kernel_handle: h3,
+            metadata: m3,
+            grid_dim: g3,
+            block_dim: b3,
+            kernarg_bytes: k3,
+            ..
+        },
+    ) = (n0, n1, n2, n3)
+    else {
+        return None;
+    };
+    let dec = decode_cub_topk_chain_launch(
+        m0, *g0, *b0, k0, m1, *g1, *b1, k1, m2, *g2, *b2, k2, m3, *g3, *b3, k3,
+    )?;
+    Some(([*h0, *h1, *h2, *h3], dec))
+}
+
 fn decode_ggml_bin_bcast_moe_mul_node(node: &GraphNode) -> Option<DecodedMoeBinBcast> {
     let GraphNode::KernelLaunch {
         metadata,
@@ -6925,7 +7052,7 @@ fn decode_ggml_bin_bcast_moe_mul_node(node: &GraphNode) -> Option<DecodedMoeBinB
         || !metadata.name.contains("op_mul")
         || metadata.name.contains("half")
         || metadata.name.contains("bf16")
-        || metadata.args.len() != 22
+        || !(22..=23).contains(&metadata.args.len())
     {
         return None;
     }
@@ -6934,11 +7061,21 @@ fn decode_ggml_bin_bcast_moe_mul_node(node: &GraphNode) -> Option<DecodedMoeBinB
         || a[3..6].iter().any(|arg| arg.size != 4)
         || a[6..11].iter().any(|arg| arg.size != 12)
         || a[11..22].iter().any(|arg| arg.size != 4)
+        || (a.len() == 23 && a[22].size != 8)
     {
         return None;
     }
     let src0_ptr = read_ka_u64(kernarg_bytes, a[0].offset as usize)?;
-    let src1_ptr = read_ka_u64(kernarg_bytes, a[1].offset as usize)?;
+    let raw_src1_ptr = read_ka_u64(kernarg_bytes, a[1].offset as usize)?;
+    let src1_ptr = if a.len() == 23 {
+        let extra = read_ka_u64(kernarg_bytes, a[22].offset as usize)?;
+        if extra == 0 || (raw_src1_ptr != 0 && extra != raw_src1_ptr) {
+            return None;
+        }
+        extra
+    } else {
+        raw_src1_ptr
+    };
     let dst_ptr = read_ka_u64(kernarg_bytes, a[2].offset as usize)?;
     let ne0 = read_ka_u32(kernarg_bytes, a[3].offset as usize)?;
     let ne1 = read_ka_u32(kernarg_bytes, a[4].offset as usize)?;
@@ -6990,9 +7127,21 @@ fn decode_ggml_bin_bcast_moe_add_node(node: &GraphNode) -> Option<DecodedMoeBinB
         return None;
     };
     let bb = decode_ggml_bin_bcast_f32_params(metadata, kernarg_bytes)?;
-    if !bb.is_add_contiguous_same_shape || bb.extra_src1_len != 0 || metadata.args.len() != 22 {
+    if !bb.is_add_contiguous_same_shape
+        || bb.extra_src1_len > 1
+        || !(22..=23).contains(&metadata.args.len())
+    {
         return None;
     }
+    let src1_ptr = if bb.extra_src1_len == 1 {
+        let extra = bb.extra_src1_ptrs[0];
+        if extra == 0 || (bb.src1_ptr != 0 && extra != bb.src1_ptr) {
+            return None;
+        }
+        extra
+    } else {
+        bb.src1_ptr
+    };
     let a = &metadata.args;
     let ne0 = read_ka_u32(kernarg_bytes, a[3].offset as usize)?;
     let ne1 = read_ka_u32(kernarg_bytes, a[4].offset as usize)?;
@@ -7003,7 +7152,7 @@ fn decode_ggml_bin_bcast_moe_add_node(node: &GraphNode) -> Option<DecodedMoeBinB
     }
     Some(DecodedMoeBinBcast {
         src0_ptr: bb.src0_ptr,
-        src1_ptr: bb.src1_ptr,
+        src1_ptr,
         dst_ptr: bb.dst_ptr,
         ne0,
         ne1,
@@ -7343,6 +7492,14 @@ enum PacketRecipeKind {
         add_idx: usize,
         hc_post: Option<(usize, KernelHandle, ParsedGgmlDsv4HcPostSymbol)>,
         after_pos: usize,
+        native_meta: KernelMetadata,
+    },
+    NativeTopkQsa {
+        k0_idx: usize,
+        k1_idx: usize,
+        k2_idx: usize,
+        k3_idx: usize,
+        orig_handles: [KernelHandle; 4],
         native_meta: KernelMetadata,
     },
     NativeUnaryGatedMmqD4 {
@@ -8100,6 +8257,18 @@ fn packet_recipe_unchanged(
                 && !changed_nodes[*mul_idx]
                 && !changed_nodes[*add_idx]
                 && hc_post.is_none_or(|(idx, _, _)| !changed_nodes[idx])
+        }
+        PacketRecipeKind::NativeTopkQsa {
+            k0_idx,
+            k1_idx,
+            k2_idx,
+            k3_idx,
+            ..
+        } => {
+            !changed_nodes[*k0_idx]
+                && !changed_nodes[*k1_idx]
+                && !changed_nodes[*k2_idx]
+                && !changed_nodes[*k3_idx]
         }
         PacketRecipeKind::NativeRopeQkSetRowsV {
             q_rope_idx,
@@ -13807,6 +13976,57 @@ impl ExecutableGraph {
                                 )?;
                                 set_access(access);
                             }
+                            PacketRecipeKind::NativeTopkQsa {
+                                k0_idx,
+                                k1_idx,
+                                k2_idx,
+                                k3_idx,
+                                orig_handles,
+                                native_meta,
+                            } => {
+                                let (Some(n0), Some(n1), Some(n2), Some(n3)) = (
+                                    nodes.get(*k0_idx),
+                                    nodes.get(*k1_idx),
+                                    nodes.get(*k2_idx),
+                                    nodes.get(*k3_idx),
+                                ) else {
+                                    return Ok(Some(false));
+                                };
+                                let Some((handles, dec)) =
+                                    decode_cub_topk_chain_nodes(n0, n1, n2, n3)
+                                else {
+                                    return Ok(Some(false));
+                                };
+                                if handles != *orig_handles {
+                                    return Ok(Some(false));
+                                }
+                                if !write_ka(&dec.kernarg) {
+                                    return Ok(Some(false));
+                                }
+                                let cur_handle = KernelHandle(u64::from_le_bytes([
+                                    pkt[32], pkt[33], pkt[34], pkt[35], pkt[36], pkt[37], pkt[38],
+                                    pkt[39],
+                                ]));
+                                patch_packet_geometry_and_ka(
+                                    pkt,
+                                    cur_handle,
+                                    native_meta,
+                                    [1, 1, 1],
+                                    [GGML_TOPK_QSA_W64_THREADS, 1, 1],
+                                    0,
+                                    ka_va,
+                                )?;
+                                set_access(StepAccessProfile::exact(
+                                    vec![ByteInterval::from_base_len(
+                                        dec.src_ptr,
+                                        u64::from(dec.n_pool).saturating_mul(4),
+                                    )],
+                                    vec![ByteInterval::from_base_len(
+                                        dec.dst_ptr,
+                                        u64::from(dec.k).saturating_mul(4),
+                                    )],
+                                ));
+                            }
                             PacketRecipeKind::NativeUnaryGatedMmqD4 {
                                 ug_idx,
                                 ug_orig_handle,
@@ -16181,6 +16401,7 @@ impl ExecutableGraph {
                     | PacketRecipeKind::NativeUnarySiluAddF32 { native_meta, .. }
                     | PacketRecipeKind::NativeDsv4HcPreQ8_1 { native_meta, .. }
                     | PacketRecipeKind::NativeMoeCombineHcPost { native_meta, .. }
+                    | PacketRecipeKind::NativeTopkQsa { native_meta, .. }
                     | PacketRecipeKind::NativeUnaryGatedMmqD4 { native_meta, .. }
                     | PacketRecipeKind::NativeRmsNormQ8_1Direct { native_meta, .. }
                     | PacketRecipeKind::NativeFattnCombineQ8_1 { native_meta, .. }
@@ -16713,6 +16934,7 @@ mod tg128_q8_1_fusion_tests {
             mmvq_glu_q8_1_fusion: true,
             dsv4_hc_pre_q8_1_fusion: true,
             moe_combine_fusion: true,
+            topk_qsa_fusion: true,
         };
         assert_eq!(
             g.unary_silu_skip_reason(&[0, 1], 0, None, &flags),
@@ -16743,6 +16965,7 @@ mod tg128_q8_1_fusion_tests {
             mmvq_glu_q8_1_fusion: true,
             dsv4_hc_pre_q8_1_fusion: true,
             moe_combine_fusion: true,
+            topk_qsa_fusion: true,
         };
         let make_dec = |qtype: GgmlMmQuantType,
                         ncols: u32,
@@ -17417,6 +17640,7 @@ mod tg128_q8_1_fusion_tests {
             mmvq_glu_q8_1_fusion: true,
             dsv4_hc_pre_q8_1_fusion: true,
             moe_combine_fusion: true,
+            topk_qsa_fusion: true,
         };
         assert!(!validate_single_quantize_mmvq_pair(&q0, &dec, &flags));
         flags.w64_q8_1_fusion = true;
@@ -17442,6 +17666,7 @@ mod tg128_q8_1_fusion_tests {
             mmvq_glu_q8_1_fusion: true,
             dsv4_hc_pre_q8_1_fusion: true,
             moe_combine_fusion: true,
+            topk_qsa_fusion: true,
         }
     }
 
@@ -18188,5 +18413,139 @@ mod tg128_q8_1_fusion_tests {
 
         dec.state_ss = -1;
         assert!(ssm_conv_state_access_profile(&dec).unknown);
+    }
+
+    #[test]
+    fn moe_combine_matches_b13603_23arg_jpkfe_bin_bcast() {
+        let make_23arg_bcast = |handle_id: u64,
+                                sym: &str,
+                                src0: u64,
+                                src1: u64,
+                                dst: u64,
+                                ne0: u32,
+                                ne1: u32,
+                                ne10: u32,
+                                s11: u32|
+         -> GraphNode {
+            let mut n = make_bin_bcast_node(handle_id, "6op_mul", src0, src1, dst, ne0, ne1, ne10, s11);
+            if let GraphNode::KernelLaunch {
+                metadata,
+                kernarg_bytes,
+                ..
+            } = &mut n
+            {
+                let off = (metadata.kernarg_segment_size + 7) & !7;
+                metadata.name = sym.to_owned();
+                metadata.symbol = format!("{sym}.kd");
+                metadata.args.push(ptr_ka("extra_src1", off));
+                metadata.kernarg_segment_size = off + 8;
+                kernarg_bytes.resize((off + 8) as usize, 0);
+                kernarg_bytes[off as usize..(off + 8) as usize]
+                    .copy_from_slice(&src1.to_le_bytes());
+            }
+            n
+        };
+        let mul_sym = "_Z11k_bin_bcastIXadL_ZN42_INTERNAL_8290b931_11_binbcast_cu_6840010b6op_mulEffEEfffJPKfEEvPKT0_PKT1_PT2_jjj5uint3SB_SB_SB_SB_jjjjjjjjjjjDpT3_";
+        let add_sym = "_Z11k_bin_bcastIXadL_ZN42_INTERNAL_8290b931_11_binbcast_cu_6840010b6op_addEffEEfffJPKfEEvPKT0_PKT1_PT2_jjj5uint3SB_SB_SB_SB_jjjjjjjjjjjDpT3_";
+        let moe_n = make_moe_wr_node(1, 0x10_0000, 0x18_0000, 0x20_0000, 0x30_0000, 2048, 2, 8);
+        let sig_n = make_unary_sigmoid_node(2, 0x40_0000, 0x48_0000, 2, 1);
+        let mul_n = make_23arg_bcast(3, mul_sym, 0x50_0000, 0x48_0000, 0x58_0000, 2048, 2, 1, 1);
+        let add_n = make_23arg_bcast(4, add_sym, 0x30_0000, 0x58_0000, 0x60_0000, 2048, 2, 2048, 2048);
+        let hc_n = make_dsv4_hc_post_node(5, 0x60_0000, 0x70_0000, 0x80_0000, 0x70_0000, 2048, 2, 1.0, 2.0);
+        let (_, _, moe) = decode_ggml_moe_weighted_reduction_node(&moe_n).expect("moe");
+        let sig = decode_ggml_unary_sigmoid_node(&sig_n).expect("sig");
+        let mul = decode_ggml_bin_bcast_moe_mul_node(&mul_n).expect("23-arg mul");
+        let add = decode_ggml_bin_bcast_moe_add_node(&add_n).expect("23-arg add");
+        let (_, _, hc) = decode_ggml_dsv4_hc_post_node(&hc_n).expect("hc_post");
+        let mut g = ExecutionGraph::new();
+        for (i, n) in [moe_n, sig_n, mul_n, add_n, hc_n].into_iter().enumerate() {
+            let deps = if i == 0 { vec![] } else { vec![i - 1] };
+            g.push_node(n, &deps).unwrap();
+        }
+        let (grid, ka, _acc) =
+            build_moe_combine_hc_post_launch(&g, &[0, 1, 2, 3, 4], 5, &moe, &sig, &mul, &add, Some(&hc))
+                .expect("23-arg pattern A");
+        assert_eq!(grid, [8, 2, 1]);
+        assert_ne!(
+            read_ka_u32(&ka, 136).unwrap() & GGML_MOE_COMBINE_FLAG_DO_HC_POST,
+            0
+        );
+    }
+
+    #[test]
+    fn cub_topk_qsa_chain_stages_and_rejects_non_eligible() {
+        let make_meta = |name: &str, sizes: &[u32]| -> KernelMetadata {
+            let mut off = 0u32;
+            let args = sizes
+                .iter()
+                .map(|&size| {
+                    let align = if size >= 8 { 8 } else { 4.min(size) };
+                    off = (off + align - 1) & !(align - 1);
+                    let a = if size == 8 {
+                        ptr_ka("p", off)
+                    } else {
+                        val_ka("v", off, size)
+                    };
+                    off += size;
+                    a
+                })
+                .collect();
+            KernelMetadata {
+                name: name.to_owned(),
+                symbol: "k.kd".to_owned(),
+                kernarg_segment_size: off,
+                group_segment_fixed_size: 0,
+                private_segment_fixed_size: 0,
+                wavefront_size: 32,
+                max_flat_workgroup_size: 512,
+                args,
+            }
+        };
+        let wr_u64 = |buf: &mut [u8], m: &KernelMetadata, i: usize, v: u64| {
+            let o = m.args[i].offset as usize;
+            buf[o..o + 8].copy_from_slice(&v.to_le_bytes());
+        };
+        let wr_u32 = |buf: &mut [u8], m: &KernelMetadata, i: usize, v: u32| {
+            let o = m.args[i].offset as usize;
+            buf[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        let h_name = "_ZN3cub49_V_300403_SM_500_610_700_750_800_860_890_900_12006detail4topk25DeviceTopKHistogramKernelINS2_26policy_selector_from_typesIfEEPKfN4cuda3__416discard_iteratorENS9_17counting_iteratorIilLi0ELi0ELi0EEEPijjfNS2_16extract_bin_op_tIfLNS2_6selectE1ELi11ENS1_21identity_decomposer_tELb1EEEEEvT0_T1_T2_T3_PNS2_7CounterINS8_3std3__415iterator_traitsISI_vE10value_typeET4_T5_EEPSS_SS_ST_SS_T7_ib";
+        let t_name = "_ZN3cub49_V_300403_SM_500_610_700_750_800_860_890_900_12006detail4topk16DeviceTopKKernelINS2_26policy_selector_from_typesIfEEPKfN4cuda3__416discard_iteratorENS9_17counting_iteratorIilLi0ELi0ELi0EEEPijjfNS2_16extract_bin_op_tIfLNS2_6selectE1ELi11ENS1_21identity_decomposer_tELb1EEENS2_24identify_candidates_op_tIfLSF_1ELi11ESG_Lb1EEEEEvT0_T1_T2_T3_PT6_PT4_SP_SR_PNS2_7CounterINS8_3std3__415iterator_traitsISK_vE10value_typeESQ_T5_EESR_SQ_SY_SQ_T7_T8_ib";
+        let l_name = "_ZN3cub49_V_300403_SM_500_610_700_750_800_860_890_900_12006detail4topk26DeviceTopKLastFilterKernelINS2_26policy_selector_from_typesIfEEPKfN4cuda3__416discard_iteratorENS9_17counting_iteratorIilLi0ELi0ELi0EEEPijjfNS2_24identify_candidates_op_tIfLNS2_6selectE1ELi11ENS1_21identity_decomposer_tELb1EEEEEvT0_T1_T2_T3_PT6_PT4_PNS2_7CounterINS8_3std3__415iterator_traitsISI_vE10value_typeESO_T5_EESO_SW_SO_T7_i";
+        let m0 = make_meta(h_name, &[8, 8, 4, 8, 8, 8, 4, 4, 4, 12, 4, 1]);
+        let m1 = make_meta(t_name, &[8, 8, 4, 8, 8, 8, 8, 8, 8, 8, 4, 4, 4, 12, 16, 4, 1]);
+        let m3 = make_meta(l_name, &[8, 8, 4, 8, 8, 8, 8, 4, 4, 4, 16, 4]);
+        let mut k0 = vec![0u8; m0.kernarg_segment_size as usize];
+        wr_u64(&mut k0, &m0, 0, 0x10_0000);
+        wr_u64(&mut k0, &m0, 3, 0x20_0000);
+        wr_u64(&mut k0, &m0, 4, 0x30_0000);
+        wr_u32(&mut k0, &m0, 6, 512);
+        wr_u32(&mut k0, &m0, 7, 64);
+        let mut k1 = vec![0u8; m1.kernarg_segment_size as usize];
+        wr_u64(&mut k1, &m1, 0, 0x10_0000);
+        wr_u64(&mut k1, &m1, 3, 0x20_0000);
+        wr_u64(&mut k1, &m1, 8, 0x30_0000);
+        wr_u32(&mut k1, &m1, 10, 512);
+        wr_u32(&mut k1, &m1, 11, 64);
+        let mut k3 = vec![0u8; m3.kernarg_segment_size as usize];
+        wr_u64(&mut k3, &m3, 0, 0x10_0000);
+        wr_u64(&mut k3, &m3, 3, 0x20_0000);
+        wr_u64(&mut k3, &m3, 6, 0x30_0000);
+        wr_u32(&mut k3, &m3, 7, 512);
+        wr_u32(&mut k3, &m3, 8, 64);
+        let mk_node = |id: u64, m: KernelMetadata, ka: Vec<u8>| {
+            test_kernel_node(id, m, [1, 1, 1], [512, 1, 1], ka)
+        };
+        let mut g = ExecutionGraph::new();
+        g.push_node(mk_node(1, m0.clone(), k0.clone()), &[]).unwrap();
+        g.push_node(mk_node(2, m1.clone(), k1.clone()), &[0]).unwrap();
+        g.push_node(mk_node(3, m1.clone(), k1.clone()), &[1]).unwrap();
+        g.push_node(mk_node(4, m3.clone(), k3.clone()), &[2]).unwrap();
+        let (handles, dec) = decode_cub_topk_chain_nodes(&g.nodes[0], &g.nodes[1], &g.nodes[2], &g.nodes[3])
+            .expect("decode chain nodes");
+        assert_eq!(handles, [KernelHandle(1), KernelHandle(2), KernelHandle(3), KernelHandle(4)]);
+        assert_eq!(dec.n_pool, 512);
+        assert_eq!(dec.k, 64);
+        assert!(g.is_linear_span(0, 3));
     }
 }

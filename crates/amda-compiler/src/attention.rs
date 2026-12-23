@@ -354,6 +354,25 @@ pub fn patch_ggml_fattn_dst_ptr(ka: &mut [u8; GGML_FATTN_KERNARG_BYTES as usize]
     ka[32..40].copy_from_slice(&dst_ptr.to_le_bytes());
 }
 
+/// Returns `true` when an upstream 10-arg `flash_attn_ext_f16` (`arg[5]`) or
+/// `flash_attn_tile` (`arg[9]`) specialization disables `fattn_bias_indexed` at compile time,
+/// in which case `param_38` is never read by the kernel PTX.
+fn fattn_bias_indexed_disabled_at_compile_time(name: &str) -> bool {
+    let Some(info) = crate::ggml_fingerprint::parse_itanium_template(name) else {
+        return false;
+    };
+    if info.base_name == "flash_attn_ext_f16"
+        && info.template_args.len() >= 10
+        && info.template_args[7].as_bool().is_some()
+    {
+        return info.template_args[5].as_bool() == Some(false);
+    }
+    if info.base_name == "flash_attn_tile" && info.template_args.len() >= 10 {
+        return info.template_args[9].as_bool() == Some(false);
+    }
+    false
+}
+
 /// Decodes and validates an upstream `flash_attn_tile` launch into [`GGML_FATTN_MFMA_F16`].
 pub fn decode_ggml_fattn_tile_launch(
     parsed: ParsedGgmlFattnTileSymbol,
@@ -400,7 +419,9 @@ pub fn decode_ggml_fattn_tile_launch(
     let m_s1 = read_le_i32(ptx_kernargs, a[35].offset as usize)?;
     let m_s2 = read_le_i64(ptx_kernargs, a[36].offset as usize)?;
     let m_s3 = read_le_i64(ptx_kernargs, a[37].offset as usize)?;
-    let bias_ptr = if a[38].size >= 8 {
+    let bias_ptr = if fattn_bias_indexed_disabled_at_compile_time(&meta.name) {
+        0
+    } else if a[38].size >= 8 {
         read_le_u64(ptx_kernargs, a[38].offset as usize)?
     } else {
         0
@@ -8166,6 +8187,31 @@ mod tests {
             wr_u64(&mut ka, 38, 0x1234_0000);
             assert!(decode_ggml_fattn_tile_launch(parsed_256, &ext_meta, &ka).is_none());
         }
+
+        // Exact b13603 10-arg `flash_attn_ext_f16` (`bias_indexed = false`, 56-byte `param_38`):
+        // PTX never reads `param_38`, so non-zero bytes at offset `a[38].offset` must still decode.
+        let mut b13603_args = ext_meta.args.clone();
+        b13603_args[38].size = 56;
+        let b13603_meta = KernelMetadata {
+            name: "_Z18flash_attn_ext_f16ILi256ELi256ELi1ELi8ELb0ELb0ELb0ELb0EL9ggml_type1ELS0_1EEvPK6float2PKcS5_PK6__halfPKfPKiSC_PfPS1_ffffjfi5uint3iiiiiiiiiiiliiliiiill18fattn_bias_indexed".to_owned(),
+            kernarg_segment_size: b13603_args[38].offset + 56,
+            args: b13603_args,
+            ..ext_meta.clone()
+        };
+        let mut b13603_ka = vec![0u8; b13603_meta.kernarg_segment_size as usize];
+        b13603_ka[..ka.len()].copy_from_slice(&ka);
+        let p38_off = b13603_meta.args[38].offset as usize;
+        b13603_ka[p38_off..p38_off + 8].copy_from_slice(&0xDEAD_BEEFu64.to_le_bytes());
+        let parsed_b13603 =
+            parse_ggml_fattn_tile_symbol(&b13603_meta.name, &b13603_meta).expect("parse b13603 fa");
+        assert_eq!(parsed_b13603.dkq, 256);
+        assert_eq!(parsed_b13603.ncols1, 1);
+        let dec_b13603 =
+            decode_ggml_fattn_tile_launch(parsed_b13603, &b13603_meta, &b13603_ka)
+                .expect("decode b13603 fa with dead 56B param_38");
+        assert_eq!(dec_b13603.seq_q, 1);
+        assert_eq!(dec_b13603.head_dim, 256);
+        assert!(dec_b13603.has_sinks);
     }
 
     #[test]

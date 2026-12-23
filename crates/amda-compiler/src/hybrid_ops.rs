@@ -3536,23 +3536,37 @@ pub fn decode_ggml_moe_weighted_reduction_launch(
     })
 }
 
-/// Matches upstream `ssm_conv_state<float, split_d_inner, 4>` (`ssm-conv.cu:134-135`,
-/// `ggml_cuda_ssm_conv_state<float>` = 14 fields / 112 B passed by value at arg 0).
+/// Matches upstream `ssm_conv_state<float, split_d_inner, 4>` (`ssm-conv.cu:134-135`)
+/// and `ssm_conv_state_f32<split_d_inner, 4>` (`b13603+`, `ggml_cuda_ssm_conv_state<float>`
+/// = 14 fields / 112 B passed by value at arg 0).
 pub fn parse_ggml_ssm_conv_state_symbol(
     name: &str,
     meta: &KernelMetadata,
 ) -> Option<ParsedGgmlSsmConvStateSymbol> {
     let info = parse_itanium_template(name)?;
-    if info.base_name != "ssm_conv_state" || info.template_args.len() != 3 {
+    let (split_d_inner, d_conv) = if info.base_name == "ssm_conv_state"
+        && info.template_args.len() == 3
+    {
+        let is_f32 = matches!(
+            &info.template_args[0],
+            crate::ggml_fingerprint::ItaniumTemplateArg::TypeName(t) if t == "f"
+        );
+        if !is_f32 {
+            return None;
+        }
+        (
+            u32::try_from(info.template_args[1].as_i64()?).ok()?,
+            u32::try_from(info.template_args[2].as_i64()?).ok()?,
+        )
+    } else if info.base_name == "ssm_conv_state_f32" && info.template_args.len() == 2 {
+        (
+            u32::try_from(info.template_args[0].as_i64()?).ok()?,
+            u32::try_from(info.template_args[1].as_i64()?).ok()?,
+        )
+    } else {
         return None;
-    }
-    let is_f32 = matches!(
-        &info.template_args[0],
-        crate::ggml_fingerprint::ItaniumTemplateArg::TypeName(t) if t == "f"
-    );
-    let split_d_inner = u32::try_from(info.template_args[1].as_i64()?).ok()?;
-    let d_conv = u32::try_from(info.template_args[2].as_i64()?).ok()?;
-    if !is_f32 || split_d_inner == 0 || d_conv != 4 {
+    };
+    if split_d_inner == 0 || d_conv != 4 {
         return None;
     }
     let a = &meta.args;
@@ -3570,6 +3584,173 @@ pub fn parse_ggml_ssm_conv_state_symbol(
     Some(ParsedGgmlSsmConvStateSymbol {
         split_d_inner,
         d_conv,
+    })
+}
+
+/// Decoded 4-kernel CUB `DeviceTopK::MaxPairs` chain (`n_pool <= 1024`, `select::max` /
+/// descending float keys with `counting_iterator<int>(0)` indices) eligible for replacement by
+/// single-WG `amda_ggml_topk_qsa_w64`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodedCubDeviceTopKChain {
+    pub src_ptr: u64,
+    pub dst_ptr: u64,
+    pub counter_ptr: u64,
+    pub hist_ptr: u64,
+    pub n_pool: u32,
+    pub k: u32,
+    pub kernarg: [u8; GGML_TOPK_QSA_W64_KERNARG_BYTES as usize],
+}
+
+fn is_cub_topk_f32_max_counting_common(name: &str) -> bool {
+    name.starts_with("_ZN3cub")
+        && name.contains("4topk")
+        && name.contains("policy_selector_from_typesIfE")
+        && name.contains("EPKf")
+        && name.contains("discard_iterator")
+        && name.contains("counting_iteratorIilLi0ELi0ELi0EE")
+        && name.contains("EPijjf")
+        && name.contains("6selectE1E")
+        && name.contains("identity_decomposer_t")
+}
+
+/// Matches CUB `DeviceTopKHistogramKernel<f32, discard_iterator, counting_iterator<int>(0), int*, max>`.
+pub fn is_cub_topk_histogram_symbol(name: &str, meta: &KernelMetadata) -> bool {
+    const SIZES: [u32; 12] = [8, 8, 4, 8, 8, 8, 4, 4, 4, 12, 4, 1];
+    name.contains("25DeviceTopKHistogramKernel")
+        && is_cub_topk_f32_max_counting_common(name)
+        && meta.args.len() == SIZES.len()
+        && meta.args.iter().zip(SIZES).all(|(a, s)| a.size == s)
+}
+
+/// Matches CUB `DeviceTopKKernel<f32, discard_iterator, counting_iterator<int>(0), int*, max>`.
+pub fn is_cub_topk_kernel_symbol(name: &str, meta: &KernelMetadata) -> bool {
+    const SIZES: [u32; 17] = [8, 8, 4, 8, 8, 8, 8, 8, 8, 8, 4, 4, 4, 12, 16, 4, 1];
+    name.contains("16DeviceTopKKernel")
+        && is_cub_topk_f32_max_counting_common(name)
+        && meta.args.len() == SIZES.len()
+        && meta.args.iter().zip(SIZES).all(|(a, s)| a.size == s)
+}
+
+/// Matches CUB `DeviceTopKLastFilterKernel<f32, discard_iterator, counting_iterator<int>(0), int*, max>`.
+pub fn is_cub_topk_last_filter_symbol(name: &str, meta: &KernelMetadata) -> bool {
+    const SIZES: [u32; 12] = [8, 8, 4, 8, 8, 8, 8, 4, 4, 4, 16, 4];
+    name.contains("26DeviceTopKLastFilterKernel")
+        && is_cub_topk_f32_max_counting_common(name)
+        && meta.args.len() == SIZES.len()
+        && meta.args.iter().zip(SIZES).all(|(a, s)| a.size == s)
+}
+
+/// Validates and decodes a consecutive 4-kernel CUB `DeviceTopK` chain:
+/// `Histogram -> TopK -> TopK -> LastFilter` (`grid=[1,1,1]`, `block=[512,1,1]`, `n_pool <= 1024`).
+#[allow(clippy::too_many_arguments)]
+pub fn decode_cub_topk_chain_launch(
+    k0_meta: &KernelMetadata,
+    k0_grid: [u32; 3],
+    k0_block: [u32; 3],
+    k0_ka: &[u8],
+    k1_meta: &KernelMetadata,
+    k1_grid: [u32; 3],
+    k1_block: [u32; 3],
+    k1_ka: &[u8],
+    k2_meta: &KernelMetadata,
+    k2_grid: [u32; 3],
+    k2_block: [u32; 3],
+    k2_ka: &[u8],
+    k3_meta: &KernelMetadata,
+    k3_grid: [u32; 3],
+    k3_block: [u32; 3],
+    k3_ka: &[u8],
+) -> Option<DecodedCubDeviceTopKChain> {
+    if k0_grid != [1, 1, 1]
+        || k1_grid != [1, 1, 1]
+        || k2_grid != [1, 1, 1]
+        || k3_grid != [1, 1, 1]
+        || k0_block != [512, 1, 1]
+        || k1_block != [512, 1, 1]
+        || k2_block != [512, 1, 1]
+        || k3_block != [512, 1, 1]
+        || !is_cub_topk_histogram_symbol(&k0_meta.name, k0_meta)
+        || !is_cub_topk_kernel_symbol(&k1_meta.name, k1_meta)
+        || !is_cub_topk_kernel_symbol(&k2_meta.name, k2_meta)
+        || !is_cub_topk_last_filter_symbol(&k3_meta.name, k3_meta)
+    {
+        return None;
+    }
+
+    let a0 = &k0_meta.args;
+    let a1 = &k1_meta.args;
+    let a2 = &k2_meta.args;
+    let a3 = &k3_meta.args;
+
+    let src_ptr = read_le_u64(k0_ka, a0[0].offset as usize)?;
+    let k0_dst = read_le_u64(k0_ka, a0[3].offset as usize)?;
+    let counter_ptr = read_le_u64(k0_ka, a0[4].offset as usize)?;
+    let hist_ptr = read_le_u64(k0_ka, a0[5].offset as usize)?;
+    let n_pool = read_le_u32(k0_ka, a0[6].offset as usize)?;
+    let k = read_le_u32(k0_ka, a0[7].offset as usize)?;
+
+    let k1_src = read_le_u64(k1_ka, a1[0].offset as usize)?;
+    let k1_base = read_le_u32(k1_ka, a1[2].offset as usize)?;
+    let k1_dst = read_le_u64(k1_ka, a1[3].offset as usize)?;
+    let k1_counter = read_le_u64(k1_ka, a1[8].offset as usize)?;
+    let k1_n_pool = read_le_u32(k1_ka, a1[10].offset as usize)?;
+
+    let k2_src = read_le_u64(k2_ka, a2[0].offset as usize)?;
+    let k2_base = read_le_u32(k2_ka, a2[2].offset as usize)?;
+    let k2_dst = read_le_u64(k2_ka, a2[3].offset as usize)?;
+    let k2_counter = read_le_u64(k2_ka, a2[8].offset as usize)?;
+    let k2_n_pool = read_le_u32(k2_ka, a2[10].offset as usize)?;
+
+    let k3_src = read_le_u64(k3_ka, a3[0].offset as usize)?;
+    let k3_base = read_le_u32(k3_ka, a3[2].offset as usize)?;
+    let dst_ptr = read_le_u64(k3_ka, a3[3].offset as usize)?;
+    let k3_counter = read_le_u64(k3_ka, a3[6].offset as usize)?;
+    let k3_n_pool = read_le_u32(k3_ka, a3[7].offset as usize)?;
+    let k3_k = read_le_u32(k3_ka, a3[8].offset as usize)?;
+
+    if src_ptr == 0
+        || dst_ptr == 0
+        || counter_ptr == 0
+        || n_pool == 0
+        || n_pool > 1024
+        || k == 0
+        || k > n_pool
+        || ((src_ptr | dst_ptr) & 3) != 0
+        || k1_src != src_ptr
+        || k2_src != src_ptr
+        || k3_src != src_ptr
+        || k1_base != 0
+        || k2_base != 0
+        || k3_base != 0
+        || k1_dst != dst_ptr
+        || k2_dst != dst_ptr
+        || (k0_dst != 0 && k0_dst != dst_ptr)
+        || k1_counter != counter_ptr
+        || k2_counter != counter_ptr
+        || k3_counter != counter_ptr
+        || k1_n_pool != n_pool
+        || k2_n_pool != n_pool
+        || k3_n_pool != n_pool
+        || k3_k != k
+    {
+        return None;
+    }
+
+    let src_end = src_ptr.checked_add(u64::from(n_pool).checked_mul(4)?)?;
+    let dst_end = dst_ptr.checked_add(u64::from(k).checked_mul(4)?)?;
+    if src_ptr < dst_end && dst_ptr < src_end {
+        return None;
+    }
+
+    let kernarg = pack_ggml_topk_qsa_w64_kernargs(src_ptr, dst_ptr, n_pool, k);
+    Some(DecodedCubDeviceTopKChain {
+        src_ptr,
+        dst_ptr,
+        counter_ptr,
+        hist_ptr,
+        n_pool,
+        k,
+        kernarg,
     })
 }
 
@@ -14024,6 +14205,138 @@ mod tests {
         assert!(decode_ggml_ssm_conv_state_launch(parsed, &meta, [2, 64, 1], [128, 1, 1], &build_ka(0, 2, 1, 3, 1)).is_none());
         assert!(decode_ggml_ssm_conv_state_launch(parsed, &meta, [2, 64, 1], [128, 1, 1], &build_ka(0, 3, 1, 4, 1)).is_none());
         assert!(decode_ggml_ssm_conv_state_launch(parsed, &meta, [2, 64, 1], [128, 1, 1], &build_ka(0, 3, 1, 3, 2)).is_none());
+
+        // Exact b13603 2-template-arg symbol (`ssm_conv_state_f32<128, 4>`).
+        let sym_b13603 = "_Z18ssm_conv_state_f32ILm128ELm4EEv24ggml_cuda_ssm_conv_statePKfiPfiil";
+        let parsed_b13603 =
+            parse_ggml_ssm_conv_state_symbol(sym_b13603, &meta).expect("parse b13603 ssm_conv_state_f32");
+        assert_eq!(
+            parsed_b13603,
+            ParsedGgmlSsmConvStateSymbol {
+                split_d_inner: 128,
+                d_conv: 4,
+            }
+        );
+        let dec_b13603 =
+            decode_ggml_ssm_conv_state_launch(parsed_b13603, &meta, [1, 64, 1], [128, 1, 1], &ok_ka)
+                .expect("decode b13603 ssm_conv_state_f32");
+        assert_eq!(dec_b13603.grid_dim, [128, 1, 1]);
+        assert_eq!(dec_b13603.nr, 8192);
+    }
+
+    #[test]
+    fn cub_topk_chain_symbol_parsing_decoding_and_rejections() {
+        let make_meta = |name: &str, sizes: &[u32]| -> KernelMetadata {
+            let mut off = 0u32;
+            let args = sizes
+                .iter()
+                .map(|&size| {
+                    let align = if size >= 8 { 8 } else { 4.min(size) };
+                    off = (off + align - 1) & !(align - 1);
+                    let a = KernelArgMetadata {
+                        name: String::new(),
+                        offset: off,
+                        size,
+                        value_kind: if size == 8 {
+                            ValueKind::GlobalBuffer
+                        } else {
+                            ValueKind::ByValue
+                        },
+                    };
+                    off += size;
+                    a
+                })
+                .collect();
+            KernelMetadata {
+                name: name.to_owned(),
+                symbol: "k.kd".to_owned(),
+                kernarg_segment_size: off,
+                group_segment_fixed_size: 0,
+                private_segment_fixed_size: 0,
+                wavefront_size: 32,
+                max_flat_workgroup_size: 512,
+                args,
+            }
+        };
+        let h_name = "_ZN3cub49_V_300403_SM_500_610_700_750_800_860_890_900_12006detail4topk25DeviceTopKHistogramKernelINS2_26policy_selector_from_typesIfEEPKfN4cuda3__416discard_iteratorENS9_17counting_iteratorIilLi0ELi0ELi0EEEPijjfNS2_16extract_bin_op_tIfLNS2_6selectE1ELi11ENS1_21identity_decomposer_tELb1EEEEEvT0_T1_T2_T3_PNS2_7CounterINS8_3std3__415iterator_traitsISI_vE10value_typeET4_T5_EEPSS_SS_ST_SS_T7_ib";
+        let t_name = "_ZN3cub49_V_300403_SM_500_610_700_750_800_860_890_900_12006detail4topk16DeviceTopKKernelINS2_26policy_selector_from_typesIfEEPKfN4cuda3__416discard_iteratorENS9_17counting_iteratorIilLi0ELi0ELi0EEEPijjfNS2_16extract_bin_op_tIfLNS2_6selectE1ELi11ENS1_21identity_decomposer_tELb1EEENS2_24identify_candidates_op_tIfLSF_1ELi11ESG_Lb1EEEEEvT0_T1_T2_T3_PT6_PT4_SP_SR_PNS2_7CounterINS8_3std3__415iterator_traitsISK_vE10value_typeESQ_T5_EESR_SQ_SY_SQ_T7_T8_ib";
+        let l_name = "_ZN3cub49_V_300403_SM_500_610_700_750_800_860_890_900_12006detail4topk26DeviceTopKLastFilterKernelINS2_26policy_selector_from_typesIfEEPKfN4cuda3__416discard_iteratorENS9_17counting_iteratorIilLi0ELi0ELi0EEEPijjfNS2_24identify_candidates_op_tIfLNS2_6selectE1ELi11ENS1_21identity_decomposer_tELb1EEEEEvT0_T1_T2_T3_PT6_PT4_PNS2_7CounterINS8_3std3__415iterator_traitsISI_vE10value_typeESO_T5_EESO_SW_SO_T7_i";
+        let m0 = make_meta(h_name, &[8, 8, 4, 8, 8, 8, 4, 4, 4, 12, 4, 1]);
+        let m1 = make_meta(t_name, &[8, 8, 4, 8, 8, 8, 8, 8, 8, 8, 4, 4, 4, 12, 16, 4, 1]);
+        let m3 = make_meta(l_name, &[8, 8, 4, 8, 8, 8, 8, 4, 4, 4, 16, 4]);
+        let wr_u64 = |buf: &mut [u8], m: &KernelMetadata, i: usize, v: u64| {
+            let o = m.args[i].offset as usize;
+            buf[o..o + 8].copy_from_slice(&v.to_le_bytes());
+        };
+        let wr_u32 = |buf: &mut [u8], m: &KernelMetadata, i: usize, v: u32| {
+            let o = m.args[i].offset as usize;
+            buf[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        let build = |src: u64, dst: u64, base: u32, n: u32, k: u32| {
+            let mut k0 = vec![0u8; m0.kernarg_segment_size as usize];
+            wr_u64(&mut k0, &m0, 0, src);
+            wr_u64(&mut k0, &m0, 3, dst);
+            wr_u64(&mut k0, &m0, 4, 0x3000_0000);
+            wr_u64(&mut k0, &m0, 5, 0x4000_0000);
+            wr_u32(&mut k0, &m0, 6, n);
+            wr_u32(&mut k0, &m0, 7, k);
+            let mut k1 = vec![0u8; m1.kernarg_segment_size as usize];
+            wr_u64(&mut k1, &m1, 0, src);
+            wr_u32(&mut k1, &m1, 2, base);
+            wr_u64(&mut k1, &m1, 3, dst);
+            wr_u64(&mut k1, &m1, 8, 0x3000_0000);
+            wr_u32(&mut k1, &m1, 10, n);
+            wr_u32(&mut k1, &m1, 11, k);
+            let mut k3 = vec![0u8; m3.kernarg_segment_size as usize];
+            wr_u64(&mut k3, &m3, 0, src);
+            wr_u32(&mut k3, &m3, 2, base);
+            wr_u64(&mut k3, &m3, 3, dst);
+            wr_u64(&mut k3, &m3, 6, 0x3000_0000);
+            wr_u32(&mut k3, &m3, 7, n);
+            wr_u32(&mut k3, &m3, 8, k);
+            (k0, k1, k3)
+        };
+        let (k0, k1, k3) = build(0x1000_0000, 0x2000_0000, 0, 512, 64);
+        let dec = decode_cub_topk_chain_launch(
+            &m0, [1, 1, 1], [512, 1, 1], &k0,
+            &m1, [1, 1, 1], [512, 1, 1], &k1,
+            &m1, [1, 1, 1], [512, 1, 1], &k1,
+            &m3, [1, 1, 1], [512, 1, 1], &k3,
+        )
+        .expect("decode valid cub topk chain");
+        assert_eq!(dec.src_ptr, 0x1000_0000);
+        assert_eq!(dec.dst_ptr, 0x2000_0000);
+        assert_eq!(dec.n_pool, 512);
+        assert_eq!(dec.k, 64);
+
+        // Reject n_pool > 1024, non-zero counting_iterator offset, overlap, and grid != [1,1,1].
+        let (bk0, bk1, bk3) = build(0x1000_0000, 0x2000_0000, 0, 2048, 64);
+        assert!(decode_cub_topk_chain_launch(
+            &m0, [1, 1, 1], [512, 1, 1], &bk0,
+            &m1, [1, 1, 1], [512, 1, 1], &bk1,
+            &m1, [1, 1, 1], [512, 1, 1], &bk1,
+            &m3, [1, 1, 1], [512, 1, 1], &bk3,
+        ).is_none());
+        let (bk0, bk1, bk3) = build(0x1000_0000, 0x2000_0000, 1, 512, 64);
+        assert!(decode_cub_topk_chain_launch(
+            &m0, [1, 1, 1], [512, 1, 1], &bk0,
+            &m1, [1, 1, 1], [512, 1, 1], &bk1,
+            &m1, [1, 1, 1], [512, 1, 1], &bk1,
+            &m3, [1, 1, 1], [512, 1, 1], &bk3,
+        ).is_none());
+        let (bk0, bk1, bk3) = build(0x1000_0000, 0x1000_0100, 0, 512, 64);
+        assert!(decode_cub_topk_chain_launch(
+            &m0, [1, 1, 1], [512, 1, 1], &bk0,
+            &m1, [1, 1, 1], [512, 1, 1], &bk1,
+            &m1, [1, 1, 1], [512, 1, 1], &bk1,
+            &m3, [1, 1, 1], [512, 1, 1], &bk3,
+        ).is_none());
+        assert!(decode_cub_topk_chain_launch(
+            &m0, [2, 1, 1], [512, 1, 1], &k0,
+            &m1, [1, 1, 1], [512, 1, 1], &k1,
+            &m1, [1, 1, 1], [512, 1, 1], &k1,
+            &m3, [1, 1, 1], [512, 1, 1], &k3,
+        ).is_none());
     }
 
     #[test]

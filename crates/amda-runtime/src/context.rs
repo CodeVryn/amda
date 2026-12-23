@@ -2249,7 +2249,18 @@ impl Context {
                                 .insert((target_stream.queue_id, dec.dst_ptr, dec.dst_meta_ptr));
                         }
                         fattn_override = Some((entry, ng, nb, ka_vec));
+                    } else if std::env::var("AMDA_TRACE_FATTN").as_deref() == Ok("1") {
+                        eprintln!(
+                            "[amda:fattn] select_for_launch returned None sym={} seq_q={} hd={} has_sinks={} shared={}",
+                            active_meta.name, dec.seq_q, dec.head_dim, dec.has_sinks, shared_mem
+                        );
                     }
+                } else if std::env::var("AMDA_TRACE_FATTN").as_deref() == Ok("1") {
+                    eprintln!(
+                        "[amda:fattn] decode_ggml_fattn_tile_launch returned None sym={} grid={grid_dim:?} block={block_dim:?} shared={shared_mem} argc={}",
+                        active_meta.name,
+                        active_meta.args.len()
+                    );
                 }
             }
         }
