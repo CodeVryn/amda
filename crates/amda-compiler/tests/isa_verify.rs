@@ -1334,7 +1334,9 @@ fn m6_native_mmvq_and_qkv3_module_compiles_zero_spill_on_gfx942_and_gfx1100() {
         assert!(
             matches!(
                 parsed.kernels.len(),
-                amda_compiler::Q4_GEMV_KERNEL_COUNT | amda_compiler::Q4_GEMV_V30_KERNEL_COUNT
+                amda_compiler::Q4_GEMV_KERNEL_COUNT
+                    | amda_compiler::Q4_GEMV_V35_KERNEL_COUNT
+                    | amda_compiler::Q4_GEMV_V30_KERNEL_COUNT
             ),
             "unexpected Q4 GEMV kernel count {} for {target}",
             parsed.kernels.len()

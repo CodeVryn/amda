@@ -15,7 +15,9 @@ use std::fmt::Write as _;
 /// Sentinel string passed to `cuModuleLoadData` to request the native quantized GEMV module.
 pub const Q4_GEMV_MODULE_SENTINEL: &str = "; AMDA_Q4_GEMV_MODULE";
 /// Versioned AOT / artifact-cache key tag for the multi-kernel quantized GEMV module.
-pub const Q4_GEMV_AOT_TAG: &[u8] = b"; AMDA_Q4_GEMV_MODULE v35";
+pub const Q4_GEMV_AOT_TAG: &[u8] = b"; AMDA_Q4_GEMV_MODULE v36";
+/// Previous embedded AOT tag retained for hosts without external LLVM (e.g. macOS tests).
+pub const Q4_GEMV_PREV_AOT_TAG: &[u8] = b"; AMDA_Q4_GEMV_MODULE v35";
 /// Maximum contraction width `K` (`ncols_x`) supported by native `mmvq` (`909 * 32 = 29,088`).
 pub const GGML_MMVQ_MAX_LDS_NCOLS: u32 = 29_088;
 /// Exported kernel symbol name for native `Q4_0 × F32 -> F32` GEMV.
@@ -93,6 +95,8 @@ pub const GGML_MMVQ_W256_F32_Q8_0_KERNEL_NAME: &str = "amda_ggml_mmvq_w256_f32_q
 
 /// `AMDA_Q4_GEMV_MODULE` kernel count (`1` + `16` mmvq + `16` qkv3 + `1` rms + `1` fattn_combine + `8` glu_q8_1 + `1` rope + `1` w256_f32_q8_0 + hybrid_ops).
 pub const Q4_GEMV_KERNEL_COUNT: usize = 45 + crate::hybrid_ops::HYBRID_OPS_KERNEL_COUNT;
+/// Legacy `v35` embedded AOT kernel count (prior to Track-3 v36 kernels).
+pub const Q4_GEMV_V35_KERNEL_COUNT: usize = 45 + 23;
 /// Legacy `v30` embedded AOT kernel count (prior to optional `unary_gated_sigmoid_q8_1_f32`).
 pub const Q4_GEMV_V30_KERNEL_COUNT: usize = 45 + 22;
 /// Legacy `v29` embedded AOT kernel count (prior to optional `unary_silu_add_f32`).
@@ -4903,6 +4907,9 @@ pub fn emit_q4_gemv_module_llvm_ir(target: IsaTarget) -> String {
         for qtype in GgmlMmQuantType::ALL {
             let attr_idx = match width {
                 MmvqWaveWidth::W64 => 4,
+                // Under `opt -O3 -mcpu=gfx942`, `Q5_K` needs slightly >128 VGPRs; avoid forcing
+                // `waves-per-eu="4,4"` (`#8`) which causes a 20 B scratch spill on CDNA.
+                MmvqWaveWidth::W256 if qtype == GgmlMmQuantType::Q5K && target.is_cdna() => 5,
                 MmvqWaveWidth::W256 if qtype.qk() == 256 => 8,
                 MmvqWaveWidth::W256 => 5,
             };
@@ -4910,11 +4917,12 @@ pub fn emit_q4_gemv_module_llvm_ir(target: IsaTarget) -> String {
         }
     }
     for width in MmvqWaveWidth::ALL {
-        let attr_idx = match width {
-            MmvqWaveWidth::W64 => 4,
-            MmvqWaveWidth::W256 => 9,
-        };
         for qtype in GgmlMmQuantType::ALL {
+            let attr_idx = match width {
+                MmvqWaveWidth::W64 => 4,
+                MmvqWaveWidth::W256 if qtype == GgmlMmQuantType::Q5K && target.is_cdna() => 5,
+                MmvqWaveWidth::W256 => 9,
+            };
             emit_mmvq_qkv3_kernel(&mut out, target, width, qtype, attr_idx);
         }
     }
@@ -6367,7 +6375,12 @@ mod tests {
                         "missing {s_name} in {target} IR"
                     );
                     if width == MmvqWaveWidth::W256 {
-                        let expected_attr = if qtype.qk() == 256 { ") #8 {" } else { ") #5 {" };
+                        let expected_attr =
+                            if qtype.qk() == 256 && !(target.is_cdna() && qtype == GgmlMmQuantType::Q5K) {
+                                ") #8 {"
+                            } else {
+                                ") #5 {"
+                            };
                         let def_start = ir.find(&format!("define amdgpu_kernel void @{s_name}(")).unwrap();
                         let def_line_end = ir[def_start..].find('\n').unwrap() + def_start;
                         assert!(

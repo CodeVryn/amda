@@ -67,7 +67,9 @@ pub use backend::{
     DecodedInst, Divergence, KernelAllocation, NativeKernelCode, NativeModuleCode, PhysReg,
     RegAllocSummary,
 };
-pub use cache::{sha256, to_hex, ArtifactCache, CacheStats, COMPILER_CACHE_EPOCH};
+pub use cache::{
+    sha256, tier1_has_external_llvm, to_hex, ArtifactCache, CacheStats, COMPILER_CACHE_EPOCH,
+};
 pub use cdna3_asm_gemm::{
     amda_asm_gemm_kernel_args, cdna3_asm_gemm_kernel_metadata_list, cdna3_asm_gemm_kernel_name,
     emit_cdna3_asm_gemm_module, AsmGemmDtype, AsmGemmShape, AMDA_ASM_GEMM_KERNARG_BYTES,
@@ -139,19 +141,27 @@ pub use hybrid_ops::{
     GGML_DEQUANT_Q5_K_F16_KERNARG_BYTES, GGML_DEQUANT_Q5_K_F16_KERNEL_NAME,
     GGML_DEQUANT_Q5_K_F16_THREADS, GGML_DSV4_HC_POST_W64_KERNARG_BYTES,
     GGML_DSV4_HC_POST_W64_KERNEL_NAME, GGML_DSV4_HC_POST_W64_THREADS,
+    GGML_DSV4_HC_PRE_Q8_1_FLAG_WRITE_F32, GGML_DSV4_HC_PRE_Q8_1_W64_KERNARG_BYTES,
+    GGML_DSV4_HC_PRE_Q8_1_W64_KERNEL_NAME, GGML_DSV4_HC_PRE_Q8_1_W64_THREADS,
     GGML_DSV4_HC_PRE_W64_KERNARG_BYTES, GGML_DSV4_HC_PRE_W64_KERNEL_NAME,
     GGML_DSV4_HC_PRE_W64_THREADS, GGML_GDN_F32_D128_KERNARG_BYTES, GGML_GDN_F32_D128_KERNEL_NAME,
     GGML_GDN_F32_D128_THREADS, GGML_GDN_MMA_D128_KERNARG_BYTES, GGML_GDN_MMA_D128_KERNEL_NAME,
     GGML_GDN_MMA_D128_LDS_BYTES, GGML_GDN_MMA_D128_THREADS, GGML_MM_IDS_HELPER_8_KERNARG_BYTES,
     GGML_MM_IDS_HELPER_8_KERNEL_NAME, GGML_MM_IDS_HELPER_8_LDS_BYTES,
-    GGML_MM_IDS_HELPER_8_STORE_CAP, GGML_QUANTIZE_MMQ_Q8_1_D4_FANOUT_KERNARG_BYTES,
+    GGML_MM_IDS_HELPER_8_STORE_CAP, GGML_MOE_COMBINE_FLAG_DO_HC_POST,
+    GGML_MOE_COMBINE_FLAG_HAS_EXPERT_SCALE, GGML_MOE_COMBINE_FLAG_HAS_SHARED_GATE_SIGMOID,
+    GGML_MOE_COMBINE_FLAG_HAS_SHEXP, GGML_MOE_COMBINE_FLAG_WRITE_COMB_DST,
+    GGML_MOE_COMBINE_HC_POST_W64_KERNARG_BYTES, GGML_MOE_COMBINE_HC_POST_W64_KERNEL_NAME,
+    GGML_MOE_COMBINE_HC_POST_W64_THREADS, GGML_QUANTIZE_MMQ_Q8_1_D4_FANOUT_KERNARG_BYTES,
     GGML_QUANTIZE_MMQ_Q8_1_D4_FANOUT_KERNEL_NAME, GGML_QUANTIZE_MMQ_Q8_1_D4_FANOUT_THREADS,
     GGML_QUANTIZE_MMQ_Q8_1_D4_KERNARG_BYTES, GGML_QUANTIZE_MMQ_Q8_1_D4_KERNEL_NAME,
     GGML_QUANTIZE_MMQ_Q8_1_D4_THREADS, GGML_QUANTIZE_Q8_1_F32_KERNARG_BYTES,
     GGML_QUANTIZE_Q8_1_F32_KERNEL_NAME, GGML_QUANTIZE_Q8_1_F32_THREADS,
-    GGML_RMS_NORM_F32_W64_KERNARG_BYTES,
-    GGML_RMS_NORM_F32_W64_KERNEL_NAME, GGML_TOPK_MOE_W64_KERNARG_BYTES,
-    GGML_TOPK_MOE_W64_KERNEL_NAME, GGML_TOPK_MOE_W64_THREADS,
+    GGML_RMS_NORM_F32_W64_KERNARG_BYTES, GGML_RMS_NORM_F32_W64_KERNEL_NAME,
+    GGML_SSM_CONV_STATE_NT1_W64_KERNARG_BYTES, GGML_SSM_CONV_STATE_NT1_W64_KERNEL_NAME,
+    GGML_SSM_CONV_STATE_NT1_W64_THREADS, GGML_TOPK_MOE_W64_KERNARG_BYTES,
+    GGML_TOPK_MOE_W64_KERNEL_NAME, GGML_TOPK_MOE_W64_THREADS, GGML_TOPK_QSA_W64_KERNARG_BYTES,
+    GGML_TOPK_QSA_W64_KERNEL_NAME, GGML_TOPK_QSA_W64_LDS_BYTES, GGML_TOPK_QSA_W64_THREADS,
     GGML_UNARY_GATED_MMQ_D4_KERNARG_BYTES, GGML_UNARY_GATED_MMQ_D4_KERNEL_NAME,
     GGML_UNARY_GATED_MMQ_D4_THREADS, GGML_UNARY_GATED_Q8_1_KERNARG_BYTES,
     GGML_UNARY_GATED_Q8_1_KERNEL_NAME, GGML_UNARY_GATED_Q8_1_THREADS,
@@ -160,7 +170,13 @@ pub use hybrid_ops::{
     GGML_UNARY_SILU_ADD_F32_KERNARG_BYTES, GGML_UNARY_SILU_ADD_F32_KERNEL_NAME,
     GGML_UNARY_SILU_ADD_F32_THREADS,
     GGML_UNARY_SILU_Q8_1_KERNARG_BYTES, GGML_UNARY_SILU_Q8_1_KERNEL_NAME,
-    GGML_UNARY_SILU_Q8_1_THREADS, HYBRID_OPS_KERNEL_COUNT,
+    GGML_UNARY_SILU_Q8_1_THREADS, HYBRID_OPS_KERNEL_COUNT, HYBRID_OPS_V36_EXTRA_KERNEL_COUNT,
+    decode_ggml_moe_weighted_reduction_launch, decode_ggml_ssm_conv_state_launch,
+    pack_ggml_dsv4_hc_pre_q8_1_w64_kernargs, pack_ggml_moe_combine_hc_post_w64_kernargs,
+    pack_ggml_ssm_conv_state_nt1_w64_kernargs, pack_ggml_topk_qsa_w64_kernargs,
+    parse_ggml_moe_weighted_reduction_symbol, parse_ggml_ssm_conv_state_symbol,
+    DecodedGgmlMoeWeightedReductionLaunch, DecodedGgmlSsmConvStateLaunch,
+    ParsedGgmlMoeWeightedReductionSymbol, ParsedGgmlSsmConvStateSymbol,
 };
 pub use ir::{
     analyze_kernel_fusion, detect_readonly_global_ptr_params, emit_llvm_ir,
@@ -186,8 +202,9 @@ pub use q4_gemv::{
     GGML_RMS_NORM_Q8_1_KERNEL_NAME, GGML_RMS_NORM_Q8_1_LDS_BYTES,
     GGML_ROPE_QK_SET_ROWS_V_KERNARG_BYTES, GGML_ROPE_QK_SET_ROWS_V_KERNEL_NAME,
     GGML_ROPE_QK_SET_ROWS_V_THREADS, Q4_GEMV_AOT_TAG, Q4_GEMV_KERNARG_BYTES, Q4_GEMV_KERNEL_COUNT,
-    Q4_GEMV_LEGACY_KERNEL_COUNT, Q4_GEMV_V27_KERNEL_COUNT, Q4_GEMV_V28_KERNEL_COUNT,
-    Q4_GEMV_V29_KERNEL_COUNT, Q4_GEMV_V30_KERNEL_COUNT,
+    Q4_GEMV_LEGACY_KERNEL_COUNT, Q4_GEMV_PREV_AOT_TAG, Q4_GEMV_V27_KERNEL_COUNT,
+    Q4_GEMV_V28_KERNEL_COUNT, Q4_GEMV_V29_KERNEL_COUNT, Q4_GEMV_V30_KERNEL_COUNT,
+    Q4_GEMV_V35_KERNEL_COUNT,
     Q4_GEMV_KERNEL_NAME, Q4_GEMV_LDS_BYTES, Q4_GEMV_MODULE_SENTINEL, Q4_GEMV_ROWS_PER_BLOCK,
 };
 pub use llvm_toolchain::{
@@ -1124,6 +1141,45 @@ impl Compiler {
             }
         }
         if !crate::cache::tier1_has_external_llvm() {
+            let prev_aot_key = ArtifactCache::compute_aot_key(
+                target,
+                CompileTier::Tier1Optimizing,
+                Q4_GEMV_PREV_AOT_TAG,
+            );
+            if let Some(hsaco) = lookup_aot_hsaco(&prev_aot_key) {
+                if parse_hsaco(&hsaco).is_ok_and(|img| img.isa == target && img.kernels.len() >= 17)
+                {
+                    self.cache.record_hit();
+                    return Ok(CompiledArtifact {
+                        tier: CompileTier::Tier1Optimizing,
+                        hsaco,
+                        llvm_ir: None,
+                        native_asm: None,
+                        regalloc: Vec::new(),
+                        ir: empty_ir(),
+                        cache_hit: true,
+                    });
+                }
+            }
+            let prev_key = ArtifactCache::compute_key(
+                target,
+                CompileTier::Tier1Optimizing,
+                Q4_GEMV_PREV_AOT_TAG,
+            );
+            if let Some(hsaco) = self.cache.get(&prev_key) {
+                if parse_hsaco(&hsaco).is_ok_and(|img| img.isa == target && img.kernels.len() >= 17)
+                {
+                    return Ok(CompiledArtifact {
+                        tier: CompileTier::Tier1Optimizing,
+                        hsaco,
+                        llvm_ir: None,
+                        native_asm: None,
+                        regalloc: Vec::new(),
+                        ir: empty_ir(),
+                        cache_hit: true,
+                    });
+                }
+            }
             return Err(CompileError::LoweringError(
                 "Q4_0 GEMV native module requires external LLVM (llc + ld.lld) or AOT bundle"
                     .to_owned(),

@@ -35,7 +35,8 @@ use amda_compiler::{
     decode_ggml_fattn_tile_launch, decode_ggml_gdn_launch, decode_ggml_gdn_mma_launch,
     decode_ggml_mm_ids_helper_launch, decode_ggml_mmq_few_launch_for_target,
     decode_ggml_mmq_fixup_ptrs, decode_ggml_mmq_launch_for_target, decode_ggml_mmvq_launch,
-    decode_ggml_quantize_mmq_launch, decode_ggml_topk_moe_launch, fingerprint_ggml_quantize_q8_1,
+    decode_ggml_quantize_mmq_launch, decode_ggml_ssm_conv_state_launch,
+    decode_ggml_topk_moe_launch, fingerprint_ggml_quantize_q8_1,
     mmq_matrix_supported, pack_ggml_quantize_q8_1_f32_kernargs, patch_ggml_fattn_dst_ptr,
     promote_threshold_from_env, tile_mfma_supported, tile_wmma_supported, CompileTier, Compiler,
     DecodedGgmlFattnLaunch, IrKernel, IrModule, MmqTileVariant, GGML_QUANTIZE_Q8_1_F32_THREADS,
@@ -1710,23 +1711,32 @@ impl Context {
         let promoted_objs: Vec<CodeObjectId> = {
             let mut pk = self.promoted_kernels.lock().expect("promoted kernels lock");
             let mut kt = self.kernel_tiers.lock().expect("kernel tiers lock");
-            let mut objs = Vec::new();
+            let mut removed_objs = Vec::new();
             for kf in module.kernels.values() {
                 kt.remove(&kf.handle);
                 if let Some(p) = pk.remove(&kf.handle) {
-                    objs.push(p.code_object);
+                    removed_objs.push(p.code_object);
                 }
             }
             for h in lazy_handles {
                 kt.remove(&h);
                 if let Some(p) = pk.remove(&h) {
-                    objs.push(p.code_object);
+                    removed_objs.push(p.code_object);
                 }
             }
             if pk.is_empty() {
                 self.has_promoted_kernels.store(false, Ordering::Release);
             }
-            objs
+            // Multiple promoted kernels may share a single batched CodeObjectId:
+            // only unload code objects no remaining promoted kernel references, and deduplicate.
+            let mut unique_objs = Vec::new();
+            for obj in removed_objs {
+                if !unique_objs.contains(&obj) && !pk.values().any(|other| other.code_object == obj)
+                {
+                    unique_objs.push(obj);
+                }
+            }
+            unique_objs
         };
         for obj in promoted_objs {
             let _ = self.backend.unload_code_object(obj);
@@ -2285,6 +2295,7 @@ impl Context {
                 || func.dsv4_hc_post_symbol.is_some()
                 || func.quantize_mmq_symbol.is_some()
                 || func.mm_ids_helper_symbol.is_some()
+                || func.ssm_conv_state_symbol.is_some()
                 || rms_norm_2d_cand
                 || quantize_q8_1_cand)
         {
@@ -2302,6 +2313,8 @@ impl Context {
             std::env::var("AMDA_DISABLE_QUANTIZE_MMQ_Q8_1").as_deref() == Ok("1");
         let disable_mm_ids_helper =
             std::env::var("AMDA_DISABLE_MM_IDS_HELPER").as_deref() == Ok("1");
+        let disable_ssm_conv_state =
+            std::env::var("AMDA_DISABLE_SSM_CONV_STATE").as_deref() == Ok("1");
         let simple_override = hybrid_table.as_deref().and_then(|table| {
             if let Some(parsed) = (!disable_bf16_gemv).then_some(func.bf16_gemv_symbol).flatten() {
                 let dec = decode_ggml_bf16_gemv_launch(
@@ -2432,6 +2445,24 @@ impl Context {
             {
                 let entry = table.dsv4_hc_post_w64.as_ref()?;
                 let dec = decode_ggml_dsv4_hc_post_launch(parsed, active_meta, raw_kernarg_bytes)?;
+                Some((
+                    entry,
+                    dec.grid_dim,
+                    dec.block_dim,
+                    dec.kernarg.to_vec(),
+                ))
+            } else if let Some(parsed) = (!disable_ssm_conv_state)
+                .then_some(func.ssm_conv_state_symbol)
+                .flatten()
+            {
+                let entry = table.ssm_conv_state_nt1_w64.as_ref()?;
+                let dec = decode_ggml_ssm_conv_state_launch(
+                    parsed,
+                    active_meta,
+                    grid_dim,
+                    block_dim,
+                    raw_kernarg_bytes,
+                )?;
                 Some((
                     entry,
                     dec.grid_dim,
@@ -3113,6 +3144,143 @@ impl Context {
             .collect()
     }
 
+    fn insert_promoted_from_code_object(
+        &self,
+        code_obj: CodeObjectId,
+        entries: &[(KernelHandle, String, Arc<amda_compiler::IrKernel>)],
+    ) -> usize {
+        let mut resolved = Vec::with_capacity(entries.len());
+        for (orig_handle, kname, _) in entries {
+            let Ok((new_handle, new_meta)) = self.backend.get_kernel(code_obj, kname) else {
+                continue;
+            };
+            let wp_name = format!("{kname}{WARP_PACK64_SUFFIX}");
+            let (new_wp_handle, new_wp_lds) = match self.backend.get_kernel(code_obj, &wp_name) {
+                Ok((h, wp_meta)) => (Some(h), wp_meta.group_segment_fixed_size),
+                Err(_) => (None, 0),
+            };
+            resolved.push((*orig_handle, new_handle, new_wp_handle, new_wp_lds, new_meta));
+        }
+        let mut inserted_count = 0usize;
+        {
+            let mut pk = self.promoted_kernels.lock().expect("promoted kernels lock");
+            let mut kt = self.kernel_tiers.lock().expect("kernel tiers lock");
+            for (orig_handle, new_handle, new_wp_handle, new_wp_lds, new_meta) in resolved {
+                if let Entry::Vacant(slot) = pk.entry(orig_handle) {
+                    slot.insert(PromotedKernel {
+                        handle: new_handle,
+                        warp_packed_handle: new_wp_handle,
+                        warp_packed_lds_bytes: new_wp_lds,
+                        metadata: new_meta,
+                        code_object: code_obj,
+                    });
+                    kt.entry(orig_handle)
+                        .and_modify(|e| e.1 = CompileTier::Tier1Optimizing)
+                        .or_insert((1, CompileTier::Tier1Optimizing));
+                    inserted_count += 1;
+                }
+            }
+        }
+        if inserted_count > 0 {
+            self.has_promoted_kernels.store(true, Ordering::Release);
+            let mut st = self.tier_stats.lock().expect("tier stats lock");
+            st.tier1_compiles += 1;
+        } else {
+            let _ = self.backend.unload_code_object(code_obj);
+        }
+        inserted_count
+    }
+
+    fn promote_tier0_batch(
+        &self,
+        candidates: Vec<(KernelHandle, String, Arc<amda_compiler::IrKernel>)>,
+    ) -> Result<(), RuntimeError> {
+        let mut batches: Vec<Vec<(KernelHandle, String, Arc<amda_compiler::IrKernel>)>> =
+            Vec::new();
+        let mut batch_names: Vec<HashSet<String>> = Vec::new();
+        let mut seen_handles: HashSet<KernelHandle> = HashSet::new();
+        {
+            let kt = self.kernel_tiers.lock().expect("kernel tiers lock");
+            let pk = self.promoted_kernels.lock().expect("promoted kernels lock");
+            for (orig_handle, kname, ir_k) in candidates {
+                if !seen_handles.insert(orig_handle) {
+                    continue;
+                }
+                let needs_promo = !pk.contains_key(&orig_handle)
+                    && kt
+                        .get(&orig_handle)
+                        .is_some_and(|&(_, tier)| tier == CompileTier::Tier0Fast);
+                if !needs_promo {
+                    continue;
+                }
+                // Keep distinct kernel names per batched IrModule so emitted LLVM IR never
+                // collides on duplicate function definitions.
+                if let Some(idx) = batch_names.iter().position(|names| !names.contains(&kname)) {
+                    batch_names[idx].insert(kname.clone());
+                    batches[idx].push((orig_handle, kname, ir_k));
+                } else {
+                    let mut names = HashSet::new();
+                    names.insert(kname.clone());
+                    batch_names.push(names);
+                    batches.push(vec![(orig_handle, kname, ir_k)]);
+                }
+            }
+        }
+        if batches.is_empty() {
+            return Ok(());
+        }
+        if self.device_info.backend_name == "kfd" {
+            self.flush_dirty_queues()?;
+        }
+        for batch in batches {
+            let batch_mod = IrModule {
+                target: self.device_info.isa,
+                kernels: batch.iter().map(|(_, _, ir_k)| (**ir_k).clone()).collect(),
+            };
+            match self.compiler.compile_ir_at_tier(
+                &batch_mod,
+                self.device_info.isa,
+                CompileTier::Tier1Optimizing,
+            ) {
+                Ok(promoted) => {
+                    if let Ok(code_obj) = self
+                        .backend
+                        .load_code_object(self.device_index, &promoted.hsaco)
+                    {
+                        let _ = self.insert_promoted_from_code_object(code_obj, &batch);
+                    }
+                }
+                Err(_) => {
+                    if !amda_compiler::tier1_has_external_llvm() {
+                        // External LLVM unavailable (Core-Only mode): keep Tier 0 handles.
+                        break;
+                    }
+                    // Single-kernel fallback if one kernel in the batch failed Tier-1 compilation.
+                    for item in batch {
+                        let single_mod = IrModule {
+                            target: self.device_info.isa,
+                            kernels: vec![(*item.2).clone()],
+                        };
+                        let Ok(promoted) = self.compiler.compile_ir_at_tier(
+                            &single_mod,
+                            self.device_info.isa,
+                            CompileTier::Tier1Optimizing,
+                        ) else {
+                            continue;
+                        };
+                        if let Ok(code_obj) = self
+                            .backend
+                            .load_code_object(self.device_index, &promoted.hsaco)
+                        {
+                            let _ = self.insert_promoted_from_code_object(code_obj, &[item]);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Instantiates an [`ExecutionGraph`] with explicit control over cross-kernel fusion.
     pub fn instantiate_graph_with_fusion(
         &self,
@@ -3120,77 +3288,13 @@ impl Context {
         enable_fusion: bool,
     ) -> Result<ExecutableGraph, RuntimeError> {
         // For multi-kernel replay graphs (`>= 8` nodes, e.g. LLM token decode), pre-promote any
-        // remaining Tier 0 kernels to Tier 1 LLVM before baking AQL packets so steady-state replay
-        // reaches peak deterministic throughput from Repetition #1 without background JIT jitter.
+        // remaining Tier 0 kernels to Tier 1 LLVM in one batched module compile before baking AQL
+        // packets so steady-state replay reaches peak deterministic throughput from Repetition #1
+        // without K×3 subprocess overhead or background JIT jitter.
         if graph.node_count() >= 8
             && amda_compiler::TierPolicy::from_env() != amda_compiler::TierPolicy::ForceTier0
         {
-            let mut flushed_for_promo = false;
-            for (orig_handle, kname, ir_k) in graph.tier0_promotion_candidates() {
-                let needs_promo = {
-                    let kt = self.kernel_tiers.lock().expect("kernel tiers lock");
-                    let pk = self.promoted_kernels.lock().expect("promoted kernels lock");
-                    !pk.contains_key(&orig_handle)
-                        && kt
-                            .get(&orig_handle)
-                            .is_some_and(|&(_, tier)| tier == CompileTier::Tier0Fast)
-                };
-                if !needs_promo {
-                    continue;
-                }
-                if !flushed_for_promo && self.device_info.backend_name == "kfd" {
-                    self.flush_dirty_queues()?;
-                    flushed_for_promo = true;
-                }
-                let single_mod = IrModule {
-                    target: self.device_info.isa,
-                    kernels: vec![(*ir_k).clone()],
-                };
-                let Ok(promoted) = self.compiler.compile_ir_at_tier(
-                    &single_mod,
-                    self.device_info.isa,
-                    CompileTier::Tier1Optimizing,
-                ) else {
-                    // External LLVM unavailable (Core-Only mode): keep Tier 0 handle seamlessly.
-                    break;
-                };
-                if let Ok(code_obj) = self
-                    .backend
-                    .load_code_object(self.device_index, &promoted.hsaco)
-                {
-                    if let Ok((new_handle, new_meta)) = self.backend.get_kernel(code_obj, &kname) {
-                        let wp_name = format!("{kname}{WARP_PACK64_SUFFIX}");
-                        let (new_wp_handle, new_wp_lds) =
-                            match self.backend.get_kernel(code_obj, &wp_name) {
-                                Ok((h, wp_meta)) => (Some(h), wp_meta.group_segment_fixed_size),
-                                Err(_) => (None, 0),
-                            };
-                        let mut pk = self.promoted_kernels.lock().expect("promoted kernels lock");
-                        let mut kt = self.kernel_tiers.lock().expect("kernel tiers lock");
-                        if let Entry::Vacant(slot) = pk.entry(orig_handle) {
-                            slot.insert(PromotedKernel {
-                                handle: new_handle,
-                                warp_packed_handle: new_wp_handle,
-                                warp_packed_lds_bytes: new_wp_lds,
-                                metadata: new_meta,
-                                code_object: code_obj,
-                            });
-                            kt.entry(orig_handle)
-                                .and_modify(|e| e.1 = CompileTier::Tier1Optimizing)
-                                .or_insert((1, CompileTier::Tier1Optimizing));
-                            drop(kt);
-                            drop(pk);
-                            self.has_promoted_kernels.store(true, Ordering::Release);
-                            let mut st = self.tier_stats.lock().expect("tier stats lock");
-                            st.tier1_compiles += 1;
-                        } else {
-                            let _ = self.backend.unload_code_object(code_obj);
-                        }
-                    } else {
-                        let _ = self.backend.unload_code_object(code_obj);
-                    }
-                }
-            }
+            self.promote_tier0_batch(graph.tier0_promotion_candidates())?;
         }
         let promoted_snapshot = self.promoted_snapshot();
         let mmvq_table = self.mmvq_native_table();
@@ -3374,8 +3478,11 @@ impl Drop for Context {
             }
         }
         if let Ok(mut pk) = self.promoted_kernels.lock() {
+            let mut unloaded = HashSet::new();
             for (_, promoted) in pk.drain() {
-                let _ = self.backend.unload_code_object(promoted.code_object);
+                if unloaded.insert(promoted.code_object) {
+                    let _ = self.backend.unload_code_object(promoted.code_object);
+                }
             }
         }
         for va in self.vmm.drain_pool_backed_vas() {
@@ -3624,5 +3731,77 @@ mod tests {
             &pack(0x10_0000, 0x20_0000, 512, 512, 512, 1, 1),
         )
         .is_none());
+    }
+
+    #[test]
+    fn batched_tier0_promotion_shares_code_object_and_tracks_tiers() {
+        let backend: Arc<dyn DeviceBackend> =
+            Arc::new(MockBackend::with_isa(amda_elf::IsaTarget::Gfx942));
+        let rt = Runtime::with_backend(backend);
+        let ctx = rt.create_context(0).expect("create context");
+
+        let mk_ir = |name: &str| {
+            let ptx = format!(
+                ".version 7.0\n.target sm_80\n.address_size 64\n\
+                 .visible .entry {name}(.param .u64 p_out) {{\n\
+                 \x20 .reg .u64 %rd1;\n\
+                 \x20 .reg .f32 %f1;\n\
+                 \x20 ld.param.u64 %rd1, [p_out];\n\
+                 \x20 mov.f32 %f1, 0f3f800000;\n\
+                 \x20 st.global.f32 [%rd1], %f1;\n\
+                 \x20 ret;\n\
+                 }}\n"
+            );
+            let parsed = amda_compiler::parse_ptx(&ptx).expect("parse ptx");
+            let ir = amda_compiler::lower_ptx_to_ir(&parsed, amda_elf::IsaTarget::Gfx942)
+                .expect("lower ptx");
+            Arc::new(ir.kernels.into_iter().next().expect("kernel"))
+        };
+
+        let k_a = mk_ir("batch_promo_a");
+        let k_b = mk_ir("batch_promo_b");
+        let k_a_dup_name = mk_ir("batch_promo_a");
+        let h_a = KernelHandle(9001);
+        let h_b = KernelHandle(9002);
+        let h_a_dup = KernelHandle(9003);
+
+        {
+            let mut kt = ctx.kernel_tiers.lock().expect("kernel tiers lock");
+            kt.insert(h_a, (1, CompileTier::Tier0Fast));
+            kt.insert(h_b, (1, CompileTier::Tier0Fast));
+            kt.insert(h_a_dup, (1, CompileTier::Tier0Fast));
+        }
+
+        // Duplicate orig_handle (h_a) is deduplicated; colliding kname (h_a_dup) splits into a 2nd batch.
+        ctx.promote_tier0_batch(vec![
+            (h_a, "batch_promo_a".to_owned(), Arc::clone(&k_a)),
+            (h_a, "batch_promo_a".to_owned(), Arc::clone(&k_a)),
+            (h_b, "batch_promo_b".to_owned(), Arc::clone(&k_b)),
+            (h_a_dup, "batch_promo_a".to_owned(), k_a_dup_name),
+        ])
+        .expect("batched promotion");
+
+        let pk = ctx.promoted_kernels.lock().expect("promoted kernels lock");
+        assert_eq!(pk.len(), 3);
+        let p_a = pk.get(&h_a).expect("h_a promoted");
+        let p_b = pk.get(&h_b).expect("h_b promoted");
+        let p_dup = pk.get(&h_a_dup).expect("h_a_dup promoted");
+        // Distinct-name kernels share a single batched CodeObjectId.
+        assert_eq!(p_a.code_object, p_b.code_object);
+        assert_ne!(p_a.handle, p_b.handle);
+        // Colliding-name kernel went into its own follow-up batch.
+        assert_ne!(p_dup.code_object, p_a.code_object);
+        drop(pk);
+
+        let kt = ctx.kernel_tiers.lock().expect("kernel tiers lock");
+        assert_eq!(kt.get(&h_a).map(|e| e.1), Some(CompileTier::Tier1Optimizing));
+        assert_eq!(kt.get(&h_b).map(|e| e.1), Some(CompileTier::Tier1Optimizing));
+        assert_eq!(
+            kt.get(&h_a_dup).map(|e| e.1),
+            Some(CompileTier::Tier1Optimizing)
+        );
+        drop(kt);
+
+        assert_eq!(ctx.tier_stats().tier1_compiles, 2);
     }
 }

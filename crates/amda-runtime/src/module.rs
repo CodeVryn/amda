@@ -11,31 +11,33 @@ use amda_compiler::{
     is_ggml_fattn_combine_symbol, is_ggml_fattn_stream_k_fixup_symbol,
     is_ggml_fattn_stream_k_symbol, is_ggml_mmq_fixup_symbol, parse_ggml_bf16_gemv_symbol,
     parse_ggml_dsv4_hc_post_symbol, parse_ggml_dsv4_hc_pre_symbol, parse_ggml_gdn_mma_symbol,
-    parse_ggml_gdn_symbol, parse_ggml_mm_ids_helper_symbol, parse_ggml_quantize_mmq_symbol,
-    parse_ggml_topk_moe_symbol, scan_ptx_entries_fast, sha256, CompileTier, Compiler,
-    DecodedGgmlFattnLaunch, ExtractedInput, GgmlMmQuantType, IrKernel, IrModule, MmqTileVariant,
-    MmvqWaveWidth, ParsedGgmlBf16GemvSymbol, ParsedGgmlDsv4HcPostSymbol, ParsedGgmlDsv4HcPreSymbol,
-    ParsedGgmlFattnTileSymbol, ParsedGgmlGdnMmaSymbol, ParsedGgmlGdnSymbol,
-    ParsedGgmlMmIdsHelperSymbol, ParsedGgmlMmqFewSymbol, ParsedGgmlMmqSymbol, ParsedGgmlMmvqSymbol,
-    ParsedGgmlQuantizeMmqSymbol, ParsedGgmlTopkMoeSymbol, PtxModule, RegAllocSummary, TierPolicy,
+    parse_ggml_gdn_symbol, parse_ggml_mm_ids_helper_symbol,
+    parse_ggml_moe_weighted_reduction_symbol, parse_ggml_quantize_mmq_symbol,
+    parse_ggml_ssm_conv_state_symbol, parse_ggml_topk_moe_symbol, scan_ptx_entries_fast, sha256,
+    CompileTier, Compiler, DecodedGgmlFattnLaunch, ExtractedInput, GgmlMmQuantType, IrKernel,
+    IrModule, MmqTileVariant, MmvqWaveWidth, ParsedGgmlBf16GemvSymbol, ParsedGgmlDsv4HcPostSymbol,
+    ParsedGgmlDsv4HcPreSymbol, ParsedGgmlFattnTileSymbol, ParsedGgmlGdnMmaSymbol,
+    ParsedGgmlGdnSymbol, ParsedGgmlMmIdsHelperSymbol, ParsedGgmlMmqFewSymbol, ParsedGgmlMmqSymbol,
+    ParsedGgmlMmvqSymbol, ParsedGgmlMoeWeightedReductionSymbol, ParsedGgmlQuantizeMmqSymbol,
+    ParsedGgmlSsmConvStateSymbol, ParsedGgmlTopkMoeSymbol, PtxModule, RegAllocSummary, TierPolicy,
     GGML_BF16_GEMV_W64_KERNEL_NAME, GGML_CONCAT_NON_CONT_U32_KERNEL_NAME,
     GGML_CONCAT_NON_CONT_U32_T0_KERNEL_NAME, GGML_CVT_F16_TO_F32_V4_KERNEL_NAME,
     GGML_CVT_F32_TO_F16_V4_KERNEL_NAME, GGML_DEQUANT_IQ4_XS_F16_KERNEL_NAME,
     GGML_DEQUANT_Q4_K_F16_KERNEL_NAME, GGML_DEQUANT_Q5_K_F16_KERNEL_NAME,
-    GGML_DSV4_HC_POST_W64_KERNEL_NAME, GGML_DSV4_HC_PRE_W64_KERNEL_NAME,
-    GGML_FATTN_COMBINE_Q8_1_KERNEL_NAME, GGML_FATTN_F16, GGML_FATTN_KERNARG_BYTES,
-    GGML_FATTN_LEGACY_KERNARG_BYTES, GGML_FATTN_MFMA_BR, GGML_FATTN_MFMA_D256_BR,
-    GGML_FATTN_MFMA_F16, GGML_FATTN_MFMA_F16_D256, GGML_FATTN_WMMA_BR, GGML_FATTN_WMMA_F16,
-    GGML_FATTN_WMMA_F16_D256, GGML_GDN_F32_D128_KERNEL_NAME, GGML_GDN_MMA_D128_KERNEL_NAME,
-    GGML_MM_IDS_HELPER_8_KERNEL_NAME, GGML_MMVQ_W256_F32_Q8_0_KERNEL_NAME,
-    GGML_QUANTIZE_MMQ_Q8_1_D4_FANOUT_KERNEL_NAME,
-    GGML_QUANTIZE_MMQ_Q8_1_D4_KERNEL_NAME, GGML_QUANTIZE_Q8_1_F32_KERNEL_NAME,
-    GGML_RMS_NORM_F32_W64_KERNEL_NAME,
+    GGML_DSV4_HC_POST_W64_KERNEL_NAME, GGML_DSV4_HC_PRE_Q8_1_W64_KERNEL_NAME,
+    GGML_DSV4_HC_PRE_W64_KERNEL_NAME, GGML_FATTN_COMBINE_Q8_1_KERNEL_NAME, GGML_FATTN_F16,
+    GGML_FATTN_KERNARG_BYTES, GGML_FATTN_LEGACY_KERNARG_BYTES, GGML_FATTN_MFMA_BR,
+    GGML_FATTN_MFMA_D256_BR, GGML_FATTN_MFMA_F16, GGML_FATTN_MFMA_F16_D256, GGML_FATTN_WMMA_BR,
+    GGML_FATTN_WMMA_F16, GGML_FATTN_WMMA_F16_D256, GGML_GDN_F32_D128_KERNEL_NAME,
+    GGML_GDN_MMA_D128_KERNEL_NAME, GGML_MM_IDS_HELPER_8_KERNEL_NAME,
+    GGML_MMVQ_W256_F32_Q8_0_KERNEL_NAME, GGML_MOE_COMBINE_HC_POST_W64_KERNEL_NAME,
+    GGML_QUANTIZE_MMQ_Q8_1_D4_FANOUT_KERNEL_NAME, GGML_QUANTIZE_MMQ_Q8_1_D4_KERNEL_NAME,
+    GGML_QUANTIZE_Q8_1_F32_KERNEL_NAME, GGML_RMS_NORM_F32_W64_KERNEL_NAME,
     GGML_RMS_NORM_Q8_1_KERNEL_NAME, GGML_ROPE_QK_SET_ROWS_V_KERNEL_NAME,
-    GGML_TOPK_MOE_W64_KERNEL_NAME, GGML_UNARY_GATED_MMQ_D4_KERNEL_NAME,
+    GGML_SSM_CONV_STATE_NT1_W64_KERNEL_NAME, GGML_TOPK_MOE_W64_KERNEL_NAME,
+    GGML_TOPK_QSA_W64_KERNEL_NAME, GGML_UNARY_GATED_MMQ_D4_KERNEL_NAME,
     GGML_UNARY_GATED_Q8_1_KERNEL_NAME, GGML_UNARY_GATED_SIGMOID_Q8_1_KERNEL_NAME,
-    GGML_UNARY_SILU_ADD_F32_KERNEL_NAME,
-    GGML_UNARY_SILU_Q8_1_KERNEL_NAME, WARP_PACK64_SUFFIX,
+    GGML_UNARY_SILU_ADD_F32_KERNEL_NAME, GGML_UNARY_SILU_Q8_1_KERNEL_NAME, WARP_PACK64_SUFFIX,
 };
 use amda_elf::{parse_hsaco, IsaTarget, KernelMetadata};
 use amda_hal::{CodeObjectId, DeviceBackend, KernelHandle};
@@ -95,6 +97,14 @@ pub struct MmvqNativeTable {
     pub unary_gated_sigmoid_q8_1_f32: Option<MmvqNativeEntry>,
     /// Optional until `Q4_GEMV_AOT_TAG` rebuild includes `amda_ggml_mmvq_w256_f32_q8_0`.
     pub mmvq_w256_f32_q8_0: Option<MmvqNativeEntry>,
+    /// Optional until `Q4_GEMV_AOT_TAG` v36 rebuild includes `amda_ggml_dsv4_hc_pre_q8_1_w64`.
+    pub dsv4_hc_pre_q8_1_w64: Option<MmvqNativeEntry>,
+    /// Optional until `Q4_GEMV_AOT_TAG` v36 rebuild includes `amda_ggml_moe_combine_hc_post_w64`.
+    pub moe_combine_hc_post_w64: Option<MmvqNativeEntry>,
+    /// Optional until `Q4_GEMV_AOT_TAG` v36 rebuild includes `amda_ggml_ssm_conv_state_nt1_w64`.
+    pub ssm_conv_state_nt1_w64: Option<MmvqNativeEntry>,
+    /// Optional until `Q4_GEMV_AOT_TAG` v36 rebuild includes `amda_ggml_topk_qsa_w64`.
+    pub topk_qsa_w64: Option<MmvqNativeEntry>,
 }
 
 impl MmvqNativeTable {
@@ -182,6 +192,10 @@ impl MmvqNativeTable {
         let unary_gated_sigmoid_q8_1_f32 =
             load_optional(GGML_UNARY_GATED_SIGMOID_Q8_1_KERNEL_NAME);
         let mmvq_w256_f32_q8_0 = load_optional(GGML_MMVQ_W256_F32_Q8_0_KERNEL_NAME);
+        let dsv4_hc_pre_q8_1_w64 = load_optional(GGML_DSV4_HC_PRE_Q8_1_W64_KERNEL_NAME);
+        let moe_combine_hc_post_w64 = load_optional(GGML_MOE_COMBINE_HC_POST_W64_KERNEL_NAME);
+        let ssm_conv_state_nt1_w64 = load_optional(GGML_SSM_CONV_STATE_NT1_W64_KERNEL_NAME);
+        let topk_qsa_w64 = load_optional(GGML_TOPK_QSA_W64_KERNEL_NAME);
         Ok(Self {
             code_object,
             single,
@@ -214,6 +228,10 @@ impl MmvqNativeTable {
             quantize_q8_1_f32,
             unary_gated_sigmoid_q8_1_f32,
             mmvq_w256_f32_q8_0,
+            dsv4_hc_pre_q8_1_w64,
+            moe_combine_hc_post_w64,
+            ssm_conv_state_nt1_w64,
+            topk_qsa_w64,
         })
     }
 }
@@ -433,6 +451,8 @@ pub struct KernelFunction {
     pub dsv4_hc_post_symbol: Option<ParsedGgmlDsv4HcPostSymbol>,
     pub quantize_mmq_symbol: Option<ParsedGgmlQuantizeMmqSymbol>,
     pub mm_ids_helper_symbol: Option<ParsedGgmlMmIdsHelperSymbol>,
+    pub moe_weighted_reduction_symbol: Option<ParsedGgmlMoeWeightedReductionSymbol>,
+    pub ssm_conv_state_symbol: Option<ParsedGgmlSsmConvStateSymbol>,
     pub metadata: KernelMetadata,
     pub ir_kernel: Option<Arc<IrKernel>>,
     pub tier: CompileTier,
@@ -660,6 +680,10 @@ impl LoadedModule {
                 parse_ggml_quantize_mmq_symbol(&resolved_meta.name, &resolved_meta);
             let mm_ids_helper_symbol =
                 parse_ggml_mm_ids_helper_symbol(&resolved_meta.name, &resolved_meta);
+            let moe_weighted_reduction_symbol =
+                parse_ggml_moe_weighted_reduction_symbol(&resolved_meta.name, &resolved_meta);
+            let ssm_conv_state_symbol =
+                parse_ggml_ssm_conv_state_symbol(&resolved_meta.name, &resolved_meta);
             kernels.insert(
                 resolved_meta.name.clone(),
                 KernelFunction {
@@ -689,6 +713,8 @@ impl LoadedModule {
                     dsv4_hc_post_symbol,
                     quantize_mmq_symbol,
                     mm_ids_helper_symbol,
+                    moe_weighted_reduction_symbol,
+                    ssm_conv_state_symbol,
                     metadata: resolved_meta,
                     ir_kernel,
                     tier: artifact.tier,
@@ -835,6 +861,10 @@ impl LoadedModule {
             parse_ggml_quantize_mmq_symbol(&resolved_meta.name, &resolved_meta);
         let mm_ids_helper_symbol =
             parse_ggml_mm_ids_helper_symbol(&resolved_meta.name, &resolved_meta);
+        let moe_weighted_reduction_symbol =
+            parse_ggml_moe_weighted_reduction_symbol(&resolved_meta.name, &resolved_meta);
+        let ssm_conv_state_symbol =
+            parse_ggml_ssm_conv_state_symbol(&resolved_meta.name, &resolved_meta);
         let kf = KernelFunction {
             name: resolved_meta.name.clone(),
             handle,
@@ -862,6 +892,8 @@ impl LoadedModule {
             dsv4_hc_post_symbol,
             quantize_mmq_symbol,
             mm_ids_helper_symbol,
+            moe_weighted_reduction_symbol,
+            ssm_conv_state_symbol,
             metadata: resolved_meta,
             ir_kernel,
             tier: artifact.tier,

@@ -15,7 +15,8 @@ pub const COMPILER_CACHE_EPOCH: &str = "amda-compiler-v0.9.0-m9";
 
 pub(crate) const NATIVE_CACHE_SALT: &[u8] = b"native-exec-v3\0";
 
-pub(crate) fn tier1_has_external_llvm() -> bool {
+/// Returns `true` when external LLVM codegen tools (`llc` + `ld.lld`) are available and enabled.
+pub fn tier1_has_external_llvm() -> bool {
     std::env::var("AMDA_DISABLE_EXTERNAL_LLVM").as_deref() != Ok("1")
         && LlvmToolchain::discover().has_codegen_tools()
 }

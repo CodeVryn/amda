@@ -3035,6 +3035,10 @@ mod tests {
 
     #[test]
     fn m6_ggml_qkv3_dealias_q_raw_and_concurrent_rope_set_rows() {
+        let _env_lock = Q8_1_FUSION_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _g_w64_off = EnvVarGuard::remove("AMDA_ENABLE_W64_Q8_1_FUSION");
         use amda_elf::{parse_hsaco, KernelMetadata};
         use amda_hal::{
             AqlPacketType, CodeObjectId, DeviceBackend, DeviceInfo, HalError, KernelDispatchPacket,
@@ -3311,8 +3315,11 @@ mod tests {
 
         let g = build(norm_x, d_pos);
         let exec = ctx.instantiate_graph(&g).unwrap();
-        assert_eq!(exec.fused_pairs(), 5, "all 3 quant+Q+K+V must fuse via alt_q_scratch de-aliasing");
-        assert_eq!(exec.step_count(), 4, "9 nodes collapse to [qkv3, rope(Q), rope(K), k_set_rows(V)]");
+        // With `w64_q8_1_fusion` off by default, `n0` stays a separate `quantize_q8_1` (avoiding
+        // `qkv3_w64` `flags=1` inline dynamic-LDS quantize across 1,024 WGs), while duplicate
+        // `n3`/`n5` are elided and `Q+K+V` merge via `alt_q_scratch` de-aliasing (9 -> 5 steps).
+        assert_eq!(exec.fused_pairs(), 4, "dup quant elision + Q+K+V must fuse via alt_q_scratch de-aliasing");
+        assert_eq!(exec.step_count(), 5, "9 nodes collapse to [quant, qkv3, rope(Q), rope(K), k_set_rows(V)]");
         assert!(
             exec.concurrent_packet_count() >= 2,
             "rope(Q), rope(K), and k_set_rows(V) should issue concurrently without redundant barriers (got {})",
@@ -3326,18 +3333,25 @@ mod tests {
         ctx.launch_graph(&exec, None).unwrap();
         ctx.synchronize().unwrap();
         let dispatched = rec.dispatched.lock().unwrap().clone();
-        assert_eq!(dispatched.len(), 1);
-        assert_eq!(dispatched[0].0, "amda_ggml_mmvq_qkv3_w64_q4_0");
+        assert_eq!(dispatched.len(), 2);
+        assert_eq!(dispatched[0].0, "amda_ggml_quantize_q8_1_f32");
+        assert_eq!(dispatched[1].0, "amda_ggml_mmvq_qkv3_w64_q4_0");
+
+        let mut q_ka = [0u8; 48];
+        mock.copy_dtoh(0, &mut q_ka, dispatched[0].1).unwrap();
+        assert_eq!(u64::from_le_bytes(q_ka[0..8].try_into().unwrap()), 0x620_0000);
+        assert_eq!(u64::from_le_bytes(q_ka[8..16].try_into().unwrap()), vy);
 
         let mut qkv_ka = [0u8; 112];
-        mock.copy_dtoh(0, &mut qkv_ka, dispatched[0].1).unwrap();
+        mock.copy_dtoh(0, &mut qkv_ka, dispatched[1].1).unwrap();
         let actual_q_dst = u64::from_le_bytes(qkv_ka[16..24].try_into().unwrap());
         let actual_k_dst = u64::from_le_bytes(qkv_ka[40..48].try_into().unwrap());
         let actual_v_dst = u64::from_le_bytes(qkv_ka[64..72].try_into().unwrap());
         assert_ne!(actual_q_dst, q_raw, "Q dst must be redirected to alt_q_scratch");
         assert_eq!(actual_k_dst, q_raw, "K keeps original q_raw buffer");
         assert_eq!(actual_v_dst, v_raw, "V keeps original v_raw buffer");
-        assert_eq!(u64::from_le_bytes(qkv_ka[0..8].try_into().unwrap()), 0x620_0000);
+        assert_eq!(u64::from_le_bytes(qkv_ka[0..8].try_into().unwrap()), vy);
+        assert_eq!(u32::from_le_bytes(qkv_ka[108..112].try_into().unwrap()), 0);
 
         drop(exec);
         ctx.free(kv_v_dst).unwrap();
@@ -7532,6 +7546,8 @@ mod tests {
             dsv4_hc_post_symbol: None,
             quantize_mmq_symbol: None,
             mm_ids_helper_symbol: None,
+            moe_weighted_reduction_symbol: None,
+            ssm_conv_state_symbol: None,
             metadata: fa_meta,
             ir_kernel: None,
             tier: amda_compiler::CompileTier::Tier1Optimizing,
