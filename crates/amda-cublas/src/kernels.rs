@@ -1082,6 +1082,55 @@ pub const EXTRA_BLAS_KERNELS_PTX: &str = concat!(
     .target sm_80
     .address_size 64
 
+    // One thread preserves the host reduction order and f64 accumulator.
+    // kind: 0 = dot, 1 = norm, 2 = absolute sum.
+    .visible .entry amda_reduce_f32(
+        .param .u64 x_ptr, .param .u64 dx,
+        .param .u64 y_ptr, .param .u64 dy,
+        .param .u64 result, .param .u32 n, .param .u32 kind
+    )
+    {
+        .reg .pred %p<4>;
+        .reg .u32 %r<3>;
+        .reg .b64 %rd<6>;
+        .reg .f32 %f<3>;
+        .reg .f64 %fd<4>;
+
+        ld.param.u64 %rd1, [x_ptr];
+        ld.param.u64 %rd2, [dx];
+        ld.param.u64 %rd3, [y_ptr];
+        ld.param.u64 %rd4, [dy];
+        ld.param.u64 %rd5, [result];
+        ld.param.u32 %r1, [n];
+        ld.param.u32 %r2, [kind];
+        mov.f64 %fd1, 0d0000000000000000;
+        setp.eq.u32 %p1, %r2, 2;
+        setp.eq.u32 %p2, %r2, 1;
+    $L_REDUCE_LOOP:
+        setp.eq.u32 %p3, %r1, 0;
+        @%p3 bra $L_REDUCE_DONE;
+        ld.global.f32 %f1, [%rd1];
+        cvt.f64.f32 %fd2, %f1;
+        @%p1 bra $L_REDUCE_ABS;
+        ld.global.f32 %f2, [%rd3];
+        cvt.f64.f32 %fd3, %f2;
+        mul.rn.f64 %fd2, %fd2, %fd3;
+        bra $L_REDUCE_ADD;
+    $L_REDUCE_ABS:
+        abs.f64 %fd2, %fd2;
+    $L_REDUCE_ADD:
+        add.rn.f64 %fd1, %fd1, %fd2;
+        add.u64 %rd1, %rd1, %rd2;
+        add.u64 %rd3, %rd3, %rd4;
+        sub.u32 %r1, %r1, 1;
+        bra $L_REDUCE_LOOP;
+    $L_REDUCE_DONE:
+        @%p2 sqrt.rn.f64 %fd1, %fd1;
+        cvt.rn.f32.f64 %f1, %fd1;
+        st.global.f32 [%rd5], %f1;
+        ret;
+    }
+
     .visible .entry amda_gemm_f64(
         .param .u64 A_ptr,
         .param .u64 B_ptr,

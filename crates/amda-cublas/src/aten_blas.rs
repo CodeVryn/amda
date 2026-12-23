@@ -3,7 +3,7 @@
 
 use crate::kernels::EXTRA_BLAS_KERNELS_PTX;
 use crate::{
-    blas_try, resolve_cuda_api, resolve_extended_cuda_api, state, CUcontext, CUdeviceptr,
+    blas_try, resolve_cuda_api, resolve_extended_cuda_api, ScalarContext, CUcontext, CUdeviceptr,
     CUfunction, CUmodule, CUstream, CudaDataTypeT, CudaDispatchTable, CudaStreamT, CublasHandleT,
     CublasLtMatmulAlgoT, CublasLtMatmulDescT, CublasLtMatrixLayoutT, CublasOperationT,
     CublasStatusT, CUDA_SUCCESS,
@@ -12,14 +12,16 @@ use core::ffi::{c_double, c_float, c_int, c_longlong, c_void};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 #[repr(C)]
 pub struct CuDoubleComplex {
     pub x: c_double,
     pub y: c_double,
 }
 
+#[derive(Clone, Copy)]
 struct ExtraBlasModule {
+    fn_reduce_f32: usize,
     _module: usize,
     fn_gemm_f64: usize,
     fn_gemm_z64: usize,
@@ -31,23 +33,16 @@ struct ExtraBlasModule {
 
 static EXTRA_BLAS_MOD: OnceLock<Mutex<HashMap<usize, ExtraBlasModule>>> = OnceLock::new();
 
-fn load_extra_blas_module_full(
+fn load_extra_blas_module(
     api: &CudaDispatchTable,
-) -> Result<(usize, usize, usize, usize, usize, usize), CublasStatusT> {
+) -> Result<ExtraBlasModule, CublasStatusT> {
     let mut cur_ctx: CUcontext = core::ptr::null_mut();
     let _ = (api.cu_ctx_get_current)(&mut cur_ctx);
     let ctx_key = cur_ctx as usize;
     let lock = EXTRA_BLAS_MOD.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = lock.lock().expect("extra blas mod lock");
     if let Some(m) = guard.get(&ctx_key) {
-        return Ok((
-            m.fn_gemm_f64,
-            m.fn_gemm_z64,
-            m.fn_axpy_f32,
-            m.fn_scal_f32,
-            m.fn_copy_f32,
-            m.fn_lt_rowwise_scale,
-        ));
+        return Ok(*m);
     }
     let mut module: CUmodule = core::ptr::null_mut();
     if (api.cu_module_load_data)(&mut module, EXTRA_BLAS_KERNELS_PTX.as_ptr().cast())
@@ -64,6 +59,7 @@ fn load_extra_blas_module_full(
     };
     let loaded = ExtraBlasModule {
         _module: module as usize,
+        fn_reduce_f32: get(c"amda_reduce_f32")?,
         fn_gemm_f64: get(c"amda_gemm_f64")?,
         fn_gemm_z64: get(c"amda_gemm_z64")?,
         fn_axpy_f32: get(c"amda_axpy_f32")?,
@@ -71,23 +67,8 @@ fn load_extra_blas_module_full(
         fn_copy_f32: get(c"amda_copy_f32")?,
         fn_lt_rowwise_scale: get(c"amda_lt_rowwise_scale")?,
     };
-    let res = (
-        loaded.fn_gemm_f64,
-        loaded.fn_gemm_z64,
-        loaded.fn_axpy_f32,
-        loaded.fn_scal_f32,
-        loaded.fn_copy_f32,
-        loaded.fn_lt_rowwise_scale,
-    );
     guard.insert(ctx_key, loaded);
-    Ok(res)
-}
-
-fn load_extra_blas_module(
-    api: &CudaDispatchTable,
-) -> Result<(usize, usize, usize, usize, usize), CublasStatusT> {
-    let (fn_d, _, fn_axpy, fn_scal, fn_copy, fn_rs) = load_extra_blas_module_full(api)?;
-    Ok((fn_d, fn_axpy, fn_scal, fn_copy, fn_rs))
+    Ok(loaded)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -110,7 +91,7 @@ pub(crate) fn launch_lt_rowwise_scale(
         return Ok(());
     }
     let api = resolve_cuda_api()?;
-    let (_, _, _, _, fn_rs) = load_extra_blas_module(api)?;
+    let fn_rs = load_extra_blas_module(api)?.fn_lt_rowwise_scale;
     let mut d = d_ptr as u64;
     let mut m_v = m;
     let mut n_v = n;
@@ -155,18 +136,6 @@ pub(crate) fn launch_lt_rowwise_scale(
     } else {
         Err(CublasStatusT::CUBLAS_STATUS_EXECUTION_FAILED)
     }
-}
-
-fn handle_stream(handle: CublasHandleT) -> Result<CudaStreamT, CublasStatusT> {
-    if handle.is_null() {
-        return Err(CublasStatusT::CUBLAS_STATUS_NOT_INITIALIZED);
-    }
-    let st = state().lock().expect("cublas state lock");
-    let entry = st
-        .handles
-        .get(&(handle as usize))
-        .ok_or(CublasStatusT::CUBLAS_STATUS_NOT_INITIALIZED)?;
-    Ok(entry.stream as CudaStreamT)
 }
 
 fn start_and_step_bytes(n: c_int, inc: c_int, elem_bytes: u64) -> (u64, u64) {
@@ -403,7 +372,8 @@ pub extern "C" fn cublasDgemmStridedBatched(
     batchCount: c_int,
 ) -> CublasStatusT {
     blas_try(|| {
-        let stream = handle_stream(handle)?;
+        let scalars = ScalarContext::for_handle(handle)?;
+        let stream = scalars.stream;
         if alpha.is_null()
             || beta.is_null()
             || m < 0
@@ -423,7 +393,7 @@ pub extern "C" fn cublasDgemmStridedBatched(
             return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
         }
         let api = resolve_cuda_api()?;
-        let (fn_dgemm, _, _, _, _) = load_extra_blas_module(api)?;
+        let fn_dgemm = load_extra_blas_module(api)?.fn_gemm_f64;
         let mut d_a = A as CUdeviceptr;
         let mut d_b = B as CUdeviceptr;
         let mut d_c = C as CUdeviceptr;
@@ -438,8 +408,7 @@ pub extern "C" fn cublasDgemmStridedBatched(
         let mut sc_v = strideC as u64;
         let mut ta_v = u32::from(!matches!(transa, CublasOperationT::CUBLAS_OP_N));
         let mut tb_v = u32::from(!matches!(transb, CublasOperationT::CUBLAS_OP_N));
-        let mut alpha_v = unsafe { *alpha };
-        let mut beta_v = unsafe { *beta };
+        let [mut alpha_v, mut beta_v] = scalars.read([alpha, beta])?;
         let mut params: [*mut c_void; 16] = [
             (&mut d_a as *mut CUdeviceptr).cast(),
             (&mut d_b as *mut CUdeviceptr).cast(),
@@ -499,7 +468,7 @@ pub extern "C" fn cublasDgemmBatched(
     batchCount: c_int,
 ) -> CublasStatusT {
     blas_try(|| {
-        let _ = handle_stream(handle)?;
+        let _ = ScalarContext::for_handle(handle)?;
         if batchCount <= 0 {
             return if batchCount == 0 {
                 Ok(())
@@ -607,7 +576,8 @@ pub extern "C" fn cublasZgemmStridedBatched(
     batchCount: c_int,
 ) -> CublasStatusT {
     blas_try(|| {
-        let stream = handle_stream(handle)?;
+        let scalars = ScalarContext::for_handle(handle)?;
+        let stream = scalars.stream;
         if alpha.is_null()
             || beta.is_null()
             || m < 0
@@ -627,7 +597,7 @@ pub extern "C" fn cublasZgemmStridedBatched(
             return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
         }
         let api = resolve_cuda_api()?;
-        let (_, fn_zgemm, _, _, _, _) = load_extra_blas_module_full(api)?;
+        let fn_zgemm = load_extra_blas_module(api)?.fn_gemm_z64;
         let mut d_a = A as CUdeviceptr;
         let mut d_b = B as CUdeviceptr;
         let mut d_c = C as CUdeviceptr;
@@ -642,8 +612,7 @@ pub extern "C" fn cublasZgemmStridedBatched(
         let mut sc_v = strideC as u64;
         let mut ta_v = transa as u32;
         let mut tb_v = transb as u32;
-        let a_val = unsafe { *alpha };
-        let b_val = unsafe { *beta };
+        let [a_val, b_val] = scalars.read([alpha, beta])?;
         let mut ar_v = a_val.x;
         let mut ai_v = a_val.y;
         let mut br_v = b_val.x;
@@ -709,7 +678,7 @@ pub extern "C" fn cublasZgemmBatched(
     batchCount: c_int,
 ) -> CublasStatusT {
     blas_try(|| {
-        let _ = handle_stream(handle)?;
+        let _ = ScalarContext::for_handle(handle)?;
         if batchCount <= 0 {
             return if batchCount == 0 {
                 Ok(())
@@ -788,7 +757,8 @@ pub extern "C" fn cublasSaxpy_v2(
     incy: c_int,
 ) -> CublasStatusT {
     blas_try(|| {
-        let stream = handle_stream(handle)?;
+        let scalars = ScalarContext::for_handle(handle)?;
+        let stream = scalars.stream;
         if alpha.is_null() {
             return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
         }
@@ -799,11 +769,11 @@ pub extern "C" fn cublasSaxpy_v2(
             return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
         }
         let api = resolve_cuda_api()?;
-        let (_, fn_axpy, _, _, _) = load_extra_blas_module(api)?;
+        let fn_axpy = load_extra_blas_module(api)?.fn_axpy_f32;
         let (sx, dx) = start_and_step_bytes(n, incx, 4);
         let (sy, dy) = start_and_step_bytes(n, incy, 4);
         let mut n_v = n as u32;
-        let mut a_v = unsafe { *alpha };
+        let [mut a_v] = scalars.read([alpha])?;
         let mut xp = x as u64;
         let mut sx_v = sx;
         let mut dx_v = dx;
@@ -850,7 +820,8 @@ pub extern "C" fn cublasSscal_v2(
     incx: c_int,
 ) -> CublasStatusT {
     blas_try(|| {
-        let stream = handle_stream(handle)?;
+        let scalars = ScalarContext::for_handle(handle)?;
+        let stream = scalars.stream;
         if alpha.is_null() {
             return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
         }
@@ -861,10 +832,10 @@ pub extern "C" fn cublasSscal_v2(
             return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
         }
         let api = resolve_cuda_api()?;
-        let (_, _, fn_scal, _, _) = load_extra_blas_module(api)?;
+        let fn_scal = load_extra_blas_module(api)?.fn_scal_f32;
         let (sx, dx) = start_and_step_bytes(n, incx, 4);
         let mut n_v = n as u32;
-        let mut a_v = unsafe { *alpha };
+        let [mut a_v] = scalars.read([alpha])?;
         let mut xp = x as u64;
         let mut sx_v = sx;
         let mut dx_v = dx;
@@ -906,7 +877,8 @@ pub extern "C" fn cublasScopy_v2(
     incy: c_int,
 ) -> CublasStatusT {
     blas_try(|| {
-        let stream = handle_stream(handle)?;
+        let scalars = ScalarContext::for_handle(handle)?;
+        let stream = scalars.stream;
         if n <= 0 {
             return Ok(());
         }
@@ -914,7 +886,7 @@ pub extern "C" fn cublasScopy_v2(
             return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
         }
         let api = resolve_cuda_api()?;
-        let (_, _, _, fn_copy, _) = load_extra_blas_module(api)?;
+        let fn_copy = load_extra_blas_module(api)?.fn_copy_f32;
         let (sx, dx) = start_and_step_bytes(n, incx, 4);
         let (sy, dy) = start_and_step_bytes(n, incy, 4);
         let mut n_v = n as u32;
@@ -952,6 +924,61 @@ pub extern "C" fn cublasScopy_v2(
             Err(CublasStatusT::CUBLAS_STATUS_EXECUTION_FAILED)
         }
     })
+}
+
+#[repr(u32)]
+enum Reduction {
+    Dot = 0,
+    Norm = 1,
+    Asum = 2,
+}
+
+fn device_reduction(
+    stream: CudaStreamT,
+    op: Reduction,
+    n: c_int,
+    (x, incx): (*const f32, c_int),
+    (y, incy): (*const f32, c_int),
+    result: *mut f32,
+) -> Result<(), CublasStatusT> {
+    crate::scalar_memory_type(result.cast())?;
+    if n > 0 && (x.is_null() || y.is_null() || incx == 0 || incy == 0) {
+        return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
+    }
+    let api = resolve_cuda_api()?;
+    let kernel = load_extra_blas_module(api)?.fn_reduce_f32;
+    let (sx, dx) = start_and_step_bytes(n, incx, 4);
+    let (sy, dy) = start_and_step_bytes(n, incy, 4);
+    let mut args = [x as u64 + sx, dx, y as u64 + sy, dy, result as u64];
+    let mut count = n.max(0) as u32;
+    let mut kind = op as u32;
+    let [xp, xs, yp, ys, out] = args.each_mut().map(|v| std::ptr::from_mut(v).cast());
+    let mut params = [
+        xp,
+        xs,
+        yp,
+        ys,
+        out,
+        std::ptr::from_mut(&mut count).cast(),
+        std::ptr::from_mut(&mut kind).cast(),
+    ];
+    let rc = (api.cu_launch_kernel)(
+        kernel as CUfunction,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        0,
+        stream,
+        params.as_mut_ptr(),
+        core::ptr::null_mut(),
+    );
+    if rc != CUDA_SUCCESS {
+        return Err(CublasStatusT::CUBLAS_STATUS_EXECUTION_FAILED);
+    }
+    Ok(())
 }
 
 fn read_strided_f32_vec(
@@ -1001,7 +1028,17 @@ pub extern "C" fn cublasSdot_v2(
     result: *mut c_float,
 ) -> CublasStatusT {
     blas_try(|| {
-        let _ = handle_stream(handle)?;
+        let scalars = ScalarContext::for_handle(handle)?;
+        if scalars.device {
+            return device_reduction(
+                scalars.stream,
+                Reduction::Dot,
+                n,
+                (x, incx),
+                (y, incy),
+                result,
+            );
+        }
         if result.is_null() {
             return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
         }
@@ -1034,7 +1071,17 @@ pub extern "C" fn cublasSnrm2_v2(
     result: *mut c_float,
 ) -> CublasStatusT {
     blas_try(|| {
-        let _ = handle_stream(handle)?;
+        let scalars = ScalarContext::for_handle(handle)?;
+        if scalars.device {
+            return device_reduction(
+                scalars.stream,
+                Reduction::Norm,
+                n,
+                (x, incx),
+                (x, incx),
+                result,
+            );
+        }
         if result.is_null() {
             return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
         }
@@ -1062,7 +1109,17 @@ pub extern "C" fn cublasSasum_v2(
     result: *mut c_float,
 ) -> CublasStatusT {
     blas_try(|| {
-        let _ = handle_stream(handle)?;
+        let scalars = ScalarContext::for_handle(handle)?;
+        if scalars.device {
+            return device_reduction(
+                scalars.stream,
+                Reduction::Asum,
+                n,
+                (x, incx),
+                (x, incx),
+                result,
+            );
+        }
         if result.is_null() {
             return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
         }

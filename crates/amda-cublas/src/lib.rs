@@ -2278,6 +2278,111 @@ fn device_is_fnuz_fp8(ext: &ExtendedCudaApi) -> bool {
     true
 }
 
+struct ScalarContext {
+    stream: CudaStreamT,
+    device: bool,
+}
+
+impl ScalarContext {
+    fn for_handle(handle: CublasHandleT) -> Result<Self, CublasStatusT> {
+        let st = state().lock().expect("cublas state lock");
+        let entry = st
+            .handles
+            .get(&(handle as usize))
+            .ok_or(CublasStatusT::CUBLAS_STATUS_NOT_INITIALIZED)?;
+        Ok(Self::from_entry(entry))
+    }
+
+    fn from_entry(entry: &HandleEntry) -> Self {
+        Self {
+            stream: entry.stream as CudaStreamT,
+            device: entry.pointer_mode == CublasPointerModeT::CUBLAS_POINTER_MODE_DEVICE,
+        }
+    }
+
+    // Kernels take scalars by value. Wait once for all producers before copying
+    // them, without holding the handle lock. A captured launch would freeze
+    // these values across replays, so reject it before synchronizing.
+    fn read<T: Copy + Default, const N: usize>(
+        &self,
+        pointers: [*const T; N],
+    ) -> Result<[T; N], CublasStatusT> {
+        if pointers.iter().any(|p| p.is_null()) {
+            return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
+        }
+        if !self.device {
+            return Ok(pointers.map(|p| unsafe { *p }));
+        }
+        let ext = resolve_extended_cuda_api();
+        let (Some(capture), Some(sync), Some(copy)) = (
+            ext.cu_stream_is_capturing,
+            ext.cu_stream_synchronize,
+            ext.cu_memcpy_dtoh,
+        ) else {
+            return Err(CublasStatusT::CUBLAS_STATUS_NOT_SUPPORTED);
+        };
+        let mut status = 0;
+        if capture(self.stream, &mut status) != CUDA_SUCCESS || status != 0 {
+            return Err(CublasStatusT::CUBLAS_STATUS_NOT_SUPPORTED);
+        }
+        if sync(self.stream) != CUDA_SUCCESS {
+            return Err(CublasStatusT::CUBLAS_STATUS_EXECUTION_FAILED);
+        }
+        let mut values = [T::default(); N];
+        for (value, ptr) in values.iter_mut().zip(pointers) {
+            // Pinned host memory is valid here too and is current after the sync.
+            if scalar_memory_type(ptr.cast())? == CU_MEMORYTYPE_HOST {
+                *value = unsafe { *ptr };
+                continue;
+            }
+            if copy(
+                std::ptr::from_mut(value).cast(),
+                ptr as CUdeviceptr,
+                size_of::<T>(),
+            ) != CUDA_SUCCESS
+            {
+                return Err(CublasStatusT::CUBLAS_STATUS_EXECUTION_FAILED);
+            }
+        }
+        Ok(values)
+    }
+
+    fn gemm_scalars(
+        &self,
+        alpha: *const c_void,
+        beta: *const c_void,
+        half: bool,
+    ) -> Result<[f32; 2], CublasStatusT> {
+        if half {
+            Ok(self.read([alpha.cast(), beta.cast()])?.map(f16_bits_to_f32))
+        } else {
+            self.read([alpha.cast(), beta.cast()])
+        }
+    }
+}
+
+const CU_MEMORYTYPE_HOST: u32 = 1;
+const CU_MEMORYTYPE_DEVICE: u32 = 2;
+
+/// Reject unregistered host pointers, which the device could not access.
+fn scalar_memory_type(ptr: *const c_void) -> Result<u32, CublasStatusT> {
+    let get = extra_cuda_ops()
+        .cu_pointer_get_attribute
+        .ok_or(CublasStatusT::CUBLAS_STATUS_NOT_SUPPORTED)?;
+    let mut memory_type = 0u32;
+    // 2 = CU_POINTER_ATTRIBUTE_MEMORY_TYPE.
+    if get(
+        std::ptr::addr_of_mut!(memory_type).cast(),
+        2,
+        ptr as CUdeviceptr,
+    ) != CUDA_SUCCESS
+        || !matches!(memory_type, CU_MEMORYTYPE_HOST | CU_MEMORYTYPE_DEVICE)
+    {
+        return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
+    }
+    Ok(memory_type)
+}
+
 fn is_stream_capturing(ext: &ExtendedCudaApi, stream: CUstream) -> bool {
     if let Some(is_cap) = ext.cu_stream_is_capturing {
         let mut status: c_int = 0;
@@ -2708,17 +2813,18 @@ where
     best
 }
 
-fn load_gemm_kernels_if_needed(handle_id: usize) -> Result<(CachedKernels, CudaStreamT), CublasStatusT> {
-    let (kernels, _sk_ws, stream) = load_gemm_kernels_for_stream(handle_id, None)?;
-    Ok((kernels, stream))
+// Snapshot pointer mode and launch stream together with the kernel cache.
+// Host scalar reads need no additional handle lookup or CUDA calls.
+struct GemmContext {
+    handle_id: usize,
+    scalars: ScalarContext,
+    cached: Option<CachedKernels>,
+    sk_ws: Option<(u64, u64, u32)>,
 }
 
-#[allow(clippy::type_complexity)]
-fn load_gemm_kernels_for_stream(
-    handle_id: usize,
-    stream_override: Option<CudaStreamT>,
-) -> Result<(CachedKernels, Option<(u64, u64, u32)>, CudaStreamT), CublasStatusT> {
-    let (cached, sk_ws, stream) = {
+impl GemmContext {
+    fn new(handle: CublasHandleT) -> Result<Self, CublasStatusT> {
+        let handle_id = handle as usize;
         let st = state().lock().expect("cublas state lock");
         let entry = st
             .handles
@@ -2728,13 +2834,30 @@ fn load_gemm_kernels_for_stream(
             && entry.sk_ws_partials != 0
             && entry.sk_ws_flags != 0)
             .then_some((entry.sk_ws_partials, entry.sk_ws_flags, entry.sk_ws_num_wgs));
-        let effective_stream = stream_override.unwrap_or(entry.stream as CudaStreamT);
-        (entry.kernels, sk_ws, effective_stream)
-    };
-    if let Some(k) = cached {
-        return Ok((k, sk_ws, stream));
+        Ok(Self {
+            handle_id,
+            scalars: ScalarContext::from_entry(entry),
+            cached: entry.kernels,
+            sk_ws,
+        })
     }
 
+    fn kernels(&mut self) -> Result<(CachedKernels, CudaStreamT), CublasStatusT> {
+        let kernels = match self.cached {
+            Some(k) => k,
+            None => *self.cached.insert(load_gemm_kernels(self.handle_id)?),
+        };
+        Ok((kernels, self.scalars.stream))
+    }
+}
+
+fn load_gemm_kernels_if_needed(
+    handle: CublasHandleT,
+) -> Result<(CachedKernels, CudaStreamT), CublasStatusT> {
+    GemmContext::new(handle)?.kernels()
+}
+
+fn load_gemm_kernels(handle_id: usize) -> Result<CachedKernels, CublasStatusT> {
     let api = resolve_cuda_api()?;
     let ext_api = resolve_extended_cuda_api();
     let cu_count = device_cu_count(ext_api);
@@ -2817,7 +2940,7 @@ fn load_gemm_kernels_for_stream(
     if chosen.fast.q4_0_splitk_reduce != 0 {
         let _ = ensure_q4_splitk_workspace(handle_id, resolve_extended_cuda_api());
     }
-    Ok((chosen, sk_ws, stream))
+    Ok(chosen)
 }
 
 #[derive(Clone, Copy)]
@@ -2829,7 +2952,7 @@ enum GemmPrecision {
 
 #[allow(clippy::too_many_arguments)]
 fn dispatch_gemm(
-    handle: CublasHandleT,
+    ctx: &mut GemmContext,
     transa: CublasOperationT,
     transb: CublasOperationT,
     m: c_int,
@@ -2849,56 +2972,6 @@ fn dispatch_gemm(
     batch_count: c_int,
     prec: GemmPrecision,
 ) -> Result<(), CublasStatusT> {
-    dispatch_gemm_with_stream(
-        handle,
-        transa,
-        transb,
-        m,
-        n,
-        k,
-        alpha,
-        a_ptr,
-        lda,
-        stride_a,
-        b_ptr,
-        ldb,
-        stride_b,
-        beta,
-        c_ptr,
-        ldc,
-        stride_c,
-        batch_count,
-        prec,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn dispatch_gemm_with_stream(
-    handle: CublasHandleT,
-    transa: CublasOperationT,
-    transb: CublasOperationT,
-    m: c_int,
-    n: c_int,
-    k: c_int,
-    alpha: f32,
-    a_ptr: *const c_void,
-    lda: c_int,
-    stride_a: c_longlong,
-    b_ptr: *const c_void,
-    ldb: c_int,
-    stride_b: c_longlong,
-    beta: f32,
-    c_ptr: *mut c_void,
-    ldc: c_int,
-    stride_c: c_longlong,
-    batch_count: c_int,
-    prec: GemmPrecision,
-    stream_override: Option<CudaStreamT>,
-) -> Result<(), CublasStatusT> {
-    if handle.is_null() {
-        return Err(CublasStatusT::CUBLAS_STATUS_NOT_INITIALIZED);
-    }
     if m < 0 || n < 0 || k < 0 || lda <= 0 || ldb <= 0 || ldc <= 0 || batch_count <= 0 {
         return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
     }
@@ -2915,8 +2988,8 @@ fn dispatch_gemm_with_stream(
         return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
     }
 
-    let (kernels, cached_sk_ws, stream) =
-        load_gemm_kernels_for_stream(handle as usize, stream_override)?;
+    let (kernels, stream) = ctx.kernels()?;
+    let cached_sk_ws = ctx.sk_ws;
     let ta_flag: u32 = u32::from(!matches!(transa, CublasOperationT::CUBLAS_OP_N));
     let tb_flag: u32 = u32::from(!matches!(transb, CublasOperationT::CUBLAS_OP_N));
 
@@ -3037,7 +3110,7 @@ fn dispatch_gemm_with_stream(
                         sk = 1;
                     }
                     let wp = if sk > 1 {
-                        if let Some(ws) = ensure_q4_splitk_workspace(handle as usize, ext) {
+                        if let Some(ws) = ensure_q4_splitk_workspace(ctx.handle_id, ext) {
                             ws
                         } else {
                             sk = 1;
@@ -3888,7 +3961,7 @@ fn dispatch_gemm_with_stream(
                 || (fast.tiled_f32_splitk != 0 && fast.splitk_reduce_flat != 0))))
         && gz == 1;
     let sk_ws = if has_ws_sk {
-        cached_sk_ws.or_else(|| ensure_streamk_workspace(handle as usize, ext, cu_count))
+        cached_sk_ws.or_else(|| ensure_streamk_workspace(ctx.handle_id, ext, cu_count))
     } else {
         None
     };
@@ -4357,13 +4430,13 @@ pub extern "C" fn cublasSgemv_v2(
             return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
         }
 
-        let a_val = unsafe { *alpha };
-        let b_val = unsafe { *beta };
+        let mut ctx = GemmContext::new(handle)?;
+        let [a_val, b_val] = ctx.scalars.read([alpha, beta])?;
 
         // Fast path: unit-strided vectors route directly through `amda_gemm_f32` with `n = 1`.
         if incx == 1 && incy == 1 {
             return dispatch_gemm(
-                handle,
+                &mut ctx,
                 trans,
                 CublasOperationT::CUBLAS_OP_N,
                 out_len,
@@ -4385,7 +4458,7 @@ pub extern "C" fn cublasSgemv_v2(
             );
         }
 
-        let (kernels, stream) = load_gemm_kernels_if_needed(handle as usize)?;
+        let (kernels, stream) = ctx.kernels()?;
         let start_x_bytes: u64 = if incx > 0 || in_len <= 1 {
             0
         } else {
@@ -4500,10 +4573,10 @@ pub extern "C" fn cublasSgemmStridedBatched(
         if alpha.is_null() || beta.is_null() {
             return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
         }
-        let a_val = unsafe { *alpha };
-        let b_val = unsafe { *beta };
+        let mut ctx = GemmContext::new(handle)?;
+        let [a_val, b_val] = ctx.scalars.read([alpha, beta])?;
         dispatch_gemm(
-            handle,
+            &mut ctx,
             transa,
             transb,
             m,
@@ -4547,23 +4620,23 @@ pub extern "C" fn cublasHgemm(
         if alpha.is_null() || beta.is_null() {
             return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
         }
-        let a_bits = unsafe { *(alpha as *const u16) };
-        let b_bits = unsafe { *(beta as *const u16) };
+        let mut ctx = GemmContext::new(handle)?;
+        let [a_val, b_val] = ctx.scalars.gemm_scalars(alpha, beta, true)?;
         dispatch_gemm(
-            handle,
+            &mut ctx,
             transa,
             transb,
             m,
             n,
             k,
-            f16_bits_to_f32(a_bits),
+            a_val,
             A,
             lda,
             0,
             B,
             ldb,
             0,
-            f16_bits_to_f32(b_bits),
+            b_val,
             C,
             ldc,
             0,
@@ -4622,27 +4695,18 @@ pub extern "C" fn cublasGemmEx(
     )
 }
 
-fn resolve_gemm_ex_precision_and_scalars(
-    alpha: *const c_void,
+fn gemm_half_scalars(compute: CublasComputeTypeT) -> bool {
+    matches!(
+        compute,
+        CublasComputeTypeT::CUBLAS_COMPUTE_16F | CublasComputeTypeT::CUBLAS_COMPUTE_16F_PEDANTIC
+    )
+}
+
+fn gemm_precision(
     Atype: CudaDataTypeT,
     Btype: CudaDataTypeT,
-    beta: *const c_void,
     Ctype: CudaDataTypeT,
-    computeType: CublasComputeTypeT,
-) -> Result<(f32, f32, GemmPrecision), CublasStatusT> {
-    if alpha.is_null() || beta.is_null() {
-        return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
-    }
-    let (alpha_f32, beta_f32) = match computeType {
-        CublasComputeTypeT::CUBLAS_COMPUTE_16F | CublasComputeTypeT::CUBLAS_COMPUTE_16F_PEDANTIC => unsafe {
-            (
-                f16_bits_to_f32(*(alpha as *const u16)),
-                f16_bits_to_f32(*(beta as *const u16)),
-            )
-        },
-        _ => unsafe { (*(alpha as *const f32), *(beta as *const f32)) },
-    };
-
+) -> Result<GemmPrecision, CublasStatusT> {
     let prec = match (Atype, Btype, Ctype) {
         (
             CudaDataTypeT::CUDA_R_32F,
@@ -4671,7 +4735,7 @@ fn resolve_gemm_ex_precision_and_scalars(
         ) => GemmPrecision::Bf16 { out_is_f32: 1 },
         _ => return Err(CublasStatusT::CUBLAS_STATUS_NOT_SUPPORTED),
     };
-    Ok((alpha_f32, beta_f32, prec))
+    Ok(prec)
 }
 
 /// The generic kernel wins on tiny TN cubes. On 64-CU gfx1201 a long
@@ -4717,7 +4781,7 @@ fn select_batched_indirect_kernel(
 
 #[allow(clippy::too_many_arguments)]
 fn dispatch_indirect_batched_gemm(
-    handle: CublasHandleT,
+    ctx: &mut GemmContext,
     transa: CublasOperationT,
     transb: CublasOperationT,
     m: c_int,
@@ -4734,7 +4798,7 @@ fn dispatch_indirect_batched_gemm(
     batch_count: c_int,
     prec: GemmPrecision,
 ) -> Result<(), CublasStatusT> {
-    let (kernels, stream) = load_gemm_kernels_if_needed(handle as usize)?;
+    let (kernels, stream) = ctx.kernels()?;
     let ta_flag: u32 = u32::from(!matches!(transa, CublasOperationT::CUBLAS_OP_N));
     let tb_flag: u32 = u32::from(!matches!(transb, CublasOperationT::CUBLAS_OP_N));
 
@@ -4867,7 +4931,7 @@ fn read_verified_host_pointer_array(
 
 #[allow(clippy::too_many_arguments)]
 fn dispatch_batched_gemm(
-    handle: CublasHandleT,
+    ctx: &mut GemmContext,
     transa: CublasOperationT,
     transb: CublasOperationT,
     m: c_int,
@@ -4884,9 +4948,6 @@ fn dispatch_batched_gemm(
     batch_count: c_int,
     prec: GemmPrecision,
 ) -> Result<(), CublasStatusT> {
-    if handle.is_null() {
-        return Err(CublasStatusT::CUBLAS_STATUS_NOT_INITIALIZED);
-    }
     if batch_count <= 0 {
         return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
     }
@@ -4904,7 +4965,7 @@ fn dispatch_batched_gemm(
     // pointer arrays on the CPU because standard cuBLAS `*Batched` arrays live in GPU VRAM!
     let Some(pga) = extra_cuda_ops().cu_pointer_get_attribute else {
         return dispatch_indirect_batched_gemm(
-            handle,
+            ctx,
             transa,
             transb,
             m,
@@ -4945,7 +5006,7 @@ fn dispatch_batched_gemm(
 
     if c_is_dev && a_is_dev && b_is_dev {
         return dispatch_indirect_batched_gemm(
-            handle,
+            ctx,
             transa,
             transb,
             m,
@@ -4981,7 +5042,7 @@ fn dispatch_batched_gemm(
     let c_ptrs = read_verified_host_pointer_array(c_array as *const *const c_void, count)?;
     for i in 0..count {
         dispatch_gemm(
-            handle,
+            ctx,
             transa,
             transb,
             m,
@@ -5027,9 +5088,10 @@ pub extern "C" fn cublasSgemmBatched(
         if alpha.is_null() || beta.is_null() {
             return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
         }
-        let (a_val, b_val) = unsafe { (*alpha, *beta) };
+        let mut ctx = GemmContext::new(handle)?;
+        let [a_val, b_val] = ctx.scalars.read([alpha, beta])?;
         dispatch_batched_gemm(
-            handle,
+            &mut ctx,
             transa,
             transb,
             m,
@@ -5071,21 +5133,21 @@ pub extern "C" fn cublasHgemmBatched(
         if alpha.is_null() || beta.is_null() {
             return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
         }
-        let a_bits = unsafe { *(alpha as *const u16) };
-        let b_bits = unsafe { *(beta as *const u16) };
+        let mut ctx = GemmContext::new(handle)?;
+        let [a_val, b_val] = ctx.scalars.gemm_scalars(alpha, beta, true)?;
         dispatch_batched_gemm(
-            handle,
+            &mut ctx,
             transa,
             transb,
             m,
             n,
             k,
-            f16_bits_to_f32(a_bits),
+            a_val,
             Aarray,
             lda,
             Barray,
             ldb,
-            f16_bits_to_f32(b_bits),
+            b_val,
             Carray,
             ldc,
             batchCount,
@@ -5119,23 +5181,23 @@ pub extern "C" fn cublasHgemmStridedBatched(
         if alpha.is_null() || beta.is_null() {
             return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
         }
-        let a_bits = unsafe { *(alpha as *const u16) };
-        let b_bits = unsafe { *(beta as *const u16) };
+        let mut ctx = GemmContext::new(handle)?;
+        let [a_val, b_val] = ctx.scalars.gemm_scalars(alpha, beta, true)?;
         dispatch_gemm(
-            handle,
+            &mut ctx,
             transa,
             transb,
             m,
             n,
             k,
-            f16_bits_to_f32(a_bits),
+            a_val,
             A,
             lda,
             strideA,
             B,
             ldb,
             strideB,
-            f16_bits_to_f32(b_bits),
+            b_val,
             C,
             ldc,
             strideC,
@@ -5169,10 +5231,13 @@ pub extern "C" fn cublasGemmBatchedEx(
     _algo: CublasGemmAlgoT,
 ) -> CublasStatusT {
     blas_try(|| {
-        let (alpha_f32, beta_f32, prec) =
-            resolve_gemm_ex_precision_and_scalars(alpha, Atype, Btype, beta, Ctype, computeType)?;
+        let mut ctx = GemmContext::new(handle)?;
+        let [alpha_f32, beta_f32] =
+            ctx.scalars
+                .gemm_scalars(alpha, beta, gemm_half_scalars(computeType))?;
+        let prec = gemm_precision(Atype, Btype, Ctype)?;
         dispatch_batched_gemm(
-            handle,
+            &mut ctx,
             transa,
             transb,
             m,
@@ -5219,10 +5284,13 @@ pub extern "C" fn cublasGemmStridedBatchedEx(
     _algo: CublasGemmAlgoT,
 ) -> CublasStatusT {
     blas_try(|| {
-        let (alpha_f32, beta_f32, prec) =
-            resolve_gemm_ex_precision_and_scalars(alpha, Atype, Btype, beta, Ctype, computeType)?;
+        let mut ctx = GemmContext::new(handle)?;
+        let [alpha_f32, beta_f32] =
+            ctx.scalars
+                .gemm_scalars(alpha, beta, gemm_half_scalars(computeType))?;
+        let prec = gemm_precision(Atype, Btype, Ctype)?;
         dispatch_gemm(
-            handle,
+            &mut ctx,
             transa,
             transb,
             m,
@@ -5292,12 +5360,13 @@ pub extern "C" fn cublasStrsmBatched(
             return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
         }
 
-        let alpha_val = unsafe { *alpha };
+        let mut ctx = GemmContext::new(handle)?;
+        let [alpha_val] = ctx.scalars.read([alpha])?;
         if alpha_val != 0.0 && A.is_null() {
             return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
         }
 
-        let (kernels, stream) = load_gemm_kernels_if_needed(handle as usize)?;
+        let (kernels, stream) = ctx.kernels()?;
         let api = resolve_cuda_api()?;
         let pga = extra_cuda_ops()
             .cu_pointer_get_attribute
@@ -6128,7 +6197,7 @@ pub extern "C" fn cublasLtMatmul(
         }
 
         let compute_type = c_int_to_compute(desc.compute_type)?;
-        let _scale_type = c_int_to_dtype(desc.scale_type)?;
+        let scale_type = c_int_to_dtype(desc.scale_type)?;
         let a_type = c_int_to_dtype(la.data_type)?;
         let b_type = c_int_to_dtype(lb.data_type)?;
         let c_type = c_int_to_dtype(lc.data_type)?;
@@ -6144,23 +6213,28 @@ pub extern "C" fn cublasLtMatmul(
             || desc.b_scale_ptr != 0
             || matches!(a_elem, Some(fast_kernels::LtElem::E4m3 | fast_kernels::LtElem::E5m2))
             || matches!(b_elem, Some(fast_kernels::LtElem::E4m3 | fast_kernels::LtElem::E5m2));
-        let (alpha_f32, beta_f32, prec) = if needs_lt_kernel {
-            if alpha.is_null() || beta.is_null() {
-                return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
-            }
-            let scalars = match c_int_to_dtype(desc.scale_type)? {
-                CudaDataTypeT::CUDA_R_16F => unsafe {
-                    (
-                        f16_bits_to_f32(*(alpha as *const u16)),
-                        f16_bits_to_f32(*(beta as *const u16)),
-                    )
-                },
-                CudaDataTypeT::CUDA_R_32F => unsafe { (*(alpha as *const f32), *(beta as *const f32)) },
+        let scalars = ScalarContext {
+            stream,
+            device: match desc.pointer_mode {
+                0 => false,
+                1 => true,
                 _ => return Err(CublasStatusT::CUBLAS_STATUS_NOT_SUPPORTED),
-            };
-            (scalars.0, scalars.1, GemmPrecision::F32)
+            },
+        };
+        let half = if needs_lt_kernel || scalars.device {
+            match scale_type {
+                CudaDataTypeT::CUDA_R_16F => true,
+                CudaDataTypeT::CUDA_R_32F => false,
+                _ => return Err(CublasStatusT::CUBLAS_STATUS_NOT_SUPPORTED),
+            }
         } else {
-            resolve_gemm_ex_precision_and_scalars(alpha, a_type, b_type, beta, d_type, compute_type)?
+            gemm_half_scalars(compute_type)
+        };
+        let [alpha_f32, beta_f32] = scalars.gemm_scalars(alpha, beta, half)?;
+        let prec = if needs_lt_kernel {
+            GemmPrecision::F32
+        } else {
+            gemm_precision(a_type, b_type, d_type)?
         };
         if needs_lt_kernel {
             let (Some(ae), Some(be)) = (a_elem, b_elem) else {
@@ -6553,8 +6627,13 @@ pub extern "C" fn cublasLtMatmul(
                 )
             }
         } else {
-            dispatch_gemm_with_stream(
-                cublas_id as CublasHandleT,
+            dispatch_gemm(
+                &mut GemmContext {
+                    handle_id: cublas_id,
+                    scalars,
+                    cached: cached_kernels,
+                    sk_ws: cached_sk_ws,
+                },
                 transa,
                 transb,
                 m,
@@ -6573,7 +6652,6 @@ pub extern "C" fn cublasLtMatmul(
                 stride_c,
                 batch_count,
                 prec,
-                Some(stream),
             )
         }
     })
@@ -6691,7 +6769,7 @@ fn dispatch_gemm_lt(
     let (kernels, cached_sk_ws, stream) = if let Some(k) = cached_kernels {
         (k, cached_sk_ws, stream)
     } else {
-        load_gemm_kernels_for_stream(handle as usize, Some(stream))?
+        (load_gemm_kernels(handle as usize)?, cached_sk_ws, stream)
     };
     if kernels.fast.module == 0 {
         return Err(CublasStatusT::CUBLAS_STATUS_NOT_SUPPORTED);
@@ -7216,7 +7294,7 @@ pub extern "C" fn amdaFlashAttentionF16(
             return Ok(());
         }
 
-        let (kernels, stream) = load_gemm_kernels_if_needed(handle as usize)?;
+        let (kernels, stream) = load_gemm_kernels_if_needed(handle)?;
         if kernels.fast.flash_ptx_f16 == 0 {
             return Err(CublasStatusT::CUBLAS_STATUS_NOT_SUPPORTED);
         }
@@ -7374,7 +7452,7 @@ pub extern "C" fn amdaFlashAttentionBf16(
             return Ok(());
         }
 
-        let (kernels, stream) = load_gemm_kernels_if_needed(handle as usize)?;
+        let (kernels, stream) = load_gemm_kernels_if_needed(handle)?;
         if kernels.fast.flash_mfma_bf16 != 0 {
             let api = resolve_cuda_api()?;
             let mut d_q = Q as CUdeviceptr;
@@ -7559,7 +7637,7 @@ pub extern "C" fn amdaFlashAttentionPaged(
             return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
         }
 
-        let (kernels, stream) = load_gemm_kernels_if_needed(handle as usize)?;
+        let (kernels, stream) = load_gemm_kernels_if_needed(handle)?;
         if kernels.fast.flash_paged_f16 != 0 {
             let api = resolve_cuda_api()?;
             let mut d_q = Q as CUdeviceptr;
@@ -7804,7 +7882,7 @@ pub extern "C" fn amdaGemvQ4_0F32(
             return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
         }
 
-        let (kernels, stream) = load_gemm_kernels_if_needed(handle as usize)?;
+        let (kernels, stream) = load_gemm_kernels_if_needed(handle)?;
         let force_ptx = std::env::var("AMDA_FORCE_PTX_Q4_GEMV").as_deref() == Ok("1");
         let (func, gx, bx) = if !force_ptx && kernels.fast.q4_native_fn != 0 {
             (
@@ -8158,6 +8236,183 @@ mod tests {
             cublasGetProperty(0, core::ptr::null_mut()),
             CublasStatusT::CUBLAS_STATUS_INVALID_VALUE
         );
+    }
+
+    #[test]
+    fn device_pointer_mode_gemm_ex_and_host_reset() {
+        use amda_cuda::{cudaMemcpyAsync, cudaMemsetAsync, CudaStreamCaptureMode};
+        use std::ptr::null_mut;
+        use CublasPointerModeT::{
+            CUBLAS_POINTER_MODE_DEVICE as DEVICE, CUBLAS_POINTER_MODE_HOST as HOST,
+        };
+        use CublasStatusT::CUBLAS_STATUS_SUCCESS as OK;
+        use CudaErrorT::CudaSuccess;
+
+        let _guard = BLAS_TEST_LOCK.lock().expect("blas lock");
+        assert_eq!(cudaSetDevice(0), CudaSuccess);
+        let mut h = null_mut();
+        let mut stream = null_mut();
+        assert_eq!(cublasCreate_v2(&mut h), OK);
+        assert_eq!(amda_cuda::cudaStreamCreate(&mut stream), CudaSuccess);
+        let mut buf = null_mut();
+        assert_eq!(cudaMalloc(&mut buf, 20), CudaSuccess);
+        let [a, b, c, alpha, beta] = [0, 4, 8, 12, 16].map(|i| buf.wrapping_byte_add(i));
+        let gemm = |scale, bias| {
+            let op = CublasOperationT::CUBLAS_OP_N;
+            let ty = CudaDataTypeT::CUDA_R_32F;
+            cublasGemmEx(
+                h,
+                op,
+                op,
+                1,
+                1,
+                1,
+                scale,
+                a,
+                ty,
+                1,
+                b,
+                ty,
+                1,
+                bias,
+                c,
+                ty,
+                1,
+                CublasComputeTypeT::CUBLAS_COMPUTE_32F,
+                CublasGemmAlgoT::CUBLAS_GEMM_DEFAULT,
+            )
+        };
+        let read = || {
+            let mut value = 0f32;
+            assert_eq!(
+                cudaMemcpy(
+                    std::ptr::from_mut(&mut value).cast(),
+                    c,
+                    4,
+                    CudaMemcpyKind::DeviceToHost
+                ),
+                CudaSuccess
+            );
+            value
+        };
+        let one = std::ptr::from_ref(&1f32).cast();
+        let two = std::ptr::from_ref(&2f32).cast();
+        for st in [stream, null_mut()] {
+            assert_eq!(cublasSetStream_v2(h, st), OK);
+            let initial = [3f32, 4., 5., 7., 9.];
+            assert_eq!(
+                cudaMemcpy(
+                    buf,
+                    initial.as_ptr().cast(),
+                    20,
+                    CudaMemcpyKind::HostToDevice
+                ),
+                CudaSuccess
+            );
+            assert_eq!(gemm(one, one), OK);
+            assert_eq!(read(), 17.);
+            assert_eq!(
+                cudaMemcpyAsync(alpha, two, 4, CudaMemcpyKind::HostToDevice, st),
+                CudaSuccess
+            );
+            assert_eq!(cudaMemsetAsync(beta, 0, 4, st), CudaSuccess);
+            assert_eq!(cublasSetPointerMode_v2(h, DEVICE), OK);
+            assert_eq!(gemm(alpha, beta), OK);
+            assert_eq!(read(), 24.);
+            assert_eq!(cublasSscal_v2(h, 1, alpha.cast(), c.cast(), 1), OK);
+            assert_eq!(
+                cublasSaxpy_v2(h, 1, alpha.cast(), a.cast(), 1, c.cast(), 1),
+                OK
+            );
+            assert_eq!(read(), 54.);
+            assert_eq!(gemm(one, one), CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
+            let mode = CudaStreamCaptureMode::cudaStreamCaptureModeRelaxed;
+            assert_eq!(amda_cuda::cudaStreamBeginCapture(st, mode), CudaSuccess);
+            assert_eq!(
+                gemm(alpha, beta),
+                CublasStatusT::CUBLAS_STATUS_NOT_SUPPORTED
+            );
+            assert_eq!(cublasSetPointerMode_v2(h, HOST), OK);
+            assert_eq!(gemm(one, one), OK);
+            let mut graph = null_mut();
+            assert_eq!(amda_cuda::cudaStreamEndCapture(st, &mut graph), CudaSuccess);
+            assert_eq!(amda_cuda::cudaGraphDestroy(graph), CudaSuccess);
+            assert_eq!(read(), 54.);
+            assert_eq!(gemm(one, one), OK);
+            assert_eq!(read(), 66.);
+        }
+        assert_eq!(cudaFree(buf), CudaSuccess);
+        assert_eq!(amda_cuda::cudaStreamDestroy(stream), CudaSuccess);
+        assert_eq!(cublasDestroy_v2(h), OK);
+    }
+
+    #[test]
+    fn device_pointer_mode_reductions_follow_graph_inputs() {
+        use amda_cuda::CudaStreamCaptureMode;
+        use std::ptr::null_mut;
+        use CublasStatusT::CUBLAS_STATUS_SUCCESS as OK;
+        use CudaErrorT::CudaSuccess;
+
+        let _guard = BLAS_TEST_LOCK.lock().expect("blas lock");
+        assert_eq!(cudaSetDevice(0), CudaSuccess);
+        let mut h = null_mut();
+        let mut stream = null_mut();
+        assert_eq!(cublasCreate_v2(&mut h), OK);
+        assert_eq!(amda_cuda::cudaStreamCreate(&mut stream), CudaSuccess);
+        assert_eq!(cublasSetStream_v2(h, stream), OK);
+        assert_eq!(
+            cublasSetPointerMode_v2(h, CublasPointerModeT::CUBLAS_POINTER_MODE_DEVICE),
+            OK
+        );
+        let mut buf = null_mut();
+        assert_eq!(cudaMalloc(&mut buf, 24), CudaSuccess);
+        assert_eq!(amda_cuda::cudaMemset(buf, 0, 24), CudaSuccess);
+        let [x, dot, norm, sum, empty] =
+            [0, 8, 12, 16, 20].map(|i| buf.wrapping_byte_add(i).cast::<f32>());
+        let mode = CudaStreamCaptureMode::cudaStreamCaptureModeRelaxed;
+        assert_eq!(amda_cuda::cudaStreamBeginCapture(stream, mode), CudaSuccess);
+        assert_eq!(cublasSdot_v2(h, 2, x, 1, x, -1, dot), OK);
+        assert_eq!(cublasSnrm2_v2(h, 2, x, 1, norm), OK);
+        assert_eq!(cublasSasum_v2(h, 2, x, 1, sum), OK);
+        assert_eq!(cublasSasum_v2(h, 0, x, 1, empty), OK);
+        let mut graph = null_mut();
+        let mut exec = null_mut();
+        assert_eq!(
+            amda_cuda::cudaStreamEndCapture(stream, &mut graph),
+            CudaSuccess
+        );
+        assert_eq!(
+            amda_cuda::cudaGraphInstantiateWithFlags(&mut exec, graph, 0),
+            CudaSuccess
+        );
+        let initial = [-3f32, 4., 1., 1., 1., 1.];
+        assert_eq!(
+            cudaMemcpy(
+                buf,
+                initial.as_ptr().cast(),
+                24,
+                CudaMemcpyKind::HostToDevice
+            ),
+            CudaSuccess
+        );
+        assert_eq!(amda_cuda::cudaGraphLaunch(exec, stream), CudaSuccess);
+        assert_eq!(amda_cuda::cudaStreamSynchronize(stream), CudaSuccess);
+        let mut output = [0f32; 4];
+        assert_eq!(
+            cudaMemcpy(
+                output.as_mut_ptr().cast(),
+                dot.cast(),
+                16,
+                CudaMemcpyKind::DeviceToHost
+            ),
+            CudaSuccess
+        );
+        assert_eq!(output, [-24., 5., 7., 0.]);
+        assert_eq!(amda_cuda::cudaGraphExecDestroy(exec), CudaSuccess);
+        assert_eq!(amda_cuda::cudaGraphDestroy(graph), CudaSuccess);
+        assert_eq!(cudaFree(buf), CudaSuccess);
+        assert_eq!(amda_cuda::cudaStreamDestroy(stream), CudaSuccess);
+        assert_eq!(cublasDestroy_v2(h), OK);
     }
 
     #[test]
@@ -9468,16 +9723,27 @@ mod tests {
             ),
             CudaErrorT::CudaSuccess
         );
-        assert_eq!(
+        let set_mode = |mode: c_int| {
+            assert_eq!(
+                cublasLtMatmulDescSetAttribute(
+                    desc,
+                    CublasLtMatmulDescAttributesT::CUBLASLT_MATMUL_DESC_POINTER_MODE as c_int,
+                    std::ptr::from_ref(&mode).cast(),
+                    4,
+                ),
+                CublasStatusT::CUBLAS_STATUS_SUCCESS
+            );
+        };
+        let matmul = |scale, bias| {
             cublasLtMatmul(
                 lt,
                 desc,
-                (&alpha as *const f32) as *const c_void,
+                scale,
                 d_a,
                 la,
                 d_b,
                 lb,
-                (&beta as *const f32) as *const c_void,
+                bias,
                 d_c,
                 lc,
                 d_d,
@@ -9486,6 +9752,16 @@ mod tests {
                 core::ptr::null_mut(),
                 0,
                 stream,
+            )
+        };
+        // The descriptor selects device scalars on the explicit Lt stream.
+        set_mode(1);
+        assert_eq!(matmul(d_a, d_b), CublasStatusT::CUBLAS_STATUS_NOT_SUPPORTED);
+        set_mode(0);
+        assert_eq!(
+            matmul(
+                std::ptr::from_ref(&alpha).cast(),
+                std::ptr::from_ref(&beta).cast()
             ),
             CublasStatusT::CUBLAS_STATUS_SUCCESS
         );
