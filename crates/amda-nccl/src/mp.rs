@@ -1622,7 +1622,7 @@ fn handle_coord_split(
     Ok(())
 }
 
-fn reduce_host_slices(
+pub(crate) fn reduce_host_slices(
     inputs: &[Vec<u8>],
     count: usize,
     dtype: NcclDataTypeT,

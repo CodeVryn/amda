@@ -45,10 +45,11 @@ pub type CUstream = *mut c_void;
 pub type CudaStreamT = *mut c_void;
 pub type CUdeviceptr = u64;
 
-const CUDA_SUCCESS: c_int = 0;
+pub(crate) const CUDA_SUCCESS: c_int = 0;
 const CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED: c_int = 704;
-const CUDA_MEMCPY_HOST_TO_DEVICE: c_int = 1;
-const CUDA_MEMCPY_DEVICE_TO_DEVICE: c_int = 3;
+pub(crate) const CUDA_MEMCPY_HOST_TO_DEVICE: c_int = 1;
+pub(crate) const CUDA_MEMCPY_DEVICE_TO_HOST: c_int = 2;
+pub(crate) const CUDA_MEMCPY_DEVICE_TO_DEVICE: c_int = 3;
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -673,7 +674,7 @@ struct CliqueMember {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum CollectiveKind {
+pub(crate) enum CollectiveKind {
     AllReduce { op: NcclRedOpT },
     Reduce { op: NcclRedOpT, root: usize },
     Broadcast { root: usize },
@@ -696,14 +697,14 @@ fn to_mp_kind(k: CollectiveKind) -> mp::MpCollectiveKind {
 }
 
 #[derive(Clone, Copy)]
-struct RankSubmission {
-    rank: usize,
-    send_ptr: u64,
-    recv_ptr: u64,
-    count: usize,
-    dtype: NcclDataTypeT,
-    stream: usize,
-    kind: CollectiveKind,
+pub(crate) struct RankSubmission {
+    pub(crate) rank: usize,
+    pub(crate) send_ptr: u64,
+    pub(crate) recv_ptr: u64,
+    pub(crate) count: usize,
+    pub(crate) dtype: NcclDataTypeT,
+    pub(crate) stream: usize,
+    pub(crate) kind: CollectiveKind,
 }
 
 struct MultiThreadRound {
@@ -827,11 +828,19 @@ impl Clique {
     }
 }
 
+#[derive(Clone, Copy)]
+struct RegisteredBuff {
+    comm_handle: usize,
+    base_ptr: usize,
+    size: usize,
+    net_mr: Option<net::NetMrHandle>,
+}
+
 struct CommEntry {
     clique_key: [u8; 32],
     clique: Arc<Clique>,
     mp: Option<Arc<mp::MpCommState>>,
-    net: Option<Arc<net::NetCommHandle>>,
+    net: Option<Arc<net::NetCommState>>,
     rank: usize,
     nranks: usize,
     cuda_dev: c_int,
@@ -842,7 +851,7 @@ struct GlobalNcclState {
     next_comm_handle: usize,
     comms: HashMap<usize, CommEntry>,
     pending_cliques: HashMap<[u8; 32], Arc<Clique>>,
-    reg_buffs: HashMap<usize, (usize, usize)>,
+    reg_buffs: HashMap<usize, RegisteredBuff>,
     reg_wins: HashMap<usize, usize>,
     custom_redops: HashMap<c_int, u64>,
     next_redop_id: c_int,
@@ -927,13 +936,13 @@ fn unique_id_key(id: &NcclUniqueId) -> [u8; 32] {
     k
 }
 
-struct SavedDeviceGuard<'a> {
+pub(crate) struct SavedDeviceGuard<'a> {
     api: &'a NcclCudaDispatchTable,
     prev_dev: c_int,
 }
 
 impl<'a> SavedDeviceGuard<'a> {
-    fn capture(api: &'a NcclCudaDispatchTable) -> Self {
+    pub(crate) fn capture(api: &'a NcclCudaDispatchTable) -> Self {
         let mut d: c_int = 0;
         let _ = (api.cuda_get_device)(&mut d);
         Self { api, prev_dev: d }
@@ -944,6 +953,62 @@ impl Drop for SavedDeviceGuard<'_> {
     fn drop(&mut self) {
         let _ = (self.api.cuda_set_device)(self.prev_dev);
     }
+}
+
+pub(crate) fn acquire_net_mr(
+    api: &NcclCudaDispatchTable,
+    comm_handle: usize,
+    net_handle: &Arc<net::NetCommHandle>,
+    cuda_dev: c_int,
+    ptr: u64,
+    len: usize,
+) -> Result<net::AcquiredNetMr, NcclResultT> {
+    let addr = ptr as usize;
+    let req_end = addr
+        .checked_add(len)
+        .ok_or(NcclResultT::ncclInvalidArgument)?;
+    {
+        let st = nccl_state().lock().expect("nccl state lock");
+        for rb in st.reg_buffs.values() {
+            if rb.comm_handle != comm_handle {
+                continue;
+            }
+            let Some(mr) = rb.net_mr else {
+                continue;
+            };
+            let Some(reg_end) = rb.base_ptr.checked_add(rb.size) else {
+                continue;
+            };
+            let covered = if len > 0 {
+                addr >= rb.base_ptr && req_end <= reg_end
+            } else {
+                addr >= rb.base_ptr && addr <= reg_end
+            };
+            if covered {
+                return Ok(net::AcquiredNetMr {
+                    mr,
+                    ephemeral: None,
+                });
+            }
+        }
+    }
+    if len == 0 {
+        return Ok(net::AcquiredNetMr {
+            mr: net::NetMrHandle(0),
+            ephemeral: None,
+        });
+    }
+    if ptr == 0 {
+        return Err(NcclResultT::ncclInvalidArgument);
+    }
+    if (api.cuda_set_device)(cuda_dev) != CUDA_SUCCESS {
+        return Err(NcclResultT::ncclUnhandledCudaError);
+    }
+    let mr = net_handle.reg_mr_with_export(api, ptr as *mut c_void, len)?;
+    Ok(net::AcquiredNetMr {
+        mr,
+        ephemeral: Some(net::EphemeralNetMr::new(Arc::clone(net_handle), mr)),
+    })
 }
 
 fn ensure_member_kernels(
@@ -2133,7 +2198,7 @@ fn submit_collective_op(
         return Err(NcclResultT::ncclInvalidArgument);
     }
     let comm_handle = comm as usize;
-    let (clique, mp, has_net, rank, nranks) = {
+    let (clique, mp, net_opt, rank, nranks) = {
         let st = nccl_state().lock().expect("nccl state lock");
         let entry = st
             .comms
@@ -2142,17 +2207,11 @@ fn submit_collective_op(
         (
             Arc::clone(&entry.clique),
             entry.mp.clone(),
-            entry.net.is_some(),
+            entry.net.clone(),
             entry.rank,
             entry.nranks,
         )
     };
-    if has_net {
-        net::set_last_net_error(
-            "collectives on external net plugin communicators are not yet wired",
-        );
-        return Err(NcclResultT::ncclInvalidUsage);
-    }
 
     let sub = RankSubmission {
         rank,
@@ -2172,6 +2231,9 @@ fn submit_collective_op(
     }
 
     let api = resolve_cuda()?;
+    if let Some(net_st) = net_opt {
+        return net::execute_net_collective(api, comm_handle, &net_st, sub);
+    }
     if let Some(mp_st) = mp {
         return mp_st.execute_collective(
             api,
@@ -2360,6 +2422,9 @@ fn try_init_net_plugin_comm(
     let net_handle = Arc::new(net::NetCommHandle::init(
         plugin, uid_bytes, rank, nranks, cuda_dev,
     )?);
+    let net_state = Arc::new(net::NetCommState::new(
+        net_handle, *uid_bytes, rank, nranks, cuda_dev,
+    ));
     let dummy_clique = Clique::new(key, nranks);
     let comm_handle = {
         let mut st = nccl_state().lock().expect("nccl state lock");
@@ -2370,7 +2435,7 @@ fn try_init_net_plugin_comm(
                 clique_key: key,
                 clique: dummy_clique,
                 mp: None,
-                net: Some(net_handle),
+                net: Some(net_state),
                 rank,
                 nranks,
                 cuda_dev,
@@ -2402,6 +2467,8 @@ fn flush_grouped_ops() -> Result<(), NcclResultT> {
     let mut init_keys = Vec::new();
     let mut collective_batches: Vec<(usize, Vec<Option<RankSubmission>>, Arc<Clique>)> =
         Vec::new();
+    let mut net_collectives: Vec<(usize, Arc<net::NetCommState>, RankSubmission)> = Vec::new();
+    let mut net_p2p: Vec<net::NetP2pItem> = Vec::new();
     let mut sends = Vec::new();
     let mut recvs = Vec::new();
     let mut mp_p2p: HashMap<usize, (Arc<mp::MpCommState>, Vec<mp::MpP2pItem>)> = HashMap::new();
@@ -2454,14 +2521,22 @@ fn flush_grouped_ops() -> Result<(), NcclResultT> {
                 }
             }
             GroupedOp::Collective { comm_handle, sub } => {
-                let (clique, mp_opt) = {
+                let (clique, mp_opt, net_opt) = {
                     let st = nccl_state().lock().expect("nccl state lock");
                     let entry = st
                         .comms
                         .get(&comm_handle)
                         .ok_or(NcclResultT::ncclInvalidArgument)?;
-                    (Arc::clone(&entry.clique), entry.mp.clone())
+                    (
+                        Arc::clone(&entry.clique),
+                        entry.mp.clone(),
+                        entry.net.clone(),
+                    )
                 };
+                if let Some(net_st) = net_opt {
+                    net_collectives.push((comm_handle, net_st, sub));
+                    continue;
+                }
                 if let Some(mp_st) = mp_opt {
                     mp_st.execute_collective(
                         api,
@@ -2494,11 +2569,25 @@ fn flush_grouped_ops() -> Result<(), NcclResultT> {
                 peer,
                 stream,
             } => {
-                let mp_opt = {
+                let (mp_opt, net_opt) = {
                     let st = nccl_state().lock().expect("nccl state lock");
-                    st.comms.get(&comm_handle).and_then(|e| e.mp.clone())
+                    let entry = st
+                        .comms
+                        .get(&comm_handle)
+                        .ok_or(NcclResultT::ncclInvalidArgument)?;
+                    (entry.mp.clone(), entry.net.clone())
                 };
-                if let Some(mp_st) = mp_opt {
+                if let Some(net_st) = net_opt {
+                    net_p2p.push(net::NetP2pItem {
+                        is_send: true,
+                        comm_handle,
+                        net_state: net_st,
+                        ptr: send_ptr,
+                        bytes,
+                        peer,
+                        stream,
+                    });
+                } else if let Some(mp_st) = mp_opt {
                     mp_p2p
                         .entry(comm_handle)
                         .or_insert_with(|| (mp_st, Vec::new()))
@@ -2521,11 +2610,25 @@ fn flush_grouped_ops() -> Result<(), NcclResultT> {
                 peer,
                 stream,
             } => {
-                let mp_opt = {
+                let (mp_opt, net_opt) = {
                     let st = nccl_state().lock().expect("nccl state lock");
-                    st.comms.get(&comm_handle).and_then(|e| e.mp.clone())
+                    let entry = st
+                        .comms
+                        .get(&comm_handle)
+                        .ok_or(NcclResultT::ncclInvalidArgument)?;
+                    (entry.mp.clone(), entry.net.clone())
                 };
-                if let Some(mp_st) = mp_opt {
+                if let Some(net_st) = net_opt {
+                    net_p2p.push(net::NetP2pItem {
+                        is_send: false,
+                        comm_handle,
+                        net_state: net_st,
+                        ptr: recv_ptr,
+                        bytes,
+                        peer,
+                        stream,
+                    });
+                } else if let Some(mp_st) = mp_opt {
                     mp_p2p
                         .entry(comm_handle)
                         .or_insert_with(|| (mp_st, Vec::new()))
@@ -2544,10 +2647,6 @@ fn flush_grouped_ops() -> Result<(), NcclResultT> {
         }
     }
 
-    for (_, (mp_st, items)) in mp_p2p {
-        mp_st.execute_p2p_batch(api, &items)?;
-    }
-
     // Verify any grouped `ncclCommInitRank` cliques are complete and enable xGMI/PCIe P2P.
     for key in init_keys {
         let maybe_clique = {
@@ -2563,6 +2662,17 @@ fn flush_grouped_ops() -> Result<(), NcclResultT> {
             }
             enable_clique_p2p(api, &clique);
         }
+    }
+
+    if !net_collectives.is_empty() {
+        net::execute_grouped_net_collectives(api, net_collectives)?;
+    }
+    if !net_p2p.is_empty() {
+        net::execute_net_p2p_batch(api, &net_p2p)?;
+    }
+
+    for (_, (mp_st, items)) in mp_p2p {
+        mp_st.execute_p2p_batch(api, &items)?;
     }
 
     // Execute all queued collective batches in submission order.
@@ -2781,18 +2891,36 @@ pub extern "C" fn ncclCommDestroy(comm: NcclCommT) -> NcclResultT {
         if comm.is_null() {
             return Ok(());
         }
-        let (removed, teardown_xgmi) = {
+        let comm_handle = comm as usize;
+        let (removed, teardown_xgmi, leaked_net_mrs) = {
             let mut st = nccl_state().lock().expect("nccl state lock");
             let removed = st
                 .comms
-                .remove(&(comm as usize))
+                .remove(&comm_handle)
                 .ok_or(NcclResultT::ncclInvalidArgument)?;
+            let mut mrs = Vec::new();
+            st.reg_buffs.retain(|_, rb| {
+                if rb.comm_handle == comm_handle {
+                    if let Some(mr) = rb.net_mr {
+                        mrs.push(mr);
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
             let still_used = st
                 .comms
                 .values()
                 .any(|c| Arc::ptr_eq(&c.clique, &removed.clique));
-            (removed, !still_used)
+            (removed, !still_used, mrs)
         };
+
+        if let Some(net_st) = removed.net.as_ref() {
+            for mr in leaked_net_mrs {
+                let _ = net_st.handle.dereg_mr(mr);
+            }
+        }
 
         let api = resolve_cuda().ok();
         if let Some(mp_st) = removed.mp.as_ref() {
@@ -2873,8 +3001,8 @@ pub extern "C" fn ncclGetLastError(comm: NcclCommT) -> *const c_char {
             let st = nccl_state().lock().expect("nccl state lock");
             st.comms.get(&(comm as usize)).and_then(|e| e.net.clone())
         };
-        if let Some(net_handle) = maybe_net {
-            return net_handle.last_error_ptr();
+        if let Some(net_st) = maybe_net {
+            return net_st.handle.last_error_ptr();
         }
     }
     net::get_last_net_error_ptr()
@@ -3156,24 +3284,33 @@ pub extern "C" fn ncclSend(
         if bytes > 0 && sendbuff.is_null() {
             return Err(NcclResultT::ncclInvalidArgument);
         }
-        let (nranks, mp_opt, has_net) = {
+        let (nranks, mp_opt, net_opt) = {
             let st = nccl_state().lock().expect("nccl state lock");
             let e = st
                 .comms
                 .get(&(comm as usize))
                 .ok_or(NcclResultT::ncclInvalidArgument)?;
-            (e.nranks, e.mp.clone(), e.net.is_some())
+            (e.nranks, e.mp.clone(), e.net.clone())
         };
         if (peer as usize) >= nranks {
             return Err(NcclResultT::ncclInvalidArgument);
         }
-        if has_net {
-            net::set_last_net_error(
-                "ncclSend on external net plugin communicators is not yet wired",
-            );
-            return Err(NcclResultT::ncclInvalidUsage);
-        }
         if GROUP_DEPTH.with(Cell::get) == 0 {
+            if let Some(net_st) = net_opt {
+                let api = resolve_cuda()?;
+                return net::execute_net_p2p_batch(
+                    api,
+                    &[net::NetP2pItem {
+                        is_send: true,
+                        comm_handle: comm as usize,
+                        net_state: net_st,
+                        ptr: sendbuff as u64,
+                        bytes,
+                        peer: peer as usize,
+                        stream: stream as usize,
+                    }],
+                );
+            }
             if let Some(mp_st) = mp_opt {
                 let api = resolve_cuda()?;
                 return mp_st.execute_p2p_batch(
@@ -3222,24 +3359,33 @@ pub extern "C" fn ncclRecv(
         if bytes > 0 && recvbuff.is_null() {
             return Err(NcclResultT::ncclInvalidArgument);
         }
-        let (nranks, mp_opt, has_net) = {
+        let (nranks, mp_opt, net_opt) = {
             let st = nccl_state().lock().expect("nccl state lock");
             let e = st
                 .comms
                 .get(&(comm as usize))
                 .ok_or(NcclResultT::ncclInvalidArgument)?;
-            (e.nranks, e.mp.clone(), e.net.is_some())
+            (e.nranks, e.mp.clone(), e.net.clone())
         };
         if (peer as usize) >= nranks {
             return Err(NcclResultT::ncclInvalidArgument);
         }
-        if has_net {
-            net::set_last_net_error(
-                "ncclRecv on external net plugin communicators is not yet wired",
-            );
-            return Err(NcclResultT::ncclInvalidUsage);
-        }
         if GROUP_DEPTH.with(Cell::get) == 0 {
+            if let Some(net_st) = net_opt {
+                let api = resolve_cuda()?;
+                return net::execute_net_p2p_batch(
+                    api,
+                    &[net::NetP2pItem {
+                        is_send: false,
+                        comm_handle: comm as usize,
+                        net_state: net_st,
+                        ptr: recvbuff as u64,
+                        bytes,
+                        peer: peer as usize,
+                        stream: stream as usize,
+                    }],
+                );
+            }
             if let Some(mp_st) = mp_opt {
                 let api = resolve_cuda()?;
                 return mp_st.execute_p2p_batch(
@@ -3309,12 +3455,19 @@ pub extern "C" fn ncclCommGetUniqueId(comm: NcclCommT, uniqueId: *mut NcclUnique
             let st = nccl_state().lock().expect("nccl state lock");
             if let Some(e) = st.comms.get(&(comm as usize)) {
                 unsafe {
-                    for (i, dst) in (*uniqueId).internal.iter_mut().enumerate() {
-                        *dst = if i < e.clique_key.len() {
-                            e.clique_key[i] as c_char
-                        } else {
-                            0
-                        };
+                    if let Some(ref net_st) = e.net {
+                        for (dst, &b) in (*uniqueId).internal.iter_mut().zip(net_st.uid_bytes.iter())
+                        {
+                            *dst = b as c_char;
+                        }
+                    } else {
+                        for (i, dst) in (*uniqueId).internal.iter_mut().enumerate() {
+                            *dst = if i < e.clique_key.len() {
+                                e.clique_key[i] as c_char
+                            } else {
+                                0
+                            };
+                        }
                     }
                 }
                 return Ok(());
@@ -3333,100 +3486,118 @@ pub extern "C" fn ncclCommSplit(
     newcomm: *mut NcclCommT,
     _config: *const c_void,
 ) -> NcclResultT {
-    if newcomm.is_null() {
-        return NcclResultT::ncclInvalidArgument;
-    }
-    unsafe {
-        *newcomm = core::ptr::null_mut();
-    }
-    let (clique, mp_opt, has_net, rank, nranks) = {
-        let st = nccl_state().lock().expect("nccl state lock");
-        let Some(e) = st.comms.get(&(comm as usize)) else {
-            return NcclResultT::ncclInvalidArgument;
+    nccl_try(|| {
+        if newcomm.is_null() {
+            return Err(NcclResultT::ncclInvalidArgument);
+        }
+        unsafe {
+            *newcomm = core::ptr::null_mut();
+        }
+        let (clique, mp_opt, net_opt, rank, nranks) = {
+            let st = nccl_state().lock().expect("nccl state lock");
+            let e = st
+                .comms
+                .get(&(comm as usize))
+                .ok_or(NcclResultT::ncclInvalidArgument)?;
+            (
+                Arc::clone(&e.clique),
+                e.mp.clone(),
+                e.net.clone(),
+                e.rank,
+                e.nranks,
+            )
         };
-        (
-            Arc::clone(&e.clique),
-            e.mp.clone(),
-            e.net.is_some(),
-            e.rank,
-            e.nranks,
-        )
-    };
-    if has_net {
-        net::set_last_net_error(
-            "ncclCommSplit on external net plugin communicators is not yet wired",
-        );
-        return NcclResultT::ncclInvalidUsage;
-    }
 
-    let split_target = if let Some(mp_st) = mp_opt {
-        match mp_st.exchange_split(color, key) {
-            Ok(v) => v,
-            Err(e) => return e,
+        if let Some(net_st) = net_opt {
+            let api = resolve_cuda()?;
+            let Some((uid, sub_rank, sub_nranks)) =
+                net::exchange_net_split(api, &net_st, color, key)?
+            else {
+                return Ok(());
+            };
+            let _dev_guard = SavedDeviceGuard::capture(api);
+            if (api.cuda_set_device)(net_st.cuda_dev) != CUDA_SUCCESS {
+                return Err(NcclResultT::ncclUnhandledCudaError);
+            }
+            let rc = ncclCommInitRank(newcomm, sub_nranks as c_int, uid, sub_rank as c_int);
+            return if rc == NcclResultT::ncclSuccess {
+                Ok(())
+            } else {
+                Err(rc)
+            };
         }
-    } else if nranks <= 1 {
-        if color < 0 {
-            None
-        } else {
-            let mut uid = NcclUniqueId::default();
-            if ncclGetUniqueId(&mut uid) != NcclResultT::ncclSuccess {
-                return NcclResultT::ncclInternalError;
-            }
-            Some((uid, 0usize, 1usize))
-        }
-    } else {
-        let mut round = clique.split_round.lock().expect("split_round lock");
-        let my_epoch = round.epoch;
-        round.entries[rank] = Some((color, key));
-        round.arrived += 1;
-        if round.arrived < nranks {
-            while round.completed_epoch < my_epoch {
-                round = clique.split_cv.wait(round).expect("split_cv wait");
-            }
-            round.results[rank].take()
-        } else {
-            let mut infos = Vec::with_capacity(nranks);
-            for r in 0..nranks {
-                infos.push((r, round.entries[r].take().unwrap_or((-1, 0))));
-            }
-            for r in 0..nranks {
-                let c = infos[r].1 .0;
-                if c < 0 {
-                    round.results[r] = None;
-                    continue;
-                }
-                let mut grp: Vec<(c_int, usize)> = infos
-                    .iter()
-                    .filter(|(_, (col, _))| *col == c)
-                    .map(|&(rk, (_, ky))| (ky, rk))
-                    .collect();
-                grp.sort();
-                let sub_rank = grp.iter().position(|(_, rk)| *rk == r).unwrap_or(0);
-                let sub_nranks = grp.len();
+
+        let split_target = if let Some(mp_st) = mp_opt {
+            mp_st.exchange_split(color, key)?
+        } else if nranks <= 1 {
+            if color < 0 {
+                None
+            } else {
                 let mut uid = NcclUniqueId::default();
-                let mut raw = [0u8; NCCL_UNIQUE_ID_BYTES];
-                raw[0..8].copy_from_slice(b"AMDAINSP");
-                raw[8..24].copy_from_slice(&clique.key[0..16]);
-                raw[24..28].copy_from_slice(&(my_epoch as u32).to_le_bytes());
-                raw[28..32].copy_from_slice(&(c as u32).to_le_bytes());
-                for (dst, &b) in uid.internal.iter_mut().zip(raw.iter()) {
-                    *dst = b as c_char;
+                if ncclGetUniqueId(&mut uid) != NcclResultT::ncclSuccess {
+                    return Err(NcclResultT::ncclInternalError);
                 }
-                round.results[r] = Some((uid, sub_rank, sub_nranks));
+                Some((uid, 0usize, 1usize))
             }
-            round.arrived = 0;
-            round.epoch += 1;
-            round.completed_epoch = my_epoch;
-            let res = round.results[rank].take();
-            clique.split_cv.notify_all();
-            res
-        }
-    };
+        } else {
+            let mut round = clique.split_round.lock().expect("split_round lock");
+            let my_epoch = round.epoch;
+            round.entries[rank] = Some((color, key));
+            round.arrived += 1;
+            if round.arrived < nranks {
+                while round.completed_epoch < my_epoch {
+                    round = clique.split_cv.wait(round).expect("split_cv wait");
+                }
+                round.results[rank].take()
+            } else {
+                let mut infos = Vec::with_capacity(nranks);
+                for r in 0..nranks {
+                    infos.push((r, round.entries[r].take().unwrap_or((-1, 0))));
+                }
+                for r in 0..nranks {
+                    let c = infos[r].1 .0;
+                    if c < 0 {
+                        round.results[r] = None;
+                        continue;
+                    }
+                    let mut grp: Vec<(c_int, usize)> = infos
+                        .iter()
+                        .filter(|(_, (col, _))| *col == c)
+                        .map(|&(rk, (_, ky))| (ky, rk))
+                        .collect();
+                    grp.sort();
+                    let sub_rank = grp.iter().position(|(_, rk)| *rk == r).unwrap_or(0);
+                    let sub_nranks = grp.len();
+                    let mut uid = NcclUniqueId::default();
+                    let mut raw = [0u8; NCCL_UNIQUE_ID_BYTES];
+                    raw[0..8].copy_from_slice(b"AMDAINSP");
+                    raw[8..24].copy_from_slice(&clique.key[0..16]);
+                    raw[24..28].copy_from_slice(&(my_epoch as u32).to_le_bytes());
+                    raw[28..32].copy_from_slice(&(c as u32).to_le_bytes());
+                    for (dst, &b) in uid.internal.iter_mut().zip(raw.iter()) {
+                        *dst = b as c_char;
+                    }
+                    round.results[r] = Some((uid, sub_rank, sub_nranks));
+                }
+                round.arrived = 0;
+                round.epoch += 1;
+                round.completed_epoch = my_epoch;
+                let res = round.results[rank].take();
+                clique.split_cv.notify_all();
+                res
+            }
+        };
 
-    let Some((uid, sub_rank, sub_nranks)) = split_target else {
-        return NcclResultT::ncclSuccess;
-    };
-    ncclCommInitRank(newcomm, sub_nranks as c_int, uid, sub_rank as c_int)
+        let Some((uid, sub_rank, sub_nranks)) = split_target else {
+            return Ok(());
+        };
+        let rc = ncclCommInitRank(newcomm, sub_nranks as c_int, uid, sub_rank as c_int);
+        if rc == NcclResultT::ncclSuccess {
+            Ok(())
+        } else {
+            Err(rc)
+        }
+    })
 }
 
 #[no_mangle]
@@ -3440,12 +3611,52 @@ pub extern "C" fn ncclCommRegister(
         if comm.is_null() || handle.is_null() {
             return Err(NcclResultT::ncclInvalidArgument);
         }
+        let comm_handle = comm as usize;
+        let (net_opt, cuda_dev) = {
+            let st = nccl_state().lock().expect("nccl state lock");
+            let entry = st
+                .comms
+                .get(&comm_handle)
+                .ok_or(NcclResultT::ncclInvalidArgument)?;
+            (entry.net.clone(), entry.cuda_dev)
+        };
+
+        let net_mr = if let Some(ref net_st) = net_opt {
+            if size == 0 {
+                None
+            } else {
+                if buff.is_null() {
+                    return Err(NcclResultT::ncclInvalidArgument);
+                }
+                let api = resolve_cuda()?;
+                let _dev_guard = SavedDeviceGuard::capture(api);
+                if (api.cuda_set_device)(cuda_dev) != CUDA_SUCCESS {
+                    return Err(NcclResultT::ncclUnhandledCudaError);
+                }
+                Some(net_st.handle.reg_mr_with_export(api, buff, size)?)
+            }
+        } else {
+            None
+        };
+
         let mut st = nccl_state().lock().expect("nccl state lock");
-        if !st.comms.contains_key(&(comm as usize)) {
+        if !st.comms.contains_key(&comm_handle) {
+            drop(st);
+            if let (Some(net_st), Some(mr)) = (net_opt, net_mr) {
+                let _ = net_st.handle.dereg_mr(mr);
+            }
             return Err(NcclResultT::ncclInvalidArgument);
         }
         let h = st.alloc_handle();
-        st.reg_buffs.insert(h, (buff as usize, size));
+        st.reg_buffs.insert(
+            h,
+            RegisteredBuff {
+                comm_handle,
+                base_ptr: buff as usize,
+                size,
+                net_mr,
+            },
+        );
         unsafe {
             *handle = h as *mut c_void;
         }
@@ -3456,14 +3667,31 @@ pub extern "C" fn ncclCommRegister(
 #[no_mangle]
 pub extern "C" fn ncclCommDeregister(comm: NcclCommT, handle: *mut c_void) -> NcclResultT {
     nccl_try(|| {
-        if comm.is_null() {
+        if comm.is_null() || handle.is_null() {
             return Err(NcclResultT::ncclInvalidArgument);
         }
-        let mut st = nccl_state().lock().expect("nccl state lock");
-        if !st.comms.contains_key(&(comm as usize)) {
-            return Err(NcclResultT::ncclInvalidArgument);
+        let comm_handle = comm as usize;
+        let reg_handle = handle as usize;
+        let (net_opt, net_mr) = {
+            let mut st = nccl_state().lock().expect("nccl state lock");
+            let entry = st
+                .comms
+                .get(&comm_handle)
+                .ok_or(NcclResultT::ncclInvalidArgument)?;
+            let net_opt = entry.net.clone();
+            if let Some(existing) = st.reg_buffs.get(&reg_handle) {
+                if existing.comm_handle != comm_handle {
+                    return Err(NcclResultT::ncclInvalidArgument);
+                }
+            } else if net_opt.is_some() {
+                return Err(NcclResultT::ncclInvalidArgument);
+            }
+            let removed = st.reg_buffs.remove(&reg_handle);
+            (net_opt, removed.and_then(|rb| rb.net_mr))
+        };
+        if let (Some(net_st), Some(mr)) = (net_opt, net_mr) {
+            net_st.handle.dereg_mr(mr)?;
         }
-        st.reg_buffs.remove(&(handle as usize));
         Ok(())
     })
 }
