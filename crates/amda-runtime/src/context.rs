@@ -770,7 +770,7 @@ impl Context {
     }
 
     #[cfg(unix)]
-    pub(crate) fn mark_ipc_exported(&self, ptr: u64) {
+    pub fn mark_ipc_exported(&self, ptr: u64) {
         if self.device_info.isa == amda_elf::IsaTarget::Gfx1201 {
             if let Some((base, _)) = self.memory.allocation_bounds(ptr) {
                 self.memory.mark_ipc_exported(base);

@@ -632,6 +632,59 @@ pub extern "C" fn amda_alloc_coherent_peer_vram(
     }
 }
 
+/// Exports a mainline KFD DMA-BUF descriptor + slice metadata for `[ptr, ptr + len)`.
+///
+/// On `gfx1201`, marks `ptr` as IPC-exported so internal DtoD copies publish writes
+/// for peer/NIC DMA-BUF readers. Callers (such as `amda-nccl` external net plugins)
+/// must deregister memory regions before `cudaFree(ptr)` and close `*out_fd` promptly
+/// after memory registration.
+#[no_mangle]
+pub extern "C" fn amda_export_dmabuf(
+    ptr: *const c_void,
+    len: usize,
+    out_fd: *mut c_int,
+    out_offset: *mut usize,
+    out_bo_size: *mut usize,
+) -> c_int {
+    if ptr.is_null() || out_fd.is_null() || out_offset.is_null() || out_bo_size.is_null() {
+        return CUresult::CUDA_ERROR_INVALID_VALUE as c_int;
+    }
+    match current_context().and_then(|(_, ctx)| {
+        let exported = ctx
+            .backend()
+            .export_dmabuf(ctx.device_index(), ptr as u64)
+            .map_err(|e| map_runtime_err(amda_runtime::RuntimeError::Hal(e)))?;
+        if exported
+            .offset
+            .checked_add(len)
+            .is_none_or(|end| end > exported.bo_size)
+        {
+            #[cfg(unix)]
+            unsafe {
+                extern "C" {
+                    fn close(fd: c_int) -> c_int;
+                }
+                if exported.dmabuf_fd >= 0 {
+                    close(exported.dmabuf_fd);
+                }
+            }
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        ctx.mark_ipc_exported(ptr as u64);
+        Ok(exported)
+    }) {
+        Ok(exported) => {
+            unsafe {
+                *out_fd = exported.dmabuf_fd;
+                *out_offset = exported.offset;
+                *out_bo_size = exported.bo_size;
+            }
+            CUresult::CUDA_SUCCESS as c_int
+        }
+        Err(e) => e as c_int,
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn amda_free_coherent_peer_vram(ptr: *mut c_void) -> c_int {
     if ptr.is_null() {
