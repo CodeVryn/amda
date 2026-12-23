@@ -60,6 +60,8 @@ When `ExecutionGraph::instantiate_with_compiler` builds a graph (including strea
 
 Warm SHA-256 disk cache hits load pre-built HSACO files without re-parsing or re-lowering PTX. When a kernel is promoted from Tier 0 to Tier 1 at runtime, the runtime swaps its `CodeObjectId` and `KernelHandle` on active streams while keeping in-flight dispatches intact.
 
+See the [proposal for packaging and dispatching native GGML kernels](NATIVE_KERNEL_AOT.md).
+
 ### Direct Linux `/dev/kfd` and interrupt-driven AQL execution (`amda-hal/src/kfd.rs`)
 
 Instead of going through `HIP -> CLR -> ROCr -> Thunk`, `amda-hal` opens `/dev/kfd` and `/dev/dri/renderD*` directly. It manages unified SVM GPUVM apertures (`KfdGpuVaAllocator`), patches `amdhsa_kernel_descriptor_t` entry offsets for loaded HSACOs, and rings hardware AQL queue doorbells from userspace.
