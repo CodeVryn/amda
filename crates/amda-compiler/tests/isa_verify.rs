@@ -338,7 +338,7 @@ fn verify_tier0_isa_and_tier1_llvm_ir_across_targets() {
                 }
                 "row_softmax" => {
                     assert!(llvm.contains("call float @llvm.exp2.f32("));
-                    assert!(llvm.contains("fdiv float 1.0,"));
+                    assert!(llvm.contains("fdiv arcp afn float 1.0,"));
                     assert!(llvm.contains("call i32 @llvm.amdgcn.update.dpp.i32("));
                     assert!(llvm.contains("call i32 @llvm.amdgcn.ds.swizzle("));
                     if target.native_wave_size() == 32 {
@@ -1829,8 +1829,12 @@ $L_DONE:
         "expected unsized external hidden LDS symbol in LLVM IR:\n{llvm_ext}"
     );
     assert!(
-        llvm_ext.contains("ptrtoint ptr addrspace(3) @__amda_lds_ext_reduce to i32"),
-        "expected ptrtoint/inttoptr addressing on non-warp-packed LDS:\n{llvm_ext}"
+        llvm_ext.contains("getelementptr i8, ptr addrspace(3) @__amda_lds_ext_reduce, i32"),
+        "expected non-inbounds GEP addressing on external hidden LDS:\n{llvm_ext}"
+    );
+    assert!(
+        !llvm_ext.contains("ptrtoint ptr addrspace(3) @__amda_lds_ext_reduce to i32"),
+        "unexpected ptrtoint/inttoptr on external hidden LDS:\n{llvm_ext}"
     );
 }
 
@@ -2003,17 +2007,18 @@ fn m10_barrier_emits_workgroup_fences_and_warp_sync_avoids_cta_barrier() {
     let parsed_cta = parse_ptx(cta_bar_ptx).expect("parse cta_bar_test");
     let ir_cta = lower_ptx_to_ir(&parsed_cta, IsaTarget::Gfx942).expect("lower cta_bar_test");
     let llvm_cta = amda_compiler::emit_llvm_ir(&ir_cta, IsaTarget::Gfx942);
+    // LDS-only barrier (no global load) uses singlethread fences around s.barrier().
     assert!(
-        llvm_cta.contains("fence syncscope(\"workgroup\") release"),
-        "expected workgroup release fence before barrier:\n{llvm_cta}"
+        llvm_cta.contains("fence syncscope(\"singlethread\") seq_cst"),
+        "expected singlethread fence for LDS-only barrier:\n{llvm_cta}"
     );
     assert!(
         llvm_cta.contains("call void @llvm.amdgcn.s.barrier()"),
         "expected s.barrier() in cta_bar_test:\n{llvm_cta}"
     );
     assert!(
-        llvm_cta.contains("fence syncscope(\"workgroup\") acquire"),
-        "expected workgroup acquire fence after barrier:\n{llvm_cta}"
+        !llvm_cta.contains("fence syncscope(\"workgroup\") release"),
+        "LDS-only barrier must not emit workgroup release fence:\n{llvm_cta}"
     );
 
     let warp_bar_ptx = r#"
@@ -2037,8 +2042,12 @@ fn m10_barrier_emits_workgroup_fences_and_warp_sync_avoids_cta_barrier() {
     let ir_warp = lower_ptx_to_ir(&parsed_warp, IsaTarget::Gfx942).expect("lower warp_bar_test");
     let llvm_warp = amda_compiler::emit_llvm_ir(&ir_warp, IsaTarget::Gfx942);
     assert!(
-        llvm_warp.contains("fence syncscope(\"agent\") seq_cst"),
-        "expected agent fence for bar.warp.sync:\n{llvm_warp}"
+        llvm_warp.contains("fence syncscope(\"singlethread\") seq_cst"),
+        "expected singlethread fence for bar.warp.sync:\n{llvm_warp}"
+    );
+    assert!(
+        !llvm_warp.contains("fence syncscope(\"agent\") seq_cst"),
+        "bar.warp.sync must not emit agent seq_cst fence:\n{llvm_warp}"
     );
     assert!(
         !llvm_warp.contains("call void @llvm.amdgcn.s.barrier()"),

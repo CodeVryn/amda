@@ -84,8 +84,9 @@ pub use f32_mfma::{
 pub use fatbin::{
     build_compressed_ptx_fatbin_from_payload, build_hybrid_fatbin, build_lz4_ptx_fatbin,
     build_uncompressed_ptx_fatbin, build_zlib_ptx_fatbin, build_zstd_ptx_fatbin,
-    inspect_module_bytes, inspect_module_bytes_for_target, lz4_compress_block,
-    lz4_decompress_block, unpack_fatbin, ExtractedInput, FATBIN_KIND_AMDGPU_ELF,
+    extract_and_link_rdc_ptx_from_nv_fatbin_section, fatbin_has_ptx, inspect_module_bytes,
+    inspect_module_bytes_for_target, link_ptx_modules, lz4_compress_block, lz4_decompress_block,
+    unpack_fatbin, ExtractedInput, FATBIN_KIND_AMDGPU_ELF,
 };
 pub use fusion::{
     emit_portable_gemm_lt_ptx, find_fusible_buffer_params, fuse_elementwise_kernels,
@@ -718,7 +719,12 @@ impl Compiler {
                     }
                 }
             };
-            if let Ok(llvm_hsaco) = compiled_hsaco {
+            let llvm_hsaco = match compiled_hsaco {
+                Ok(h) => h,
+                Err(e) if tier == CompileTier::Tier1Optimizing => return Err(e),
+                Err(_) => Vec::new(),
+            };
+            if !llvm_hsaco.is_empty() {
                 if let Ok(parsed) = parse_hsaco(&llvm_hsaco) {
                     if let Some(tsec) = parsed.sections.iter().find(|s| s.name == ".text") {
                         if !tsec.data.is_empty() {
@@ -2520,7 +2526,8 @@ mod tests {
         let (_, body) = llvm
             .split_once("define amdgpu_kernel void @mixed_tail")
             .unwrap();
-        assert_eq!(body.matches("icmp uge i64").count(), 2);
+        // 2 runtime generic-pointer splits + 1 conditional LOCAL_TAG strip in `cvta.to.local`.
+        assert_eq!(body.matches("icmp uge i64").count(), 3);
         for space in [1, 5] {
             let load = format!("load i32, ptr addrspace({space}) %t");
             assert_eq!(body.matches(&load).count(), 2);

@@ -482,6 +482,470 @@ pub fn extract_ptx_from_fatbin(data: &[u8]) -> Result<String, CompileError> {
     }
 }
 
+/// Returns `true` when `data` (a `0xBA55ED50` fatbin or `__fatBinC_Wrapper_t`) contains at least
+/// one `FATBIN_KIND_PTX` entry, without decompressing payloads.
+pub fn fatbin_has_ptx(data: &[u8]) -> bool {
+    let slice = if data.len() >= 4 && read_u32_le(data, 0).ok() == Some(FATBIN_WRAPPER_MAGIC) {
+        match find_fatbin_magic(data) {
+            Some(pos) => &data[pos..],
+            None => return false,
+        }
+    } else {
+        data
+    };
+    let (Ok(magic), Ok(header_size), Ok(fat_size)) = (
+        read_u32_le(slice, 0),
+        read_u16_le(slice, 6).map(usize::from),
+        read_u64_le(slice, 8).map(|v| v as usize),
+    ) else {
+        return false;
+    };
+    if magic != FATBIN_MAGIC || header_size < 16 {
+        return false;
+    }
+    let Some(end) = header_size.checked_add(fat_size) else {
+        return false;
+    };
+    if end > slice.len() {
+        return false;
+    }
+    let mut pos = header_size;
+    while pos + 48 <= end {
+        let Ok(kind) = read_u16_le(slice, pos) else {
+            break;
+        };
+        let Ok(entry_hdr_size) = read_u32_le(slice, pos + 4).map(|v| v as usize) else {
+            break;
+        };
+        let Ok(padded_payload_size) = read_u64_le(slice, pos + 8).map(|v| v as usize) else {
+            break;
+        };
+        if entry_hdr_size < 48 {
+            break;
+        }
+        let Some(next) = pos
+            .checked_add(entry_hdr_size)
+            .and_then(|s| s.checked_add(padded_payload_size))
+        else {
+            break;
+        };
+        if next > end {
+            break;
+        }
+        if kind == FATBIN_KIND_PTX {
+            return true;
+        }
+        pos = next;
+    }
+    false
+}
+
+/// Scans an ELF `.nv_fatbin` section for concatenated `0xBA55ED50` fatbin records (as produced
+/// by `nvcc -dc` / `-rdc=true` device linking), extracts the best PTX module from each record
+/// that carries PTX, and links them into a single PTX module via [`link_ptx_modules`].
+pub fn extract_and_link_rdc_ptx_from_nv_fatbin_section(
+    section: &[u8],
+    prefer_arch: Option<u32>,
+) -> Result<Option<String>, CompileError> {
+    let magic_bytes = FATBIN_MAGIC.to_le_bytes();
+    let max_ptx_arch = prefer_arch.or_else(cuda_arch_override);
+    let mut ptx_modules: Vec<String> = Vec::new();
+    let mut pos = 0usize;
+
+    while pos + 16 <= section.len() {
+        if section[pos..pos + 4] != magic_bytes {
+            pos += 4;
+            continue;
+        }
+        let header_size = usize::from(read_u16_le(section, pos + 6)?);
+        let fat_size = read_u64_le(section, pos + 8)? as usize;
+        let total = header_size.checked_add(fat_size);
+        let Some(total) = total.filter(|&t| header_size >= 16 && pos + t <= section.len()) else {
+            pos += 4;
+            continue;
+        };
+        let record = &section[pos..pos + total];
+        if fatbin_has_ptx(record) {
+            if let Ok(ExtractedInput::FatbinPtx(ptx)) =
+                extract_module_from_fatbin(record, None, false, max_ptx_arch)
+            {
+                ptx_modules.push(ptx);
+            }
+        }
+        let next = pos + total;
+        pos = (next + 7) & !7;
+        if pos <= next && next < section.len() {
+            pos = next;
+        }
+    }
+
+    if ptx_modules.is_empty() {
+        return Ok(None);
+    }
+    if ptx_modules.len() == 1 {
+        return Ok(ptx_modules.pop());
+    }
+    Ok(Some(link_ptx_modules(&ptx_modules)?))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PtxItemKind {
+    Entry,
+    Func,
+    Data,
+    Other,
+}
+
+/// Links multiple PTX modules (from separate `nvcc -dc` compilation units) into one PTX module,
+/// merging header directives, deduplicating symbol definitions, and dropping `.extern`
+/// declarations satisfied by definitions in any input module.
+pub fn link_ptx_modules(modules: &[String]) -> Result<String, CompileError> {
+    use std::collections::HashSet;
+
+    if modules.is_empty() {
+        return Err(CompileError::InvalidFatbin(
+            "cannot link empty PTX module list".to_owned(),
+        ));
+    }
+    if modules.len() == 1 {
+        return Ok(modules[0].clone());
+    }
+
+    struct PtxItem {
+        is_extern: bool,
+        kind: PtxItemKind,
+        name: Option<String>,
+        text: String,
+    }
+
+    let mut best_version: Option<(u32, u32)> = None;
+    let mut best_target: Option<(u8, u32, String)> = None;
+    let mut address_size: Option<u32> = None;
+    let mut items: Vec<PtxItem> = Vec::new();
+    let mut defined_syms: HashSet<String> = HashSet::new();
+
+    for module in modules {
+        for raw_item in split_ptx_top_level_items(module) {
+            let trimmed = raw_item.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix(".version") {
+                let ver_tok = rest.trim().trim_end_matches(';').trim();
+                let mut parts = ver_tok.split('.');
+                if let (Some(maj), Some(min)) = (
+                    parts.next().and_then(|s| s.parse::<u32>().ok()),
+                    parts.next().and_then(|s| s.parse::<u32>().ok()),
+                ) {
+                    if best_version.is_none_or(|cur| (maj, min) > cur) {
+                        best_version = Some((maj, min));
+                    }
+                }
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix(".target") {
+                let tgt_tok = rest.trim().trim_end_matches(';').trim();
+                let arch_str = tgt_tok
+                    .split(',')
+                    .next()
+                    .unwrap_or(tgt_tok)
+                    .trim();
+                let digits = arch_str
+                    .strip_prefix("sm_")
+                    .or_else(|| arch_str.strip_prefix("compute_"))
+                    .and_then(|s| {
+                        let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+                        s[..end].parse::<u32>().ok()
+                    })
+                    .unwrap_or(0);
+                let rank = ptx_arch_rank(digits);
+                if best_target
+                    .as_ref()
+                    .is_none_or(|(r, d, _)| (rank, digits) > (*r, *d))
+                {
+                    best_target = Some((rank, digits, tgt_tok.to_owned()));
+                }
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix(".address_size") {
+                let tok = rest.trim().trim_end_matches(';').trim();
+                if let Ok(bits) = tok.parse::<u32>() {
+                    address_size = Some(address_size.map_or(bits, |cur| cur.max(bits)));
+                }
+                continue;
+            }
+            if trimmed.starts_with(".file") || trimmed.starts_with(".section") {
+                continue;
+            }
+
+            let is_extern = trimmed.contains(".extern ")
+                || trimmed.starts_with(".extern\t")
+                || trimmed.starts_with(".extern\n");
+            let has_body = ptx_item_has_func_body(trimmed);
+            let kind = if trimmed.contains(".entry") {
+                PtxItemKind::Entry
+            } else if trimmed.contains(".func") {
+                PtxItemKind::Func
+            } else if trimmed.starts_with(".global")
+                || trimmed.starts_with(".visible .global")
+                || trimmed.starts_with(".const")
+                || trimmed.starts_with(".visible .const")
+                || trimmed.starts_with(".shared")
+                || trimmed.starts_with(".visible .shared")
+                || trimmed.starts_with(".extern .shared")
+                || trimmed.starts_with(".extern .global")
+                || trimmed.starts_with(".extern .const")
+            {
+                PtxItemKind::Data
+            } else {
+                PtxItemKind::Other
+            };
+            let is_decl_only = is_extern || (kind == PtxItemKind::Func && !has_body);
+            let name = extract_ptx_item_name(trimmed, kind);
+            if !is_decl_only {
+                if let Some(ref sym) = name {
+                    defined_syms.insert(sym.clone());
+                }
+            }
+            items.push(PtxItem {
+                is_extern: is_decl_only,
+                kind,
+                name,
+                text: trimmed.to_owned(),
+            });
+        }
+    }
+
+    let mut out = String::new();
+    let (vmaj, vmin) = best_version.unwrap_or((7, 0));
+    out.push_str(&format!(".version {vmaj}.{vmin}\n"));
+    let target_str = best_target
+        .map(|(_, _, s)| s)
+        .unwrap_or_else(|| "sm_80".to_owned());
+    out.push_str(&format!(".target {target_str}\n"));
+    out.push_str(&format!(".address_size {}\n\n", address_size.unwrap_or(64)));
+
+    let mut emitted_defs: HashSet<String> = HashSet::new();
+    let mut emitted_externs: HashSet<String> = HashSet::new();
+
+    // Emit declarations/data first, then `.func` definitions, then `.entry` kernels.
+    for pass in [
+        PtxItemKind::Data,
+        PtxItemKind::Other,
+        PtxItemKind::Func,
+        PtxItemKind::Entry,
+    ] {
+        for item in &items {
+            if item.kind != pass {
+                continue;
+            }
+            if item.is_extern {
+                if let Some(ref sym) = item.name {
+                    if defined_syms.contains(sym) || !emitted_externs.insert(sym.clone()) {
+                        continue;
+                    }
+                }
+            } else if let Some(ref sym) = item.name {
+                if !emitted_defs.insert(sym.clone()) {
+                    continue;
+                }
+            }
+            out.push_str(&item.text);
+            out.push_str("\n\n");
+        }
+    }
+    Ok(out)
+}
+
+fn split_ptx_top_level_items(src: &str) -> Vec<String> {
+    let bytes = src.as_bytes();
+    let mut items = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut in_string = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+        if b == b'{' {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b'}' {
+            depth = depth.saturating_sub(1);
+            i += 1;
+            if depth == 0 {
+                let mut peek = i;
+                while peek < bytes.len() && bytes[peek].is_ascii_whitespace() {
+                    peek += 1;
+                }
+                if peek < bytes.len() && bytes[peek] == b';' {
+                    i = peek + 1;
+                }
+                items.push(src[start..i].to_owned());
+                start = i;
+            }
+            continue;
+        }
+        if depth == 0 && b == b';' {
+            i += 1;
+            items.push(src[start..i].to_owned());
+            start = i;
+            continue;
+        }
+        if depth == 0 && b == b'\n' {
+            let chunk = src[start..i].trim();
+            if chunk.starts_with(".version ")
+                || chunk.starts_with(".target ")
+                || chunk.starts_with(".address_size ")
+            {
+                items.push(chunk.to_owned());
+                i += 1;
+                start = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    let tail = src[start..].trim();
+    if !tail.is_empty() {
+        items.push(tail.to_owned());
+    }
+    items
+}
+
+fn ptx_item_has_func_body(item: &str) -> bool {
+    let bytes = item.as_bytes();
+    let mut i = 0usize;
+    let mut in_string = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+        if b == b'{' {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn extract_ptx_item_name(item: &str, kind: PtxItemKind) -> Option<String> {
+    let is_ident_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '.';
+    match kind {
+        PtxItemKind::Entry | PtxItemKind::Func => {
+            let kw = if kind == PtxItemKind::Entry {
+                ".entry"
+            } else {
+                ".func"
+            };
+            let pos = item.find(kw)?;
+            let mut rest = item[pos + kw.len()..].trim_start();
+            // Skip optional return parameter list `(...)` on `.func`
+            if rest.starts_with('(') {
+                let mut depth = 0usize;
+                let mut end = 0usize;
+                for (idx, ch) in rest.char_indices() {
+                    if ch == '(' {
+                        depth += 1;
+                    } else if ch == ')' {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = idx + 1;
+                            break;
+                        }
+                    }
+                }
+                if end == 0 {
+                    return None;
+                }
+                rest = rest[end..].trim_start();
+            }
+            let end = rest
+                .find(|c: char| !is_ident_char(c))
+                .unwrap_or(rest.len());
+            let name = &rest[..end];
+            if name.is_empty() {
+                None
+            } else {
+                Some(name.to_owned())
+            }
+        }
+        PtxItemKind::Data => {
+            // Find the identifier immediately preceding `;`, `[`, or `=`.
+            let head = item.split(&[';', '='][..]).next()?.trim();
+            let before_arr = head.split('[').next()?.trim();
+            let token = before_arr.split_whitespace().last()?;
+            let clean = token.trim_matches(|c: char| !is_ident_char(c));
+            if clean.is_empty() || clean.starts_with('.') {
+                None
+            } else {
+                Some(clean.to_owned())
+            }
+        }
+        PtxItemKind::Other => None,
+    }
+}
+
 fn decode_utf8_ptx(raw: &[u8]) -> Result<String, CompileError> {
     let clean = match raw.iter().position(|&b| b == 0) {
         Some(nul) => &raw[..nul],
@@ -746,5 +1210,59 @@ mod tests {
         let extracted = unpack_fatbin(&fatbin).expect("flags=0x8011 ZSTD fatbin unpacks");
         assert!(extracted.contains(".target compute_120"));
         assert!(extracted.contains("aten_k"));
+    }
+
+    #[test]
+    fn rdc_fatbin_extraction_and_ptx_linking() {
+        // Build a SASS-only (kind = 2, 0 PTX entries) fatbin simulating `dlink.o`.
+        let mut dlink_entries = Vec::new();
+        append_fatbin_entry(&mut dlink_entries, 2, 80, &[0x7f, b'E', b'L', b'F', 0, 0, 0, 0], 0, 8);
+        let mut dlink_fb = Vec::with_capacity(16 + dlink_entries.len());
+        dlink_fb.extend_from_slice(&FATBIN_MAGIC.to_le_bytes());
+        dlink_fb.extend_from_slice(&1u16.to_le_bytes());
+        dlink_fb.extend_from_slice(&16u16.to_le_bytes());
+        dlink_fb.extend_from_slice(&(dlink_entries.len() as u64).to_le_bytes());
+        dlink_fb.extend_from_slice(&dlink_entries);
+        assert!(!fatbin_has_ptx(&dlink_fb));
+
+        let tu_a = ".version 7.0\n.target sm_80\n.address_size 64\n\
+                    .extern .func (.param .b32 rv) dev_hash(.param .b32 x);\n\
+                    .visible .entry merkle_k(.param .u64 out_p) {\n\
+                      .reg .b32 %r0;\n\
+                      { .param .b32 p0; .param .b32 r0; st.param.b32 [p0], 7; call (r0), dev_hash, (p0); ld.param.b32 %r0, [r0]; }\n\
+                      ret;\n\
+                    }\n";
+        let tu_b = ".version 7.5\n.target sm_80\n.address_size 64\n\
+                    .visible .func (.param .b32 rv) dev_hash(.param .b32 x) {\n\
+                      .reg .b32 %r0;\n\
+                      ld.param.b32 %r0, [x];\n\
+                      add.u32 %r0, %r0, 1;\n\
+                      st.param.b32 [rv], %r0;\n\
+                      ret;\n\
+                    }\n";
+        let fb_a = build_uncompressed_ptx_fatbin(tu_a);
+        let fb_b = build_lz4_ptx_fatbin(tu_b);
+        assert!(fatbin_has_ptx(&fb_a));
+        assert!(fatbin_has_ptx(&fb_b));
+
+        // Concatenate as `.nv_fatbin` section (8-byte padded between records).
+        let mut nv_fatbin = Vec::new();
+        for rec in [&dlink_fb, &fb_a, &fb_b] {
+            nv_fatbin.extend_from_slice(rec);
+            while nv_fatbin.len() % 8 != 0 {
+                nv_fatbin.push(0);
+            }
+        }
+
+        let linked = extract_and_link_rdc_ptx_from_nv_fatbin_section(&nv_fatbin, None)
+            .expect("rdc extract")
+            .expect("should yield linked PTX");
+        assert_eq!(linked.matches(".version ").count(), 1, "linked:\n{linked}");
+        assert!(linked.contains(".version 7.5"), "should pick highest version:\n{linked}");
+        assert_eq!(linked.matches(".target ").count(), 1, "linked:\n{linked}");
+        assert_eq!(linked.matches(".address_size ").count(), 1, "linked:\n{linked}");
+        assert!(!linked.contains(".extern .func"), "resolved extern should be dropped:\n{linked}");
+        assert!(linked.contains(".visible .func"), "should keep helper definition:\n{linked}");
+        assert!(linked.contains(".visible .entry merkle_k"), "should keep kernel entry:\n{linked}");
     }
 }

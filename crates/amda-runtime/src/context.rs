@@ -1528,7 +1528,14 @@ impl Context {
         if count == 0 {
             return Ok(());
         }
-        if self.compute_memset_eligible(dst, count) {
+        let small_sync_idle = stream.is_none()
+            && count <= 4096
+            && self
+                .dirty_queues
+                .lock()
+                .expect("dirty queues lock")
+                .is_empty();
+        if !small_sync_idle && self.compute_memset_eligible(dst, count) {
             let word = u32::from_le_bytes([value; 4]);
             return self.memset_d32_compute(dst, word, count / 4, stream);
         }
@@ -1567,7 +1574,14 @@ impl Context {
         if total_bytes == 0 {
             return Ok(());
         }
-        if self.compute_memset_eligible(dst, total_bytes) {
+        let small_sync_idle = stream.is_none()
+            && total_bytes <= 4096
+            && self
+                .dirty_queues
+                .lock()
+                .expect("dirty queues lock")
+                .is_empty();
+        if !small_sync_idle && self.compute_memset_eligible(dst, total_bytes) {
             return self.memset_d32_compute(dst, value, count, stream);
         }
         self.flush_dirty_queues()?;

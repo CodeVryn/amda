@@ -2032,6 +2032,18 @@ pub extern "C" fn cuMemGetInfo_v2(free: *mut usize, total: *mut usize) -> CUresu
     })
 }
 
+pub(crate) fn validate_stream_handle(hStream: CUstream) -> CUresult {
+    if is_default_stream(hStream) {
+        return CUresult::CUDA_SUCCESS;
+    }
+    let g = global().lock().expect("global lock");
+    if g.streams.contains_key(&(hStream as usize)) {
+        CUresult::CUDA_SUCCESS
+    } else {
+        CUresult::CUDA_ERROR_INVALID_HANDLE
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn cuMemAlloc_v2(dptr: *mut CUdeviceptr, bytesize: usize) -> CUresult {
     ffi_try(|| {

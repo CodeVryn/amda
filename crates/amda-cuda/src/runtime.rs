@@ -1044,6 +1044,12 @@ pub extern "C" fn cudaMalloc(devPtr: *mut *mut c_void, size: usize) -> CudaError
         if let Err(e) = ensure_runtime_ctx() {
             return e;
         }
+        if size == 0 {
+            unsafe {
+                *devPtr = core::ptr::null_mut();
+            }
+            return CudaErrorT::CudaSuccess;
+        }
         let mut dptr: CUdeviceptr = 0;
         let rc = cuMemAlloc_v2(&mut dptr, size);
         if rc != CUresult::CUDA_SUCCESS {
@@ -1106,6 +1112,16 @@ pub extern "C" fn cudaMallocAsync(
         }
         if let Err(e) = ensure_runtime_ctx() {
             return e;
+        }
+        if size == 0 {
+            let st_rc = crate::driver::validate_stream_handle(hStream as CUstream);
+            if st_rc != CUresult::CUDA_SUCCESS {
+                return map_cu_result(st_rc);
+            }
+            unsafe {
+                *devPtr = core::ptr::null_mut();
+            }
+            return CudaErrorT::CudaSuccess;
         }
         let mut dptr: CUdeviceptr = 0;
         let rc = cuMemAllocAsync(&mut dptr, size, hStream as CUstream);
@@ -2375,18 +2391,18 @@ pub extern "C" fn __cudaRegisterFatBinary(fatCubin: *mut c_void) -> *mut *mut c_
             }
         }
 
-        let image_bytes = if !reached_nul && u32::from_le_bytes(first4) == FATBIN_WRAPPER_MAGIC {
+        let (image_bytes, source_ptr) = if !reached_nul && u32::from_le_bytes(first4) == FATBIN_WRAPPER_MAGIC {
             let wrapper = &*(fatCubin as *const FatBinCWrapper);
             if wrapper.data.is_null() {
                 return core::ptr::null_mut();
             }
             match read_module_image_bytes(wrapper.data) {
-                Ok(b) => b,
+                Ok(b) => (b, wrapper.data),
                 Err(_) => return core::ptr::null_mut(),
             }
         } else {
             match read_module_image_bytes(fatCubin as *const c_void) {
-                Ok(b) => b,
+                Ok(b) => (b, fatCubin as *const c_void),
                 Err(_) => return core::ptr::null_mut(),
             }
         };
@@ -2395,10 +2411,35 @@ pub extern "C" fn __cudaRegisterFatBinary(fatCubin: *mut c_void) -> *mut *mut c_
             return core::ptr::null_mut();
         }
 
+        // For `nvcc -dc` / `-rdc=true` device-linked SASS-only `0xBA55ED50` fatbins (`dlink.o`)
+        // that contain 0 PTX entries and no native AMDGPU HSACO, scan sibling `0xBA55ED50` records
+        // in the containing ELF `.nv_fatbin` section and link their PTX modules.
+        let stored_bytes = if image_bytes.len() >= 4
+            && u32::from_le_bytes([
+                image_bytes[0],
+                image_bytes[1],
+                image_bytes[2],
+                image_bytes[3],
+            ]) == amda_compiler::fatbin::FATBIN_MAGIC
+            && !amda_compiler::fatbin_has_ptx(image_bytes)
+            && !matches!(
+                amda_compiler::inspect_module_bytes(image_bytes),
+                Ok(amda_compiler::ExtractedInput::FatbinHsaco(_))
+            )
+        {
+            if let Some(linked_ptx) = find_rdc_linked_ptx_for_fatbin_ptr(source_ptr) {
+                amda_compiler::build_uncompressed_ptx_fatbin(&linked_ptx)
+            } else {
+                image_bytes.to_vec()
+            }
+        } else {
+            image_bytes.to_vec()
+        };
+
         let mut reg = fatbin_registry().lock().expect("fatbin registry lock");
         let id = reg.alloc_handle();
-        let len = image_bytes.len();
-        reg.fatbins.insert(id, image_bytes.to_vec());
+        let len = stored_bytes.len();
+        reg.fatbins.insert(id, stored_bytes);
         trace_log(
             "cuda-runtime",
             &format!("__cudaRegisterFatBinary handle=0x{id:x} bytes={len}"),
@@ -2406,6 +2447,90 @@ pub extern "C" fn __cudaRegisterFatBinary(fatCubin: *mut c_void) -> *mut *mut c_
         id as *mut *mut c_void
     }))
     .unwrap_or(core::ptr::null_mut())
+}
+
+/// Locates the ELF file containing `fatbin_ptr` via `dladdr` on Unix, extracts its `.nv_fatbin`
+/// section, and links any sibling `0xBA55ED50` PTX entries into one PTX module.
+#[cfg(unix)]
+fn find_rdc_linked_ptx_for_fatbin_ptr(fatbin_ptr: *const c_void) -> Option<String> {
+    #[repr(C)]
+    struct DlInfo {
+        dli_fname: *const c_char,
+        dli_fbase: *mut c_void,
+        dli_sname: *const c_char,
+        dli_saddr: *mut c_void,
+    }
+    extern "C" {
+        fn dladdr(addr: *const c_void, info: *mut DlInfo) -> c_int;
+    }
+
+    let mut info = DlInfo {
+        dli_fname: core::ptr::null(),
+        dli_fbase: core::ptr::null_mut(),
+        dli_sname: core::ptr::null(),
+        dli_saddr: core::ptr::null_mut(),
+    };
+    let ok = unsafe { dladdr(fatbin_ptr, &mut info) };
+    if ok == 0 || info.dli_fname.is_null() {
+        return None;
+    }
+    let path_str = unsafe { CStr::from_ptr(info.dli_fname) }.to_str().ok()?;
+    let elf_bytes = std::fs::read(path_str).ok()?;
+    let nv_fatbin = extract_elf64_section(&elf_bytes, b".nv_fatbin")
+        .or_else(|| extract_elf64_section(&elf_bytes, b"__nv_relfatbin"))?;
+    amda_compiler::extract_and_link_rdc_ptx_from_nv_fatbin_section(nv_fatbin, None)
+        .ok()
+        .flatten()
+}
+
+#[cfg(not(unix))]
+fn find_rdc_linked_ptx_for_fatbin_ptr(_fatbin_ptr: *const c_void) -> Option<String> {
+    None
+}
+
+#[cfg(unix)]
+fn extract_elf64_section<'a>(elf: &'a [u8], target_name: &[u8]) -> Option<&'a [u8]> {
+    if elf.len() < 64 || &elf[0..4] != b"\x7fELF" || elf[4] != 2 || elf[5] != 1 {
+        return None;
+    }
+    let rd_u16 = |off: usize| -> Option<u16> {
+        let s = elf.get(off..off + 2)?;
+        Some(u16::from_le_bytes([s[0], s[1]]))
+    };
+    let rd_u32 = |off: usize| -> Option<u32> {
+        let s = elf.get(off..off + 4)?;
+        Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    };
+    let rd_u64 = |off: usize| -> Option<u64> {
+        let s = elf.get(off..off + 8)?;
+        Some(u64::from_le_bytes([
+            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+        ]))
+    };
+    let e_shoff = rd_u64(40)? as usize;
+    let e_shentsize = usize::from(rd_u16(58)?);
+    let e_shnum = usize::from(rd_u16(60)?);
+    let e_shstrndx = usize::from(rd_u16(62)?);
+    if e_shentsize < 64 || e_shstrndx >= e_shnum {
+        return None;
+    }
+    let shstr_hdr = e_shoff.checked_add(e_shstrndx.checked_mul(e_shentsize)?)?;
+    let shstr_off = rd_u64(shstr_hdr + 24)? as usize;
+    let shstr_size = rd_u64(shstr_hdr + 32)? as usize;
+    let shstr = elf.get(shstr_off..shstr_off.checked_add(shstr_size)?)?;
+
+    for idx in 0..e_shnum {
+        let sh = e_shoff.checked_add(idx.checked_mul(e_shentsize)?)?;
+        let name_off = rd_u32(sh)? as usize;
+        let name_slice = shstr.get(name_off..)?;
+        let nul = name_slice.iter().position(|&b| b == 0)?;
+        if &name_slice[..nul] == target_name {
+            let off = rd_u64(sh + 24)? as usize;
+            let size = rd_u64(sh + 32)? as usize;
+            return elf.get(off..off.checked_add(size)?);
+        }
+    }
+    None
 }
 
 #[no_mangle]
@@ -4661,6 +4786,38 @@ mod tests {
         assert!(!opened_ptr.is_null());
         assert_eq!(cudaIpcCloseMemHandle(opened_ptr), CudaErrorT::CudaSuccess);
         assert_eq!(cudaFree(dev_ptr), CudaErrorT::CudaSuccess);
+    }
+
+    #[test]
+    fn inversek2j_zero_byte_cuda_malloc_succeeds_while_driver_rejects() {
+        assert_eq!(
+            cudaMalloc(core::ptr::null_mut(), 0),
+            CudaErrorT::CudaErrorInvalidValue
+        );
+
+        let sentinel = 0xDEAD_BEEFusize as *mut c_void;
+        let mut p: *mut c_void = sentinel;
+        assert_eq!(cudaMalloc(&mut p, 0), CudaErrorT::CudaSuccess);
+        assert!(p.is_null(), "cudaMalloc(&p, 0) must set *p = null");
+
+        let mut p_async: *mut c_void = sentinel;
+        assert_eq!(
+            cudaMallocAsync(&mut p_async, 0, core::ptr::null_mut()),
+            CudaErrorT::CudaSuccess
+        );
+        assert!(p_async.is_null(), "cudaMallocAsync(&p, 0, 0) must set *p = null");
+
+        let mut p_bad: *mut c_void = sentinel;
+        assert_ne!(
+            cudaMallocAsync(&mut p_bad, 0, 0x1234_5678usize as CudaStreamT),
+            CudaErrorT::CudaSuccess
+        );
+
+        let mut dptr: CUdeviceptr = 0;
+        assert_eq!(
+            cuMemAlloc_v2(&mut dptr, 0),
+            CUresult::CUDA_ERROR_INVALID_VALUE
+        );
     }
 }
 

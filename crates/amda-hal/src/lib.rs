@@ -1222,14 +1222,22 @@ local_mem_size 0
         );
         assert_eq!(
             kfd::kfd_scratch_default_lane_bytes(IsaTarget::Gfx942, 192 * 1024 * 1024 * 1024, false),
-            32_768
+            65_536
+        );
+        assert_eq!(
+            kfd::kfd_scratch_default_lane_bytes(IsaTarget::Gfx942, 128 * 1024 * 1024 * 1024, true),
+            65_536
         );
         assert_eq!(
             kfd::kfd_scratch_default_lane_bytes(IsaTarget::Gfx1030, 16 * 1024 * 1024 * 1024, false),
-            32_768
+            36_864
         );
         assert_eq!(
             kfd::kfd_scratch_default_lane_bytes(IsaTarget::Gfx1101, 16 * 1024 * 1024 * 1024, false),
+            36_864
+        );
+        assert_eq!(
+            kfd::kfd_scratch_default_lane_bytes(IsaTarget::Gfx1101, 8 * 1024 * 1024 * 1024, false),
             32_768
         );
         assert_eq!(
@@ -1472,5 +1480,16 @@ local_mem_size 536870912
         assert_eq!(per_xcc_cwsr, 19_185_664);
         assert_eq!(q_sizes.ctx_save_restore_bytes, 19_226_624);
         assert_eq!(q_sizes.eop_bytes, 4_096);
+    }
+
+    #[test]
+    fn watchdog_rptr_progress_tracks_advances_and_drops_removed_queues() {
+        let mut prev = Vec::new();
+        assert!(!kfd::watchdog_rptr_progressed(&mut prev, &[(1, 10), (2, 20)]));
+        assert!(!kfd::watchdog_rptr_progressed(&mut prev, &[(1, 10), (2, 20)]));
+        assert!(kfd::watchdog_rptr_progressed(&mut prev, &[(1, 10), (2, 21)]));
+        assert!(!kfd::watchdog_rptr_progressed(&mut prev, &[(1, 10), (2, 21)]));
+        assert!(!kfd::watchdog_rptr_progressed(&mut prev, &[(1, 10)]));
+        assert_eq!(prev, vec![(1, 10)]);
     }
 }

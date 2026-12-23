@@ -79,7 +79,7 @@ impl LlvmToolchain {
         let llc = find_tool(
             "AMDA_LLC",
             &[
-                "llc", "llc-22", "llc-21", "llc-20", "llc-19", "llc-18", "llc-17",
+                "llc", "llc-23", "llc-22", "llc-21", "llc-20", "llc-19", "llc-18", "llc-17",
             ],
         );
         let clang_cxx = find_clang_tool(llc.as_deref());
@@ -92,6 +92,7 @@ impl LlvmToolchain {
                 "AMDA_LLD",
                 &[
                     "ld.lld",
+                    "ld.lld-23",
                     "ld.lld-22",
                     "ld.lld-21",
                     "ld.lld-20",
@@ -104,6 +105,7 @@ impl LlvmToolchain {
                 "AMDA_LLVM_OBJDUMP",
                 &[
                     "llvm-objdump",
+                    "llvm-objdump-23",
                     "llvm-objdump-22",
                     "llvm-objdump-21",
                     "llvm-objdump-20",
@@ -116,6 +118,7 @@ impl LlvmToolchain {
                 "AMDA_LLVM_MC",
                 &[
                     "llvm-mc",
+                    "llvm-mc-23",
                     "llvm-mc-22",
                     "llvm-mc-21",
                     "llvm-mc-20",
@@ -242,11 +245,12 @@ pub fn compile_llvm_ir_and_asm_to_hsaco(
     let opt_flag = if llvm_ir.len() > 4 * 1024 * 1024 {
         "-O1"
     } else {
-        "-O2"
+        "-O3"
     };
+    let mcpu = format!("-mcpu={}", target.as_str());
     let llc_input = if let Some(opt) = tools.opt {
         let opt_out = Command::new(&opt)
-            .args([opt_flag])
+            .args(["-mtriple=amdgcn-amd-amdhsa", &mcpu, opt_flag])
             .arg(&ll_path)
             .arg("-o")
             .arg(&opt_bc_path)
@@ -264,7 +268,6 @@ pub fn compile_llvm_ir_and_asm_to_hsaco(
         ll_path
     };
 
-    let mcpu = format!("-mcpu={}", target.as_str());
     let llc_out = Command::new(&llc)
         .args(["-march=amdgcn", &mcpu, "-filetype=obj", opt_flag])
         .arg(&llc_input)
@@ -335,11 +338,12 @@ pub fn compile_llvm_ir_to_hsaco(llvm_ir: &str, target: IsaTarget) -> Result<Vec<
     let opt_flag = if llvm_ir.len() > 4 * 1024 * 1024 {
         "-O1"
     } else {
-        "-O2"
+        "-O3"
     };
+    let mcpu = format!("-mcpu={}", target.as_str());
     let llc_input = if let Some(opt) = tools.opt {
         let opt_out = Command::new(&opt)
-            .args([opt_flag])
+            .args(["-mtriple=amdgcn-amd-amdhsa", &mcpu, opt_flag])
             .arg(&ll_path)
             .arg("-o")
             .arg(&opt_bc_path)
@@ -357,7 +361,6 @@ pub fn compile_llvm_ir_to_hsaco(llvm_ir: &str, target: IsaTarget) -> Result<Vec<
         ll_path
     };
 
-    let mcpu = format!("-mcpu={}", target.as_str());
     let llc_out = Command::new(&llc)
         .args(["-march=amdgcn", &mcpu, "-filetype=obj", opt_flag])
         .arg(&llc_input)
@@ -542,6 +545,7 @@ fn find_clang_tool(llc: Option<&std::path::Path>) -> Option<PathBuf> {
     find_tool(
         "AMDA_CLANG",
         &[
+            "clang++-23",
             "clang++-22",
             "clang++-21",
             "clang++-20",
@@ -577,7 +581,7 @@ fn find_opt_tool(llc: Option<&std::path::Path>) -> Option<PathBuf> {
     find_tool(
         "AMDA_OPT",
         &[
-            "opt", "opt-22", "opt-21", "opt-20", "opt-19", "opt-18", "opt-17",
+            "opt", "opt-23", "opt-22", "opt-21", "opt-20", "opt-19", "opt-18", "opt-17",
         ],
     )
 }
@@ -621,6 +625,7 @@ fn find_tool(env_var: &str, candidates: &[&str]) -> Option<PathBuf> {
         // 3. System / distro / Homebrew LLVM locations
         for fixed in [
             "/opt/rocm/llvm/bin",
+            "/usr/lib/llvm-23/bin",
             "/usr/lib/llvm-22/bin",
             "/usr/lib/llvm-21/bin",
             "/usr/lib/llvm-20/bin",

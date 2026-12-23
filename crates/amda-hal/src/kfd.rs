@@ -508,14 +508,36 @@ pub const fn kfd_scratch_waves_per_xcc(isa: IsaTarget, num_shader_engines: usize
 /// [`validate_aql_packet_scratch`] unless `AMDA_SCRATCH_LANE_BYTES` is raised.
 pub const fn kfd_scratch_default_lane_bytes(
     isa: IsaTarget,
-    _vram_bytes: u64,
+    vram_bytes: u64,
     is_apu: bool,
 ) -> usize {
+    const GIB: u64 = 1024 * 1024 * 1024;
     match isa {
         IsaTarget::Gfx1200 | IsaTarget::Gfx1201 => KFD_GFX12_SCRATCH_LANE_BYTES,
+        IsaTarget::Gfx908 | IsaTarget::Gfx90a | IsaTarget::Gfx942 | IsaTarget::Gfx950 => 65_536,
+        _ if !is_apu && vram_bytes >= 32 * GIB => 65_536,
+        _ if !is_apu && vram_bytes >= 12 * GIB => 36_864,
         _ if !is_apu => 32_768,
         _ => 8_192,
     }
+}
+
+/// Updates `prev` with the latest `(queue_id, rptr)` readings and returns `true` if any active
+/// queue's read pointer advanced (progress-aware watchdog timer reset).
+pub fn watchdog_rptr_progressed(prev: &mut Vec<(u64, u64)>, current: &[(u64, u64)]) -> bool {
+    let mut progressed = false;
+    for &(qid, rptr) in current {
+        if let Some((_, prev_rptr)) = prev.iter_mut().find(|(id, _)| *id == qid) {
+            if rptr > *prev_rptr {
+                *prev_rptr = rptr;
+                progressed = true;
+            }
+        } else {
+            prev.push((qid, rptr));
+        }
+    }
+    prev.retain(|(id, _)| current.iter().any(|(cur_id, _)| cur_id == id));
+    progressed
 }
 
 /// Validates that a kernel dispatch AQL packet's `private_segment_size` fits inside the
@@ -3852,7 +3874,7 @@ pub mod linux {
             let ms = std::env::var("AMDA_KFD_ACTIVE_SPIN_MS")
                 .ok()
                 .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(20);
+                .unwrap_or(100);
             Duration::from_millis(ms)
         }
 
@@ -5026,12 +5048,28 @@ pub mod linux {
             }
 
             let mut fallback_spins = 0u32;
+            let mut last_progress = start;
+            let mut last_rptrs: Vec<(u64, u64)> = Vec::new();
+            let mut cur_rptrs: Vec<(u64, u64)> = Vec::new();
             loop {
                 let cur = load_val();
                 if cur == expected {
                     return Ok(());
                 }
-                let elapsed = start.elapsed();
+                if let Ok(qs) = self.queues.try_read() {
+                    cur_rptrs.clear();
+                    for (&qid, q) in qs.iter() {
+                        if q.rptr_host != 0 {
+                            let rptr =
+                                unsafe { (*(q.rptr_host as *const AtomicU64)).load(Ordering::Acquire) };
+                            cur_rptrs.push((qid, rptr));
+                        }
+                    }
+                    if watchdog_rptr_progressed(&mut last_rptrs, &cur_rptrs) {
+                        last_progress = Instant::now();
+                    }
+                }
+                let elapsed = last_progress.elapsed();
                 if elapsed >= timeout {
                     use std::fmt::Write as _;
                     let mut diag = format!(
