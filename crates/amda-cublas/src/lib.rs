@@ -10978,6 +10978,86 @@ mod tests {
             assert_eq!(cudaFree(p), CudaErrorT::CudaSuccess);
         }
 
+        // 2b. cublasDgemmBatched_64 (rejects overflow, forwards valid calls)
+        assert_eq!(
+            cublasDgemmBatched_64(
+                handle,
+                CublasOperationT::CUBLAS_OP_N,
+                CublasOperationT::CUBLAS_OP_N,
+                i64::MAX,
+                1,
+                1,
+                &one,
+                core::ptr::null(),
+                1,
+                core::ptr::null(),
+                1,
+                &zero,
+                core::ptr::null(),
+                1,
+                1
+            ),
+            CublasStatusT::CUBLAS_STATUS_INVALID_VALUE
+        );
+        assert_eq!(
+            cublasDgemmBatched_64(
+                handle,
+                CublasOperationT::CUBLAS_OP_N,
+                CublasOperationT::CUBLAS_OP_N,
+                2,
+                2,
+                2,
+                &one,
+                core::ptr::null(),
+                2,
+                core::ptr::null(),
+                2,
+                &zero,
+                core::ptr::null(),
+                2,
+                0
+            ),
+            CublasStatusT::CUBLAS_STATUS_SUCCESS
+        );
+
+        // 2c. cublasZgemm_v2 (1x1 complex conjugate transpose multiply: (1+2i) * conj(3+4i) = 11+2i)
+        let za = [CuDoubleComplex { x: 1.0, y: 2.0 }];
+        let zb = [CuDoubleComplex { x: 3.0, y: 4.0 }];
+        let z_alpha = CuDoubleComplex { x: 1.0, y: 0.0 };
+        let z_beta = CuDoubleComplex { x: 0.0, y: 0.0 };
+        let (mut dza, mut dzb, mut dzc) =
+            (core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut());
+        assert_eq!(cudaMalloc(&mut dza, 16), CudaErrorT::CudaSuccess);
+        assert_eq!(cudaMalloc(&mut dzb, 16), CudaErrorT::CudaSuccess);
+        assert_eq!(cudaMalloc(&mut dzc, 16), CudaErrorT::CudaSuccess);
+        assert_eq!(cudaMemcpy(dza, za.as_ptr().cast(), 16, CudaMemcpyKind::HostToDevice), CudaErrorT::CudaSuccess);
+        assert_eq!(cudaMemcpy(dzb, zb.as_ptr().cast(), 16, CudaMemcpyKind::HostToDevice), CudaErrorT::CudaSuccess);
+        assert_eq!(
+            cublasZgemm_v2(
+                handle,
+                CublasOperationT::CUBLAS_OP_N,
+                CublasOperationT::CUBLAS_OP_C,
+                1,
+                1,
+                1,
+                &z_alpha,
+                dza.cast(),
+                1,
+                dzb.cast(),
+                1,
+                &z_beta,
+                dzc.cast(),
+                1
+            ),
+            CublasStatusT::CUBLAS_STATUS_SUCCESS
+        );
+        let mut zc = [CuDoubleComplex { x: 0.0, y: 0.0 }];
+        assert_eq!(cudaMemcpy(zc.as_mut_ptr().cast(), dzc, 16, CudaMemcpyKind::DeviceToHost), CudaErrorT::CudaSuccess);
+        assert!((zc[0].x - 11.0).abs() < 1e-9 && (zc[0].y - 2.0).abs() < 1e-9, "zc={zc:?}");
+        for p in [dza, dzb, dzc] {
+            assert_eq!(cudaFree(p), CudaErrorT::CudaSuccess);
+        }
+
         // 3. cublasLtMatmulDescSetAttribute scale modes + cublasLtMatmulAlgoInit/Check
         let mut mdesc: CublasLtMatmulDescT = core::ptr::null_mut();
         assert_eq!(

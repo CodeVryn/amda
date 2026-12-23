@@ -1203,6 +1203,156 @@ pub const EXTRA_BLAS_KERNELS_PTX: &str = concat!(
         ret;
     }
 
+    .visible .entry amda_gemm_z64(
+        .param .u64 A_ptr,
+        .param .u64 B_ptr,
+        .param .u64 C_ptr,
+        .param .u32 m,
+        .param .u32 n,
+        .param .u32 k,
+        .param .u32 lda,
+        .param .u32 ldb,
+        .param .u32 ldc,
+        .param .u64 stride_a,
+        .param .u64 stride_b,
+        .param .u64 stride_c,
+        .param .u32 trans_a,
+        .param .u32 trans_b,
+        .param .f64 alpha_r,
+        .param .f64 alpha_i,
+        .param .f64 beta_r,
+        .param .f64 beta_i
+    )
+    {
+        .reg .pred %p<9>;
+        .reg .f64 %fd<18>;
+        .reg .b32 %r<22>;
+        .reg .b64 %rd<28>;
+
+        ld.param.u64 %rd1, [A_ptr];
+        ld.param.u64 %rd2, [B_ptr];
+        ld.param.u64 %rd3, [C_ptr];
+        ld.param.u32 %r1, [m];
+        ld.param.u32 %r2, [n];
+        ld.param.u32 %r3, [k];
+        ld.param.u32 %r4, [lda];
+        ld.param.u32 %r5, [ldb];
+        ld.param.u32 %r6, [ldc];
+        ld.param.u64 %rd12, [stride_a];
+        ld.param.u64 %rd13, [stride_b];
+        ld.param.u64 %rd14, [stride_c];
+        ld.param.u32 %r10, [trans_a];
+        ld.param.u32 %r11, [trans_b];
+        ld.param.f64 %fd1, [alpha_r];
+        ld.param.f64 %fd2, [alpha_i];
+        ld.param.f64 %fd3, [beta_r];
+        ld.param.f64 %fd4, [beta_i];
+
+        mov.u32 %r12, %ctaid.x;
+        mov.u32 %r13, %tid.x;
+        mad.lo.u32 %r14, %r12, 16, %r13;
+        mov.u32 %r12, %ctaid.y;
+        mov.u32 %r13, %tid.y;
+        mad.lo.u32 %r15, %r12, 16, %r13;
+        mov.u32 %r16, %ctaid.z;
+
+        setp.ge.u32 %p1, %r14, %r1;
+        @%p1 bra $L_Z_EXIT;
+        setp.ge.u32 %p1, %r15, %r2;
+        @%p1 bra $L_Z_EXIT;
+
+        cvt.u64.u32 %rd15, %r16;
+        mul.lo.u64 %rd16, %rd15, %rd12;
+        mul.lo.u64 %rd17, %rd15, %rd13;
+        mul.lo.u64 %rd18, %rd15, %rd14;
+
+        cvt.u64.u32 %rd19, %r14;
+        cvt.u64.u32 %rd20, %r15;
+        mul.wide.u32 %rd21, %r14, %r4;
+        mul.wide.u32 %rd22, %r15, %r5;
+
+        cvta.to.global.u64 %rd4, %rd1;
+        cvta.to.global.u64 %rd5, %rd2;
+        cvta.to.global.u64 %rd6, %rd3;
+
+        setp.ne.u32 %p2, %r10, 0;
+        setp.ne.u32 %p3, %r11, 0;
+        setp.eq.u32 %p4, %r10, 2;
+        setp.eq.u32 %p5, %r11, 2;
+
+        mov.f64 %fd5, 0d0000000000000000;
+        mov.f64 %fd6, 0d0000000000000000;
+        mov.u32 %r20, 0;
+
+    $L_Z_LOOP:
+        setp.ge.u32 %p6, %r20, %r3;
+        @%p6 bra $L_Z_AFTER;
+
+        cvt.u64.u32 %rd23, %r20;
+        mul.wide.u32 %rd24, %r20, %r4;
+        add.u64 %rd24, %rd24, %rd19;
+        add.u64 %rd25, %rd21, %rd23;
+        selp.u64 %rd26, %rd25, %rd24, %p2;
+        add.u64 %rd26, %rd26, %rd16;
+        mul.lo.u64 %rd7, %rd26, 16;
+        add.u64 %rd8, %rd4, %rd7;
+        ld.global.f64 %fd7, [%rd8];
+        ld.global.f64 %fd8, [%rd8+8];
+        @%p4 neg.f64 %fd8, %fd8;
+
+        add.u64 %rd24, %rd22, %rd23;
+        mul.wide.u32 %rd25, %r20, %r5;
+        add.u64 %rd25, %rd25, %rd20;
+        selp.u64 %rd27, %rd25, %rd24, %p3;
+        add.u64 %rd27, %rd27, %rd17;
+        mul.lo.u64 %rd9, %rd27, 16;
+        add.u64 %rd10, %rd5, %rd9;
+        ld.global.f64 %fd9, [%rd10];
+        ld.global.f64 %fd10, [%rd10+8];
+        @%p5 neg.f64 %fd10, %fd10;
+
+        fma.rn.f64 %fd5, %fd7, %fd9, %fd5;
+        neg.f64 %fd11, %fd8;
+        fma.rn.f64 %fd5, %fd11, %fd10, %fd5;
+        fma.rn.f64 %fd6, %fd7, %fd10, %fd6;
+        fma.rn.f64 %fd6, %fd8, %fd9, %fd6;
+
+        add.u32 %r20, %r20, 1;
+        bra $L_Z_LOOP;
+
+    $L_Z_AFTER:
+        mul.f64 %fd12, %fd1, %fd5;
+        neg.f64 %fd11, %fd2;
+        fma.rn.f64 %fd12, %fd11, %fd6, %fd12;
+        mul.f64 %fd13, %fd1, %fd6;
+        fma.rn.f64 %fd13, %fd2, %fd5, %fd13;
+
+        mul.wide.u32 %rd24, %r15, %r6;
+        add.u64 %rd24, %rd24, %rd19;
+        add.u64 %rd24, %rd24, %rd18;
+        mul.lo.u64 %rd7, %rd24, 16;
+        add.u64 %rd11, %rd6, %rd7;
+
+        setp.eq.f64 %p7, %fd3, 0d0000000000000000;
+        setp.eq.f64 %p8, %fd4, 0d0000000000000000;
+        and.pred %p7, %p7, %p8;
+        @%p7 bra $L_Z_STORE;
+        ld.global.f64 %fd14, [%rd11];
+        ld.global.f64 %fd15, [%rd11+8];
+        fma.rn.f64 %fd12, %fd3, %fd14, %fd12;
+        neg.f64 %fd11, %fd4;
+        fma.rn.f64 %fd12, %fd11, %fd15, %fd12;
+        fma.rn.f64 %fd13, %fd3, %fd15, %fd13;
+        fma.rn.f64 %fd13, %fd4, %fd14, %fd13;
+
+    $L_Z_STORE:
+        st.global.f64 [%rd11], %fd12;
+        st.global.f64 [%rd11+8], %fd13;
+
+    $L_Z_EXIT:
+        ret;
+    }
+
     .visible .entry amda_axpy_f32(
         .param .u32 n,
         .param .f32 alpha,

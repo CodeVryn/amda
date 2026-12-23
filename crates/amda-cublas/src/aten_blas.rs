@@ -12,9 +12,17 @@ use core::ffi::{c_double, c_float, c_int, c_longlong, c_void};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct CuDoubleComplex {
+    pub x: c_double,
+    pub y: c_double,
+}
+
 struct ExtraBlasModule {
     _module: usize,
     fn_gemm_f64: usize,
+    fn_gemm_z64: usize,
     fn_axpy_f32: usize,
     fn_scal_f32: usize,
     fn_copy_f32: usize,
@@ -23,9 +31,9 @@ struct ExtraBlasModule {
 
 static EXTRA_BLAS_MOD: OnceLock<Mutex<HashMap<usize, ExtraBlasModule>>> = OnceLock::new();
 
-fn load_extra_blas_module(
+fn load_extra_blas_module_full(
     api: &CudaDispatchTable,
-) -> Result<(usize, usize, usize, usize, usize), CublasStatusT> {
+) -> Result<(usize, usize, usize, usize, usize, usize), CublasStatusT> {
     let mut cur_ctx: CUcontext = core::ptr::null_mut();
     let _ = (api.cu_ctx_get_current)(&mut cur_ctx);
     let ctx_key = cur_ctx as usize;
@@ -34,6 +42,7 @@ fn load_extra_blas_module(
     if let Some(m) = guard.get(&ctx_key) {
         return Ok((
             m.fn_gemm_f64,
+            m.fn_gemm_z64,
             m.fn_axpy_f32,
             m.fn_scal_f32,
             m.fn_copy_f32,
@@ -56,6 +65,7 @@ fn load_extra_blas_module(
     let loaded = ExtraBlasModule {
         _module: module as usize,
         fn_gemm_f64: get(c"amda_gemm_f64")?,
+        fn_gemm_z64: get(c"amda_gemm_z64")?,
         fn_axpy_f32: get(c"amda_axpy_f32")?,
         fn_scal_f32: get(c"amda_scal_f32")?,
         fn_copy_f32: get(c"amda_copy_f32")?,
@@ -63,6 +73,7 @@ fn load_extra_blas_module(
     };
     let res = (
         loaded.fn_gemm_f64,
+        loaded.fn_gemm_z64,
         loaded.fn_axpy_f32,
         loaded.fn_scal_f32,
         loaded.fn_copy_f32,
@@ -70,6 +81,13 @@ fn load_extra_blas_module(
     );
     guard.insert(ctx_key, loaded);
     Ok(res)
+}
+
+fn load_extra_blas_module(
+    api: &CudaDispatchTable,
+) -> Result<(usize, usize, usize, usize, usize), CublasStatusT> {
+    let (fn_d, _, fn_axpy, fn_scal, fn_copy, fn_rs) = load_extra_blas_module_full(api)?;
+    Ok((fn_d, fn_axpy, fn_scal, fn_copy, fn_rs))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -497,6 +515,216 @@ pub extern "C" fn cublasDgemmBatched(
             let b = unsafe { *Barray.add(i) };
             let c = unsafe { *Carray.add(i) };
             let rc = cublasDgemm_v2(
+                handle, transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc,
+            );
+            if rc != CublasStatusT::CUBLAS_STATUS_SUCCESS {
+                return Err(rc);
+            }
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn cublasDgemmBatched_64(
+    handle: CublasHandleT,
+    transa: CublasOperationT,
+    transb: CublasOperationT,
+    m: i64,
+    n: i64,
+    k: i64,
+    alpha: *const c_double,
+    Aarray: *const *const c_double,
+    lda: i64,
+    Barray: *const *const c_double,
+    ldb: i64,
+    beta: *const c_double,
+    Carray: *const *mut c_double,
+    ldc: i64,
+    batchCount: i64,
+) -> CublasStatusT {
+    let (Ok(m32), Ok(n32), Ok(k32), Ok(lda32), Ok(ldb32), Ok(ldc32), Ok(b32)) = (
+        c_int::try_from(m),
+        c_int::try_from(n),
+        c_int::try_from(k),
+        c_int::try_from(lda),
+        c_int::try_from(ldb),
+        c_int::try_from(ldc),
+        c_int::try_from(batchCount),
+    ) else {
+        return CublasStatusT::CUBLAS_STATUS_INVALID_VALUE;
+    };
+    cublasDgemmBatched(
+        handle, transa, transb, m32, n32, k32, alpha, Aarray, lda32, Barray, ldb32, beta, Carray,
+        ldc32, b32,
+    )
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn cublasZgemm_v2(
+    handle: CublasHandleT,
+    transa: CublasOperationT,
+    transb: CublasOperationT,
+    m: c_int,
+    n: c_int,
+    k: c_int,
+    alpha: *const CuDoubleComplex,
+    A: *const CuDoubleComplex,
+    lda: c_int,
+    B: *const CuDoubleComplex,
+    ldb: c_int,
+    beta: *const CuDoubleComplex,
+    C: *mut CuDoubleComplex,
+    ldc: c_int,
+) -> CublasStatusT {
+    cublasZgemmStridedBatched(
+        handle, transa, transb, m, n, k, alpha, A, lda, 0, B, ldb, 0, beta, C, ldc, 0, 1,
+    )
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn cublasZgemmStridedBatched(
+    handle: CublasHandleT,
+    transa: CublasOperationT,
+    transb: CublasOperationT,
+    m: c_int,
+    n: c_int,
+    k: c_int,
+    alpha: *const CuDoubleComplex,
+    A: *const CuDoubleComplex,
+    lda: c_int,
+    strideA: c_longlong,
+    B: *const CuDoubleComplex,
+    ldb: c_int,
+    strideB: c_longlong,
+    beta: *const CuDoubleComplex,
+    C: *mut CuDoubleComplex,
+    ldc: c_int,
+    strideC: c_longlong,
+    batchCount: c_int,
+) -> CublasStatusT {
+    blas_try(|| {
+        let stream = handle_stream(handle)?;
+        if alpha.is_null()
+            || beta.is_null()
+            || m < 0
+            || n < 0
+            || k < 0
+            || lda <= 0
+            || ldb <= 0
+            || ldc <= 0
+            || batchCount < 0
+        {
+            return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
+        }
+        if m == 0 || n == 0 || batchCount == 0 {
+            return Ok(());
+        }
+        if A.is_null() || B.is_null() || C.is_null() {
+            return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
+        }
+        let api = resolve_cuda_api()?;
+        let (_, fn_zgemm, _, _, _, _) = load_extra_blas_module_full(api)?;
+        let mut d_a = A as CUdeviceptr;
+        let mut d_b = B as CUdeviceptr;
+        let mut d_c = C as CUdeviceptr;
+        let mut m_v = m as u32;
+        let mut n_v = n as u32;
+        let mut k_v = k as u32;
+        let mut lda_v = lda as u32;
+        let mut ldb_v = ldb as u32;
+        let mut ldc_v = ldc as u32;
+        let mut sa_v = strideA as u64;
+        let mut sb_v = strideB as u64;
+        let mut sc_v = strideC as u64;
+        let mut ta_v = transa as u32;
+        let mut tb_v = transb as u32;
+        let a_val = unsafe { *alpha };
+        let b_val = unsafe { *beta };
+        let mut ar_v = a_val.x;
+        let mut ai_v = a_val.y;
+        let mut br_v = b_val.x;
+        let mut bi_v = b_val.y;
+        let mut params: [*mut c_void; 18] = [
+            (&mut d_a as *mut CUdeviceptr).cast(),
+            (&mut d_b as *mut CUdeviceptr).cast(),
+            (&mut d_c as *mut CUdeviceptr).cast(),
+            (&mut m_v as *mut u32).cast(),
+            (&mut n_v as *mut u32).cast(),
+            (&mut k_v as *mut u32).cast(),
+            (&mut lda_v as *mut u32).cast(),
+            (&mut ldb_v as *mut u32).cast(),
+            (&mut ldc_v as *mut u32).cast(),
+            (&mut sa_v as *mut u64).cast(),
+            (&mut sb_v as *mut u64).cast(),
+            (&mut sc_v as *mut u64).cast(),
+            (&mut ta_v as *mut u32).cast(),
+            (&mut tb_v as *mut u32).cast(),
+            (&mut ar_v as *mut f64).cast(),
+            (&mut ai_v as *mut f64).cast(),
+            (&mut br_v as *mut f64).cast(),
+            (&mut bi_v as *mut f64).cast(),
+        ];
+        let rc = (api.cu_launch_kernel)(
+            fn_zgemm as CUfunction,
+            m_v.div_ceil(16),
+            n_v.div_ceil(16),
+            batchCount as u32,
+            16,
+            16,
+            1,
+            0,
+            stream as CUstream,
+            params.as_mut_ptr(),
+            core::ptr::null_mut(),
+        );
+        if rc == CUDA_SUCCESS {
+            Ok(())
+        } else {
+            Err(CublasStatusT::CUBLAS_STATUS_EXECUTION_FAILED)
+        }
+    })
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn cublasZgemmBatched(
+    handle: CublasHandleT,
+    transa: CublasOperationT,
+    transb: CublasOperationT,
+    m: c_int,
+    n: c_int,
+    k: c_int,
+    alpha: *const CuDoubleComplex,
+    Aarray: *const *const CuDoubleComplex,
+    lda: c_int,
+    Barray: *const *const CuDoubleComplex,
+    ldb: c_int,
+    beta: *const CuDoubleComplex,
+    Carray: *const *mut CuDoubleComplex,
+    ldc: c_int,
+    batchCount: c_int,
+) -> CublasStatusT {
+    blas_try(|| {
+        let _ = handle_stream(handle)?;
+        if batchCount <= 0 {
+            return if batchCount == 0 {
+                Ok(())
+            } else {
+                Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE)
+            };
+        }
+        if Aarray.is_null() || Barray.is_null() || Carray.is_null() {
+            return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
+        }
+        for i in 0..(batchCount as usize) {
+            let a = unsafe { *Aarray.add(i) };
+            let b = unsafe { *Barray.add(i) };
+            let c = unsafe { *Carray.add(i) };
+            let rc = cublasZgemm_v2(
                 handle, transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc,
             );
             if rc != CublasStatusT::CUBLAS_STATUS_SUCCESS {
@@ -1078,9 +1306,6 @@ cublas_not_supported!(
     cublasZdrot_v2,
     cublasZdscal_v2,
     cublasZgelsBatched,
-    cublasZgemmBatched,
-    cublasZgemmStridedBatched,
-    cublasZgemm_v2,
     cublasZgemv_v2,
     cublasZgeqrfBatched,
     cublasZgerc_v2,
