@@ -16,6 +16,13 @@
 #ifndef AMDA_CUDA_DEVICE_H
 #define AMDA_CUDA_DEVICE_H
 
+#if defined(__cplusplus) && defined(__has_include)
+#if __has_include(<stdlib.h>)
+/* Satisfies Clang 20-23 + GCC 13 `cuda_wrappers/new` referencing `::malloc`/`::free`. */
+#include <stdlib.h>
+#endif
+#endif
+
 #ifdef __cplusplus
 using size_t = decltype(sizeof(0));
 #endif
@@ -104,26 +111,35 @@ cudaError_t hipLaunchKernel(
 #endif
 
 /* Standard vector types */
-struct __attribute__((aligned(8)))  float2 { float x, y; };
-struct                              float3 { float x, y, z; };
-struct __attribute__((aligned(16))) float4 { float x, y, z, w; };
-struct __attribute__((aligned(8)))  int2   { int x, y; };
-struct                              int3   { int x, y, z; };
-struct __attribute__((aligned(16))) int4   { int x, y, z, w; };
-struct __attribute__((aligned(8)))  uint2  { unsigned int x, y; };
-struct                              uint3  { unsigned int x, y, z; };
-struct __attribute__((aligned(16))) uint4  { unsigned int x, y, z, w; };
-struct __attribute__((aligned(4)))  char4  { signed char x, y, z, w; };
-struct __attribute__((aligned(4)))  uchar4 { unsigned char x, y, z, w; };
+struct __attribute__((aligned(8)))  float2  { float x, y; };
+struct                              float3  { float x, y, z; };
+struct __attribute__((aligned(16))) float4  { float x, y, z, w; };
+struct __attribute__((aligned(16))) double2 { double x, y; };
+struct                              double3 { double x, y, z; };
+struct __attribute__((aligned(16))) double4 { double x, y, z, w; };
+struct __attribute__((aligned(8)))  int2    { int x, y; };
+struct                              int3    { int x, y, z; };
+struct __attribute__((aligned(16))) int4    { int x, y, z, w; };
+struct __attribute__((aligned(8)))  uint2   { unsigned int x, y; };
+struct                              uint3   { unsigned int x, y, z; };
+struct __attribute__((aligned(16))) uint4   { unsigned int x, y, z, w; };
+struct __attribute__((aligned(16))) ulong4  { unsigned long x, y, z, w; };
+struct __attribute__((aligned(16))) longlong2  { long long x, y; };
+struct __attribute__((aligned(16))) ulonglong2 { unsigned long long x, y; };
+struct __attribute__((aligned(4)))  char4   { signed char x, y, z, w; };
+struct __attribute__((aligned(4)))  uchar4  { unsigned char x, y, z, w; };
 
-__host__ __device__ __forceinline__ float4 make_float4(float x, float y, float z, float w) {
-    float4 r = {x, y, z, w};
-    return r;
-}
-__host__ __device__ __forceinline__ int4 make_int4(int x, int y, int z, int w) {
-    int4 r = {x, y, z, w};
-    return r;
-}
+__host__ __device__ __forceinline__ float2 make_float2(float x, float y) { float2 r = {x, y}; return r; }
+__host__ __device__ __forceinline__ float3 make_float3(float x, float y, float z) { float3 r = {x, y, z}; return r; }
+__host__ __device__ __forceinline__ float4 make_float4(float x, float y, float z, float w) { float4 r = {x, y, z, w}; return r; }
+__host__ __device__ __forceinline__ double2 make_double2(double x, double y) { double2 r = {x, y}; return r; }
+__host__ __device__ __forceinline__ int2 make_int2(int x, int y) { int2 r = {x, y}; return r; }
+__host__ __device__ __forceinline__ int3 make_int3(int x, int y, int z) { int3 r = {x, y, z}; return r; }
+__host__ __device__ __forceinline__ int4 make_int4(int x, int y, int z, int w) { int4 r = {x, y, z, w}; return r; }
+__host__ __device__ __forceinline__ uint2 make_uint2(unsigned int x, unsigned int y) { uint2 r = {x, y}; return r; }
+__host__ __device__ __forceinline__ uint3 make_uint3(unsigned int x, unsigned int y, unsigned int z) { uint3 r = {x, y, z}; return r; }
+__host__ __device__ __forceinline__ uint4 make_uint4(unsigned int x, unsigned int y, unsigned int z, unsigned int w) { uint4 r = {x, y, z, w}; return r; }
+__host__ __device__ __forceinline__ ulong4 make_ulong4(unsigned long x, unsigned long y, unsigned long z, unsigned long w) { ulong4 r = {x, y, z, w}; return r; }
 
 /* Clean-room IEEE 754 binary16 (`__half` / `half`) */
 struct __attribute__((aligned(2))) __half {
@@ -171,6 +187,30 @@ __host__ __device__ __forceinline__ float __half2float(__half h) {
     __builtin_memcpy(&out, &b, 4);
     return out;
 #endif
+}
+
+struct __attribute__((aligned(4))) __half2 {
+    __half x, y;
+    __host__ __device__ constexpr __half2() : x(), y() {}
+    __host__ __device__ constexpr __half2(__half a, __half b) : x(a), y(b) {}
+};
+typedef __half2 half2;
+
+__host__ __device__ __forceinline__ __half2 __halves2half2(__half a, __half b) {
+    return __half2(a, b);
+}
+__host__ __device__ __forceinline__ __half2 __float2half2_rn(float a) {
+    __half h = __float2half(a);
+    return __half2(h, h);
+}
+__host__ __device__ __forceinline__ float __low2float(__half2 a) {
+    return __half2float(a.x);
+}
+__host__ __device__ __forceinline__ float __high2float(__half2 a) {
+    return __half2float(a.y);
+}
+__host__ __device__ __forceinline__ float2 __half22float2(__half2 a) {
+    return make_float2(__half2float(a.x), __half2float(a.y));
 }
 
 #if AMDA_ON_DEVICE
@@ -399,15 +439,76 @@ static constexpr __amda_block_idx_t  blockIdx  {};
 static constexpr __amda_block_dim_t  blockDim  {};
 static constexpr __amda_grid_dim_t   gridDim   {};
 
-/* Device math intrinsics */
+/* Device math & bit-manipulation intrinsics */
+__device__ __forceinline__ int __popc(unsigned int x) { return __builtin_popcount(x); }
+__device__ __forceinline__ int __popcll(unsigned long long x) { return __builtin_popcountll(x); }
+__device__ __forceinline__ float __fdiv_rn(float a, float b) { return a / b; }
+__device__ __forceinline__ float __fdividef(float a, float b) { return a / b; }
+__device__ __forceinline__ double __longlong_as_double(long long x) {
+    double r = 0.0;
+    __builtin_memcpy(&r, &x, 8);
+    return r;
+}
+__device__ __forceinline__ long long __double_as_longlong(double x) {
+    long long r = 0;
+    __builtin_memcpy(&r, &x, 8);
+    return r;
+}
+__device__ __forceinline__ int __float_as_int(float x) {
+    int r = 0;
+    __builtin_memcpy(&r, &x, 4);
+    return r;
+}
+__device__ __forceinline__ float __int_as_float(int x) {
+    float r = 0.0f;
+    __builtin_memcpy(&r, &x, 4);
+    return r;
+}
+__device__ __forceinline__ unsigned int __float_as_uint(float x) {
+    unsigned int r = 0;
+    __builtin_memcpy(&r, &x, 4);
+    return r;
+}
+__device__ __forceinline__ float __uint_as_float(unsigned int x) {
+    float r = 0.0f;
+    __builtin_memcpy(&r, &x, 4);
+    return r;
+}
+template <typename T>
+__device__ __forceinline__ T __ldg(const T *ptr) {
+    return *ptr;
+}
+__device__ __forceinline__ int __shfl_down(int var, unsigned int delta, int width = 32) {
+    return __shfl_down_sync(0xffffffffu, var, delta, width);
+}
+__device__ __forceinline__ float __shfl_down(float var, unsigned int delta, int width = 32) {
+    return __shfl_down_sync(0xffffffffu, var, delta, width);
+}
 __device__ __forceinline__ float __expf(float x)   { return __builtin_exp2f(x * 1.4426950408889634f); }
 __device__ __forceinline__ float expf(float x)     { return __expf(x); }
+__device__ __forceinline__ float exp2f(float x)    { return __builtin_exp2f(x); }
+__device__ __forceinline__ float logf(float x)     { return __builtin_logf(x); }
+__device__ __forceinline__ float log2f(float x)    { return __builtin_log2f(x); }
+__device__ __forceinline__ float cosf(float x)     { return __builtin_cosf(x); }
+__device__ __forceinline__ float sinf(float x)     { return __builtin_sinf(x); }
+__device__ __forceinline__ float powf(float a, float b) { return __builtin_powf(a, b); }
+__device__ __forceinline__ float floorf(float x)   { return __builtin_floorf(x); }
+__device__ __forceinline__ float ceilf(float x)    { return __builtin_ceilf(x); }
 __device__ __forceinline__ float sqrtf(float x)    { return __builtin_sqrtf(x); }
 __device__ __forceinline__ float rsqrtf(float x)   { return 1.0f / __builtin_sqrtf(x); }
 __device__ __forceinline__ float fabsf(float x)    { return __builtin_fabsf(x); }
+__device__ __forceinline__ double fabs(double x)   { return __builtin_fabs(x); }
 __device__ __forceinline__ float fmaf(float a, float b, float c) { return __builtin_fmaf(a, b, c); }
 __device__ __forceinline__ float fmaxf(float a, float b) { return __builtin_fmaxf(a, b); }
 __device__ __forceinline__ float fminf(float a, float b) { return __builtin_fminf(a, b); }
+__device__ __forceinline__ int min(int a, int b) { return a < b ? a : b; }
+__device__ __forceinline__ unsigned int min(unsigned int a, unsigned int b) { return a < b ? a : b; }
+__device__ __forceinline__ float min(float a, float b) { return __builtin_fminf(a, b); }
+__device__ __forceinline__ double min(double a, double b) { return __builtin_fmin(a, b); }
+__device__ __forceinline__ int max(int a, int b) { return a > b ? a : b; }
+__device__ __forceinline__ unsigned int max(unsigned int a, unsigned int b) { return a > b ? a : b; }
+__device__ __forceinline__ float max(float a, float b) { return __builtin_fmaxf(a, b); }
+__device__ __forceinline__ double max(double a, double b) { return __builtin_fmax(a, b); }
 __device__ __forceinline__ float tanhf(float x) {
     float cx = x > 20.0f ? 20.0f : (x < -20.0f ? -20.0f : x);
     float e2 = __expf(2.0f * cx);
@@ -421,10 +522,22 @@ __device__ __forceinline__ int atomicAdd(int *address, int val) {
 __device__ __forceinline__ unsigned int atomicAdd(unsigned int *address, unsigned int val) {
     return __atomic_fetch_add(address, val, __ATOMIC_RELAXED);
 }
+__device__ __forceinline__ unsigned long long atomicAdd(unsigned long long *address, unsigned long long val) {
+    return __atomic_fetch_add(address, val, __ATOMIC_RELAXED);
+}
 __device__ __forceinline__ float atomicAdd(float *address, float val) {
 #if defined(__NVPTX__)
     float ret;
     asm volatile("atom.global.add.f32 %0, [%1], %2;" : "=f"(ret) : "l"(address), "f"(val) : "memory");
+    return ret;
+#else
+    return __atomic_fetch_add(address, val, __ATOMIC_RELAXED);
+#endif
+}
+__device__ __forceinline__ double atomicAdd(double *address, double val) {
+#if defined(__NVPTX__)
+    double ret;
+    asm volatile("atom.global.add.f64 %0, [%1], %2;" : "=d"(ret) : "l"(address), "d"(val) : "memory");
     return ret;
 #else
     return __atomic_fetch_add(address, val, __ATOMIC_RELAXED);
@@ -440,6 +553,12 @@ __device__ __forceinline__ int atomicMax(int *address, int val) {
     return old;
 }
 __device__ __forceinline__ int atomicCAS(int *address, int compare, int val) {
+    return __sync_val_compare_and_swap(address, compare, val);
+}
+__device__ __forceinline__ unsigned int atomicCAS(unsigned int *address, unsigned int compare, unsigned int val) {
+    return __sync_val_compare_and_swap(address, compare, val);
+}
+__device__ __forceinline__ unsigned long long atomicCAS(unsigned long long *address, unsigned long long compare, unsigned long long val) {
     return __sync_val_compare_and_swap(address, compare, val);
 }
 
