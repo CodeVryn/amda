@@ -11923,7 +11923,8 @@ impl IrModule {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, CompileError> {
         let mut r = BinReader::new(bytes);
         let magic = r.exact(8)?;
-        if magic != IR_BINARY_MAGIC {
+        let has_vec4_hints = magic == IR_BINARY_MAGIC;
+        if !has_vec4_hints && magic != b"AMDAIR03" {
             return Err(CompileError::InvalidIrPayload(
                 "invalid AMDA IR binary magic".to_owned(),
             ));
@@ -11934,7 +11935,7 @@ impl IrModule {
         let k_count = r.u32()? as usize;
         let mut kernels = Vec::with_capacity(k_count.min(256));
         for _ in 0..k_count {
-            kernels.push(read_kernel(&mut r, target)?);
+            kernels.push(read_kernel(&mut r, target, has_vec4_hints)?);
         }
         Ok(Self { target, kernels })
     }
@@ -11991,7 +11992,11 @@ fn write_kernel(w: &mut BinWriter, k: &IrKernel) {
     }
 }
 
-fn read_kernel(r: &mut BinReader<'_>, target: IsaTarget) -> Result<IrKernel, CompileError> {
+fn read_kernel(
+    r: &mut BinReader<'_>,
+    target: IsaTarget,
+    has_vec4_hints: bool,
+) -> Result<IrKernel, CompileError> {
     let name = r.str()?;
     let shared_bytes = r.u32()?;
     let private_bytes = r.u32()?;
@@ -12067,7 +12072,8 @@ fn read_kernel(r: &mut BinReader<'_>, target: IsaTarget) -> Result<IrKernel, Com
         });
     }
 
-    let vec4_count = r.u32()? as usize;
+    // IR03 has no trailing vectorization hints. Keep scalar operations intact.
+    let vec4_count = if has_vec4_hints { r.u32()? as usize } else { 0 };
     let mut vec4_global_pcs = Vec::with_capacity(vec4_count.min(16384));
     for _ in 0..vec4_count {
         vec4_global_pcs.push(r.u32()?);

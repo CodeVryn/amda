@@ -1967,6 +1967,25 @@ mod tests {
     }
 
     #[test]
+    fn reads_ir03_without_per_kernel_vec4_hints() {
+        let ptx = parse_ptx(VECTOR_ADD_PTX).unwrap();
+        let ir = lower_ptx_to_ir(&ptx, IsaTarget::Gfx1030).unwrap();
+        let mut bytes = ir.to_bytes();
+        assert_eq!(&bytes[..8], b"AMDAIR04");
+        assert!(ir.kernels[0].vec4_global_pcs.is_empty());
+
+        // IR03 ended each kernel before the IR04 vec4 count.
+        bytes.truncate(bytes.len() - 4);
+        assert!(IrModule::from_bytes(&bytes).is_err());
+        bytes[..8].copy_from_slice(b"AMDAIR03");
+        let decoded = IrModule::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded.to_bytes(), ir.to_bytes());
+
+        bytes[..8].copy_from_slice(b"AMDAIR99");
+        assert!(IrModule::from_bytes(&bytes).is_err());
+    }
+
+    #[test]
     fn divergence_analysis_and_tier0_native_isa_codegen() {
         let ptx = parse_ptx(VECTOR_ADD_PTX).unwrap();
         let ir = lower_ptx_to_ir(&ptx, IsaTarget::Gfx1100).unwrap();
