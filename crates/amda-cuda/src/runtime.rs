@@ -551,6 +551,7 @@ pub(crate) fn try_free_managed_zero_copy(
 #[derive(Default)]
 struct FatbinRegistry {
     next_handle: usize,
+    validated_attention: HashMap<(usize, bool), bool>,
     fatbins: HashMap<usize, Vec<u8>>,
     functions: HashMap<usize, (usize, String)>,
     vars: HashMap<usize, (usize, String, usize)>,
@@ -2420,6 +2421,7 @@ pub extern "C" fn __cudaUnregisterFatBinary(fatCubinHandle: *mut *mut c_void) {
         let (to_unload, to_free): (Vec<CUmodule>, Vec<(u64, Weak<Context>)>) = {
             let mut reg = fatbin_registry().lock().expect("fatbin registry lock");
             reg.fatbins.remove(&fatbin_id);
+            reg.validated_attention.retain(|(id, _), _| *id != fatbin_id);
             reg.functions.retain(|_, (fid, _)| *fid != fatbin_id);
             let removed_vars: Vec<usize> = reg
                 .vars
@@ -2596,6 +2598,83 @@ pub extern "C" fn __cudaPopCallConfiguration(
     })
 }
 
+// Resolve only the registered parameter ABI here. Compile an unsupported
+// launch through the ordinary resolver, even if a previous shape took WMMA.
+fn direct_attention_template(func: *const c_void, ctx: &Context) -> Option<bool> {
+    if ctx.device_info().isa != amda_elf::IsaTarget::Gfx1201
+        || ctx.device_info().backend_name != "kfd"
+        || !amda_compiler::aot_enabled()
+    {
+        return None;
+    }
+    let reg = fatbin_registry().lock().expect("fatbin registry lock");
+    let (id, name) = reg.functions.get(&(func as usize))?;
+    let gqa4 = match name.as_str() {
+        amda_runtime::prefill::ATTENTION => false,
+        amda_runtime::prefill::ATTENTION4 => true,
+        _ => return None,
+    };
+    if std::env::var("AMDA_DISABLE_NATIVE_FATTN").as_deref() == Ok("1") {
+        return None;
+    }
+    let key = (*id, gqa4);
+    if let Some(ok) = reg.validated_attention.get(&key) {
+        return ok.then_some(gqa4);
+    }
+    let id = *id;
+    let name = name.clone();
+    let bytes = reg.fatbins.get(&id)?.clone();
+    drop(reg);
+    // PTX extraction and parsing may be expensive. Do not hold the global
+    // registration lock, and recheck lifetime before publishing the result.
+    let ok = amda_runtime::prefill::registered_attention(&bytes, &name);
+    let mut reg = fatbin_registry().lock().expect("fatbin registry lock");
+    if !reg.fatbins.contains_key(&id)
+        || reg.functions.get(&(func as usize)) != Some(&(id, name))
+    {
+        return None;
+    }
+    reg.validated_attention.insert(key, ok);
+    ok.then_some(gqa4)
+}
+
+// SAFETY: called after checking all 39 parameter widths against the registered
+// PTX. The CUDA API requires an argument pointer for each declared parameter.
+unsafe fn pack_attention(args: *mut *mut c_void) -> Option<[u8; 256]> {
+    if args.is_null() {
+        return None;
+    }
+    let mut bytes = [0u8; 256];
+    let mut offset = 0usize;
+    for (i, width) in amda_runtime::prefill::FA_WIDTHS.iter().enumerate() {
+        let size = *width as usize;
+        let align = if matches!(size, 4 | 12) { 4 } else { 8 };
+        offset = offset.next_multiple_of(align);
+        let ptr = unsafe { *args.add(i) };
+        if ptr.is_null() {
+            return None;
+        }
+        bytes
+            .get_mut(offset..offset + size)?
+            .copy_from_slice(unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), size) });
+        offset += size;
+    }
+    (offset == bytes.len()).then_some(bytes)
+}
+
+#[test]
+fn pack_attention_matches_ggml_offsets_and_rejects_nulls() {
+    let mut values: [[u8; 40]; 39] = std::array::from_fn(|i| [i as u8 + 1; 40]);
+    let mut args = values.each_mut().map(|v| v.as_mut_ptr().cast::<c_void>());
+    let raw = unsafe { pack_attention(args.as_mut_ptr()) }.unwrap();
+    for (offset, value) in [(0, 1), (64, 9), (108, 17), (136, 24), (216, 39), (255, 39)] {
+        assert_eq!(raw[offset], value);
+    }
+    args[38] = std::ptr::null_mut();
+    assert!(unsafe { pack_attention(args.as_mut_ptr()) }.is_none());
+    assert!(unsafe { pack_attention(std::ptr::null_mut()) }.is_none());
+}
+
 fn resolve_runtime_function(func: *const c_void, dev: usize) -> Result<CUfunction, CudaErrorT> {
     if func.is_null() {
         return Err(CudaErrorT::CudaErrorInvalidDeviceFunction);
@@ -2684,6 +2763,26 @@ pub extern "C" fn cudaLaunchKernel(
         if let Err(e) = validate_stream(stream as CUstream) {
             return map_cu_result(e);
         }
+        let block = [blockDim.x, blockDim.y, blockDim.z];
+        if block == [32, 4, 1] && sharedMem <= ctx.device_info().features.lds_bytes_per_cu as usize
+        {
+            if let Some((gqa4, raw)) = direct_attention_template(func, &ctx)
+                .and_then(|t| unsafe { pack_attention(args) }.map(|raw| (t, raw)))
+            {
+                match crate::driver::direct_prefill_stream(&ctx, stream as CUstream) {
+                    Ok(Some(target)) => {
+                        let grid = [gridDim.x, gridDim.y, gridDim.z];
+                        match ctx.try_registered_attention(gqa4, &raw, grid, block, target) {
+                            Ok(true) => return CudaErrorT::CudaSuccess,
+                            Ok(false) => {}
+                            Err(e) => return map_cu_result(map_runtime_err(e)),
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => return map_cu_result(e),
+                }
+            }
+        }
         let hfunc = match resolve_runtime_function(func, ctx.device_index()) {
             Ok(f) => f,
             Err(e) => return e,
@@ -2759,15 +2858,35 @@ pub extern "C" fn cudaFuncSetAttribute(
             Ok(c) => c,
             Err(e) => return e,
         };
+        // The checked template declares only dynamic shared storage. This
+        // attribute validates the limit without materializing the PTX module.
+        if matches!(
+            attr,
+            CudaFuncAttribute::cudaFuncAttributeMaxDynamicSharedMemorySize
+        ) && direct_attention_template(func, &ctx).is_some()
+            && ctx.registered_attention_kernel().is_some()
+        {
+            return if value >= 0
+                && (value as usize) <= ctx.device_info().features.lds_bytes_per_cu as usize
+            {
+                CudaErrorT::CudaSuccess
+            } else {
+                CudaErrorT::CudaErrorInvalidValue
+            };
+        }
         let hfunc = match resolve_runtime_function(func, ctx.device_index()) {
             Ok(f) => f,
             Err(e) => return e,
         };
-        let FunctionInfo { name, static_smem, lds_limit, .. } =
-            match driver_func_info(hfunc) {
-                Ok(info) => info,
-                Err(rc) => return map_cu_result(rc),
-            };
+        let FunctionInfo {
+            name,
+            static_smem,
+            lds_limit,
+            ..
+        } = match driver_func_info(hfunc) {
+            Ok(info) => info,
+            Err(rc) => return map_cu_result(rc),
+        };
         let max_dyn = lds_limit.saturating_sub(static_smem as usize);
         match attr {
             CudaFuncAttribute::cudaFuncAttributeMaxDynamicSharedMemorySize => {
@@ -2820,17 +2939,40 @@ pub extern "C" fn cudaFuncGetAttributes(
             Ok(c) => c,
             Err(e) => return e,
         };
+        // GGML queries attributes before the first launch to check the
+        // virtual SM for PDL. Preserve the PTX limit and use the actual
+        // native private memory requirement for these two templates.
+        if let Some(kernel) =
+            direct_attention_template(func, &ctx).and_then(|_| ctx.registered_attention_kernel())
+        {
+            unsafe {
+                *attr = CudaFuncAttributes {
+                    localSizeBytes: kernel.metadata.private_segment_fixed_size as usize,
+                    maxThreadsPerBlock: 128,
+                    numRegs: 32,
+                    ptxVersion: 80,
+                    binaryVersion: 80,
+                    maxDynamicSharedSizeBytes: ctx.device_info().features.lds_bytes_per_cu as c_int,
+                    ..Default::default()
+                };
+            }
+            return CudaErrorT::CudaSuccess;
+        }
         let hfunc = match resolve_runtime_function(func, ctx.device_index()) {
             Ok(f) => f,
             Err(e) => return e,
         };
         let FunctionInfo {
-            max_thr, static_smem, local_bytes, lds_limit, ptx_arch, ..
-        } =
-            match driver_func_info(hfunc) {
-                Ok(info) => info,
-                Err(rc) => return map_cu_result(rc),
-            };
+            max_thr,
+            static_smem,
+            local_bytes,
+            lds_limit,
+            ptx_arch,
+            ..
+        } = match driver_func_info(hfunc) {
+            Ok(info) => info,
+            Err(rc) => return map_cu_result(rc),
+        };
         let out = CudaFuncAttributes {
             sharedSizeBytes: static_smem as usize,
             localSizeBytes: local_bytes as usize,

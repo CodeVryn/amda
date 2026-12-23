@@ -15,6 +15,7 @@ pub mod f32_mfma;
 pub mod fatbin;
 pub mod fusion;
 pub mod ggml_fingerprint;
+pub mod ggml_prefill;
 pub mod hybrid_ops;
 pub mod ir;
 pub mod llvm_toolchain;

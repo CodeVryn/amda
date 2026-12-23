@@ -293,6 +293,35 @@ fn read_i64_le(bytes: &[u8], off: usize) -> Option<i64> {
         .map(i64::from_le_bytes)
 }
 
+pub(crate) fn direct_prefill_stream(
+    ctx: &Arc<Context>,
+    stream: CUstream,
+) -> Result<Option<amda_runtime::Stream>, CUresult> {
+    let (id, current) = current_context()?;
+    if !Arc::ptr_eq(ctx, &current) {
+        return Ok(None);
+    }
+    let target = {
+        let g = global().lock().expect("global lock");
+        if is_default_stream(stream) {
+            if g.default_stream_captures.contains_key(&id) {
+                return Ok(None);
+            }
+            ctx.default_stream()
+        } else {
+            let Some(st) = g.streams.get(&(stream as usize)) else {
+                return Ok(None);
+            };
+            if st.ctx_id != id || st.capture.is_some() {
+                return Ok(None);
+            }
+            st.stream
+        }
+    };
+    flush_deferred_stream(stream)?;
+    Ok(Some(target))
+}
+
 fn launch_kernel_with_packed_args(
     f: CUfunction,
     grid: [c_uint; 3],

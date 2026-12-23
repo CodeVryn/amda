@@ -1,9 +1,9 @@
-# Proposal for target-specific native kernels in the AMDA AOT bundle
+# Target-specific native kernels in the AMDA AOT bundle
 
-**Status** — Proposed for discussion. This document describes a packaging and
-dispatch policy. It makes no change to the runtime or the shipped bundle.
+**Status** — Accepted in [#144](https://github.com/cleett/amda/pull/144).
+See the [GGML rebuild checklist and keys](GGML_PREFILL_AOT.md) for release instructions.
 
-## Decision requested
+## Decision
 
 Ship the native GGML rotary and masked attention kernels for `gfx1201` through
 [`core_builtin.amda-aot`](../crates/amda-compiler/assets/core_builtin.amda-aot)
